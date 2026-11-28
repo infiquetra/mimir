@@ -1044,7 +1044,7 @@ fn push_line_quad(
 ) {
     let delta = end - start;
     let length = delta.length();
-    if length.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) || !length.is_finite() {
+    if !length.is_finite() || length <= 0.0 {
         return;
     }
     let normal = egui::vec2(-delta.y, delta.x) / length * half_width;
