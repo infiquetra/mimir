@@ -251,6 +251,9 @@ pub fn delete_character(conn: &rusqlite::Connection, character_id: i64) -> AppRe
         "wallet_journal",
         "wallet_transactions",
         "loyalty_points",
+        "corp_cache",
+        "corp_revocations",
+        "corp_grant_generations",
         "token_meta",
         "exploration_signatures",
         "exploration_connections",
@@ -1374,6 +1377,15 @@ pub fn cache_prune_expired(conn: &rusqlite::Connection) -> AppResult<usize> {
 // Token metadata (never token values)
 // ---------------------------------------------------------------------------
 
+/// Whether two space-separated scope strings name the same SET.
+/// Order-insensitive so an ordinary same-scope token refresh is
+/// never misread as a grant change.
+fn same_scope_set(a: &str, b: &str) -> bool {
+    let set_a: std::collections::HashSet<&str> = a.split_whitespace().collect();
+    let set_b: std::collections::HashSet<&str> = b.split_whitespace().collect();
+    set_a == set_b
+}
+
 pub fn set_token_meta(conn: &rusqlite::Connection, row: &TokenMetaRow) -> AppResult<()> {
     // Scopes are not secrets, but keep the log to ids and counts anyway.
     tracing::debug!(
@@ -1381,13 +1393,66 @@ pub fn set_token_meta(conn: &rusqlite::Connection, row: &TokenMetaRow) -> AppRes
         row.character_id,
         row.scopes.split_whitespace().count()
     );
-    conn.execute(
+    // Corporation grant generation (card #649): bumped in the SAME
+    // transaction whenever the granted scope SET changes (first
+    // grant counts). An ordinary same-subject/same-scope token
+    // refresh lands an identical set and so preserves the
+    // generation, per corporation-module.md section 5.2. The
+    // generation fences every corp_cache row; this hook is the
+    // single deterministic place where a grant change lands.
+    let tx = conn.unchecked_transaction()?;
+    let previous_scopes: Option<String> = tx
+        .query_row(
+            "SELECT scopes FROM token_meta WHERE character_id = ?1",
+            params![row.character_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let grant_changed = match &previous_scopes {
+        None => true,
+        Some(previous) => !same_scope_set(previous, &row.scopes),
+    };
+    tx.execute(
         "INSERT INTO token_meta (character_id, scopes, expires_at, updated_at) \
          VALUES (?1, ?2, ?3, ?4) ON CONFLICT(character_id) DO UPDATE SET \
            scopes=excluded.scopes, expires_at=excluded.expires_at, \
            updated_at=excluded.updated_at",
         params![row.character_id, row.scopes, row.expires_at, now_iso()],
     )?;
+    if grant_changed {
+        tx.execute(
+            "INSERT INTO corp_grant_generations (character_id, generation, updated_at) \
+             VALUES (?1, 1, ?2) ON CONFLICT(character_id) DO UPDATE SET \
+               generation = generation + 1, updated_at = excluded.updated_at",
+            params![row.character_id, now_iso()],
+        )?;
+        // Scope reduction / grant change purge (spec section
+        // 5.3): payloads and revocations stamped under any
+        // earlier generation are deleted in this same
+        // transaction, never left on disk behind the fence
+        // (card #649 repair).
+        let new_generation: i64 = tx.query_row(
+            "SELECT generation FROM corp_grant_generations WHERE character_id = ?1",
+            params![row.character_id],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "DELETE FROM corp_cache \
+             WHERE character_id = ?1 AND grant_generation < ?2",
+            params![row.character_id, new_generation],
+        )?;
+        tx.execute(
+            "DELETE FROM corp_revocations \
+             WHERE character_id = ?1 AND grant_generation < ?2",
+            params![row.character_id, new_generation],
+        )?;
+        tracing::debug!(
+            "[CORP] grant generation advanced character_id={} generation={}",
+            row.character_id,
+            new_generation
+        );
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -1420,6 +1485,258 @@ pub fn delete_token_meta(conn: &rusqlite::Connection, character_id: i64) -> AppR
         params![character_id],
     )?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Corporation authority + cache (card #649). Raw SQL only; every
+// decision (lease, fencing, revocation precedence) lives in
+// `crate::corporation::authority`. Every read below filters on BOTH
+// fence keys and every write stamps BOTH; there is deliberately no
+// unscoped "all corporation data" escape hatch.
+// ---------------------------------------------------------------------------
+
+/// Current grant generation for a character (0 when no grant has
+/// ever landed, e.g. a character added before #649 that has not
+/// reauthorized since).
+pub fn corp_grant_generation(conn: &rusqlite::Connection, character_id: i64) -> AppResult<i64> {
+    tracing::debug!("[CORP] corp_grant_generation character_id={}", character_id);
+    let generation: Option<i64> = conn
+        .query_row(
+            "SELECT generation FROM corp_grant_generations WHERE character_id = ?1",
+            params![character_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(generation.unwrap_or(0))
+}
+
+/// Explicitly advance the grant generation (the shell's login
+/// and step-up landings: an explicit same-character
+/// reauthorization bumps even when the returned scope set
+/// happens to be unchanged, per spec section 5.2). The bump
+/// purges every earlier-generation cache row and revocation
+/// for the character in the same transaction, so a successful
+/// re-login can never leave a panel stuck Denied and stale
+/// private payloads never linger on disk (card #649 repair).
+pub fn advance_corp_grant_generation(
+    conn: &rusqlite::Connection,
+    character_id: i64,
+) -> AppResult<i64> {
+    tracing::debug!(
+        "[CORP] advance_corp_grant_generation character_id={}",
+        character_id
+    );
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "INSERT INTO corp_grant_generations (character_id, generation, updated_at) \
+         VALUES (?1, 1, ?2) ON CONFLICT(character_id) DO UPDATE SET \
+           generation = generation + 1, updated_at = excluded.updated_at",
+        params![character_id, now_iso()],
+    )?;
+    let new_generation: i64 = tx.query_row(
+        "SELECT generation FROM corp_grant_generations WHERE character_id = ?1",
+        params![character_id],
+        |r| r.get(0),
+    )?;
+    tx.execute(
+        "DELETE FROM corp_cache \
+         WHERE character_id = ?1 AND grant_generation < ?2",
+        params![character_id, new_generation],
+    )?;
+    tx.execute(
+        "DELETE FROM corp_revocations \
+         WHERE character_id = ?1 AND grant_generation < ?2",
+        params![character_id, new_generation],
+    )?;
+    tx.commit()?;
+    Ok(new_generation)
+}
+
+/// One fenced corporation cache row. `payload_json` is the exact
+/// serialized panel payload (money already reduced to integer
+/// minor units); timestamps are unix seconds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CorpCacheRow {
+    pub character_id: i64,
+    pub grant_generation: i64,
+    pub capability: String,
+    pub payload_json: String,
+    pub fetched_at: i64,
+    pub validated_at: i64,
+}
+
+/// Store (or replace) one capability payload under both fence keys.
+pub fn upsert_corp_cache(conn: &rusqlite::Connection, row: &CorpCacheRow) -> AppResult<()> {
+    tracing::debug!(
+        "[CORP] upsert_corp_cache character_id={} generation={} capability={} bytes={}",
+        row.character_id,
+        row.grant_generation,
+        row.capability,
+        row.payload_json.len()
+    );
+    conn.execute(
+        "INSERT INTO corp_cache \
+           (character_id, grant_generation, capability, payload_json, fetched_at, validated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+         ON CONFLICT(character_id, grant_generation, capability) DO UPDATE SET \
+           payload_json = excluded.payload_json, \
+           fetched_at = excluded.fetched_at, \
+           validated_at = excluded.validated_at",
+        params![
+            row.character_id,
+            row.grant_generation,
+            row.capability,
+            row.payload_json,
+            row.fetched_at,
+            row.validated_at
+        ],
+    )?;
+    Ok(())
+}
+
+/// Read one fenced payload. Both fence keys filter: a row stamped
+/// for any other character or generation is invisible here.
+pub fn get_corp_cache(
+    conn: &rusqlite::Connection,
+    character_id: i64,
+    grant_generation: i64,
+    capability: &str,
+) -> AppResult<Option<CorpCacheRow>> {
+    tracing::debug!(
+        "[CORP] get_corp_cache character_id={} generation={} capability={}",
+        character_id,
+        grant_generation,
+        capability
+    );
+    let row = conn
+        .query_row(
+            "SELECT character_id, grant_generation, capability, payload_json, \
+                    fetched_at, validated_at FROM corp_cache \
+             WHERE character_id = ?1 AND grant_generation = ?2 AND capability = ?3",
+            params![character_id, grant_generation, capability],
+            |r| {
+                Ok(CorpCacheRow {
+                    character_id: r.get(0)?,
+                    grant_generation: r.get(1)?,
+                    capability: r.get(2)?,
+                    payload_json: r.get(3)?,
+                    fetched_at: r.get(4)?,
+                    validated_at: r.get(5)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row)
+}
+
+/// Every fenced payload for one (character, generation), in
+/// capability-key order. Rows of any other owner never appear.
+pub fn list_corp_cache(
+    conn: &rusqlite::Connection,
+    character_id: i64,
+    grant_generation: i64,
+) -> AppResult<Vec<CorpCacheRow>> {
+    tracing::debug!(
+        "[CORP] list_corp_cache character_id={} generation={}",
+        character_id,
+        grant_generation
+    );
+    let mut stmt = conn.prepare(
+        "SELECT character_id, grant_generation, capability, payload_json, \
+                fetched_at, validated_at FROM corp_cache \
+         WHERE character_id = ?1 AND grant_generation = ?2 ORDER BY capability",
+    )?;
+    let rows = stmt
+        .query_map(params![character_id, grant_generation], |r| {
+            Ok(CorpCacheRow {
+                character_id: r.get(0)?,
+                grant_generation: r.get(1)?,
+                capability: r.get(2)?,
+                payload_json: r.get(3)?,
+                fetched_at: r.get(4)?,
+                validated_at: r.get(5)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Revoke one capability for one (character, generation) after an
+/// endpoint 403, and purge its protected payload in the same
+/// transaction: a denied capability must not keep stale rows
+/// readable behind the revocation marker.
+pub fn revoke_corp_capability(
+    conn: &rusqlite::Connection,
+    character_id: i64,
+    grant_generation: i64,
+    capability: &str,
+    revoked_at: i64,
+) -> AppResult<()> {
+    tracing::debug!(
+        "[CORP] revoke_corp_capability character_id={} generation={} capability={}",
+        character_id,
+        grant_generation,
+        capability
+    );
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "INSERT INTO corp_revocations (character_id, grant_generation, capability, revoked_at) \
+         VALUES (?1, ?2, ?3, ?4) \
+         ON CONFLICT(character_id, grant_generation, capability) DO UPDATE SET \
+           revoked_at = excluded.revoked_at",
+        params![character_id, grant_generation, capability, revoked_at],
+    )?;
+    tx.execute(
+        "DELETE FROM corp_cache \
+         WHERE character_id = ?1 AND grant_generation = ?2 AND capability = ?3",
+        params![character_id, grant_generation, capability],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Remove one revocation marker after a successful explicit
+/// Check access probe (card #649 repair). Cache rows are not
+/// touched: the probe's fresh payload is published separately.
+pub fn clear_corp_revocation(
+    conn: &rusqlite::Connection,
+    character_id: i64,
+    grant_generation: i64,
+    capability: &str,
+) -> AppResult<()> {
+    tracing::debug!(
+        "[CORP] clear_corp_revocation character_id={} generation={} capability={}",
+        character_id,
+        grant_generation,
+        capability
+    );
+    conn.execute(
+        "DELETE FROM corp_revocations \
+         WHERE character_id = ?1 AND grant_generation = ?2 AND capability = ?3",
+        params![character_id, grant_generation, capability],
+    )?;
+    Ok(())
+}
+
+/// Revoked capability keys for one (character, generation).
+pub fn list_corp_revocations(
+    conn: &rusqlite::Connection,
+    character_id: i64,
+    grant_generation: i64,
+) -> AppResult<Vec<String>> {
+    tracing::debug!(
+        "[CORP] list_corp_revocations character_id={} generation={}",
+        character_id,
+        grant_generation
+    );
+    let mut stmt = conn.prepare(
+        "SELECT capability FROM corp_revocations \
+         WHERE character_id = ?1 AND grant_generation = ?2 ORDER BY capability",
+    )?;
+    let keys = stmt
+        .query_map(params![character_id, grant_generation], |r| r.get(0))?
+        .collect::<Result<Vec<String>, _>>()?;
+    Ok(keys)
 }
 
 #[cfg(test)]

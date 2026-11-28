@@ -1074,6 +1074,147 @@ pub fn journal_since(
 
 /// Show one demo character in the per-view load states. The integrator
 /// calls this when the user switches character in demo mode.
+/// Invented demo corporation workspace: division wallets,
+/// fueled structures with fuel clocks (Metenox dual-input,
+/// Astrahus), one observed Orbital Skyhook on its dedicated
+/// reagent/vulnerability card, observed fuel bays, and one
+/// unauthorized panel (Tracking) so goldens exercise filled
+/// gauges and the empty state together. All timestamps are
+/// offsets from the demo anchor via `state.now_utc()`, so
+/// rendering never depends on the wall clock.
+fn demo_corp_workspace(
+    state: &AppState,
+    character_id: i64,
+) -> crate::corporation::CorpWorkspaceData {
+    use crate::corporation::authority::AccessDecision;
+    use crate::corporation::{
+        CorpCapability, CorpPanelState, CorpWalletDivisionBalance, CorpWorkspaceData, PanelPayload,
+    };
+    let anchor = state.now_utc();
+    let anchor_ts = anchor.timestamp();
+    let metenox_id: i64 = 1_060_000_000_201;
+    let fuel_at = |days: i64| (anchor + chrono::Duration::days(days)).to_rfc3339();
+    let structure =
+        |structure_id: i64, type_id: i64, name: &str, fuel_expires: Option<String>| CorpStructure {
+            structure_id,
+            type_id,
+            system_id: 30000142,
+            name: Some(name.to_string()),
+            state: "online".to_string(),
+            fuel_expires,
+            ..Default::default()
+        };
+    let fuel_row = |item_id: i64, type_id: i64, quantity: i64| AssetItem {
+        item_id,
+        type_id,
+        quantity,
+        location_id: metenox_id,
+        location_flag: "StructureFuel".to_string(),
+        location_type: "structure".to_string(),
+        is_singleton: false,
+        is_blueprint_copy: None,
+    };
+    let payload_for = |capability: CorpCapability| -> Option<PanelPayload> {
+        match capability {
+            CorpCapability::CorpWallets => Some(PanelPayload::CorpWallets(vec![
+                CorpWalletDivisionBalance {
+                    division: 1,
+                    balance_minor: 125_000_000_000,
+                },
+                CorpWalletDivisionBalance {
+                    division: 2,
+                    balance_minor: 34_050_025_075,
+                },
+                CorpWalletDivisionBalance {
+                    division: 4,
+                    balance_minor: 9_200_000_000,
+                },
+            ])),
+            CorpCapability::Divisions => Some(PanelPayload::Divisions(CorpDivisions {
+                hangar: vec![CorpDivisionName {
+                    division: 1,
+                    name: "Main Hangar".to_string(),
+                }],
+                wallet: vec![
+                    CorpDivisionName {
+                        division: 1,
+                        name: "Master Wallet".to_string(),
+                    },
+                    CorpDivisionName {
+                        division: 2,
+                        name: "Industry".to_string(),
+                    },
+                    CorpDivisionName {
+                        division: 4,
+                        name: "SRP".to_string(),
+                    },
+                ],
+            })),
+            CorpCapability::CorpStructures => Some(PanelPayload::CorpStructures(vec![
+                structure(
+                    metenox_id,
+                    82941,
+                    "Demo Metenox Moon Drill",
+                    Some(fuel_at(9)),
+                ),
+                // The Orbital Skyhook is NOT a fueled structure:
+                // it lives in `skyhooks` below and renders on
+                // its dedicated reagent/vulnerability card with
+                // no fuel expiry line (review P1-2).
+                structure(
+                    metenox_id + 2,
+                    35832,
+                    "Demo Astrahus - Voss Logistics Hub",
+                    Some(fuel_at(21)),
+                ),
+            ])),
+            CorpCapability::CorpAssets => Some(PanelPayload::CorpAssets(vec![
+                fuel_row(7_000_001, 4051, 420),
+                fuel_row(7_000_002, 81143, 9_000),
+            ])),
+            CorpCapability::Membership => Some(PanelPayload::Membership(vec![90000001, 90000002])),
+            _ => None,
+        }
+    };
+    let panels = CorpCapability::ALL
+        .into_iter()
+        .map(|capability| {
+            if capability == CorpCapability::Tracking {
+                CorpPanelState::locked(capability, AccessDecision::MissingScope)
+            } else {
+                CorpPanelState {
+                    capability,
+                    access: AccessDecision::Allowed {
+                        lease_expires_at: anchor_ts + 3600,
+                    },
+                    payload: payload_for(capability),
+                    fetched_at: anchor_ts,
+                    from_cache: false,
+                    error: None,
+                }
+            }
+        })
+        .collect();
+    // Observed demo Skyhook: reagent silo stock plus a theft
+    // vulnerability window 26 hours after the demo anchor, so
+    // goldens show a live "1d 02:00:00" countdown computed
+    // against `state.now_utc()` like every other demo clock.
+    let skyhooks = vec![crate::corporation::fuel_clocks::SkyhookObservation {
+        structure_id: metenox_id + 1,
+        structure_name: "Demo Orbital Skyhook".to_string(),
+        reagent: crate::corporation::fuel_clocks::SkyhookReagent::MagmaticGas,
+        mature_quantity: Some(4_200),
+        immature_quantity: Some(1_800),
+        vulnerable_at: Some(anchor_ts + 26 * 3_600),
+        observed_at: anchor_ts,
+    }];
+    CorpWorkspaceData {
+        character_id,
+        panels,
+        skyhooks,
+    }
+}
+
 pub fn apply_character(state: &mut AppState, bundle: &DemoBundle, character_id: i64) {
     tracing::info!("[DEMO] apply_character character_id={}", character_id);
     let Some(character) = bundle
@@ -1130,6 +1271,12 @@ pub fn apply_character(state: &mut AppState, bundle: &DemoBundle, character_id: 
         })
     };
     state.assets_needs_reauthorize = false;
+    // Corporation workspace (card #649): invented demo corp
+    // data (divisions, structures with fuel clocks, one
+    // unauthorized panel) seeded in memory only — zero
+    // fetches and zero disk writes, anchored to demo time.
+    tracing::debug!("[CORP] seeding demo corporation workspace");
+    state.corporation = LoadState::Ready(demo_corp_workspace(state, character_id));
     // Empty-if-absent, mirroring assets, so switching can never leave
     // the previous demo character's bundle installed.
     tracing::debug!(

@@ -20,6 +20,10 @@ use crate::auth::jwt_verify::JwtVerifier;
 use crate::auth::oauth;
 use crate::auth::token_store::{StoredTokens, TokenStore};
 use crate::config::EveConfig;
+use crate::corporation::authority::{self as corp_authority, AccessDecision};
+use crate::corporation::{
+    reduce_wallet_balances, CorpCapability, CorpPanelState, CorpWorkspaceData, PanelPayload,
+};
 use crate::daemon::{
     clipboard_text_hash, poll_clipboard_once, ClipboardGuard, ClipboardKind, LogEvent, LogWatcher,
 };
@@ -249,6 +253,14 @@ enum BackendMsg {
         character_id: i64,
         result: SectionResult<Vec<crate::esi::models::CharacterMiningEntry>>,
     },
+    /// One corporation workspace round (card #649). Identity is
+    /// the stamped character plus `corporation_generation`; any
+    /// mismatch drops the whole message, never a partial merge.
+    CorpFetched {
+        generation: u64,
+        character_id: i64,
+        data: Box<CorpWorkspaceData>,
+    },
     /// One EVE log line from the log-worker thread (card #655).
     LogEvent(LogEvent),
     /// Human-readable daemon status label from the log-worker thread.
@@ -273,6 +285,95 @@ fn should_spawn_sde_sync(demo: bool, base_url: &str, in_flight: bool) -> bool {
 /// (invariant 5, zero filesystem watching) and only when enabled.
 fn should_run_log_watcher(demo: bool, logs_enabled: bool) -> bool {
     !demo && logs_enabled
+}
+
+/// What a pending corporation fetch request should do right
+/// now (card #649, repair P2-1). `Defer` keeps the request
+/// flag SET so the `CorpFetched` landing re-triggers the fetch
+/// for the new context instead of dropping a character switch
+/// that arrived mid-round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CorpFetchGate {
+    Spawn,
+    Defer,
+    Drop,
+}
+
+fn corp_fetch_gate(demo: bool, in_flight: bool, active_character_id: Option<i64>) -> CorpFetchGate {
+    if demo || active_character_id.is_none() {
+        CorpFetchGate::Drop
+    } else if in_flight {
+        CorpFetchGate::Defer
+    } else {
+        CorpFetchGate::Spawn
+    }
+}
+
+/// Whether a corporation fetch may spawn (card #649): never in
+/// demo mode (zero network and zero disk by construction),
+/// never without an active character, never twice at once.
+/// Kept as the boolean view of [`corp_fetch_gate`] for tests.
+#[cfg(test)]
+fn should_spawn_corp_fetch(demo: bool, in_flight: bool, active_character_id: Option<i64>) -> bool {
+    corp_fetch_gate(demo, in_flight, active_character_id) == CorpFetchGate::Spawn
+}
+
+/// Fetch exactly one corporation panel as the ACTIVE character
+/// (card #649). The match is exhaustive: every capability maps
+/// to its own endpoint and payload, so a panel can never ride
+/// another panel's scope. Wallet balances are reduced to exact
+/// minor units here; an invalid balance set fails publication.
+async fn fetch_corp_capability(
+    esi: &EsiClient,
+    character_id: i64,
+    corporation_id: Option<i64>,
+    capability: CorpCapability,
+) -> crate::error::AppResult<PanelPayload> {
+    tracing::debug!(
+        "[CORP] fetching panel capability={} character_id={}",
+        capability.storage_key(),
+        character_id
+    );
+    let corp = corporation_id.unwrap_or(0);
+    let payload = match capability {
+        CorpCapability::OwnRoles => {
+            PanelPayload::OwnRoles(endpoints::get_character_roles(esi, character_id).await?)
+        }
+        CorpCapability::OwnTitles => {
+            PanelPayload::OwnTitles(endpoints::get_character_titles(esi, character_id).await?)
+        }
+        CorpCapability::Standings => {
+            PanelPayload::Standings(endpoints::get_standings(esi, character_id).await?)
+        }
+        CorpCapability::Membership => PanelPayload::Membership(
+            endpoints::get_corporation_members(esi, character_id, corp).await?,
+        ),
+        CorpCapability::Tracking => PanelPayload::Tracking(
+            endpoints::get_corporation_member_tracking(esi, character_id, corp).await?,
+        ),
+        CorpCapability::CorpTitles => PanelPayload::CorpTitles(
+            endpoints::get_corporation_titles(esi, character_id, corp).await?,
+        ),
+        CorpCapability::Divisions => PanelPayload::Divisions(
+            endpoints::get_corporation_divisions(esi, character_id, corp).await?,
+        ),
+        CorpCapability::CorpAssets => PanelPayload::CorpAssets(
+            endpoints::get_corporation_assets(esi, character_id, corp).await?,
+        ),
+        CorpCapability::CorpStructures => PanelPayload::CorpStructures(
+            endpoints::get_corporation_structures(esi, character_id, corp).await?,
+        ),
+        CorpCapability::CorpWallets => {
+            let raw = endpoints::get_corporation_wallets(esi, character_id, corp).await?;
+            let reduced = reduce_wallet_balances(&raw).ok_or_else(|| {
+                crate::error::AppError::Message(
+                    "[CORP] corporation wallet balances failed exact validation".to_string(),
+                )
+            })?;
+            PanelPayload::CorpWallets(reduced)
+        }
+    };
+    Ok(payload)
 }
 
 /// Derive the `Gamelogs`/`Chatlogs` subdirectories from the
@@ -387,6 +488,10 @@ pub struct MimirApp {
     /// Handle to an in-flight EVE SSO login or step-up callback task so demo
     /// entry can abort it promptly and release `127.0.0.1:54321`.
     auth_task: Option<tokio::task::JoinHandle<()>>,
+    /// Corporation fetch single-flight guard (card #649). Set at
+    /// spawn and cleared when the `CorpFetched` landing drains
+    /// (applied or dropped), like the SDE sync flag.
+    corp_fetch_in_flight: bool,
     /// Uploaded portrait textures, one per character with a Ready
     /// portrait. A `TextureHandle` must outlive the frame that
     /// created it, so this cache lives on the app (the view layer)
@@ -1459,6 +1564,7 @@ impl MimirApp {
             clipboard: None,
             last_clipboard_poll: None,
             auth_task: None,
+            corp_fetch_in_flight: false,
             portrait_textures: ui::portraits::PortraitImageCache::new(),
         };
         // The explicit startup view (saved preference or
@@ -2345,7 +2451,47 @@ impl MimirApp {
                         }
                         self.state.offline = false;
                         self.state.status_message = "Refresh complete.".to_string();
+                        // Corporation panels re-verify with every
+                        // applied refresh (card #649): only panels
+                        // whose scope this character granted fetch,
+                        // the rest render step-up states with zero
+                        // network calls.
+                        self.state.corporation_fetch_requested = true;
                         self.schedule_name_resolution();
+                    }
+                }
+                BackendMsg::CorpFetched {
+                    generation,
+                    character_id,
+                    data,
+                } => {
+                    self.corp_fetch_in_flight = false;
+                    if self.state.demo {
+                        tracing::warn!("[CORP] dropping live corporation result in demo mode");
+                    } else if generation != self.state.corporation_generation
+                        || self.state.active_character_id != Some(character_id)
+                    {
+                        tracing::warn!(
+                            "[CORP] dropping corporation result for a superseded context character_id={}",
+                            character_id
+                        );
+                    } else {
+                        tracing::info!(
+                            "[CORP] corporation workspace applied character_id={} panels={}",
+                            character_id,
+                            data.panels.len()
+                        );
+                        self.state.corporation = LoadState::Ready(*data);
+                        self.schedule_name_resolution();
+                    }
+                    // Repair P2-1: a request deferred while this
+                    // round was in flight (e.g. a character
+                    // switch mid-fetch) re-triggers now for the
+                    // current context instead of stranding the
+                    // view on Loading. In demo mode the gate
+                    // drops the flag without spawning.
+                    if self.state.corporation_fetch_requested {
+                        self.start_corporation_fetch();
                     }
                 }
                 BackendMsg::NamesResolved { names, rejected } => {
@@ -2473,6 +2619,23 @@ impl MimirApp {
                     }
                     tracing::info!("[AUTH] login complete character_id={}", row.character_id);
                     self.state.auth = AuthState::Success;
+                    // Explicit reauthorization advances the
+                    // corporation grant generation (spec section
+                    // 5.2), exactly like the step-up landing: a
+                    // successful sign-in again is the recovery
+                    // for Denied and AuthorizationExpired panels,
+                    // because revocations are generation-scoped
+                    // and the advance purges earlier-generation
+                    // rows in the same transaction (card #649
+                    // repair). Short lock, never across await.
+                    if let Some(backends) = self.backends.as_ref() {
+                        if let Ok(conn) = backends.db.lock() {
+                            let _ = repositories::advance_corp_grant_generation(
+                                &conn,
+                                row.character_id,
+                            );
+                        }
+                    }
                     let id = row.character_id;
                     if let Some(existing) = self
                         .state
@@ -2510,6 +2673,27 @@ impl MimirApp {
                     }
                     tracing::info!("[AUTH] step-up complete character_id={}", character_id);
                     self.state.auth = AuthState::Success;
+                    // Explicit reauthorization advances the
+                    // corporation grant generation (card #649):
+                    // rows validated under the prior grant stop
+                    // being readable until each panel re-verifies.
+                    // A scope-set change already advanced it in
+                    // set_token_meta, so such a step-up advances
+                    // twice; only monotonicity matters to the
+                    // fence, and an equal-set step-up advances
+                    // here alone. Short lock, never across await.
+                    if let Some(backends) = self.backends.as_ref() {
+                        if let Ok(conn) = backends.db.lock() {
+                            let _ =
+                                repositories::advance_corp_grant_generation(&conn, character_id);
+                        }
+                    }
+                    if self.state.active_character_id == Some(character_id) {
+                        self.state.corporation = LoadState::Loading;
+                        self.state.corporation_generation =
+                            self.state.corporation_generation.wrapping_add(1);
+                        self.state.corporation_fetch_requested = true;
+                    }
                     // Re-arm pinned structure ids regardless of active character:
                     // the next refresh for that character re-offers them under the
                     // newly granted scopes.
@@ -3140,6 +3324,9 @@ impl MimirApp {
             self.try_spawn_sde_sync();
         }
         self.drain_exploration_requests();
+        if self.state.corporation_fetch_requested {
+            self.start_corporation_fetch();
+        }
         self.sync_daemon_state();
     }
 
@@ -4480,6 +4667,287 @@ impl MimirApp {
                 generation,
                 query,
                 result,
+            });
+        });
+    }
+
+    /// Spawn one corporation workspace round (card #649).
+    /// Step A snapshots the authority fence under a short lock,
+    /// Step B fetches ONLY fetch-eligible panels lock-free (an
+    /// ungranted panel issues zero network calls), and each
+    /// result lands through a fresh short lock: publish on
+    /// success, immediate revoke+purge on a 403, fenced cache
+    /// fallback on any other failure. The DB mutex is never
+    /// held across an await.
+    fn start_corporation_fetch(&mut self) {
+        match corp_fetch_gate(
+            self.state.demo,
+            self.corp_fetch_in_flight,
+            self.state.active_character_id,
+        ) {
+            CorpFetchGate::Defer => {
+                // Repair P2-1: keep the request flag SET while a
+                // round is in flight; the CorpFetched landing
+                // re-triggers this fetch for whatever context is
+                // current then (e.g. after a character switch).
+                tracing::debug!("[CORP] corporation fetch deferred (round in flight)");
+                return;
+            }
+            CorpFetchGate::Drop => {
+                self.state.corporation_fetch_requested = false;
+                self.state.corp_access_check_requested.clear();
+                tracing::debug!("[CORP] corporation fetch skipped (gate closed)");
+                return;
+            }
+            CorpFetchGate::Spawn => {}
+        }
+        self.state.corporation_fetch_requested = false;
+        let (Some(backends), Some(runtime), Some(character_id)) = (
+            self.backends.as_ref(),
+            self.runtime.as_ref(),
+            self.state.active_character_id,
+        ) else {
+            tracing::warn!("[CORP] corporation fetch skipped: no backend/character");
+            return;
+        };
+        let corporation_id = self
+            .state
+            .active_character()
+            .map(|character| character.corporation_id)
+            .filter(|id| *id > 0);
+        let generation = self.state.corporation_generation;
+        // All lease/clock math in the round uses the state's
+        // clock (demo-anchor deterministic; live = wall UTC).
+        let now = self.state.now_utc().timestamp();
+        // Explicit Check access probes ride this round: a
+        // Denied capability listed here is probed once even
+        // though ordinary fetches never retry a denial.
+        let access_checks: HashSet<CorpCapability> =
+            self.state.corp_access_check_requested.drain(..).collect();
+        let esi = backends.esi.clone();
+        let db = backends.db.clone();
+        let tx = self.tx.clone();
+        self.corp_fetch_in_flight = true;
+        tracing::info!(
+            "[CORP] corporation fetch started character_id={} generation={}",
+            character_id,
+            generation
+        );
+        runtime.spawn(async move {
+            // Step A: short lock — authority snapshot, then drop.
+            let snapshot = {
+                let conn = match db.lock() {
+                    Ok(conn) => conn,
+                    Err(_) => {
+                        tracing::warn!("[CORP] database lock poisoned before snapshot");
+                        tx.send(BackendMsg::CorpFetched {
+                            generation,
+                            character_id,
+                            data: Box::new(CorpWorkspaceData {
+                                character_id,
+                                panels: CorpCapability::ALL
+                                    .into_iter()
+                                    .map(|capability| CorpPanelState {
+                                        capability,
+                                        access: AccessDecision::LeaseExpired,
+                                        payload: None,
+                                        fetched_at: 0,
+                                        from_cache: false,
+                                        error: Some("Local database unavailable.".to_string()),
+                                    })
+                                    .collect(),
+                                skyhooks: Vec::new(),
+                            }),
+                        });
+                        return;
+                    }
+                };
+                corp_authority::load_snapshot(&conn, character_id, corporation_id).unwrap_or_else(
+                    |_| corp_authority::AuthoritySnapshot {
+                        character_id,
+                        grant_generation: 0,
+                        granted_scopes: HashSet::new(),
+                        corporation_id,
+                        revoked: HashSet::new(),
+                    },
+                )
+            };
+            let mut panels: Vec<CorpPanelState> = Vec::with_capacity(10);
+            for capability in CorpCapability::ALL {
+                // Fenced cache row for the decision and fallback.
+                let cached_row = {
+                    let conn = db.lock().ok();
+                    conn.as_ref().and_then(|conn| {
+                        repositories::get_corp_cache(
+                            conn,
+                            snapshot.character_id,
+                            snapshot.grant_generation,
+                            capability.storage_key(),
+                        )
+                        .ok()
+                        .flatten()
+                    })
+                };
+                let decision = corp_authority::evaluate_access(
+                    &snapshot,
+                    capability,
+                    cached_row.as_ref(),
+                    now,
+                );
+                // An explicit Check access probe (once-per-hour
+                // guard lives in the view/state) may revalidate
+                // a Denied capability once; every other locked
+                // panel still issues NO request.
+                let is_access_probe =
+                    decision == AccessDecision::Denied && access_checks.contains(&capability);
+                if !decision.may_fetch() && !is_access_probe {
+                    // Locked panels render their own empty state
+                    // and issue NO request (zero alt-token use).
+                    panels.push(CorpPanelState::locked(capability, decision));
+                    continue;
+                }
+                if is_access_probe {
+                    tracing::info!(
+                        "[CORP] check-access probe capability={}",
+                        capability.storage_key()
+                    );
+                }
+                // Step B: lock-free fetch for this one panel.
+                match fetch_corp_capability(&esi, character_id, corporation_id, capability).await {
+                    Ok(payload) => {
+                        // Step C: short-lock publish. A failed
+                        // write is a failed refresh, not a lease.
+                        // A successful Check access probe clears
+                        // the recorded denial in the same lock.
+                        let published = {
+                            let conn = db.lock().ok();
+                            conn.as_ref()
+                                .and_then(|conn| {
+                                    let published = corp_authority::publish_payload(
+                                        conn, &snapshot, &payload, now,
+                                    )
+                                    .ok()?;
+                                    if published && is_access_probe {
+                                        let _ = corp_authority::clear_denial(
+                                            conn, &snapshot, capability,
+                                        );
+                                    }
+                                    Some(published)
+                                })
+                                .unwrap_or(false)
+                        };
+                        if published {
+                            panels.push(CorpPanelState {
+                                capability,
+                                access: AccessDecision::Allowed {
+                                    lease_expires_at: corp_authority::lease_expires_at(now),
+                                },
+                                payload: Some(payload),
+                                fetched_at: now,
+                                from_cache: false,
+                                error: None,
+                            });
+                        } else {
+                            panels.push(CorpPanelState {
+                                capability,
+                                access: decision,
+                                payload: None,
+                                fetched_at: 0,
+                                from_cache: false,
+                                error: Some(
+                                    "Local storage write failed; data not retained.".to_string(),
+                                ),
+                            });
+                        }
+                    }
+                    Err(error) if corp_authority::is_refresh_rejected(&error) => {
+                        // Authentication lapse (spec section 5.3
+                        // 401 rule): hide the rows, purge NOTHING,
+                        // record NO revocation. Only a fresh
+                        // sign-in recovers the panel.
+                        tracing::warn!(
+                            "[CORP] authorization expired capability={}",
+                            capability.storage_key()
+                        );
+                        panels.push(CorpPanelState::locked(
+                            capability,
+                            AccessDecision::AuthorizationExpired,
+                        ));
+                    }
+                    Err(error) if corp_authority::is_capability_denial(&error) => {
+                        // Immediate revocation for this exact
+                        // (capability, generation); no retry loop.
+                        tracing::warn!(
+                            "[CORP] capability denied capability={}",
+                            capability.storage_key()
+                        );
+                        let conn = db.lock().ok();
+                        if let Some(conn) = conn.as_ref() {
+                            let _ = corp_authority::record_denial(conn, &snapshot, capability, now);
+                        }
+                        panels.push(CorpPanelState::locked(capability, AccessDecision::Denied));
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            "[CORP] corporation panel fetch failed capability={} error={}",
+                            capability.storage_key(),
+                            error
+                        );
+                        // Offline fallback: the fenced cache is
+                        // served only inside its lease.
+                        let cached = {
+                            let conn = db.lock().ok();
+                            conn.as_ref().and_then(|conn| {
+                                corp_authority::read_cached_payload(
+                                    conn, &snapshot, capability, now,
+                                )
+                                .ok()
+                                .flatten()
+                            })
+                        };
+                        match cached {
+                            Some((payload, fetched_at, validated_at)) => {
+                                panels.push(CorpPanelState {
+                                    capability,
+                                    access: AccessDecision::Allowed {
+                                        lease_expires_at: corp_authority::lease_expires_at(
+                                            validated_at,
+                                        ),
+                                    },
+                                    payload: Some(payload),
+                                    fetched_at,
+                                    from_cache: true,
+                                    error: Some(format!(
+                                        "Refresh failed; showing stored data. ({error})"
+                                    )),
+                                });
+                            }
+                            None => {
+                                panels.push(CorpPanelState {
+                                    capability,
+                                    access: AccessDecision::LeaseExpired,
+                                    payload: None,
+                                    fetched_at: 0,
+                                    from_cache: false,
+                                    error: Some(error.to_string()),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            tx.send(BackendMsg::CorpFetched {
+                generation,
+                character_id,
+                data: Box::new(CorpWorkspaceData {
+                    character_id,
+                    panels,
+                    // No live sovereignty source yet: Skyhook
+                    // observations arrive only with one (demo
+                    // seeds its own); never fabricate them from
+                    // the structures list.
+                    skyhooks: Vec::new(),
+                }),
             });
         });
     }
@@ -6204,6 +6672,7 @@ impl MimirApp {
                     self.dogma_catalogue.as_deref(),
                 )
             }
+            View::Corporation => ui::corporation::show(ui, &mut self.state, &self.resolver),
         }
     }
 }
@@ -6813,8 +7282,10 @@ mod tests {
         // keys give Pantry and Mining no digit (cards #642/#648).
         assert_eq!(view_key_hint(View::Pantry), "\u{b7}");
         assert_eq!(view_key_hint(View::Mining), "\u{b7}");
+        // Corporation (card #649) also takes no single key.
+        assert_eq!(view_key_hint(View::Corporation), "\u{b7}");
         let mut hints: Vec<&str> = View::ALL.iter().map(|v| view_key_hint(*v)).collect();
-        assert_eq!(hints.len(), 13);
+        assert_eq!(hints.len(), 14);
         hints.sort_unstable();
         hints.dedup();
         assert_eq!(
@@ -6870,6 +7341,32 @@ mod tests {
             &live.sde_base_url,
             live.sde_sync_in_flight
         ));
+    }
+
+    #[test]
+    fn corp_fetch_gate_blocks_demo_in_flight_and_no_character() {
+        // Card #649: demo issues zero network calls, and a
+        // second spawn can never overlap a running round.
+        assert!(should_spawn_corp_fetch(false, false, Some(1)));
+        assert!(!should_spawn_corp_fetch(true, false, Some(1)));
+        assert!(!should_spawn_corp_fetch(false, true, Some(1)));
+        assert!(!should_spawn_corp_fetch(false, false, None));
+        assert!(!should_spawn_corp_fetch(true, true, None));
+    }
+
+    #[test]
+    fn corp_fetch_requested_mid_flight_defers_instead_of_dropping() {
+        // Repair P2-1: a request arriving while a round is in
+        // flight (the character-switch-mid-fetch scenario)
+        // defers with its flag retained, so the CorpFetched
+        // landing re-triggers it for the new context. Demo and
+        // no-character requests are the only drops.
+        assert_eq!(corp_fetch_gate(false, false, Some(1)), CorpFetchGate::Spawn);
+        assert_eq!(corp_fetch_gate(false, true, Some(1)), CorpFetchGate::Defer);
+        assert_eq!(corp_fetch_gate(true, true, Some(1)), CorpFetchGate::Drop);
+        assert_eq!(corp_fetch_gate(true, false, Some(1)), CorpFetchGate::Drop);
+        assert_eq!(corp_fetch_gate(false, true, None), CorpFetchGate::Drop);
+        assert_eq!(corp_fetch_gate(false, false, None), CorpFetchGate::Drop);
     }
 
     #[test]
@@ -8703,7 +9200,7 @@ mod tests {
 
     #[test]
     fn full_shell_smoke_renders_every_view_without_panic() {
-        assert_eq!(View::ALL.len(), 13);
+        assert_eq!(View::ALL.len(), 14);
         let mut app = MimirApp::new(true, Arc::new(Mutex::new(Vec::new())), None, None);
         let ctx = egui::Context::default();
         for view in View::ALL {

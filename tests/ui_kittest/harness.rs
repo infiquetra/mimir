@@ -41,6 +41,17 @@ pub fn shell_harness(app: MimirApp, size: (f32, f32)) -> Harness<'static, MimirA
         .build_ui_state(|ui, app: &mut MimirApp| app.show_shell_for_kittest(ui), app)
 }
 
+/// Warm the process-wide shared Dogma catalogue once,
+/// blocking on the parse here so each app's background
+/// warm-up thread returns instantly and the first Mining
+/// frame can drain it. `shared_bundled_dogma` is a
+/// `OnceLock`; all assertions are unchanged. (The old 14 s
+/// mining-suite dominator was waiting for the catalogue on
+/// the wrong view — see `wait_for_dogma` in mining_hud.rs.)
+pub fn warm_dogma() {
+    let _ = mimir::fitting::dogma_catalogue::shared_bundled_dogma();
+}
+
 /// Switch the harness app to `view` and settle a few fixed frames.
 pub fn show_view(harness: &mut Harness<'_, MimirApp>, view: View) {
     harness.state_mut().apply_initial_view(view);

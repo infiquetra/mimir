@@ -127,6 +127,42 @@ impl EveConfig {
     /// history. Granted after first sign-in via step-up, never at
     /// first auth (card #648 guardrail).
     pub const MINING_SCOPES: &[&str] = &["esi-industry.read_character_mining.v1"];
+    /// Corporation workspace step-up scopes (card #649,
+    /// `docs/specs/corporation-module.md` §5.2). Each constant is
+    /// its OWN single-scope step-up group: panels gate
+    /// independently on the ACTIVE character's actual grant.
+    /// None of these is ever added to `FIRST_AUTH_SCOPES`, and
+    /// there is deliberately no combined "corporation" group or
+    /// blanket Director toggle. The authenticated structure-name
+    /// lookup scope (`STRUCTURE_SCOPES`) is a pre-existing
+    /// separate group and is not counted among these ten.
+    pub const CORP_OWN_ROLES_SCOPES: &[&str] = &["esi-characters.read_corporation_roles.v1"];
+    pub const CORP_OWN_TITLES_SCOPES: &[&str] = &["esi-characters.read_titles.v1"];
+    pub const CORP_STANDINGS_SCOPES: &[&str] = &["esi-characters.read_standings.v1"];
+    pub const CORP_MEMBERSHIP_SCOPES: &[&str] =
+        &["esi-corporations.read_corporation_membership.v1"];
+    pub const CORP_TRACKING_SCOPES: &[&str] = &["esi-corporations.track_members.v1"];
+    pub const CORP_TITLES_SCOPES: &[&str] = &["esi-corporations.read_titles.v1"];
+    pub const CORP_DIVISIONS_SCOPES: &[&str] = &["esi-corporations.read_divisions.v1"];
+    pub const CORP_ASSETS_SCOPES: &[&str] = &["esi-assets.read_corporation_assets.v1"];
+    pub const CORP_STRUCTURES_SCOPES: &[&str] = &["esi-corporations.read_structures.v1"];
+    pub const CORP_WALLETS_SCOPES: &[&str] = &["esi-wallet.read_corporation_wallets.v1"];
+
+    /// Every corporation step-up group, in panel order. The
+    /// pairwise-disjointness and first-auth-disjointness of this
+    /// list is test-pinned (`corporation::stepup_scopes`).
+    pub const CORPORATION_STEPUP_GROUPS: &[&[&str]] = &[
+        Self::CORP_OWN_ROLES_SCOPES,
+        Self::CORP_OWN_TITLES_SCOPES,
+        Self::CORP_STANDINGS_SCOPES,
+        Self::CORP_MEMBERSHIP_SCOPES,
+        Self::CORP_TRACKING_SCOPES,
+        Self::CORP_TITLES_SCOPES,
+        Self::CORP_DIVISIONS_SCOPES,
+        Self::CORP_ASSETS_SCOPES,
+        Self::CORP_STRUCTURES_SCOPES,
+        Self::CORP_WALLETS_SCOPES,
+    ];
 
     /// Scopes the Phase-1 Rust endpoint set actually needs, beyond the
     /// first-auth set (location/ship/online/clones/standings/loyalty).

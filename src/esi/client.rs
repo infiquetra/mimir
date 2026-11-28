@@ -371,7 +371,11 @@ impl EsiClient {
         )
         .await
         .map_err(|e| match e {
-            AuthError::RefreshRejected => AppError::from(EsiError::Reauthorize),
+            // A rejected refresh token is an authentication
+            // lapse, never an ESI 403: keep it distinct from
+            // `Reauthorize` so corporation authority hides rows
+            // without purging them (card #649 repair).
+            AuthError::RefreshRejected => AppError::from(EsiError::RefreshRejected),
             other => AppError::from(other),
         })?;
         // Verify before trusting any claim or persisting anything:
@@ -381,7 +385,7 @@ impl EsiClient {
             .verify(&refreshed.access_token)
             .await
             .map_err(|e| match e {
-                AuthError::RefreshRejected => AppError::from(EsiError::Reauthorize),
+                AuthError::RefreshRejected => AppError::from(EsiError::RefreshRejected),
                 other => AppError::from(other),
             })?;
         if claims.character_id() != Some(character_id) {
