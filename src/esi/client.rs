@@ -536,6 +536,15 @@ impl EsiClient {
     /// no body): identical error-limit, transport, and status
     /// handling, but any 2xx returns `Ok(())` without decoding.
     /// `send` itself is untouched, so no read path changes.
+    /// Path safe for logs: query strings can carry raw
+    /// EVE ids (the autopilot waypoint POST rides
+    /// `destination_id=<system id>`), and raw ids never
+    /// log (AGENTS.md invariant 2; #645 repair, P3).
+    /// Only the bare path is ever printed.
+    fn log_path(path: &str) -> &str {
+        path.split('?').next().unwrap_or(path)
+    }
+
     async fn send_unit(&self, request: reqwest::RequestBuilder, path: &str) -> AppResult<()> {
         self.check_error_limit(path)?;
         let request = Self::with_esi_headers(request);
@@ -553,13 +562,17 @@ impl EsiClient {
         if !status.is_success() {
             tracing::warn!(
                 "[ESI] request failed path={} status={}",
-                path,
+                Self::log_path(path),
                 status.as_u16()
             );
             let reset = retry_after.unwrap_or_else(|| self.error_limit_reset_secs());
             return Err(EsiError::from_status(status.as_u16(), &body, reset).into());
         }
-        tracing::debug!("[ESI] request ok path={} status={}", path, status.as_u16());
+        tracing::debug!(
+            "[ESI] request ok path={} status={}",
+            Self::log_path(path),
+            status.as_u16()
+        );
         Ok(())
     }
 
@@ -676,7 +689,13 @@ impl EsiClient {
     /// autopilot waypoint, whose parameters ride in the
     /// query string and whose success is a bare 204).
     pub async fn auth_post_unit(&self, path: &str, character_id: i64) -> AppResult<()> {
-        tracing::debug!("[ESI] POST {} character_id={}", path, character_id);
+        // Query string redacted: it carries the raw
+        // destination system id, which never logs.
+        tracing::debug!(
+            "[ESI] POST {} character_id={}",
+            Self::log_path(path),
+            character_id
+        );
         let token = self.valid_access_token(character_id).await?;
         let request = self
             .http
@@ -894,6 +913,22 @@ mod tests {
         assert!(persisted.access.as_str() == "stale-access");
         assert!(persisted.refresh.as_str() == "stale-refresh");
         assert_eq!(persisted.expires_at_unix, 1);
+    }
+
+    #[test]
+    fn log_path_never_carries_query_string_ids() {
+        // #645 repair (P3): the waypoint POST path rides
+        // `destination_id=<raw system id>`; logs must
+        // only ever see the bare path.
+        assert_eq!(
+            EsiClient::log_path(
+                "/ui/autopilot/waypoint/?add_to_beginning=false&clear_other_waypoints=true&destination_id=30000142"
+            ),
+            "/ui/autopilot/waypoint/"
+        );
+        assert_eq!(EsiClient::log_path("/characters/1/"), "/characters/1/");
+        assert_eq!(EsiClient::log_path(""), "");
+        assert!(!EsiClient::log_path("/x/?destination_id=30000142").contains("30000142"));
     }
 
     #[test]

@@ -31,6 +31,16 @@
 
 ## 2026-11-28
 
+### A depth buffer nobody declared, a centroid in empty space, and goldens that enshrined both (#645 repair)
+
+**Author.** Muse (card #645 repair, PR #669)
+**Evidence.** PR #669 review probes on a real wgpu device (llvmpipe through `egui_wgpu::Renderer`): both `show_star_map` and `show_polar_envelope` fail validation with `depth_stencil_format: Some(Depth32Float)` and pass with `None`. `src/main.rs` sets `depth_buffer: 32` while every custom pipeline declared `depth_stencil: None`; egui_kittest's snapshot renderer (`egui_kittest-0.37.0/src/wgpu.rs`) never attaches depth, so the whole Tier 1 suite passed. The same review measured the whole-universe centroid 424 ly from the K-space centre (3,005 wormhole systems drag the mean), 0 stars projected by the default camera, 24/216 sampled routes through Jove regions, and 48.8 ms for 1,000 ray picks on the real universe vs the 20 ms budget. egui-wgpu 0.37 exposes no depth accessor: `RenderState` has only `target_format`, `Renderer.options` is private, and eframe itself derives the pass depth via the public `egui_wgpu::depth_format_from_bits(depth_buffer, stencil_buffer)` (`eframe-0.37.0/src/native/wgpu_integration.rs`).
+**Mechanism.** Three independent "average case" traps: test doubles that omit a production attachment cannot catch attachment-mismatch crashes; an unweighted mean over a bimodal spatial distribution lands where nothing exists; and a performance fixture shaped unlike production data (synthetic disc vs bimodal real universe) measures the fixture, not the feature. Committing the resulting blank screenshots as goldens then locked the defects in as expected output.
+**Fix.** Dual-format pipelines keyed by actual `(color, depth)` with a renderer-level validation-scope regression test (DECISIONS #645 amendment); K-space (`region_id < 11_000_000`) centroid/radius framing with a >1,000-stars-on-canvas assertion; Jove-region cyno refusal; K-space-bounded ray tube tuned to 8.8 ms/1,000 picks in release on the bundled 8,490-system universe (fewer, wider KD queries beat many narrow ones — query fixed cost dominated); release timing step in CI.
+**Validation.** `depth_validation::both_canvases_validate_with_and_without_depth_attachment` on Lavapipe (zero errors both shapes), `default_camera_frames_over_a_thousand_kspace_stars` at both canvas sizes, image-inspected regenerated `card_645` goldens with stars visible, `cargo test --release --lib starmap::` budgets green.
+**Generalizable rule.** For every production-only surface property (attachments, formats, adapter features), test through the production renderer configuration at least once; never frame or budget against a distribution your real data does not have; and never promote a golden you have not looked at.
+**Refs.** DECISIONS #645 entry (repair amendment), `tests/ui_kittest/depth_validation.rs`, `src/ui/canvases/{mod,star_map_wgpu,polar_wgpu}.rs`, `src/starmap/{graph,picking,jump_planner}.rs`, PR #669.
+
 ### The SDE tables had no coordinates, glam 0.34 moved its cameras, and debug timing budgets lie (#645)
 
 **Author.** Muse (card #645)

@@ -114,6 +114,8 @@ pub struct UniverseGraph {
     by_id: HashMap<i64, u32>,
     centroid_ly: Vec3,
     radius_ly: f32,
+    kspace_centroid_ly: Vec3,
+    kspace_radius_ly: f32,
 }
 
 impl UniverseGraph {
@@ -142,11 +144,41 @@ impl UniverseGraph {
             .iter()
             .map(|node| (node.position_ly() - centroid_ly).length())
             .fold(1.0f32, f32::max);
+        // K-space framing (#645 repair, P1-1): the ~3,000
+        // wormhole systems sit hundreds of light-years from
+        // New Eden in CCP coordinates, so the whole-universe
+        // centroid lands in empty space and the map opened
+        // blank. Frame on known space instead: every system
+        // with `region_id < 11_000_000` (the same boundary
+        // `is_wormhole_space` uses). Pochven (region
+        // 10000070, 27 systems inside the K-space volume)
+        // stays included: it barely moves the centroid and
+        // the region boundary stays the single rule.
+        let (kspace_centroid_ly, kspace_radius_ly) = {
+            let kspace: Vec<&SystemNode> = nodes
+                .iter()
+                .filter(|node| !node.is_wormhole_space())
+                .collect();
+            if kspace.is_empty() {
+                (centroid_ly, radius_ly)
+            } else {
+                let centroid = kspace
+                    .iter()
+                    .fold(Vec3::ZERO, |acc, node| acc + node.position_ly())
+                    / kspace.len() as f32;
+                let radius = kspace
+                    .iter()
+                    .map(|node| (node.position_ly() - centroid).length())
+                    .fold(1.0f32, f32::max);
+                (centroid, radius)
+            }
+        };
         tracing::info!(
-            "[STARMAP] universe graph ready systems={} gates={} radius_ly={:.1}",
+            "[STARMAP] universe graph ready systems={} gates={} radius_ly={:.1} kspace_radius_ly={:.1}",
             nodes.len(),
             gates.len(),
-            radius_ly
+            radius_ly,
+            kspace_radius_ly
         );
         Self {
             nodes,
@@ -155,6 +187,8 @@ impl UniverseGraph {
             by_id,
             centroid_ly,
             radius_ly,
+            kspace_centroid_ly,
+            kspace_radius_ly,
         }
     }
 
@@ -295,6 +329,21 @@ impl UniverseGraph {
         self.radius_ly
     }
 
+    /// Centroid of known space (`region_id < 11_000_000`)
+    /// in light-years: the default camera target. Falls
+    /// back to the whole-universe centroid when the graph
+    /// carries no K-space systems at all.
+    pub fn kspace_centroid_ly(&self) -> Vec3 {
+        self.kspace_centroid_ly
+    }
+
+    /// Radius of known space around
+    /// [`Self::kspace_centroid_ly`] in light-years: the
+    /// default camera framing distance derives from it.
+    pub fn kspace_radius_ly(&self) -> f32 {
+        self.kspace_radius_ly
+    }
+
     /// Case-insensitive name search, prefix matches first,
     /// then substring matches, alphabetical within a tier.
     /// Returns node indices (never raw IDs for display).
@@ -322,11 +371,10 @@ impl UniverseGraph {
         substring.sort_by(by_name);
         prefix.extend(substring);
         prefix.truncate(limit);
-        tracing::debug!(
-            "[STARMAP] name search query_len={} matches_shown={}",
-            query.len(),
-            prefix.len()
-        );
+        // No per-call logging (#645 repair, P3): the view
+        // calls this every frame while a search field has
+        // text, so a debug line here spammed the log at
+        // display rate. The view logs once per query change.
         prefix
     }
 }
@@ -574,6 +622,39 @@ mod tests {
             .node(graph.index_of(30_002_187).expect("Amarr"))
             .expect("node");
         assert!((amarr.security - 0.949).abs() < 0.01);
+    }
+
+    #[test]
+    fn kspace_frame_sits_inside_new_eden_not_the_wormhole_average() {
+        // P1-1 regression: the whole-universe centroid is
+        // dragged hundreds of light-years into empty space
+        // by the wormhole cluster; the K-space centroid
+        // must sit inside the gate-connected galaxy (well
+        // within one K-space radius of Jita) and the
+        // K-space radius must describe New Eden, not the
+        // ~938 ly whole-universe span.
+        let graph = UniverseGraph::bundled().expect("bundled");
+        let jita = graph
+            .node(graph.index_of(30_000_142).expect("Jita"))
+            .expect("node")
+            .position_ly();
+        let kspace_to_jita = (graph.kspace_centroid_ly() - jita).length();
+        assert!(
+            kspace_to_jita < graph.kspace_radius_ly(),
+            "K-space centroid is {kspace_to_jita:.1} ly from Jita, radius {:.1}",
+            graph.kspace_radius_ly()
+        );
+        assert!(
+            graph.kspace_radius_ly() < 150.0,
+            "K-space radius {:.1} ly still describes the wormhole span",
+            graph.kspace_radius_ly()
+        );
+        assert!(
+            graph.radius_ly() > graph.kspace_radius_ly() * 2.0,
+            "whole-universe radius {:.1} should dwarf the K-space radius {:.1}",
+            graph.radius_ly(),
+            graph.kspace_radius_ly()
+        );
     }
 
     #[test]

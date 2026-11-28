@@ -24,6 +24,7 @@ use eframe::egui_wgpu;
 use eframe::egui_wgpu::wgpu;
 use egui::{Color32, Pos2, Rect, Sense, Stroke, Vec2};
 
+use super::GpuFormats;
 use crate::fitting::polar_envelope::{
     build_grid, missile_application, turret_application, WeaponParams, GRID_CELLS,
 };
@@ -180,11 +181,14 @@ struct PolarResources {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     canvases: HashMap<u64, CanvasBuffers>,
-    target_format: wgpu::TextureFormat,
+    /// Formats this pipeline was baked for, keyed by
+    /// (color, depth) (#645 repair, P0-1).
+    formats: GpuFormats,
 }
 
 impl PolarResources {
-    fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+    fn new(device: &wgpu::Device, formats: GpuFormats) -> Self {
+        let target_format = formats.color;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("polar_envelope"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/polar_envelope.wgsl").into()),
@@ -227,7 +231,19 @@ impl PolarResources {
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             }),
             primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
+            // Match the egui pass depth exactly (#645
+            // repair, P0-1): the fullscreen envelope quad
+            // neither tests nor writes depth semantically,
+            // so `Always` + no writes when an attachment
+            // exists (live Depth32Float), `None` without
+            // one (kittest).
+            depth_stencil: formats.depth.map(|format| wgpu::DepthStencilState {
+                format,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
             multisample: wgpu::MultisampleState {
                 count: 1,
                 mask: !0,
@@ -240,7 +256,7 @@ impl PolarResources {
             pipeline,
             bind_group_layout,
             canvases: HashMap::new(),
-            target_format,
+            formats,
         }
     }
 
@@ -270,7 +286,7 @@ impl PolarResources {
 
 struct PolarCallback {
     key: u64,
-    target_format: wgpu::TextureFormat,
+    formats: GpuFormats,
     uniforms: PolarUniforms,
 }
 
@@ -284,18 +300,20 @@ impl egui_wgpu::CallbackTrait for PolarCallback {
         callback_resources: &mut egui_wgpu::CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
         // Recreate the pipeline when the frame's actual
-        // target format changes (surface reconfigure): a
-        // pipeline baked for another format would fail
-        // validation, and its gamma path would be wrong.
+        // (color, depth) formats change (surface
+        // reconfigure): a pipeline baked for other
+        // formats would fail validation, and its gamma
+        // path would be wrong.
         let stale = callback_resources
             .get::<PolarResources>()
-            .is_some_and(|resources| resources.target_format != self.target_format);
+            .is_some_and(|resources| resources.formats != self.formats);
         if stale || !callback_resources.contains::<PolarResources>() {
             tracing::debug!(
-                "[FITTING] polar pipeline (re)created target_is_srgb={}",
-                self.target_format.is_srgb()
+                "[FITTING] polar pipeline (re)created target_is_srgb={} depth={:?}",
+                self.formats.color.is_srgb(),
+                self.formats.depth
             );
-            callback_resources.insert(PolarResources::new(device, self.target_format));
+            callback_resources.insert(PolarResources::new(device, self.formats));
         }
         if let Some(resources) = callback_resources.get_mut::<PolarResources>() {
             let buffer = resources.buffers(device, self.key).uniform_buffer.clone();
@@ -390,13 +408,14 @@ fn paint_cpu_heatmap(painter: &egui::Painter, plot: Rect, input: &PolarInput) {
 
 /// Show the polar envelope canvas. `id_salt` must be stable
 /// per mounted canvas (it keys the GPU uniform buffer).
-/// `gpu_format` is the `RenderState` target format when a
-/// GPU frame is available, `None` for the CPU fallback.
+/// `gpu_format` carries the frame's actual color + depth
+/// formats when a GPU frame is available, `None` for the
+/// CPU fallback.
 pub fn show_polar_envelope(
     ui: &mut egui::Ui,
     id_salt: &str,
     input: &PolarInput,
-    gpu_format: Option<wgpu::TextureFormat>,
+    gpu_format: Option<GpuFormats>,
 ) {
     let width = ui.available_width();
     let (outer, response) =
@@ -409,7 +428,7 @@ pub fn show_polar_envelope(
     painter.rect_filled(plot, 0.0, TOKENS.bg_abyss);
     let max_range_km = (input.params.axis_max_range_m() / 1000.0) as f32;
     match gpu_format {
-        Some(format) => {
+        Some(formats) => {
             use std::hash::{Hash as _, Hasher as _};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             ("polar_envelope", id_salt).hash(&mut hasher);
@@ -418,8 +437,8 @@ pub fn show_polar_envelope(
                 plot,
                 PolarCallback {
                     key,
-                    target_format: format,
-                    uniforms: PolarUniforms::from_input(input, format),
+                    formats,
+                    uniforms: PolarUniforms::from_input(input, formats.color),
                 },
             );
             painter.add(callback);
@@ -611,7 +630,10 @@ mod tests {
         };
         let callback = PolarCallback {
             key: 640,
-            target_format: format,
+            formats: GpuFormats {
+                color: format,
+                depth: None,
+            },
             uniforms: PolarUniforms::from_input(&input, format),
         };
         let texture = device.create_texture(&wgpu::TextureDescriptor {

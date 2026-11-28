@@ -216,6 +216,23 @@ pub struct DesignTokens {
     pub starmap_gate_alpha: f32,
     pub starmap_sphere_alpha: f32,
     pub starmap_cpu_star_radius: f32,
+    // Star Map layout/interaction literals (#645 repair,
+    // P3): canvas sizing, CPU-fallback strokes, ring
+    // pads, camera input sensitivities, and the
+    // off-canvas cull margin all resolve here.
+    pub starmap_canvas_height_frac: f32,
+    pub starmap_canvas_max_height: f32,
+    pub starmap_canvas_min_width: f32,
+    pub starmap_border_stroke: f32,
+    pub starmap_gate_stroke: f32,
+    pub starmap_sphere_stroke: f32,
+    pub starmap_route_stroke: f32,
+    pub starmap_ring_stroke: f32,
+    pub starmap_hover_ring_pad: f32,
+    pub starmap_selected_ring_pad: f32,
+    pub starmap_orbit_sensitivity: f32,
+    pub starmap_zoom_sensitivity: f32,
+    pub starmap_cull_margin_px: f32,
 }
 
 impl DesignTokens {
@@ -339,6 +356,19 @@ impl DesignTokens {
             starmap_gate_alpha: 0.28,
             starmap_sphere_alpha: 0.16,
             starmap_cpu_star_radius: 1.6,
+            starmap_canvas_height_frac: 0.46,
+            starmap_canvas_max_height: 540.0,
+            starmap_canvas_min_width: 120.0,
+            starmap_border_stroke: 1.0,
+            starmap_gate_stroke: 1.0,
+            starmap_sphere_stroke: 1.5,
+            starmap_route_stroke: 2.0,
+            starmap_ring_stroke: 1.5,
+            starmap_hover_ring_pad: 2.0,
+            starmap_selected_ring_pad: 2.5,
+            starmap_orbit_sensitivity: 0.0055,
+            starmap_zoom_sensitivity: 0.0012,
+            starmap_cull_margin_px: 20.0,
             typography: Typography {
                 heading: 18.0,
                 body: 13.5,

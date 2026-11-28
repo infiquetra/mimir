@@ -11,8 +11,11 @@ pub mod jump_planner;
 pub mod picking;
 
 pub use graph::{HeatmapMode, SystemNode, UniverseGraph};
-pub use jump_planner::{distance_ly, plan_route, JumpPreset, JumpRoute, JumpShip, PlanError};
-pub use picking::{Camera3d, StarPicker};
+pub use jump_planner::{
+    distance_ly, plan_route, plan_route_with_objective, JumpPreset, JumpRoute, JumpShip, PlanError,
+    PlanObjective,
+};
+pub use picking::{default_camera, Camera3d, StarPicker};
 
 /// Autopilot waypoint guardrail (#645, DECISIONS
 /// 2026-09-08): `Set Waypoint` / `Add Waypoint` writes
@@ -203,15 +206,18 @@ mod render_prep {
         assert_eq!(sizes.0, 8_000);
         assert_eq!(sizes.1, graph.gates().len());
         // Capability budget from the issue: <1.5 ms in an
-        // optimized build (release measures far under).
-        // Debug iterator/allocation overhead runs several
-        // times slower, so the debug assertion scales the
-        // budget; algorithmic blowups still trip it.
+        // optimized build. The release number is the real
+        // gate (CI runs `cargo test --release --lib
+        // starmap::`, #645 repair P2-2); the debug bound
+        // is only a regression trip-wire because debug
+        // iterator/allocation overhead runs several times
+        // slower.
         let budget = if cfg!(debug_assertions) {
             std::time::Duration::from_millis(8)
         } else {
             std::time::Duration::from_micros(1_500)
         };
+        eprintln!("[STARMAP] instance prep 8000 stars + gates best={best:?} budget={budget:?}");
         assert!(
             best < budget,
             "instance prep took {best:?} (best of 25), budget {budget:?}"

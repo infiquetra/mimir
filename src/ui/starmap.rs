@@ -12,7 +12,7 @@ use std::sync::Arc;
 use super::canvases::star_map_wgpu::{self, StarMapFrame};
 use super::tokens::TOKENS;
 use super::widgets;
-use crate::app::state::{AppState, StarMapCacheKey, StepUpRequest, View, WaypointWriteRequest};
+use crate::app::state::{AppState, StarMapCacheKey, StepUpRequest, View};
 use crate::config::EveConfig;
 use crate::starmap::graph::{HeatmapMode, UniverseGraph};
 use crate::starmap::jump_planner::{self, JumpPreset, JumpShip};
@@ -20,13 +20,16 @@ use crate::starmap::picking::StarPicker;
 use crate::starmap::waypoint_guard::{self, WaypointAction};
 
 /// Data the shell lends the view for one frame: the
-/// shared universe graph + picker (built once), and
-/// the frame's wgpu target format (`None` in headless
-/// kittest, which selects the CPU fallback painter).
+/// shared universe graph + picker (built once), the
+/// frame's wgpu formats (`None` in headless kittest,
+/// which selects the CPU fallback painter), and the
+/// live-location link state derived from the active
+/// character's stored token scopes (#645 repair, P2-5).
 pub struct StarMapData<'a> {
     pub graph: &'a UniverseGraph,
     pub picker: &'a StarPicker,
-    pub target_format: Option<eframe::egui_wgpu::wgpu::TextureFormat>,
+    pub gpu_formats: Option<super::canvases::GpuFormats>,
+    pub location_link: waypoint_guard::LocationLink,
 }
 
 fn current_ship(state: &AppState) -> JumpShip {
@@ -85,13 +88,17 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, data: Option<StarMapData<'_
         return;
     };
     let graph = data.graph;
+    // A route planned under older inputs must not
+    // reach the canvas either (cleared here, before
+    // route legs/spheres derive from it).
+    state.starmap.invalidate_route_if_stale();
 
-    // Seed the camera on the galactic centroid once.
+    // Seed the camera framed on known space once
+    // (#645 repair, P1-1: the whole-universe centroid
+    // sits in empty space between New Eden and the
+    // wormhole cluster, so the map opened blank).
     if !state.starmap.camera_seeded {
-        state.starmap.camera = crate::starmap::picking::Camera3d::new(
-            graph.centroid_ly(),
-            (graph.radius_ly() * 2.4).clamp(30.0, 400.0),
-        );
+        state.starmap.camera = crate::starmap::picking::default_camera(graph);
         state.starmap.camera_seeded = true;
         tracing::info!(
             "[STARMAP] camera seeded systems={} gates={}",
@@ -111,7 +118,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, data: Option<StarMapData<'_
     );
 
     waypoint_reauthorize_panel(ui, state);
-    toolbar(ui, state, graph);
+    toolbar(ui, state, graph, data.location_link);
 
     // --- Search (map find / select) ---
     ui.horizontal(|ui| {
@@ -125,6 +132,16 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, data: Option<StarMapData<'_
     });
     if !state.starmap.search.trim().is_empty() {
         let hits = graph.search_by_name(&state.starmap.search, 8);
+        // Log once per query change, never per frame
+        // (#645 repair, P3).
+        if state.starmap.last_logged_search != state.starmap.search {
+            tracing::debug!(
+                "[STARMAP] name search query_len={} matches_shown={}",
+                state.starmap.search.trim().len(),
+                hits.len()
+            );
+            state.starmap.last_logged_search = state.starmap.search.clone();
+        }
         if hits.is_empty() {
             ui.label("No systems match that name.");
         } else {
@@ -219,10 +236,16 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, data: Option<StarMapData<'_
     }
 
     let available = ui.available_size();
-    let canvas_height = (available.y * 0.46).clamp(TOKENS.starmap_canvas_min_height, 540.0);
+    let canvas_height = (available.y * TOKENS.starmap_canvas_height_frac).clamp(
+        TOKENS.starmap_canvas_min_height,
+        TOKENS.starmap_canvas_max_height,
+    );
     let canvas_rect = egui::Rect::from_min_size(
         ui.cursor().min,
-        egui::vec2(available.x.max(120.0), canvas_height),
+        egui::vec2(
+            available.x.max(TOKENS.starmap_canvas_min_width),
+            canvas_height,
+        ),
     );
     let outcome = star_map_wgpu::show_star_map(
         ui,
@@ -236,7 +259,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, data: Option<StarMapData<'_
             route: Arc::clone(&state.starmap.cached_route),
             spheres: Arc::clone(&state.starmap.cached_spheres),
             stamp: state.starmap.instance_stamp,
-            target_format: data.target_format,
+            gpu_formats: data.gpu_formats,
+            mode: state.starmap.heatmap,
+            picker: Some(data.picker),
             route_legs: &route_legs,
             sphere_nodes: &sphere_nodes,
         },
@@ -285,7 +310,12 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, data: Option<StarMapData<'_
 
 /// Heatmap selector, 2D/3D blend toggle, and the
 /// non-blocking live-location pill.
-fn toolbar(ui: &mut egui::Ui, state: &mut AppState, graph: &UniverseGraph) {
+fn toolbar(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    graph: &UniverseGraph,
+    location_link: waypoint_guard::LocationLink,
+) {
     ui.horizontal_wrapped(|ui| {
         ui.label("Layer:");
         for mode in HeatmapMode::ALL {
@@ -309,71 +339,135 @@ fn toolbar(ui: &mut egui::Ui, state: &mut AppState, graph: &UniverseGraph) {
             state.starmap.camera.set_flatten_goal(1.0);
         }
         if ui.button("Reset view").clicked() {
-            state.starmap.camera = crate::starmap::picking::Camera3d::new(
-                graph.centroid_ly(),
-                (graph.radius_ly() * 2.4).clamp(30.0, 400.0),
-            );
+            state.starmap.camera = crate::starmap::picking::default_camera(graph);
             if flattened {
                 state.starmap.camera.set_flatten_goal(1.0);
             }
         }
         ui.separator();
-        location_pill(ui, state, graph);
+        location_pill(ui, state, graph, location_link);
     });
 }
 
-/// Live-location pill: linked when the character detail
-/// bundle carries a location (the read scope is part of
-/// the detail step-up group), a step-up offer when the
-/// location section refused for scope reasons, and a
-/// plain note otherwise. The map never blocks on it.
-fn location_pill(ui: &mut egui::Ui, state: &mut AppState, graph: &UniverseGraph) {
-    if state.demo {
-        widgets::badge(
-            ui,
-            "Demo · live location off",
-            TOKENS.bg_card_elevated,
-            TOKENS.text_muted,
-        );
-        return;
+/// Which live-location pill renders (#645 repair,
+/// P2-5). Pure so the first-open behavior is testable
+/// without a harness: the scope verdict comes from the
+/// stored token scopes, the details bundle only
+/// refines it with a live position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocationPill {
+    Demo,
+    NoCharacter,
+    /// Details carry a live system id to center on.
+    Live(i64),
+    /// Token plainly lacks the location scope: offer
+    /// the step-up even before Characters ever loaded.
+    NeedsPermission,
+    /// Scope granted; position arrives with details.
+    LinkedAwaitingDetails,
+}
+
+pub fn location_pill_kind(
+    demo: bool,
+    has_character: bool,
+    link: waypoint_guard::LocationLink,
+    live_system_id: Option<i64>,
+) -> LocationPill {
+    if demo {
+        return LocationPill::Demo;
     }
-    let Some(active_id) = state.active_character_id else {
-        widgets::badge(
-            ui,
-            "No character · manual origin",
-            TOKENS.bg_card_elevated,
-            TOKENS.text_muted,
-        );
-        return;
-    };
-    let ready = state.character_details.as_ready();
-    let live_system_id = ready
+    if !has_character {
+        return LocationPill::NoCharacter;
+    }
+    if let Some(system_id) = live_system_id {
+        return LocationPill::Live(system_id);
+    }
+    match link {
+        waypoint_guard::LocationLink::NeedsScope => LocationPill::NeedsPermission,
+        waypoint_guard::LocationLink::Linked | waypoint_guard::LocationLink::Demo => {
+            LocationPill::LinkedAwaitingDetails
+        }
+    }
+}
+
+/// Live-location pill: driven by the active character's
+/// stored token scopes (through
+/// `waypoint_guard::location_link`, computed by the
+/// shell), with the character-details bundle refining
+/// it to a live position when loaded. Correct on the
+/// first Star Map open, before Characters is visited.
+/// The map never blocks on it.
+fn location_pill(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    graph: &UniverseGraph,
+    link: waypoint_guard::LocationLink,
+) {
+    let live_system_id = state
+        .character_details
+        .as_ready()
         .and_then(|details| details.location.as_ref().ok())
         .map(|location| location.solar_system_id)
-        .filter(|id| *id > 0);
-    if let Some(system_id) = live_system_id {
-        if let Some(index) = graph.index_of(system_id) {
-            let name = graph
-                .node(index)
-                .map(|node| node.name.clone())
-                .unwrap_or_else(|| "Unknown Location".to_string());
+        .filter(|id| *id > 0)
+        .filter(|id| graph.index_of(*id).is_some());
+    match location_pill_kind(
+        state.demo,
+        state.active_character_id.is_some(),
+        link,
+        live_system_id,
+    ) {
+        LocationPill::Demo => {
             widgets::badge(
                 ui,
-                &format!("Live location · {name}"),
-                TOKENS.positive_bg,
-                TOKENS.positive,
+                "Demo · live location off",
+                TOKENS.bg_card_elevated,
+                TOKENS.text_muted,
             );
-            if ui.button("Center on me").clicked() {
-                select_and_center(state, graph, index);
-                state.starmap.origin_system_id = Some(system_id);
+            return;
+        }
+        LocationPill::NoCharacter => {
+            widgets::badge(
+                ui,
+                "No character · manual origin",
+                TOKENS.bg_card_elevated,
+                TOKENS.text_muted,
+            );
+            return;
+        }
+        LocationPill::Live(system_id) => {
+            if let Some(index) = graph.index_of(system_id) {
+                let name = graph
+                    .node(index)
+                    .map(|node| node.name.clone())
+                    .unwrap_or_else(|| "Unknown Location".to_string());
+                widgets::badge(
+                    ui,
+                    &format!("Live location · {name}"),
+                    TOKENS.positive_bg,
+                    TOKENS.positive,
+                );
+                if ui.button("Center on me").clicked() {
+                    select_and_center(state, graph, index);
+                    state.starmap.origin_system_id = Some(system_id);
+                }
             }
             return;
         }
+        LocationPill::LinkedAwaitingDetails => {
+            widgets::badge(
+                ui,
+                "Live location linked · loads with character details",
+                TOKENS.bg_card_elevated,
+                TOKENS.text_muted,
+            );
+            return;
+        }
+        LocationPill::NeedsPermission => {}
     }
-    let refused_for_scope = ready
-        .map(|details| matches!(&details.location, Err(error) if error.needs_reauthorize))
-        .unwrap_or(false);
-    if refused_for_scope {
+    let Some(active_id) = state.active_character_id else {
+        return;
+    };
+    {
         widgets::badge(
             ui,
             "Live location needs permission",
@@ -398,13 +492,6 @@ fn location_pill(ui: &mut egui::Ui, state: &mut AppState, graph: &UniverseGraph)
             state.status_message =
                 "EVE SSO requested: your browser should open to login.eveonline.com.".to_string();
         }
-    } else {
-        widgets::badge(
-            ui,
-            "Live location loads with character details",
-            TOKENS.bg_card_elevated,
-            TOKENS.text_muted,
-        );
     }
 }
 
@@ -567,12 +654,11 @@ fn waypoint_actions(ui: &mut egui::Ui, state: &mut AppState, node_name: &str, sy
                         "[STARMAP] waypoint {} confirmed for {node_name}",
                         action.label()
                     );
-                    state.starmap.armed_waypoint = None;
-                    state.starmap_waypoint_requested = Some(WaypointWriteRequest {
-                        character_id: active_id,
-                        system_id,
-                        action,
-                    });
+                    // The state helper is the only path
+                    // that emits a shell request, and only
+                    // for the armed system (P2-4).
+                    state.starmap_waypoint_requested =
+                        state.starmap.confirm_waypoint(active_id, system_id);
                 }
                 if ui.button("Cancel").clicked() {
                     tracing::debug!("[STARMAP] waypoint arm cancelled for {node_name}");
@@ -591,7 +677,7 @@ fn waypoint_actions(ui: &mut egui::Ui, state: &mut AppState, node_name: &str, sy
                             "[STARMAP] waypoint {} armed for {node_name} (not sent)",
                             action.label()
                         );
-                        state.starmap.armed_waypoint = Some((action, system_id));
+                        state.starmap.arm_waypoint(action, system_id);
                     }
                 }
             });
@@ -670,6 +756,11 @@ fn planner_card(
     ship: &JumpShip,
     range_ly: f64,
 ) {
+    // Stale routes die before anything renders
+    // (#645 repair, P3): legs, spheres, and the table
+    // all derive from `route`, so one check here keeps
+    // every surface honest after an input edit.
+    state.starmap.invalidate_route_if_stale();
     widgets::card(ui, |ui| {
         widgets::section_title(ui, "Jump planner");
         endpoint_search(ui, state, graph, "Origin", false);
@@ -728,6 +819,18 @@ fn planner_card(
             ui.checkbox(&mut state.starmap.show_range_sphere, "Show range spheres");
         });
         ui.horizontal_wrapped(|ui| {
+            ui.label("Route goal:");
+            for objective in jump_planner::PlanObjective::ALL {
+                if ui
+                    .selectable_label(state.starmap.objective == objective, objective.label())
+                    .clicked()
+                {
+                    tracing::info!("[STARMAP] planner objective {}", objective.label());
+                    state.starmap.objective = objective;
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
             ui.label("Max jump range");
             ui.label(widgets::numeric_text(format!("{range_ly:.2} ly")));
             let can_plan = state.starmap.origin_system_id.is_some()
@@ -762,10 +865,18 @@ fn run_plan(state: &mut AppState, graph: &UniverseGraph, picker: &StarPicker, sh
         node_index(graph, state.starmap.destination_system_id),
     ) else {
         state.starmap.route = None;
+        state.starmap.route_inputs = None;
         state.starmap.route_message = Some("Origin or destination is not on the map.".to_string());
         return;
     };
-    match jump_planner::plan_route(graph, picker, origin, destination, ship) {
+    match jump_planner::plan_route_with_objective(
+        graph,
+        picker,
+        origin,
+        destination,
+        ship,
+        state.starmap.objective,
+    ) {
         Ok(route) => {
             tracing::info!(
                 "[STARMAP] route planned legs={} fuel={}",
@@ -773,6 +884,7 @@ fn run_plan(state: &mut AppState, graph: &UniverseGraph, picker: &StarPicker, sh
                 route.total_fuel
             );
             state.starmap.route = Some(route);
+            state.starmap.route_inputs = Some(state.starmap.planner_inputs());
             state.starmap.route_message = None;
             if let Some(node) = graph.node(destination) {
                 state.starmap.camera.set_goal_target(node.position_ly());
@@ -781,6 +893,7 @@ fn run_plan(state: &mut AppState, graph: &UniverseGraph, picker: &StarPicker, sh
         Err(error) => {
             tracing::info!("[STARMAP] route refused: {}", error.label());
             state.starmap.route = None;
+            state.starmap.route_inputs = None;
             state.starmap.route_message = Some(error.label());
         }
     }
@@ -841,4 +954,40 @@ fn route_table(
         .font(TOKENS.typography.small_font())
         .color(TOKENS.text_muted),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use waypoint_guard::LocationLink;
+
+    #[test]
+    fn location_pill_offers_stepup_before_character_details_load() {
+        // P2-5: first Star Map open, details never
+        // loaded (no live system), token plainly lacks
+        // the scope -> the step-up offer renders.
+        assert_eq!(
+            location_pill_kind(false, true, LocationLink::NeedsScope, None),
+            LocationPill::NeedsPermission
+        );
+        // Scope granted but details not loaded yet.
+        assert_eq!(
+            location_pill_kind(false, true, LocationLink::Linked, None),
+            LocationPill::LinkedAwaitingDetails
+        );
+        // A live position refines either scope state.
+        assert_eq!(
+            location_pill_kind(false, true, LocationLink::Linked, Some(30_000_142)),
+            LocationPill::Live(30_000_142)
+        );
+        // Demo and no-character short-circuit everything.
+        assert_eq!(
+            location_pill_kind(true, true, LocationLink::NeedsScope, Some(30_000_142)),
+            LocationPill::Demo
+        );
+        assert_eq!(
+            location_pill_kind(false, false, LocationLink::Linked, Some(30_000_142)),
+            LocationPill::NoCharacter
+        );
+    }
 }

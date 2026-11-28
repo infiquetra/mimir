@@ -9,7 +9,14 @@
 //! midpoints and destinations must be cyno-legal: never
 //! high security (true security `>= 0.45`, which displays
 //! as 0.5 in game), never J-space (`region_id >=
-//! 11000000`), never Pochven (`region_id == 10000070`).
+//! 11000000`), never Pochven (`region_id == 10000070`),
+//! and never the three Jove regions (no gate or wormhole
+//! connection to player space, so nobody can be there to
+//! light a cyno; #645 repair, P1-2). The refusal applies
+//! to cyno targets — midpoints and the destination. The
+//! origin is the pilot's current system, not a cyno
+//! target, so jumping *out of* a refused region stays
+//! plannable (Pochven works the same way in game).
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
@@ -30,6 +37,16 @@ pub const BLUE_CAP_MIN: f64 = 30.0;
 pub const JSPACE_REGION_FLOOR: i64 = 11_000_000;
 /// Pochven (Triglavian space) region id.
 pub const POCHVEN_REGION_ID: i64 = 10_000_070;
+/// The three Jove regions (UUA-F4, J7HZ-F, A821-A):
+/// present in the SDE at null security but with no
+/// stargate or wormhole connection into player space,
+/// so no cynosural field can ever be lit there.
+pub const JOVE_REGION_IDS: [i64; 3] = [10_000_004, 10_000_017, 10_000_019];
+
+/// Whether a system sits in one of the Jove regions.
+pub fn is_jove_space(node: &SystemNode) -> bool {
+    JOVE_REGION_IDS.contains(&node.region_id)
+}
 /// High-security cyno cutoff on true security status.
 pub const CYNO_MAX_SECURITY: f32 = 0.45;
 
@@ -92,6 +109,7 @@ pub fn is_cyno_legal(node: &SystemNode) -> bool {
     node.security < CYNO_MAX_SECURITY
         && node.region_id < JSPACE_REGION_FLOOR
         && node.region_id != POCHVEN_REGION_ID
+        && !is_jove_space(node)
 }
 
 /// Why a system refuses a cyno, for honest UI copy.
@@ -100,6 +118,7 @@ pub enum CynoRefusal {
     HighSecurity,
     WormholeSpace,
     Pochven,
+    JoveSpace,
 }
 
 impl CynoRefusal {
@@ -108,6 +127,9 @@ impl CynoRefusal {
             CynoRefusal::HighSecurity => "high security space forbids cynosural fields",
             CynoRefusal::WormholeSpace => "wormhole space cannot anchor a jump",
             CynoRefusal::Pochven => "Pochven cannot anchor a jump",
+            CynoRefusal::JoveSpace => {
+                "Jove space is cut off from New Eden and cannot anchor a jump"
+            }
         }
     }
 }
@@ -118,6 +140,8 @@ pub fn cyno_refusal(node: &SystemNode) -> Option<CynoRefusal> {
         Some(CynoRefusal::Pochven)
     } else if node.region_id >= JSPACE_REGION_FLOOR {
         Some(CynoRefusal::WormholeSpace)
+    } else if is_jove_space(node) {
+        Some(CynoRefusal::JoveSpace)
     } else if node.security >= CYNO_MAX_SECURITY {
         Some(CynoRefusal::HighSecurity)
     } else {
@@ -234,16 +258,62 @@ impl PlanError {
     }
 }
 
+/// What the planner minimizes (#645 repair, P3): the
+/// shipped planner minimized total light-years (least
+/// fuel), which can add a whole extra jump — and at the
+/// fatigue cap each extra jump costs up to a 30-minute
+/// blue timer. Pilots pick per plan in the view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlanObjective {
+    /// Fewest jumps first, then least light-years.
+    #[default]
+    FewestJumps,
+    /// Least light-years (hence least isotopes) first,
+    /// then fewest jumps.
+    LeastFuel,
+}
+
+impl PlanObjective {
+    pub const ALL: [PlanObjective; 2] = [PlanObjective::FewestJumps, PlanObjective::LeastFuel];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            PlanObjective::FewestJumps => "Fewest jumps",
+            PlanObjective::LeastFuel => "Least fuel",
+        }
+    }
+
+    /// Lexicographic `(primary, secondary)` cost keys for
+    /// a `(jumps, light_years)` path cost.
+    fn keys(&self, jumps: u32, cost_ly: f64) -> (f64, f64) {
+        match self {
+            PlanObjective::FewestJumps => (f64::from(jumps), cost_ly),
+            PlanObjective::LeastFuel => (cost_ly, f64::from(jumps)),
+        }
+    }
+
+    /// Whether path cost `a` strictly beats `b`.
+    fn beats(&self, a: (u32, f64), b: (u32, f64)) -> bool {
+        let (ap, a_s) = self.keys(a.0, a.1);
+        let (bp, b_s) = self.keys(b.0, b.1);
+        ap < bp || (ap == bp && a_s < b_s)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Frontier {
+    jumps: u32,
     cost_ly: f64,
-    estimate_ly: f64,
+    estimate_primary: f64,
+    estimate_secondary: f64,
     node: u32,
 }
 
 impl PartialEq for Frontier {
     fn eq(&self, other: &Self) -> bool {
-        self.estimate_ly == other.estimate_ly && self.node == other.node
+        self.estimate_primary == other.estimate_primary
+            && self.estimate_secondary == other.estimate_secondary
+            && self.node == other.node
     }
 }
 impl Eq for Frontier {}
@@ -254,28 +324,58 @@ impl PartialOrd for Frontier {
 }
 impl Ord for Frontier {
     fn cmp(&self, other: &Self) -> Ordering {
-        // Min-heap by A* estimate, node index as the
-        // deterministic tie-break.
+        // Min-heap by lexicographic A* estimate, node
+        // index as the deterministic tie-break.
         other
-            .estimate_ly
-            .partial_cmp(&self.estimate_ly)
+            .estimate_primary
+            .partial_cmp(&self.estimate_primary)
             .unwrap_or(Ordering::Equal)
+            .then_with(|| {
+                other
+                    .estimate_secondary
+                    .partial_cmp(&self.estimate_secondary)
+                    .unwrap_or(Ordering::Equal)
+            })
             .then_with(|| other.node.cmp(&self.node))
     }
 }
 
 /// Plan a jump route from `origin` to `destination`
-/// (node indices). A* over cyno-legal systems inside the
-/// hull's range sphere (KD-tree neighborhood queries),
-/// minimizing total light-years flown; fatigue chains
-/// assume each next jump fires the moment its blue
-/// cooldown from the previous jump decays.
+/// (node indices) minimizing total light-years flown
+/// ([`PlanObjective::LeastFuel`], the shipped default
+/// for this entry point). See
+/// [`plan_route_with_objective`].
 pub fn plan_route(
     graph: &UniverseGraph,
     picker: &StarPicker,
     origin: u32,
     destination: u32,
     ship: &JumpShip,
+) -> Result<JumpRoute, PlanError> {
+    plan_route_with_objective(
+        graph,
+        picker,
+        origin,
+        destination,
+        ship,
+        PlanObjective::LeastFuel,
+    )
+}
+
+/// Plan a jump route under an explicit objective. A*
+/// over cyno-legal systems inside the hull's range
+/// sphere (KD-tree neighborhood queries) with a
+/// lexicographic `(jumps, light_years)` cost ordered by
+/// `objective`; fatigue chains assume each next jump
+/// fires the moment its blue cooldown from the previous
+/// jump decays.
+pub fn plan_route_with_objective(
+    graph: &UniverseGraph,
+    picker: &StarPicker,
+    origin: u32,
+    destination: u32,
+    ship: &JumpShip,
+    objective: PlanObjective,
 ) -> Result<JumpRoute, PlanError> {
     let (Some(origin_node), Some(dest_node)) = (graph.node(origin), graph.node(destination)) else {
         return Err(PlanError::UnknownSystem);
@@ -289,31 +389,57 @@ pub fn plan_route(
     let range_ly = ship.max_range_ly();
     let dest_pos = dest_node.position_m;
     tracing::info!(
-        "[STARMAP] jump plan origin={} destination={} range_ly={:.2}",
+        "[STARMAP] jump plan origin={} destination={} range_ly={:.2} objective={}",
         origin_node.name,
         dest_node.name,
-        range_ly
+        range_ly,
+        objective.label()
     );
 
-    let mut g_score: HashMap<u32, f64> = HashMap::new();
+    // Admissible heuristics per objective key: straight-
+    // line light-years, and the jump count that distance
+    // needs at full range.
+    let estimate = |jumps: u32, cost_ly: f64, from_m: [f64; 3]| -> (f64, f64) {
+        let remaining_ly = distance_ly(from_m, dest_pos);
+        let remaining_jumps = if range_ly > 0.0 {
+            (remaining_ly / range_ly).ceil()
+        } else {
+            0.0
+        };
+        match objective {
+            PlanObjective::FewestJumps => {
+                (f64::from(jumps) + remaining_jumps, cost_ly + remaining_ly)
+            }
+            PlanObjective::LeastFuel => {
+                (cost_ly + remaining_ly, f64::from(jumps) + remaining_jumps)
+            }
+        }
+    };
+
+    let mut g_score: HashMap<u32, (u32, f64)> = HashMap::new();
     let mut came_from: HashMap<u32, u32> = HashMap::new();
     let mut heap = BinaryHeap::new();
-    g_score.insert(origin, 0.0);
+    g_score.insert(origin, (0, 0.0));
+    let (est_primary, est_secondary) = estimate(0, 0.0, origin_node.position_m);
     heap.push(Frontier {
+        jumps: 0,
         cost_ly: 0.0,
-        estimate_ly: distance_ly(origin_node.position_m, dest_pos),
+        estimate_primary: est_primary,
+        estimate_secondary: est_secondary,
         node: origin,
     });
 
-    let mut settled: HashMap<u32, f64> = HashMap::new();
+    let mut settled: HashMap<u32, (u32, f64)> = HashMap::new();
     while let Some(entry) = heap.pop() {
         let current = entry.node;
+        // Stale heap entry: an equal-or-better cost for
+        // this node already settled (expanded).
         if let Some(&best) = settled.get(&current) {
-            if entry.cost_ly > best {
+            if !objective.beats((entry.jumps, entry.cost_ly), best) {
                 continue;
             }
         }
-        settled.insert(current, entry.cost_ly);
+        settled.insert(current, (entry.jumps, entry.cost_ly));
         if current == destination {
             break;
         }
@@ -335,13 +461,18 @@ pub fn plan_route(
             if leg_ly > range_ly || leg_ly <= 0.0 {
                 continue;
             }
-            let tentative = entry.cost_ly + leg_ly;
-            if tentative < *g_score.get(&candidate).unwrap_or(&f64::INFINITY) {
+            let tentative = (entry.jumps + 1, entry.cost_ly + leg_ly);
+            let known = g_score.get(&candidate).copied();
+            if known.is_none_or(|best| objective.beats(tentative, best)) {
                 g_score.insert(candidate, tentative);
                 came_from.insert(candidate, current);
+                let (est_primary, est_secondary) =
+                    estimate(tentative.0, tentative.1, candidate_node.position_m);
                 heap.push(Frontier {
-                    cost_ly: tentative,
-                    estimate_ly: tentative + distance_ly(candidate_node.position_m, dest_pos),
+                    jumps: tentative.0,
+                    cost_ly: tentative.1,
+                    estimate_primary: est_primary,
+                    estimate_secondary: est_secondary,
                     node: candidate,
                 });
             }
@@ -664,6 +795,170 @@ mod tests {
             plan_route(&graph, &picker, 0, 3, &short),
             Err(PlanError::Unreachable)
         );
+    }
+
+    fn test_node_2d(
+        id: i64,
+        name: &str,
+        region_id: i64,
+        security: f32,
+        x_ly: f64,
+        y_ly: f64,
+    ) -> SystemNode {
+        SystemNode {
+            system_id: id,
+            name: name.to_string(),
+            region_id,
+            security,
+            position_m: [x_ly * LIGHT_YEAR_METERS, y_ly * LIGHT_YEAR_METERS, 0.0],
+        }
+    }
+
+    #[test]
+    fn jove_regions_refuse_cynos_but_allow_jumping_out() {
+        // P1-2: all three Jove regions refuse as cyno
+        // targets even at null security.
+        for region_id in JOVE_REGION_IDS {
+            let jove = test_node(50, "JoveSys", region_id, -0.9, 0.0);
+            assert!(is_jove_space(&jove));
+            assert!(!is_cyno_legal(&jove), "region {region_id} must refuse");
+            assert_eq!(cyno_refusal(&jove), Some(CynoRefusal::JoveSpace));
+        }
+        assert!(!CynoRefusal::JoveSpace.label().is_empty());
+
+        // A Jove midpoint on the straight line must never
+        // be chosen; the route detours through legal
+        // midpoints instead. Jumping OUT of Jove space
+        // (origin = pilot location, not a cyno target)
+        // stays plannable.
+        let graph = UniverseGraph::from_parts(
+            vec![
+                test_node(1, "Origin", 10_000_001, 0.2, 0.0),
+                test_node(2, "JoveMid", 10_000_017, -0.5, 5.0),
+                test_node(3, "Dest", 10_000_001, 0.2, 10.0),
+                test_node_2d(4, "Detour", 10_000_001, 0.2, 5.0, 4.0),
+            ],
+            vec![],
+        );
+        let picker = StarPicker::from_graph(&graph);
+        let route = plan_route(&graph, &picker, 0, 2, &carrier()).expect("detour route");
+        assert!(
+            route.legs.iter().all(|leg| leg.to != 1),
+            "Jove midpoint used: {:?}",
+            route.legs
+        );
+        assert_eq!(
+            plan_route(&graph, &picker, 0, 1, &carrier()),
+            Err(PlanError::DestinationRefused(CynoRefusal::JoveSpace))
+        );
+        let outbound = plan_route(&graph, &picker, 1, 2, &carrier()).expect("jump out of Jove");
+        assert!(!outbound.legs.is_empty());
+    }
+
+    #[test]
+    fn turnur_to_jove_destination_refused_on_real_universe() {
+        // P1-2 on bundled data: PZP1-D is a real J7HZ-F
+        // (region 10000017) system the shipped planner
+        // happily routed into.
+        let graph = UniverseGraph::bundled().expect("bundled");
+        let picker = StarPicker::from_graph(&graph);
+        let turnur = graph.index_of(30_002_086).expect("Turnur");
+        let pzp = graph.index_of(30_001_449).expect("PZP1-D");
+        assert_eq!(graph.node(pzp).expect("node").name, "PZP1-D");
+        assert_eq!(
+            plan_route(&graph, &picker, turnur, pzp, &carrier()),
+            Err(PlanError::DestinationRefused(CynoRefusal::JoveSpace))
+        );
+    }
+
+    #[test]
+    fn sampled_real_routes_never_use_jove_midpoints() {
+        // Bounded deterministic sample over the bundled
+        // universe (kept small so debug runs stay fast):
+        // no planned leg may land in a Jove region.
+        let graph = UniverseGraph::bundled().expect("bundled");
+        let picker = StarPicker::from_graph(&graph);
+        let legal: Vec<u32> = graph
+            .nodes()
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| is_cyno_legal(node))
+            .map(|(index, _)| index as u32)
+            .collect();
+        let jump_freighter = JumpShip {
+            base_range_ly: 5.0,
+            base_fuel_per_ly: 3000.0,
+            ship_fuel_bonus: 0.0,
+            fatigue_factor: 0.10,
+            jdc_level: 5,
+            jfc_level: 5,
+        };
+        let mut planned = 0usize;
+        for i in 0..12usize {
+            let origin = legal[(i * 613) % legal.len()];
+            let destination = legal[(i * 613 + 977) % legal.len()];
+            if origin == destination {
+                continue;
+            }
+            if let Ok(route) = plan_route_with_objective(
+                &graph,
+                &picker,
+                origin,
+                destination,
+                &jump_freighter,
+                PlanObjective::FewestJumps,
+            ) {
+                planned += 1;
+                for leg in &route.legs {
+                    let to = graph.node(leg.to).expect("leg target");
+                    assert!(
+                        !is_jove_space(to),
+                        "route landed in Jove system {}",
+                        to.name
+                    );
+                    assert!(is_cyno_legal(to), "route landed illegally in {}", to.name);
+                }
+            }
+        }
+        assert!(planned >= 6, "sample planned only {planned} routes");
+    }
+
+    #[test]
+    fn objectives_diverge_fewest_jumps_vs_least_fuel() {
+        // Geometry: A(0,0) -> D(16,0), range 10 ly. The
+        // off-axis midpoint B(8,4) gives 2 jumps of ~8.94
+        // ly (17.9 total); the on-axis pair gives 3 jumps
+        // totaling 16.0 ly. Fewest jumps must take B,
+        // least fuel must take the pair.
+        let graph = UniverseGraph::from_parts(
+            vec![
+                test_node_2d(1, "A", 10_000_001, 0.2, 0.0, 0.0),
+                test_node_2d(2, "B", 10_000_001, 0.2, 8.0, 4.0),
+                test_node_2d(3, "C1", 10_000_001, 0.2, 5.3, 0.0),
+                test_node_2d(4, "C2", 10_000_001, 0.2, 10.7, 0.0),
+                test_node_2d(5, "D", 10_000_001, 0.2, 16.0, 0.0),
+            ],
+            vec![],
+        );
+        let picker = StarPicker::from_graph(&graph);
+        let ship = JumpShip {
+            base_range_ly: 10.0,
+            base_fuel_per_ly: 1000.0,
+            ship_fuel_bonus: 0.0,
+            fatigue_factor: 1.0,
+            jdc_level: 0,
+            jfc_level: 0,
+        };
+        let fewest =
+            plan_route_with_objective(&graph, &picker, 0, 4, &ship, PlanObjective::FewestJumps)
+                .expect("fewest route");
+        assert_eq!(fewest.legs.len(), 2, "fewest jumps takes the B shortcut");
+        let least =
+            plan_route_with_objective(&graph, &picker, 0, 4, &ship, PlanObjective::LeastFuel)
+                .expect("least-fuel route");
+        assert_eq!(least.legs.len(), 3, "least fuel takes the on-axis pair");
+        assert!(least.total_ly < fewest.total_ly);
+        assert!(least.total_fuel < fewest.total_fuel);
     }
 
     #[test]

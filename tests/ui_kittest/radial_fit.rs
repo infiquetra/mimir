@@ -405,7 +405,10 @@ fn polar_cpu_fallback_paints_heatmap_mesh_headless() {
     );
 }
 
-fn polar_render(input: PolarInput, gpu_format: Option<wgpu::TextureFormat>) -> image::RgbaImage {
+fn polar_render(
+    input: PolarInput,
+    gpu_format: Option<mimir::ui::canvases::GpuFormats>,
+) -> image::RgbaImage {
     let mut harness = Harness::builder()
         .with_size(egui::vec2(900.0, 400.0))
         .with_step_dt(harness::STEP_DT)
@@ -460,7 +463,13 @@ fn polar_gpu_pixels_match_cpu_fallback_on_unorm_target() {
         max_transversal_ms: 3_000.0,
     };
     let cpu = polar_render(turret, None);
-    let gpu = polar_render(turret, Some(wgpu::TextureFormat::Rgba8Unorm));
+    let gpu = polar_render(
+        turret,
+        Some(mimir::ui::canvases::GpuFormats {
+            color: wgpu::TextureFormat::Rgba8Unorm,
+            depth: None,
+        }),
+    );
     assert_eq!(cpu.dimensions(), gpu.dimensions());
     // Plot rect in the 900x400 harness is ~(52,8)-(892,246):
     // full application at low transversal inside optimal,
@@ -496,7 +505,13 @@ fn polar_gpu_pixels_match_cpu_fallback_on_unorm_target() {
         max_transversal_ms: 3_000.0,
     };
     let cpu = polar_render(missile, None);
-    let gpu = polar_render(missile, Some(wgpu::TextureFormat::Rgba8Unorm));
+    let gpu = polar_render(
+        missile,
+        Some(mimir::ui::canvases::GpuFormats {
+            color: wgpu::TextureFormat::Rgba8Unorm,
+            depth: None,
+        }),
+    );
     assert_pixel_parity(&cpu, &gpu, 300, 235, "partial application");
 }
 

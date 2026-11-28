@@ -3,11 +3,12 @@
 //! light-year coordinates, ray and screen-space picking,
 //! and the smoothed 2D<->3D orbit camera.
 //!
-//! Design (per `alidade-wgpu-viz`): hover runs through a
-//! per-frame screen-space projection of visible systems
-//! (exact, zoom-aware), while the KD-tree answers world
-//! queries — jump-range neighborhoods for the planner and
-//! ray picks against star spheres. The camera is a
+//! Design (per `alidade-wgpu-viz`): hover runs through
+//! the KD-tree ray pick (exact, K-space-bounded) with
+//! screen-space projection as the documented fallback
+//! for flattened 2D-chart frames and far-zoom
+//! tolerances; the same KD-tree answers jump-range
+//! neighborhoods for the planner. The camera is a
 //! yaw/pitch/distance rig with frame-rate-independent
 //! exponential smoothing and flattened-Y 2D blending;
 //! every update clamps `dt` and ranges so no input can
@@ -24,8 +25,14 @@ use super::graph::UniverseGraph;
 pub struct StarPicker {
     tree: ImmutableKdTree<f32, 3>,
     positions_ly: Vec<[f32; 3]>,
-    centroid_ly: Vec3,
-    bound_radius_ly: f32,
+    /// Tight pick bounds (#645 repair, P2-1): the K-space
+    /// bounding sphere when built from a graph, else the
+    /// whole-set sphere. `ray_pick` only searches the ray
+    /// segment inside this sphere, so the wormhole cluster
+    /// hundreds of light-years away cannot stretch every
+    /// tube query across the whole galaxy.
+    pick_centroid_ly: Vec3,
+    pick_bound_radius_ly: f32,
 }
 
 impl StarPicker {
@@ -35,7 +42,10 @@ impl StarPicker {
             .iter()
             .map(|node| node.position_ly().to_array())
             .collect();
-        Self::from_positions(positions_ly)
+        let mut picker = Self::from_positions(positions_ly);
+        picker.pick_centroid_ly = graph.kspace_centroid_ly();
+        picker.pick_bound_radius_ly = graph.kspace_radius_ly();
+        picker
     }
 
     pub fn from_positions(positions_ly: Vec<[f32; 3]>) -> Self {
@@ -69,8 +79,8 @@ impl StarPicker {
         Self {
             tree,
             positions_ly,
-            centroid_ly,
-            bound_radius_ly,
+            pick_centroid_ly: centroid_ly,
+            pick_bound_radius_ly: bound_radius_ly,
         }
     }
 
@@ -121,22 +131,28 @@ impl StarPicker {
 
     /// Ray pick: the node whose sphere the ray passes
     /// closest to, within `tolerance_ly` perpendicular
-    /// distance and in front of the ray origin. The
-    /// in-bounding-sphere ray segment is covered by a
-    /// fixed fan of KD radius queries whose union is a
-    /// tube around the ray; every candidate in the tube
-    /// gets an exact ray-sphere check, so the result is
-    /// exact while each query stays bounded.
+    /// distance and in front of the ray origin. Only the
+    /// ray segment inside the pick bounding sphere (the
+    /// K-space sphere for graph-built pickers, expanded
+    /// by the tolerance) is searched, covered by a fan of
+    /// KD radius queries whose union is a tube around the
+    /// segment; every candidate in the tube gets an exact
+    /// ray-sphere check, so the result is exact while
+    /// each query stays bounded. Hover rays originate at
+    /// the camera eye, so the segment clamp is also the
+    /// camera-visible range clamp (#645 repair, P2-1).
     pub fn ray_pick(&self, origin: Vec3, direction: Vec3, tolerance_ly: f32) -> Option<u32> {
         if self.is_empty() || direction.length_squared() <= 0.0 || tolerance_ly <= 0.0 {
             return None;
         }
         let dir = direction.normalize();
-        // Ray vs bounding sphere: the only segment where
-        // picks are possible.
-        let oc = origin - self.centroid_ly;
+        // Ray vs pick bounding sphere (grown by the
+        // tolerance so edge systems stay reachable): the
+        // only segment where picks are possible.
+        let bound = self.pick_bound_radius_ly + tolerance_ly;
+        let oc = origin - self.pick_centroid_ly;
         let b = oc.dot(dir);
-        let c = oc.length_squared() - self.bound_radius_ly * self.bound_radius_ly;
+        let c = oc.length_squared() - bound * bound;
         let discriminant = b * b - c;
         if discriminant < 0.0 {
             return None;
@@ -149,17 +165,24 @@ impl StarPicker {
         let t_enter = (-b - root).max(0.0);
         let segment = t_exit - t_enter;
 
-        const ANCHORS: usize = 14;
-        let search_radius = segment / (2.0 * ANCHORS as f32) + tolerance_ly;
+        // Anchor spacing targets ~9 ly of segment per
+        // query (tuned on the bundled universe, release):
+        // each KD query has real fixed cost, so fewer,
+        // wider queries beat many narrow ones; adjacent
+        // spheres barely overlap at this spacing, so
+        // duplicate candidates are rare and the exact
+        // check below simply tolerates them (idempotent
+        // minimum) instead of paying a sort + dedup.
+        let anchors = ((segment / 9.0).ceil() as usize).clamp(6, 20);
+        let search_radius = segment / (2.0 * anchors as f32) + tolerance_ly;
         let mut candidates: Vec<u32> = Vec::new();
-        for anchor_index in 0..ANCHORS {
-            let t = t_enter + segment * ((anchor_index as f32 + 0.5) / ANCHORS as f32);
+        for anchor_index in 0..anchors {
+            let t = t_enter + segment * ((anchor_index as f32 + 0.5) / anchors as f32);
             candidates.extend(self.within_ly(origin + dir * t, search_radius));
         }
-        candidates.sort_unstable();
-        candidates.dedup();
 
-        let mut best: Option<(u32, f32, f32)> = None; // (index, t*, perp)
+        let tolerance_sq = tolerance_ly * tolerance_ly;
+        let mut best: Option<(u32, f32, f32)> = None; // (index, t*, perp^2)
         for candidate in candidates {
             let Some(pos) = self.position(candidate) else {
                 continue;
@@ -168,18 +191,18 @@ impl StarPicker {
             if t_star <= 0.0 {
                 continue;
             }
-            let perp = (pos - (origin + dir * t_star)).length();
-            if perp > tolerance_ly {
+            let perp_sq = (pos - (origin + dir * t_star)).length_squared();
+            if perp_sq > tolerance_sq {
                 continue;
             }
             let better = match best {
                 None => true,
-                Some((_, best_t, best_perp)) => {
-                    perp < best_perp || (perp == best_perp && t_star < best_t)
+                Some((_, best_t, best_perp_sq)) => {
+                    perp_sq < best_perp_sq || (perp_sq == best_perp_sq && t_star < best_t)
                 }
             };
             if better {
-                best = Some((candidate, t_star, perp));
+                best = Some((candidate, t_star, perp_sq));
             }
         }
         best.map(|(index, _, _)| index)
@@ -372,6 +395,64 @@ impl Camera3d {
             glam::camera::rh::proj::directx::perspective(CAMERA_FOV_RAD, aspect, near, far);
         projection * view * self.model_matrix()
     }
+
+    /// Whether the smoothed state is still visibly
+    /// gliding toward its goals (#645 repair, P3): the
+    /// canvas repaints only while this holds (or the
+    /// pointer moves / a drag runs), never merely
+    /// because the mouse rests on the canvas.
+    pub fn is_animating(&self) -> bool {
+        const TARGET_EPS_LY: f32 = 0.002;
+        const ANGLE_EPS_RAD: f32 = 0.0004;
+        const DISTANCE_EPS_LY: f32 = 0.01;
+        const FLATTEN_EPS: f32 = 0.001;
+        let mut yaw_delta = self.goal_yaw_rad - self.yaw_rad;
+        while yaw_delta > std::f32::consts::PI {
+            yaw_delta -= std::f32::consts::TAU;
+        }
+        while yaw_delta < -std::f32::consts::PI {
+            yaw_delta += std::f32::consts::TAU;
+        }
+        (self.goal_target - self.target).length() > TARGET_EPS_LY
+            || yaw_delta.abs() > ANGLE_EPS_RAD
+            || (self.goal_pitch_rad - self.pitch_rad).abs() > ANGLE_EPS_RAD
+            || (self.goal_distance_ly - self.distance_ly).abs() > DISTANCE_EPS_LY
+            || (self.goal_flatten - self.flatten).abs() > FLATTEN_EPS
+    }
+
+    /// World ray through a screen point: `screen_px` is
+    /// in viewport points from the rect origin,
+    /// `viewport_size` in the same unit. Returns
+    /// `(eye, unit_direction)` in unflattened galactic
+    /// light-years for [`StarPicker::ray_pick`].
+    pub fn ray_through_screen(&self, screen_px: Vec2, viewport_size: Vec2) -> (Vec3, Vec3) {
+        let width = viewport_size.x.max(1.0);
+        let height = viewport_size.y.max(1.0);
+        let ndc = Vec2::new(
+            2.0 * screen_px.x / width - 1.0,
+            1.0 - 2.0 * screen_px.y / height,
+        );
+        let eye = self.eye();
+        let forward = (self.target - eye).normalize_or_zero();
+        let (right, up) = self.basis();
+        let tan_half = (CAMERA_FOV_RAD * 0.5).tan();
+        let direction =
+            (forward + right * (ndc.x * tan_half * (width / height)) + up * (ndc.y * tan_half))
+                .normalize_or_zero();
+        (eye, direction)
+    }
+}
+
+/// The opening / Reset-view camera (#645 repair, P1-1):
+/// framed on known space so the gate-connected galaxy
+/// fills the canvas. Distance `2.2 * kspace_radius`
+/// puts the K-space rim just inside the vertical field
+/// of view at the target depth.
+pub fn default_camera(graph: &UniverseGraph) -> Camera3d {
+    Camera3d::new(
+        graph.kspace_centroid_ly(),
+        (graph.kspace_radius_ly() * 2.2).clamp(30.0, 400.0),
+    )
 }
 
 /// Project a world point (light-years, pre-model) to
@@ -511,16 +592,110 @@ mod tests {
         }
         assert!(hits > 900, "aimed rays should mostly hit, got {hits}/1000");
         // Capability budget from the issue: <20 ms total
-        // in an optimized build (measured single-digit ms
-        // under --release). Debug builds run kiddo's query
-        // internals unoptimized (~15x here), so the debug
-        // assertion scales the budget instead of training
-        // a flaky red; algorithmic blowups still trip it.
+        // in an optimized build. The release number is
+        // the real gate (CI runs `cargo test --release
+        // --lib starmap::`, #645 repair P2-2); the debug
+        // bound is only a regression trip-wire because
+        // kiddo's query internals run unoptimized there.
         let budget_ms = if cfg!(debug_assertions) { 800 } else { 20 };
+        eprintln!("[STARMAP] 1000 synthetic ray picks best={best:?} budget={budget_ms}ms");
         assert!(
             best < std::time::Duration::from_millis(budget_ms),
             "1000 ray picks took {best:?} (best of 5), budget {budget_ms} ms"
         );
+    }
+
+    #[test]
+    fn thousand_ray_picks_on_bundled_universe_within_budget() {
+        // P2-1 regression: the budget must hold on the
+        // REAL 8,490-system bundled universe, not only on
+        // the synthetic disc. Rays start at the default
+        // camera eye and aim at spread K-space systems,
+        // exactly like hover picking.
+        let graph = UniverseGraph::bundled().expect("bundled");
+        let picker = StarPicker::from_graph(&graph);
+        let camera = default_camera(&graph);
+        let eye = camera.eye();
+        let kspace: Vec<u32> = graph
+            .nodes()
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| !node.is_wormhole_space())
+            .map(|(index, _)| index as u32)
+            .collect();
+        assert!(kspace.len() > 5_000, "K-space fixture size");
+        let rays: Vec<(Vec3, Vec3)> = (0..1000usize)
+            .map(|i| {
+                let target = picker
+                    .position(kspace[i * kspace.len() / 1000])
+                    .expect("pos");
+                (eye, target - eye)
+            })
+            .collect();
+        let mut best = std::time::Duration::MAX;
+        let mut hits = 0usize;
+        for _ in 0..5 {
+            let started = Instant::now();
+            hits = 0;
+            for &(origin, direction) in &rays {
+                if picker.ray_pick(origin, direction, 0.08).is_some() {
+                    hits += 1;
+                }
+            }
+            best = best.min(started.elapsed());
+        }
+        assert!(hits > 900, "aimed rays should mostly hit, got {hits}/1000");
+        // Release is the gated number (CI release step);
+        // debug is a scaled trip-wire only.
+        let budget_ms = if cfg!(debug_assertions) { 800 } else { 20 };
+        eprintln!("[STARMAP] 1000 bundled-universe ray picks best={best:?} budget={budget_ms}ms");
+        assert!(
+            best < std::time::Duration::from_millis(budget_ms),
+            "1000 bundled-universe ray picks took {best:?} (best of 5), budget {budget_ms} ms"
+        );
+    }
+
+    #[test]
+    fn default_camera_projects_over_a_thousand_kspace_stars() {
+        // P1-1 regression at lib level (the kittest suite
+        // asserts the same through the shipped view
+        // sizes): the opening camera must put the
+        // K-space galaxy on canvas, never the blank
+        // whole-universe average.
+        let graph = UniverseGraph::bundled().expect("bundled");
+        let camera = default_camera(&graph);
+        for size in [Vec2::new(590.0, 360.0), Vec2::new(510.0, 360.0)] {
+            let vp = camera.view_projection(size.x / size.y);
+            let on_canvas = graph
+                .nodes()
+                .iter()
+                .filter(|node| !node.is_wormhole_space())
+                .filter(|node| {
+                    project_to_screen(node.position_ly(), vp, size).is_some_and(|screen| {
+                        screen.x >= 0.0
+                            && screen.x <= size.x
+                            && screen.y >= 0.0
+                            && screen.y <= size.y
+                            && (0.0..=1.0).contains(&screen.z)
+                    })
+                })
+                .count();
+            assert!(
+                on_canvas > 1_000,
+                "default camera shows only {on_canvas} K-space stars at {size:?}"
+            );
+        }
+        // Screen-center ray round-trips through the camera
+        // target: hovering canvas center picks near it.
+        let size = Vec2::new(590.0, 360.0);
+        let (eye, dir) = camera.ray_through_screen(size * 0.5, size);
+        let t = (camera.target - eye).dot(dir);
+        let closest = eye + dir * t;
+        assert!(
+            (closest - camera.target).length() < 0.01,
+            "center ray passes through the camera target"
+        );
+        assert!(!camera.is_animating(), "fresh camera is settled");
     }
 
     #[test]

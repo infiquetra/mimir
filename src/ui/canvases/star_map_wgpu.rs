@@ -19,16 +19,39 @@ use eframe::egui_wgpu::{self, CallbackResources, CallbackTrait};
 use egui::epaint::PaintCallbackInfo;
 use glam::{Vec2, Vec3};
 
+use super::GpuFormats;
 use crate::starmap::graph::{HeatmapMode, UniverseGraph};
-use crate::starmap::picking::{project_to_screen, Camera3d};
+use crate::starmap::picking::{project_to_screen, Camera3d, StarPicker};
 use crate::ui::tokens::TOKENS;
 
 /// The star-map shader (validated by `naga` in tests).
 pub const STAR_MAP_WGSL: &str = include_str!("../shaders/star_map.wgsl");
 
-/// Depth format the shell requests (`depth_buffer = 32`
-/// in `main.rs`); pipelines must match the egui pass.
+/// Depth format the live shell requests (`depth_buffer
+/// = 32` in `main.rs`, mapped by eframe through
+/// `egui_wgpu::depth_format_from_bits(32, 0)`). Pipelines
+/// are built for the frame's *actual* depth format
+/// ([`GpuFormats::depth`]): `Some(DEPTH_FORMAT)` live,
+/// `None` in headless kittest — both must validate
+/// (#645 repair, P0-1).
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+
+/// Depth-stencil state matching the egui pass for one
+/// pipeline role: stars/gates write depth and test
+/// less-equal; translucent spheres test less-equal
+/// without writing. `None` depth format = no state.
+fn depth_state(
+    depth_format: Option<wgpu::TextureFormat>,
+    write_enabled: bool,
+) -> Option<wgpu::DepthStencilState> {
+    depth_format.map(|format| wgpu::DepthStencilState {
+        format,
+        depth_write_enabled: Some(write_enabled),
+        depth_compare: Some(wgpu::CompareFunction::LessEqual),
+        stencil: wgpu::StencilState::default(),
+        bias: wgpu::DepthBiasState::default(),
+    })
+}
 
 // ---------------------------------------------------------------------
 // Instance layouts (must match star_map.wgsl locations).
@@ -265,6 +288,9 @@ fn unit_sphere_vertices(sectors: u32, stacks: u32) -> Vec<[f32; 3]> {
 // ---------------------------------------------------------------------
 
 struct StarMapGpu {
+    /// Formats these pipelines were baked for; `prepare`
+    /// recreates the whole set when either changes.
+    formats: GpuFormats,
     star_pipeline: wgpu::RenderPipeline,
     gate_pipeline: wgpu::RenderPipeline,
     sphere_pipeline: wgpu::RenderPipeline,
@@ -293,7 +319,8 @@ fn make_buffer<T: bytemuck::Pod>(device: &wgpu::Device, label: &str, data: &[T])
 }
 
 impl StarMapGpu {
-    fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+    fn new(device: &wgpu::Device, formats: GpuFormats) -> Self {
+        let target_format = formats.color;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("star_map.wgsl"),
             source: wgpu::ShaderSource::Wgsl(STAR_MAP_WGSL.into()),
@@ -330,10 +357,15 @@ impl StarMapGpu {
             bind_group_layouts: &[Some(&bind_group_layout)],
             immediate_size: 0,
         });
-        // No depth-stencil state: egui's callback render
-        // pass has no depth attachment (declaring one is a
-        // validation error on real windows too). Draw order
-        // (spheres, gates, stars) provides layering.
+        // Depth-tested against the pass depth (#645
+        // repair, P0-1/P2-3): when the egui pass carries
+        // a depth attachment (live shell, Depth32Float)
+        // every pipeline declares the matching state —
+        // stars and gates write + less-equal, additive
+        // spheres less-equal without writes. With no
+        // attachment (kittest) every state is `None`.
+        // Declaring either side wrong is a wgpu
+        // validation error that aborts the app.
         let color_target = |blend: wgpu::BlendState| -> [Option<wgpu::ColorTargetState>; 1] {
             [Some(wgpu::ColorTargetState {
                 format: target_format,
@@ -387,7 +419,7 @@ impl StarMapGpu {
                 topology: wgpu::PrimitiveTopology::TriangleList,
                 ..Default::default()
             },
-            depth_stencil: None, // egui callback pass has no depth attachment
+            depth_stencil: depth_state(formats.depth, true),
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
             cache: None,
@@ -433,7 +465,7 @@ impl StarMapGpu {
                 topology: wgpu::PrimitiveTopology::LineList,
                 ..Default::default()
             },
-            depth_stencil: None, // egui callback pass has no depth attachment
+            depth_stencil: depth_state(formats.depth, true),
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
             cache: None,
@@ -504,14 +536,20 @@ impl StarMapGpu {
                 cull_mode: Some(wgpu::Face::Front),
                 ..Default::default()
             },
-            depth_stencil: None, // egui callback pass has no depth attachment
+            // Additive volume: depth-tested, never writes.
+            depth_stencil: depth_state(formats.depth, false),
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
             cache: None,
         });
 
-        tracing::info!("[STARMAP] GPU pipelines created format={target_format:?}");
+        tracing::info!(
+            "[STARMAP] GPU pipelines created color={:?} depth={:?}",
+            formats.color,
+            formats.depth
+        );
         Self {
+            formats,
             star_pipeline,
             gate_pipeline,
             sphere_pipeline,
@@ -536,7 +574,7 @@ impl StarMapGpu {
 /// in `Arc`s so unchanged layers cost no copy; `stamp`
 /// changes whenever any layer's contents change.
 pub struct StarMapCallback {
-    pub target_format: wgpu::TextureFormat,
+    pub formats: GpuFormats,
     pub uniforms: StarMapUniforms,
     pub stars: Arc<Vec<StarInstance>>,
     pub gates: Arc<Vec<GateInstance>>,
@@ -554,8 +592,22 @@ impl CallbackTrait for StarMapCallback {
         _egui_encoder: &mut wgpu::CommandEncoder,
         callback_resources: &mut CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
-        if callback_resources.get::<StarMapGpu>().is_none() {
-            callback_resources.insert(StarMapGpu::new(device, self.target_format));
+        // Pipelines are keyed by (color, depth): recreate
+        // the whole set when either format changes
+        // (surface reconfigure, or a harness swapping the
+        // pass attachment), never reuse a stale bake.
+        let stale = callback_resources
+            .get::<StarMapGpu>()
+            .is_some_and(|gpu| gpu.formats != self.formats);
+        if stale || callback_resources.get::<StarMapGpu>().is_none() {
+            if stale {
+                tracing::info!(
+                    "[STARMAP] GPU formats changed to color={:?} depth={:?}; pipelines recreated",
+                    self.formats.color,
+                    self.formats.depth
+                );
+            }
+            callback_resources.insert(StarMapGpu::new(device, self.formats));
         }
         let Some(gpu) = callback_resources.get_mut::<StarMapGpu>() else {
             return Vec::new();
@@ -664,9 +716,16 @@ pub struct StarMapFrame<'a> {
     pub route: Arc<Vec<GateInstance>>,
     pub spheres: Arc<Vec<SphereInstance>>,
     pub stamp: u64,
-    /// `Some` enables the GPU pass; `None` is the CPU
-    /// fallback (headless kittest, no adapter).
-    pub target_format: Option<wgpu::TextureFormat>,
+    /// `Some` enables the GPU pass with these exact
+    /// formats; `None` is the CPU fallback (headless
+    /// kittest, no adapter).
+    pub gpu_formats: Option<GpuFormats>,
+    /// Active heatmap layer, for the CPU fallback's
+    /// colors (the GPU path bakes it into instances).
+    pub mode: HeatmapMode,
+    /// KD-tree picker for hover ray picks; `None` falls
+    /// back to screen-space picking only.
+    pub picker: Option<&'a StarPicker>,
     /// Node indices of planned route legs for the CPU
     /// fallback's route lines.
     pub route_legs: &'a [(u32, u32)],
@@ -689,17 +748,17 @@ pub fn show_star_map(
     painter.rect_stroke(
         rect,
         TOKENS.radius_card,
-        egui::Stroke::new(1.0_f32, TOKENS.stroke_hairline),
+        egui::Stroke::new(TOKENS.starmap_border_stroke, TOKENS.stroke_hairline),
         egui::StrokeKind::Outside,
     );
 
     // --- Input: orbit (primary drag), pan (secondary), zoom (wheel).
-    let orbit_sensitivity = 0.0055_f32;
     if response.dragged_by(egui::PointerButton::Primary) {
         let delta = response.drag_delta();
-        frame
-            .camera
-            .orbit(-delta.x * orbit_sensitivity, -delta.y * orbit_sensitivity);
+        frame.camera.orbit(
+            -delta.x * TOKENS.starmap_orbit_sensitivity,
+            -delta.y * TOKENS.starmap_orbit_sensitivity,
+        );
     }
     if response.dragged_by(egui::PointerButton::Secondary) {
         let delta = response.drag_delta();
@@ -711,14 +770,21 @@ pub fn show_star_map(
     if response.hovered() {
         let scroll = ui.input(|input| input.smooth_scroll_delta.y);
         if scroll.abs() > 0.01 {
-            frame.camera.zoom_by((-scroll * 0.0012).exp());
+            frame
+                .camera
+                .zoom_by((-scroll * TOKENS.starmap_zoom_sensitivity).exp());
         }
     }
     let dt = ui.input(|input| input.stable_dt);
     frame.camera.update(dt);
-    // Keep repainting while the camera glides so motion
-    // stays smooth without a global repaint loop.
-    if response.dragged() || response.hovered() {
+    // Repaint only while something can still change
+    // (#645 repair, P3): an active drag, a camera still
+    // gliding toward its goals, or a pointer that moved
+    // over the canvas this frame (hover pick changed).
+    // A resting mouse must not spin the frame loop.
+    let pointer_moved =
+        response.hovered() && ui.input(|input| input.pointer.delta() != egui::Vec2::ZERO);
+    if response.dragged() || frame.camera.is_animating() || pointer_moved {
         ui.ctx().request_repaint();
     }
 
@@ -731,10 +797,11 @@ pub fn show_star_map(
         let Some(screen) = project_to_screen(node.position_ly(), view_projection, size) else {
             continue;
         };
-        if screen.x < -20.0
-            || screen.y < -20.0
-            || screen.x > size.x + 20.0
-            || screen.y > size.y + 20.0
+        let margin = TOKENS.starmap_cull_margin_px;
+        if screen.x < -margin
+            || screen.y < -margin
+            || screen.x > size.x + margin
+            || screen.y > size.y + margin
         {
             continue;
         }
@@ -746,8 +813,32 @@ pub fn show_star_map(
     let mut outcome = CanvasOutcome::default();
     if let Some(pointer) = response.hover_pos() {
         let cursor = Vec2::new(pointer.x - rect.min.x, pointer.y - rect.min.y);
-        outcome.hovered =
-            crate::starmap::picking::pick_screen(&projected, cursor, TOKENS.starmap_pick_radius_px);
+        // Hover picking (#645 repair, P2-1): the KD-tree
+        // ray pick is primary whenever a picker is wired
+        // and the chart is unflattened (the ray lives in
+        // unflattened galactic space). The winner must
+        // still land inside the on-screen pick radius, so
+        // far-zoom frames keep exact screen semantics.
+        // Screen-space projection is the documented
+        // fallback when no picker exists, the 2D chart
+        // is flattened, or the ray finds nothing (for
+        // example a wormhole cluster outside the K-space
+        // pick bounds).
+        let ray_hit = frame.picker.and_then(|picker| {
+            if frame.camera.flatten > 0.01 {
+                return None;
+            }
+            let tolerance_ly =
+                world_per_point(frame.camera, rect.height()) * TOKENS.starmap_pick_radius_px;
+            let (eye, direction) = frame.camera.ray_through_screen(cursor, size);
+            let hit = picker.ray_pick(eye, direction, tolerance_ly.max(0.01))?;
+            let screen_pos = screen_by_node.get(hit as usize).copied().flatten()?;
+            let local = Vec2::new(screen_pos.x - rect.min.x, screen_pos.y - rect.min.y);
+            ((local - cursor).length() <= TOKENS.starmap_pick_radius_px).then_some(hit)
+        });
+        outcome.hovered = ray_hit.or_else(|| {
+            crate::starmap::picking::pick_screen(&projected, cursor, TOKENS.starmap_pick_radius_px)
+        });
     }
     if response.clicked() {
         outcome.clicked = outcome.hovered;
@@ -757,8 +848,9 @@ pub fn show_star_map(
     }
 
     // --- Paint.
-    match frame.target_format {
-        Some(target_format) => {
+    match frame.gpu_formats {
+        Some(formats) => {
+            let target_format = formats.color;
             let eye = frame.camera.eye();
             let uniforms = StarMapUniforms {
                 view_proj: view_projection.to_cols_array_2d(),
@@ -775,7 +867,7 @@ pub fn show_star_map(
             let callback = egui_wgpu::Callback::new_paint_callback(
                 rect,
                 StarMapCallback {
-                    target_format,
+                    formats,
                     uniforms,
                     stars: frame.stars,
                     gates: frame.gates,
@@ -797,8 +889,8 @@ pub fn show_star_map(
         if let Some(Some(pos)) = screen_by_node.get(hovered as usize) {
             painter.circle_stroke(
                 *pos,
-                TOKENS.starmap_star_size_selected_px * 0.5 + 2.0,
-                egui::Stroke::new(1.5_f32, TOKENS.brass_sight),
+                TOKENS.starmap_star_size_selected_px * 0.5 + TOKENS.starmap_hover_ring_pad,
+                egui::Stroke::new(TOKENS.starmap_ring_stroke, TOKENS.brass_sight),
             );
         }
     }
@@ -824,7 +916,7 @@ fn paint_cpu_fallback(
     screen_by_node: &[Option<egui::Pos2>],
 ) {
     let gate_stroke = egui::Stroke::new(
-        1.0_f32,
+        TOKENS.starmap_gate_stroke,
         TOKENS
             .cyan_telemetry
             .gamma_multiply(TOKENS.starmap_gate_alpha),
@@ -845,7 +937,7 @@ fn paint_cpu_fallback(
     }
 
     // Jump spheres as projected outline circles.
-    let sphere_stroke = egui::Stroke::new(1.5_f32, TOKENS.cyan_telemetry);
+    let sphere_stroke = egui::Stroke::new(TOKENS.starmap_sphere_stroke, TOKENS.cyan_telemetry);
     for &(node_index, radius_ly) in frame.sphere_nodes {
         let Some(Some(center)) = screen_by_node.get(node_index as usize) else {
             continue;
@@ -857,7 +949,7 @@ fn paint_cpu_fallback(
     }
 
     // Route legs in brass over the gate mesh.
-    let route_stroke = egui::Stroke::new(2.0_f32, TOKENS.brass_sight);
+    let route_stroke = egui::Stroke::new(TOKENS.starmap_route_stroke, TOKENS.brass_sight);
     for &(a, b) in frame.route_legs {
         let (Some(start), Some(end)) = (
             screen_by_node.get(a as usize).copied().flatten(),
@@ -868,7 +960,10 @@ fn paint_cpu_fallback(
         painter.line_segment([start, end], route_stroke);
     }
 
-    // Stars last so points sit over lines.
+    // Stars last so points sit over lines. Colors honor
+    // the active layer exactly like the GPU instances
+    // (#645 repair, P3): layers without real data paint
+    // neutral muted points, never security colors.
     for (index, node) in frame.graph.nodes().iter().enumerate() {
         let Some(pos) = screen_by_node[index] else {
             continue;
@@ -879,13 +974,43 @@ fn paint_cpu_fallback(
         } else {
             TOKENS.starmap_cpu_star_radius
         };
-        painter.circle_filled(pos, radius, security_color(node));
+        let color = if frame.mode == HeatmapMode::Security {
+            security_color(node)
+        } else {
+            TOKENS.text_muted
+        };
+        painter.circle_filled(pos, radius, color);
         if is_selected {
             painter.circle_stroke(
                 pos,
-                radius + 2.5,
-                egui::Stroke::new(1.5_f32, TOKENS.brass_sight),
+                radius + TOKENS.starmap_selected_ring_pad,
+                egui::Stroke::new(TOKENS.starmap_ring_stroke, TOKENS.brass_sight),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_depth_bits_map_to_depth_format() {
+        // The shell derives the live depth format with
+        // the same public mapping eframe applies to
+        // `NativeOptions` (`depth_buffer: 32`, stencil
+        // default 0 in `main.rs`). Pin the mapping so a
+        // dependency bump cannot silently desync the
+        // pipelines from the pass attachment again.
+        assert_eq!(egui_wgpu::depth_format_from_bits(32, 0), Some(DEPTH_FORMAT));
+        assert_eq!(egui_wgpu::depth_format_from_bits(0, 0), None);
+        // Both pass shapes produce matching states.
+        assert!(depth_state(None, true).is_none());
+        let live = depth_state(Some(DEPTH_FORMAT), true).expect("live state");
+        assert_eq!(live.format, DEPTH_FORMAT);
+        assert_eq!(live.depth_write_enabled, Some(true));
+        assert_eq!(live.depth_compare, Some(wgpu::CompareFunction::LessEqual));
+        let sphere = depth_state(Some(DEPTH_FORMAT), false).expect("sphere state");
+        assert_eq!(sphere.depth_write_enabled, Some(false));
     }
 }
