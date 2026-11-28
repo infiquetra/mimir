@@ -463,6 +463,18 @@ impl CorpPanelState {
     }
 }
 
+/// Format a stored unix-seconds observation instant as a
+/// dated UTC label (`2026-11-28 12:00 UTC`) for provenance
+/// lines. Deterministic in demo mode because callers pass
+/// anchor-derived instants. Out-of-range values render as
+/// "unknown" rather than a fabricated date.
+pub fn format_observed_at(unix_seconds: i64) -> String {
+    match chrono::DateTime::<chrono::Utc>::from_timestamp(unix_seconds, 0) {
+        Some(instant) if unix_seconds > 0 => instant.format("%Y-%m-%d %H:%M UTC").to_string(),
+        _ => "unknown".to_string(),
+    }
+}
+
 /// The whole workspace for one character: ten panels in
 /// `CorpCapability::ALL` order. `character_id` stamps ownership
 /// so the shell can drop a late landing whole on a switch.
@@ -470,6 +482,11 @@ impl CorpPanelState {
 pub struct CorpWorkspaceData {
     pub character_id: i64,
     pub panels: Vec<CorpPanelState>,
+    /// Observed Orbital Skyhooks (Equinox reagent silos),
+    /// rendered by their dedicated card and never as fueled
+    /// structures. Empty until a sovereignty data source (or
+    /// the demo fixture) supplies observations.
+    pub skyhooks: Vec<fuel_clocks::SkyhookObservation>,
 }
 
 impl CorpWorkspaceData {
@@ -582,6 +599,14 @@ mod tests {
         assert_eq!(totals.outflow_minor, 250);
         assert_eq!(totals.net_minor, 750);
         assert_eq!(totals.unknown_amounts, 1);
+    }
+
+    #[test]
+    fn observed_at_format_is_dated_utc() {
+        // 2026-11-28 12:00:00 UTC (the demo anchor instant).
+        assert_eq!(format_observed_at(1_795_867_200), "2026-11-28 12:00 UTC");
+        assert_eq!(format_observed_at(0), "unknown");
+        assert_eq!(format_observed_at(-1), "unknown");
     }
 
     #[test]

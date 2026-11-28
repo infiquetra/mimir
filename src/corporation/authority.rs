@@ -56,6 +56,12 @@ pub enum AccessDecision {
     /// ESI answered 403 for this (capability, generation); the
     /// capability is revoked until a new grant.
     Denied,
+    /// The stored refresh token was rejected (an authentication
+    /// lapse, spec section 5.3's 401 rule): rows stay HIDDEN
+    /// but are NOT purged and no revocation is recorded. Only a
+    /// fresh sign-in (which advances the grant generation)
+    /// clears it; it is never produced from cached rows alone.
+    AuthorizationExpired,
     /// Scope granted and not revoked, but no endpoint validation
     /// is inside its lease (nothing fetched yet, or the lease
     /// expired and the content must re-verify online).
@@ -154,8 +160,12 @@ pub fn evaluate_access(
 }
 
 /// Whether an endpoint error is the capability denial that
-/// revokes immediately (HTTP 403). A 401 is authentication
-/// expiry, not role/scope proof: it must not purge payloads.
+/// revokes immediately (HTTP 403 only). `EsiError::Reauthorize`
+/// is exactly the `from_status(403)` mapping, so it stays a
+/// denial; a rejected refresh token (`EsiError::RefreshRejected`
+/// / `AuthError::RefreshRejected`) is an authentication lapse,
+/// not role/scope proof: it must never purge payloads or record
+/// a revocation (spec section 5.3, card #649 repair).
 pub fn is_capability_denial(error: &AppError) -> bool {
     matches!(
         error,
@@ -163,6 +173,42 @@ pub fn is_capability_denial(error: &AppError) -> bool {
             | AppError::Esi(EsiError::Status(403))
             | AppError::Esi(EsiError::StatusMessage(403, _))
     )
+}
+
+/// Whether an endpoint error is a rejected refresh token: the
+/// panel lands as `AuthorizationExpired` (rows hidden, cache
+/// retained, no revocation) and recovers only by signing in
+/// again.
+pub fn is_refresh_rejected(error: &AppError) -> bool {
+    matches!(
+        error,
+        AppError::Esi(EsiError::RefreshRejected)
+            | AppError::Auth(crate::error::AuthError::RefreshRejected)
+    )
+}
+
+/// Minimum seconds between explicit Check access probes for a
+/// denied panel (spec sections 4.2 and 5.2: at most once per
+/// hour, or after a new grant — a new grant advances the
+/// generation, which also clears the denial itself).
+pub const CHECK_ACCESS_INTERVAL_SECS: i64 = 3600;
+
+/// Whether an explicit Check access probe is due at `now`.
+/// `None` (never checked this session) is always due; equality
+/// with the interval boundary is due.
+pub fn check_access_due(last_check_at: Option<i64>, now: i64) -> bool {
+    match last_check_at {
+        None => true,
+        Some(last) => now >= last.saturating_add(CHECK_ACCESS_INTERVAL_SECS),
+    }
+}
+
+/// Seconds until the next Check access probe is due (`None`
+/// when one may run now).
+pub fn check_access_seconds_remaining(last_check_at: Option<i64>, now: i64) -> Option<i64> {
+    let last = last_check_at?;
+    let remaining = last.saturating_add(CHECK_ACCESS_INTERVAL_SECS) - now;
+    (remaining > 0).then_some(remaining)
 }
 
 /// Load the authority snapshot for one character (short sync
@@ -303,6 +349,30 @@ pub fn record_denial(
         snapshot.grant_generation,
         capability.storage_key(),
         now,
+    )
+}
+
+/// Clear one recorded denial after a successful explicit
+/// Check access probe re-validated the endpoint for this exact
+/// (capability, generation). Only the revocation marker is
+/// removed; the caller publishes the freshly fetched payload
+/// through [`publish_payload`] as usual.
+pub fn clear_denial(
+    conn: &rusqlite::Connection,
+    snapshot: &AuthoritySnapshot,
+    capability: CorpCapability,
+) -> crate::error::AppResult<()> {
+    tracing::debug!(
+        "[CORP] clear_denial character_id={} generation={} capability={}",
+        snapshot.character_id,
+        snapshot.grant_generation,
+        capability.storage_key()
+    );
+    repositories::clear_corp_revocation(
+        conn,
+        snapshot.character_id,
+        snapshot.grant_generation,
+        capability.storage_key(),
     )
 }
 
@@ -515,6 +585,7 @@ mod tests {
 
     #[test]
     fn only_403_is_a_capability_denial_401_is_not() {
+        // `Reauthorize` is exactly the from_status(403) mapping.
         assert!(is_capability_denial(&AppError::Esi(EsiError::Reauthorize)));
         assert!(is_capability_denial(&AppError::Esi(EsiError::Status(403))));
         assert!(is_capability_denial(&AppError::Esi(
@@ -527,6 +598,213 @@ mod tests {
         assert!(!is_capability_denial(&AppError::Esi(
             EsiError::RateLimited { reset_secs: 60 }
         )));
+    }
+
+    #[test]
+    fn refresh_rejected_is_never_a_capability_denial() {
+        // Card #649 repair (review P1-1): a dead refresh token
+        // is an authentication lapse in EITHER spelling, never
+        // the 403 class that purges and revokes.
+        for error in [
+            AppError::Esi(EsiError::RefreshRejected),
+            AppError::Auth(crate::error::AuthError::RefreshRejected),
+        ] {
+            assert!(
+                !is_capability_denial(&error),
+                "refresh rejection must not purge/revoke: {error:?}"
+            );
+            assert!(is_refresh_rejected(&error));
+        }
+        assert!(!is_refresh_rejected(&AppError::Esi(EsiError::Reauthorize)));
+        assert!(!is_refresh_rejected(&AppError::Esi(EsiError::Unauthorized)));
+    }
+
+    #[test]
+    fn refresh_rejected_keeps_cache_and_relogin_recovers_access() {
+        // End to end at the authority/storage level (review
+        // P1-1): seed a granted cache row, drive the
+        // RefreshRejected classification exactly as the shell
+        // fetch does, and prove zero purge + zero revocation;
+        // then simulate a same-scope re-login (set_token_meta
+        // plus the landing generation advance) and prove the
+        // Allowed path is reachable again instead of Denied
+        // sticking forever.
+        let conn = db::open_in_memory().expect("db opens");
+        let scope = CorpCapability::CorpWallets.scope();
+        repositories::set_token_meta(
+            &conn,
+            &TokenMetaRow {
+                character_id: 1,
+                scopes: scope.to_string(),
+                expires_at: T0,
+            },
+        )
+        .expect("first grant");
+        let snap = load_snapshot(&conn, 1, Some(100)).expect("snapshot");
+        assert_eq!(snap.grant_generation, 1);
+        assert!(publish_payload(&conn, &snap, &wallets_payload(), T0).expect("publish"));
+
+        // The shell classification for a dead refresh token:
+        // NOT a denial, so record_denial never runs.
+        let error = AppError::Esi(EsiError::RefreshRejected);
+        assert!(!is_capability_denial(&error));
+        assert!(is_refresh_rejected(&error));
+        assert!(
+            repositories::get_corp_cache(&conn, 1, 1, "corp_wallets")
+                .expect("row read")
+                .is_some(),
+            "refresh rejection purges nothing: the row stays on disk, hidden"
+        );
+        assert!(
+            repositories::list_corp_revocations(&conn, 1, 1)
+                .expect("revocations")
+                .is_empty(),
+            "refresh rejection records no revocation"
+        );
+        // The expired-auth decision itself is not Allowed and
+        // never fetch-eligible (no retry loop against a dead
+        // refresh token); it also never serves the hidden row.
+        let expired = AccessDecision::AuthorizationExpired;
+        assert!(!expired.is_allowed());
+        assert!(!expired.may_fetch());
+
+        // Same-scope re-login: set_token_meta preserves the
+        // generation (ordinary-refresh rule), and the login
+        // landing advance is what recovers the panel.
+        repositories::set_token_meta(
+            &conn,
+            &TokenMetaRow {
+                character_id: 1,
+                scopes: scope.to_string(),
+                expires_at: T0 + 10,
+            },
+        )
+        .expect("same-scope re-login meta");
+        assert_eq!(
+            repositories::corp_grant_generation(&conn, 1).expect("generation"),
+            1,
+            "same scope set alone still preserves the generation"
+        );
+        repositories::advance_corp_grant_generation(&conn, 1).expect("login landing advance");
+        let recovered = load_snapshot(&conn, 1, Some(100)).expect("recovered snapshot");
+        assert_eq!(recovered.grant_generation, 2);
+        assert!(recovered.revoked.is_empty());
+        let decision = evaluate_access(&recovered, CorpCapability::CorpWallets, None, T0 + 20);
+        assert_eq!(
+            decision,
+            AccessDecision::LeaseExpired,
+            "after re-login the panel re-verifies instead of staying Denied"
+        );
+        assert!(decision.may_fetch());
+        // A fresh publish under the new generation reaches
+        // Allowed again.
+        assert!(
+            publish_payload(&conn, &recovered, &wallets_payload(), T0 + 20).expect("republish")
+        );
+        assert!(
+            read_cached_payload(&conn, &recovered, CorpCapability::CorpWallets, T0 + 30)
+                .expect("recovered read")
+                .is_some(),
+            "the Allowed path is reachable again after re-login"
+        );
+    }
+
+    #[test]
+    fn scope_reduction_purges_earlier_generation_rows_from_disk() {
+        // Task 4 / spec section 5.3: the transaction that bumps
+        // the generation deletes earlier-generation payloads
+        // and revocations; current-generation rows survive.
+        let conn = db::open_in_memory().expect("db opens");
+        let scope = CorpCapability::CorpWallets.scope();
+        repositories::set_token_meta(
+            &conn,
+            &TokenMetaRow {
+                character_id: 7,
+                scopes: format!("publicData {scope}"),
+                expires_at: T0,
+            },
+        )
+        .expect("grant at generation 1");
+        let gen1 = snapshot(7, 1, Some(100), &[scope]);
+        assert!(publish_payload(&conn, &gen1, &wallets_payload(), T0).expect("publish gen1"));
+        record_denial(&conn, &gen1, CorpCapability::CorpStructures, T0).expect("deny gen1");
+
+        repositories::set_token_meta(
+            &conn,
+            &TokenMetaRow {
+                character_id: 7,
+                scopes: "publicData".to_string(),
+                expires_at: T0,
+            },
+        )
+        .expect("scope reduction bumps to generation 2");
+        assert_eq!(
+            repositories::corp_grant_generation(&conn, 7).expect("generation"),
+            2
+        );
+        assert!(
+            repositories::get_corp_cache(&conn, 7, 1, "corp_wallets")
+                .expect("old row read")
+                .is_none(),
+            "the generation-1 payload is gone from disk, not merely fenced out"
+        );
+        assert!(
+            repositories::list_corp_revocations(&conn, 7, 1)
+                .expect("old revocations")
+                .is_empty(),
+            "earlier-generation revocations are purged with the payloads"
+        );
+        // A row published under the NEW generation survives a
+        // later same-set refresh (no bump, no purge).
+        let gen2 = snapshot(7, 2, Some(100), &[scope]);
+        assert!(publish_payload(&conn, &gen2, &wallets_payload(), T0).expect("publish gen2"));
+        repositories::set_token_meta(
+            &conn,
+            &TokenMetaRow {
+                character_id: 7,
+                scopes: "publicData".to_string(),
+                expires_at: T0 + 1,
+            },
+        )
+        .expect("same-set refresh");
+        assert!(
+            repositories::get_corp_cache(&conn, 7, 2, "corp_wallets")
+                .expect("current row read")
+                .is_some(),
+            "current-generation rows survive"
+        );
+    }
+
+    #[test]
+    fn check_access_is_due_at_most_once_per_hour() {
+        assert!(check_access_due(None, T0), "never checked is due");
+        assert!(!check_access_due(Some(T0), T0 + 3_599));
+        assert!(
+            check_access_due(Some(T0), T0 + 3_600),
+            "the one-hour boundary itself is due"
+        );
+        assert_eq!(check_access_seconds_remaining(None, T0), None);
+        assert_eq!(
+            check_access_seconds_remaining(Some(T0), T0 + 60),
+            Some(3_540)
+        );
+        assert_eq!(check_access_seconds_remaining(Some(T0), T0 + 3_600), None);
+    }
+
+    #[test]
+    fn clear_denial_reopens_only_that_capability() {
+        let conn = db::open_in_memory().expect("db opens");
+        let scope = CorpCapability::CorpWallets.scope();
+        let snap = snapshot(1, 1, Some(100), &[scope]);
+        record_denial(&conn, &snap, CorpCapability::CorpWallets, T0).expect("deny");
+        assert_eq!(
+            repositories::list_corp_revocations(&conn, 1, 1).expect("listed"),
+            vec!["corp_wallets".to_string()]
+        );
+        clear_denial(&conn, &snap, CorpCapability::CorpWallets).expect("clear after probe");
+        assert!(repositories::list_corp_revocations(&conn, 1, 1)
+            .expect("listed after clear")
+            .is_empty());
     }
 
     #[test]

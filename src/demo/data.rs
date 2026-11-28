@@ -1075,8 +1075,9 @@ pub fn journal_since(
 /// Show one demo character in the per-view load states. The integrator
 /// calls this when the user switches character in demo mode.
 /// Invented demo corporation workspace: division wallets,
-/// three structures with fuel clocks (Metenox dual-input,
-/// Skyhook, Astrahus), observed fuel bays, and one
+/// fueled structures with fuel clocks (Metenox dual-input,
+/// Astrahus), one observed Orbital Skyhook on its dedicated
+/// reagent/vulnerability card, observed fuel bays, and one
 /// unauthorized panel (Tracking) so goldens exercise filled
 /// gauges and the empty state together. All timestamps are
 /// offsets from the demo anchor via `state.now_utc()`, so
@@ -1156,7 +1157,10 @@ fn demo_corp_workspace(
                     "Demo Metenox Moon Drill",
                     Some(fuel_at(9)),
                 ),
-                structure(metenox_id + 1, 0, "Demo Orbital Skyhook", Some(fuel_at(2))),
+                // The Orbital Skyhook is NOT a fueled structure:
+                // it lives in `skyhooks` below and renders on
+                // its dedicated reagent/vulnerability card with
+                // no fuel expiry line (review P1-2).
                 structure(
                     metenox_id + 2,
                     35832,
@@ -1191,9 +1195,23 @@ fn demo_corp_workspace(
             }
         })
         .collect();
+    // Observed demo Skyhook: reagent silo stock plus a theft
+    // vulnerability window 26 hours after the demo anchor, so
+    // goldens show a live "1d 02:00:00" countdown computed
+    // against `state.now_utc()` like every other demo clock.
+    let skyhooks = vec![crate::corporation::fuel_clocks::SkyhookObservation {
+        structure_id: metenox_id + 1,
+        structure_name: "Demo Orbital Skyhook".to_string(),
+        reagent: crate::corporation::fuel_clocks::SkyhookReagent::MagmaticGas,
+        mature_quantity: Some(4_200),
+        immature_quantity: Some(1_800),
+        vulnerable_at: Some(anchor_ts + 26 * 3_600),
+        observed_at: anchor_ts,
+    }];
     CorpWorkspaceData {
         character_id,
         panels,
+        skyhooks,
     }
 }
 

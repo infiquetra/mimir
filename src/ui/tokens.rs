@@ -137,6 +137,14 @@ pub struct DesignTokens {
     pub gauge_steps: usize,
     pub bar_height: f32,
     pub bar_min_width: f32,
+    // Corporation gauge-bar geometry (#649 repair): the
+    // horizontal bar in `ui::corporation::gauge_bar` resolves
+    // every measurement through these fields.
+    pub bar_available_min: f32,
+    pub bar_width_fraction: f32,
+    pub bar_max_width: f32,
+    pub bar_stroke: f32,
+    pub bar_fill_min: f32,
 }
 
 impl DesignTokens {
@@ -202,6 +210,11 @@ impl DesignTokens {
             gauge_steps: 48,
             bar_height: 14.0,
             bar_min_width: 80.0,
+            bar_available_min: 120.0,
+            bar_width_fraction: 0.55,
+            bar_max_width: 320.0,
+            bar_stroke: 1.0,
+            bar_fill_min: 0.5,
             typography: Typography {
                 heading: 18.0,
                 body: 13.5,

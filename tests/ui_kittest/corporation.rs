@@ -1,7 +1,8 @@
 //! Card #649 corporation suite: structural contract for
-//! the Corporation view (division bars, Metenox/Skyhook
-//! fuel gauges, unauthorized-role empty state) at both
-//! viewports, plus Linux pixel goldens under
+//! the Corporation view (division bars, Metenox fuel
+//! gauges, the dedicated Orbital Skyhook reagent and
+//! vulnerability card, unauthorized-role empty state) at
+//! both viewports, plus Linux pixel goldens under
 //! `tests/snapshots/card_649/`. Demo corp data is seeded
 //! against the pinned demo anchor, so clocks and leases
 //! render identically on every run.
@@ -27,6 +28,13 @@ fn corporation_structural_contract_at_both_viewports() {
         );
         let _metenox = harness.get_by_label("Demo Metenox Moon Drill");
         let _wallet = harness.get_by_label("Master Wallet");
+        // Dedicated Orbital Skyhook card (repair P1-2): the
+        // reagent silo line and the theft vulnerability
+        // countdown render at both viewports, with no fuel
+        // line — the Skyhook left the fueled structures list.
+        let _skyhook_name = harness.get_by_label("Demo Orbital Skyhook");
+        let _silo = harness.get_by_label("Reagent silo: 4200 mature Magmatic Gas, 1800 immature");
+        let _window = harness.get_by_label("Theft vulnerability window opens in 1d 02:00:00");
         // Unauthorized Tracking panel renders its locked
         // step-up empty state (AccessKit, below the fold).
         let _tracking = harness.get_by_label("Member activity");

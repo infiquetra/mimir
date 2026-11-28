@@ -1094,6 +1094,17 @@ pub struct AppState {
     /// Corporation fetch request (card #649), drained by the
     /// shell in live mode only; demo mode never honors it.
     pub corporation_fetch_requested: bool,
+    /// Unix seconds (`now_utc()`) of the last explicit Check
+    /// access probe for a denied corporation panel; the
+    /// once-per-hour cadence guard reads it (spec sections
+    /// 4.2/5.2, card #649 repair). Session-only, cleared
+    /// wherever the corporation context resets.
+    pub corp_last_access_check_at: Option<i64>,
+    /// Capabilities with an explicit Check access probe
+    /// pending: the next corporation fetch round probes these
+    /// even though they are Denied. Drained by the shell at
+    /// spawn; cleared wherever the corporation context resets.
+    pub corp_access_check_requested: Vec<crate::corporation::CorpCapability>,
     // SDE over HTTP state (card #654 wiring). `sde_base_url` is the
     // operator-configured sync base (empty = not configured, embedded
     // baseline only); the contract pins no production URL, so sync
@@ -1464,6 +1475,8 @@ impl AppState {
                 );
                 self.corporation = LoadState::Loading;
                 self.corporation_fetch_requested = false;
+                self.corp_last_access_check_at = None;
+                self.corp_access_check_requested.clear();
                 self.corporation_generation = self.corporation_generation.wrapping_add(1);
             }
         }
@@ -1692,6 +1705,8 @@ impl AppState {
             tracing::debug!("[CORP] clearing corporation of removed active character");
             self.corporation = LoadState::Loading;
             self.corporation_fetch_requested = false;
+            self.corp_last_access_check_at = None;
+            self.corp_access_check_requested.clear();
             self.corporation_generation = self.corporation_generation.wrapping_add(1);
             self.assets_needs_reauthorize = false;
             self.structures_needs_reauthorize = false;
@@ -1784,6 +1799,8 @@ impl AppState {
             tracing::debug!("[CORP] clearing corporation when no characters remain");
             self.corporation = LoadState::Empty;
             self.corporation_fetch_requested = false;
+            self.corp_last_access_check_at = None;
+            self.corp_access_check_requested.clear();
             self.corporation_generation = self.corporation_generation.wrapping_add(1);
             self.dashboard = LoadState::Empty;
         }
@@ -1905,6 +1922,8 @@ impl AppState {
         tracing::debug!("[CORP] clearing corporation on mode switch");
         self.corporation = LoadState::Empty;
         self.corporation_fetch_requested = false;
+        self.corp_last_access_check_at = None;
+        self.corp_access_check_requested.clear();
         self.corporation_generation = self.corporation_generation.wrapping_add(1);
         self.dashboard = LoadState::Empty;
         self.refresh_requested = false;
@@ -4712,6 +4731,7 @@ mod tests {
         let corp_data = |character_id: i64| crate::corporation::CorpWorkspaceData {
             character_id,
             panels: Vec::new(),
+            skyhooks: Vec::new(),
         };
         let mut state = AppState::new(false);
         state.characters = vec![row(1, "One"), row(2, "Two")];

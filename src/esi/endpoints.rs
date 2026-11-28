@@ -1078,10 +1078,16 @@ pub async fn get_corporation_wallet_transactions_from(
 }
 
 /// True when an endpoint error means "show the re-authorize prompt".
+/// A rejected refresh token (`RefreshRejected`) keeps its
+/// pre-#649-repair behavior here: it surfaced as `Reauthorize`
+/// before the variant split, and signing in again is still the
+/// remedy every non-corporation panel offers for it.
 pub fn needs_reauthorize(error: &crate::error::AppError) -> bool {
     matches!(
         error,
-        crate::error::AppError::Esi(EsiError::Reauthorize | EsiError::Unauthorized)
+        crate::error::AppError::Esi(
+            EsiError::Reauthorize | EsiError::Unauthorized | EsiError::RefreshRejected
+        )
     )
 }
 
@@ -1123,6 +1129,10 @@ pub fn classify_write_error(
         AppError::Esi(esi) => match esi {
             EsiError::Unauthorized => (WriteFailureClass::Definitive, true),
             EsiError::Reauthorize => (WriteFailureClass::Definitive, true),
+            // Refresh rejected before any write left this
+            // process under a valid token; signing in again is
+            // the remedy (same class as before the #649 split).
+            EsiError::RefreshRejected => (WriteFailureClass::Definitive, true),
             EsiError::NotFound(_) => {
                 if is_delete {
                     (WriteFailureClass::AlreadyGone, false)

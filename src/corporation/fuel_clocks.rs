@@ -22,6 +22,10 @@ pub const METENOX_TYPE_ID: i64 = 82941;
 /// Standard fuel-block type ids summed into one block count
 /// (Nitrogen/Hydrogen/Helium/Oxygen; spec §4.4).
 pub const FUEL_BLOCK_TYPE_IDS: [i64; 4] = [4051, 4246, 4247, 4312];
+/// Magmatic Gas SDE type id. Gas is matched by this id only:
+/// the resolved English name is never load-bearing, so a live
+/// Metenox reads correctly before names resolve (review P2-4).
+pub const MAGMATIC_GAS_TYPE_ID: i64 = 81143;
 
 /// Whether a structure is a Metenox Moon Drill. The type id is
 /// primary; the resolved display name is a secondary signal
@@ -132,15 +136,10 @@ pub struct FuelBay {
 /// reserve, nested containers, and ship fuel never become
 /// structure fuel (R20). Negative quantities are unknown
 /// markers (§4.3) and disqualify that resource's total rather
-/// than flipping positive. `is_magmatic_gas` resolves the gas
-/// type by catalogue identity at the call site; unknown
-/// resources are ignored here, never added to the block count.
-pub fn observed_fuel_bay(
-    assets: &[AssetItem],
-    structure_id: i64,
-    observed_at: i64,
-    is_magmatic_gas: impl Fn(i64) -> bool,
-) -> FuelBay {
+/// than flipping positive. Magmatic Gas is matched by SDE
+/// type id ([`MAGMATIC_GAS_TYPE_ID`]) only; unknown resources
+/// are ignored here, never added to the block count.
+pub fn observed_fuel_bay(assets: &[AssetItem], structure_id: i64, observed_at: i64) -> FuelBay {
     let mut blocks: Option<i64> = None;
     let mut gas: Option<i64> = None;
     let mut blocks_unknown = false;
@@ -158,7 +157,7 @@ pub fn observed_fuel_bay(
             } else {
                 blocks = Some(blocks.unwrap_or(0).saturating_add(row.quantity));
             }
-        } else if is_magmatic_gas(row.type_id) {
+        } else if row.type_id == MAGMATIC_GAS_TYPE_ID {
             if row.quantity < 0 {
                 gas_unknown = true;
             } else {
@@ -259,7 +258,12 @@ pub fn metenox_endurance(bay: &FuelBay) -> ModeledEndurance {
         // Gas unobserved: the block endurance stands alone,
         // badged — the missing input is neither zero nor infinite.
         (Some(blocks), None) => (Bottleneck::HangarStockRequired, Some(blocks)),
-        (None, Some(gas)) => (Bottleneck::NotModeled, Some(gas)),
+        // Blocks unobserved: no structure endurance claim at
+        // all (review P2-4). The gas gauge still shows through
+        // `magmatic_gas_seconds`; only the combined endurance
+        // is `None`, symmetrically badged hangar-stock-required
+        // because a required stock observation is missing.
+        (None, Some(_gas)) => (Bottleneck::HangarStockRequired, None),
         (None, None) => (Bottleneck::NotModeled, None),
     };
     ModeledEndurance {
@@ -328,94 +332,99 @@ pub fn structure_sort_key(view: &StructureFuelView, display_name: &str) -> (u8, 
     )
 }
 
-/// One observed Skyhook: reagent stocks with their hourly
-/// consumption, plus the vulnerability/raid instants reported
-/// by the caller. The clock math owns none of these facts; it
-/// derives countdowns exactly like the fuel clocks.
+/// The reagent an Orbital Skyhook silo accumulates (Equinox):
+/// Magmatic Gas on lava planets, Superionic Ice on ice
+/// planets. A silo holds one kind; the kinds are never summed
+/// together and never render under fuel labels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SkyhookReagent {
+    MagmaticGas,
+    SuperionicIce,
+}
+
+impl SkyhookReagent {
+    pub fn label(&self) -> &'static str {
+        match self {
+            SkyhookReagent::MagmaticGas => "Magmatic Gas",
+            SkyhookReagent::SuperionicIce => "Superionic Ice",
+        }
+    }
+}
+
+/// One observed Orbital Skyhook (Equinox mechanics, card #649
+/// repair): reagent silo stock split into mature (stealable /
+/// collectable) and immature (still maturing) quantities, plus
+/// the next theft vulnerability window instant. Skyhooks burn
+/// no fuel and consume no Power/Workforce stock per hour —
+/// Power and Workforce are Sovereignty Hub capacity
+/// allocations, not depleting inventories — so there is
+/// deliberately no per-hour rate, bottleneck, or endurance
+/// here. Every quantity is `None` when unobserved; nothing is
+/// derived from a structure name or type.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SkyhookObservation {
     pub structure_id: i64,
-    /// Power reagent stock (units), `None` when unobserved.
-    pub power_stock: Option<i64>,
-    pub power_per_hour: i64,
-    /// Workforce stock (units), `None` when unobserved.
-    pub workforce_stock: Option<i64>,
-    pub workforce_per_hour: i64,
-    /// Instant the next vulnerability window opens, unix seconds.
+    /// Reported display name (sanitized again at render).
+    pub structure_name: String,
+    pub reagent: SkyhookReagent,
+    /// Mature silo stock (units), `None` when unobserved.
+    pub mature_quantity: Option<i64>,
+    /// Immature silo stock (units), `None` when unobserved.
+    pub immature_quantity: Option<i64>,
+    /// Instant the next theft vulnerability window opens,
+    /// unix seconds; `None` when unreported.
     pub vulnerable_at: Option<i64>,
-    /// Instant the next raid window opens, unix seconds.
-    pub raid_at: Option<i64>,
     pub observed_at: i64,
 }
 
-/// Which Skyhook reagent exhausts first. Kept distinct from
-/// the Metenox `Bottleneck`: Power and Workforce are different
-/// resources and must never render under fuel labels.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SkyhookBottleneck {
-    Power,
-    Workforce,
-    HangarStockRequired,
-    NotModeled,
-}
-
-impl SkyhookBottleneck {
-    pub fn label(&self) -> &'static str {
-        match self {
-            SkyhookBottleneck::Power => "Power",
-            SkyhookBottleneck::Workforce => "Workforce",
-            SkyhookBottleneck::HangarStockRequired => "Hangar stock required",
-            SkyhookBottleneck::NotModeled => "Not modeled",
-        }
-    }
-}
-
-/// Derived Skyhook countdowns. Negative remaining means the
-/// instant has passed; unobserved stays `None`, never zero.
+/// Derived Skyhook view: observed silo quantities passed
+/// through verbatim (no burn math exists to apply) plus the
+/// vulnerability countdown. Negative remaining means the
+/// window instant has passed; unobserved stays `None`, never
+/// zero.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkyhookClock {
-    pub power_seconds: Option<i64>,
-    pub workforce_seconds: Option<i64>,
-    pub bottleneck: SkyhookBottleneck,
-    pub endurance_seconds: Option<i64>,
+    pub reagent: SkyhookReagent,
+    pub mature_quantity: Option<i64>,
+    pub immature_quantity: Option<i64>,
+    /// Mature + immature when BOTH were observed; `None`
+    /// otherwise (a partial total would invent stock).
+    pub total_quantity: Option<i64>,
     pub vulnerability_remaining_seconds: Option<i64>,
-    pub raid_remaining_seconds: Option<i64>,
     pub observed_at: i64,
+}
+
+impl SkyhookClock {
+    /// Whether any silo stock was observed at all.
+    pub fn has_stock(&self) -> bool {
+        self.mature_quantity.is_some() || self.immature_quantity.is_some()
+    }
 }
 
 pub fn skyhook_clock(observation: &SkyhookObservation, now: i64) -> SkyhookClock {
-    let power = observation
-        .power_stock
-        .and_then(|stock| endurance_seconds(stock, observation.power_per_hour));
-    let workforce = observation
-        .workforce_stock
-        .and_then(|stock| endurance_seconds(stock, observation.workforce_per_hour));
-    let (bottleneck, endurance) = match (power, workforce) {
-        (Some(power_seconds), Some(workforce_seconds)) => {
-            if power_seconds <= workforce_seconds {
-                (SkyhookBottleneck::Power, Some(power_seconds))
-            } else {
-                (SkyhookBottleneck::Workforce, Some(workforce_seconds))
-            }
-        }
-        (Some(power_seconds), None) => {
-            (SkyhookBottleneck::HangarStockRequired, Some(power_seconds))
-        }
-        (None, Some(workforce_seconds)) => (
-            SkyhookBottleneck::HangarStockRequired,
-            Some(workforce_seconds),
-        ),
-        (None, None) => (SkyhookBottleneck::NotModeled, None),
+    let total = match (observation.mature_quantity, observation.immature_quantity) {
+        (Some(mature), Some(immature)) => Some(mature.saturating_add(immature)),
+        _ => None,
     };
     SkyhookClock {
-        power_seconds: power,
-        workforce_seconds: workforce,
-        bottleneck,
-        endurance_seconds: endurance,
+        reagent: observation.reagent,
+        mature_quantity: observation.mature_quantity,
+        immature_quantity: observation.immature_quantity,
+        total_quantity: total,
         vulnerability_remaining_seconds: observation.vulnerable_at.map(|at| at - now),
-        raid_remaining_seconds: observation.raid_at.map(|at| at - now),
         observed_at: observation.observed_at,
     }
+}
+
+/// Resolved SDE type name of the Orbital Skyhook structure.
+/// Live Skyhook detection compares the resolver's name for a
+/// structure's `type_id` against this catalogue name; the
+/// player-chosen structure name is never the signal.
+pub const SKYHOOK_TYPE_NAME: &str = "Orbital Skyhook";
+
+/// Whether a resolved type name identifies an Orbital Skyhook.
+pub fn is_skyhook_type_name(resolved_type_name: &str) -> bool {
+    resolved_type_name == SKYHOOK_TYPE_NAME
 }
 
 #[cfg(test)]
@@ -465,6 +474,18 @@ mod tests {
         assert_eq!(view.bottleneck, Bottleneck::HangarStockRequired);
         assert_eq!(view.endurance_seconds, Some(72_000));
         assert_eq!(view.magmatic_gas_seconds, None);
+
+        // Blocks unobserved, gas observed (review P2-4): no
+        // combined endurance claim, but the gas gauge value is
+        // preserved for display.
+        let view = metenox_endurance(&bay(BayStock::Unavailable, BayStock::Observed(9_000)));
+        assert_eq!(view.bottleneck, Bottleneck::HangarStockRequired);
+        assert_eq!(
+            view.endurance_seconds, None,
+            "blocks unobserved means no structure endurance, consistently"
+        );
+        assert_eq!(view.fuel_blocks_seconds, None);
+        assert_eq!(view.magmatic_gas_seconds, Some(216_000));
 
         // Nothing observed: not modeled, no endurance at all.
         let view = metenox_endurance(&bay(BayStock::Unavailable, BayStock::Unavailable));
@@ -540,57 +561,89 @@ mod tests {
             row(4247, 10, "StructureFuel", 99),
             row(4051, 500, "CorpSAG1", 99),     // hangar reserve: no
             row(4051, 500, "StructureFuel", 7), // another structure: no
-            row(16_268, 300, "StructureFuel", 99), // magmatic gas marker
+            row(MAGMATIC_GAS_TYPE_ID, 300, "StructureFuel", 99), // gas by SDE id
             row(16275, 300, "StructureFuel", 99), // unrelated: ignored
         ];
-        let bay = observed_fuel_bay(&assets, 99, T0, |type_id| type_id == 16_268);
+        let bay = observed_fuel_bay(&assets, 99, T0);
         assert_eq!(bay.fuel_blocks, BayStock::Observed(50));
         assert_eq!(bay.magmatic_gas, BayStock::Observed(300));
         assert_eq!(bay.observed_at, T0);
+        // The gas id is pinned: 81143, matched without any
+        // resolved name (review P2-4).
+        assert_eq!(MAGMATIC_GAS_TYPE_ID, 81143);
         // No qualifying rows: unavailable, not zero.
-        let empty = observed_fuel_bay(&[], 99, T0, |_| false);
+        let empty = observed_fuel_bay(&[], 99, T0);
         assert_eq!(empty.fuel_blocks, BayStock::Unavailable);
         // A negative quantity marker disqualifies the total.
-        let bad = observed_fuel_bay(&[row(4051, -1, "StructureFuel", 99)], 99, T0, |_| false);
+        let bad = observed_fuel_bay(&[row(4051, -1, "StructureFuel", 99)], 99, T0);
         assert_eq!(bad.fuel_blocks, BayStock::Unavailable);
         // An explicit zero row is a real empty bay.
-        let zero = observed_fuel_bay(&[row(4051, 0, "StructureFuel", 99)], 99, T0, |_| false);
+        let zero = observed_fuel_bay(&[row(4051, 0, "StructureFuel", 99)], 99, T0);
         assert_eq!(zero.fuel_blocks, BayStock::Observed(0));
+        // Gas observed with blocks absent: the gas count is
+        // carried, blocks stay unavailable (never zero).
+        let gas_only = observed_fuel_bay(
+            &[row(MAGMATIC_GAS_TYPE_ID, 750, "StructureFuel", 99)],
+            99,
+            T0,
+        );
+        assert_eq!(gas_only.fuel_blocks, BayStock::Unavailable);
+        assert_eq!(gas_only.magmatic_gas, BayStock::Observed(750));
     }
 
     #[test]
-    fn skyhook_countdowns_handle_edges_honestly() {
+    fn skyhook_reagent_stock_and_vulnerability_handle_edges_honestly() {
+        // Equinox model (review P1-2): silo stock passes
+        // through verbatim — Skyhooks burn nothing, so there
+        // is no rate, bottleneck, or endurance to derive.
         let observation = SkyhookObservation {
             structure_id: 7,
-            power_stock: Some(1_200),
-            power_per_hour: 100,
-            workforce_stock: None,
-            workforce_per_hour: 50,
+            structure_name: "Demo Orbital Skyhook".to_string(),
+            reagent: SkyhookReagent::MagmaticGas,
+            mature_quantity: Some(4_200),
+            immature_quantity: Some(1_800),
             vulnerable_at: Some(T0 + 3_600),
-            raid_at: Some(T0 - 60),
             observed_at: T0,
         };
         let clock = skyhook_clock(&observation, T0);
-        assert_eq!(clock.power_seconds, Some(12 * 3_600));
-        assert_eq!(clock.workforce_seconds, None);
-        assert_eq!(clock.bottleneck, SkyhookBottleneck::HangarStockRequired);
+        assert_eq!(clock.reagent, SkyhookReagent::MagmaticGas);
+        assert_eq!(clock.reagent.label(), "Magmatic Gas");
+        assert_eq!(clock.mature_quantity, Some(4_200));
+        assert_eq!(clock.immature_quantity, Some(1_800));
+        assert_eq!(clock.total_quantity, Some(6_000));
+        assert!(clock.has_stock());
         assert_eq!(clock.vulnerability_remaining_seconds, Some(3_600));
-        assert_eq!(
-            clock.raid_remaining_seconds,
-            Some(-60),
-            "a passed window stays negative, it is not clamped to now"
-        );
-        // Unreported windows stay None, never a fabricated zero.
-        let bare = SkyhookObservation {
+        // A passed window stays negative, never clamped.
+        let passed = skyhook_clock(&observation, T0 + 3_660);
+        assert_eq!(passed.vulnerability_remaining_seconds, Some(-60));
+        // Partial stock: quantities stay separate and no total
+        // is invented from one side alone.
+        let partial = SkyhookObservation {
+            immature_quantity: None,
             vulnerable_at: None,
-            raid_at: None,
-            power_stock: None,
             ..observation.clone()
         };
-        let clock = skyhook_clock(&bare, T0);
+        let clock = skyhook_clock(&partial, T0);
+        assert_eq!(clock.mature_quantity, Some(4_200));
+        assert_eq!(clock.total_quantity, None);
+        assert!(clock.has_stock());
         assert_eq!(clock.vulnerability_remaining_seconds, None);
-        assert_eq!(clock.raid_remaining_seconds, None);
-        assert_eq!(clock.bottleneck, SkyhookBottleneck::NotModeled);
-        assert_eq!(clock.endurance_seconds, None);
+        // Fully unobserved: nothing, in every field.
+        let bare = SkyhookObservation {
+            reagent: SkyhookReagent::SuperionicIce,
+            mature_quantity: None,
+            immature_quantity: None,
+            vulnerable_at: None,
+            ..observation
+        };
+        let clock = skyhook_clock(&bare, T0);
+        assert_eq!(clock.reagent.label(), "Superionic Ice");
+        assert!(!clock.has_stock());
+        assert_eq!(clock.total_quantity, None);
+        assert_eq!(clock.vulnerability_remaining_seconds, None);
+        // Detection is by resolved catalogue type name only.
+        assert!(is_skyhook_type_name("Orbital Skyhook"));
+        assert!(!is_skyhook_type_name("Unknown Item"));
+        assert!(!is_skyhook_type_name("Astrahus"));
     }
 }

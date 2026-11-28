@@ -287,11 +287,35 @@ fn should_run_log_watcher(demo: bool, logs_enabled: bool) -> bool {
     !demo && logs_enabled
 }
 
+/// What a pending corporation fetch request should do right
+/// now (card #649, repair P2-1). `Defer` keeps the request
+/// flag SET so the `CorpFetched` landing re-triggers the fetch
+/// for the new context instead of dropping a character switch
+/// that arrived mid-round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CorpFetchGate {
+    Spawn,
+    Defer,
+    Drop,
+}
+
+fn corp_fetch_gate(demo: bool, in_flight: bool, active_character_id: Option<i64>) -> CorpFetchGate {
+    if demo || active_character_id.is_none() {
+        CorpFetchGate::Drop
+    } else if in_flight {
+        CorpFetchGate::Defer
+    } else {
+        CorpFetchGate::Spawn
+    }
+}
+
 /// Whether a corporation fetch may spawn (card #649): never in
 /// demo mode (zero network and zero disk by construction),
 /// never without an active character, never twice at once.
+/// Kept as the boolean view of [`corp_fetch_gate`] for tests.
+#[cfg(test)]
 fn should_spawn_corp_fetch(demo: bool, in_flight: bool, active_character_id: Option<i64>) -> bool {
-    !demo && !in_flight && active_character_id.is_some()
+    corp_fetch_gate(demo, in_flight, active_character_id) == CorpFetchGate::Spawn
 }
 
 /// Fetch exactly one corporation panel as the ACTIVE character
@@ -2444,24 +2468,31 @@ impl MimirApp {
                     self.corp_fetch_in_flight = false;
                     if self.state.demo {
                         tracing::warn!("[CORP] dropping live corporation result in demo mode");
-                        continue;
-                    }
-                    if generation != self.state.corporation_generation
+                    } else if generation != self.state.corporation_generation
                         || self.state.active_character_id != Some(character_id)
                     {
                         tracing::warn!(
                             "[CORP] dropping corporation result for a superseded context character_id={}",
                             character_id
                         );
-                        continue;
+                    } else {
+                        tracing::info!(
+                            "[CORP] corporation workspace applied character_id={} panels={}",
+                            character_id,
+                            data.panels.len()
+                        );
+                        self.state.corporation = LoadState::Ready(*data);
+                        self.schedule_name_resolution();
                     }
-                    tracing::info!(
-                        "[CORP] corporation workspace applied character_id={} panels={}",
-                        character_id,
-                        data.panels.len()
-                    );
-                    self.state.corporation = LoadState::Ready(*data);
-                    self.schedule_name_resolution();
+                    // Repair P2-1: a request deferred while this
+                    // round was in flight (e.g. a character
+                    // switch mid-fetch) re-triggers now for the
+                    // current context instead of stranding the
+                    // view on Loading. In demo mode the gate
+                    // drops the flag without spawning.
+                    if self.state.corporation_fetch_requested {
+                        self.start_corporation_fetch();
+                    }
                 }
                 BackendMsg::NamesResolved { names, rejected } => {
                     if self.state.demo {
@@ -2588,6 +2619,23 @@ impl MimirApp {
                     }
                     tracing::info!("[AUTH] login complete character_id={}", row.character_id);
                     self.state.auth = AuthState::Success;
+                    // Explicit reauthorization advances the
+                    // corporation grant generation (spec section
+                    // 5.2), exactly like the step-up landing: a
+                    // successful sign-in again is the recovery
+                    // for Denied and AuthorizationExpired panels,
+                    // because revocations are generation-scoped
+                    // and the advance purges earlier-generation
+                    // rows in the same transaction (card #649
+                    // repair). Short lock, never across await.
+                    if let Some(backends) = self.backends.as_ref() {
+                        if let Ok(conn) = backends.db.lock() {
+                            let _ = repositories::advance_corp_grant_generation(
+                                &conn,
+                                row.character_id,
+                            );
+                        }
+                    }
                     let id = row.character_id;
                     if let Some(existing) = self
                         .state
@@ -4632,15 +4680,28 @@ impl MimirApp {
     /// fallback on any other failure. The DB mutex is never
     /// held across an await.
     fn start_corporation_fetch(&mut self) {
-        self.state.corporation_fetch_requested = false;
-        if !should_spawn_corp_fetch(
+        match corp_fetch_gate(
             self.state.demo,
             self.corp_fetch_in_flight,
             self.state.active_character_id,
         ) {
-            tracing::debug!("[CORP] corporation fetch skipped (gate closed)");
-            return;
+            CorpFetchGate::Defer => {
+                // Repair P2-1: keep the request flag SET while a
+                // round is in flight; the CorpFetched landing
+                // re-triggers this fetch for whatever context is
+                // current then (e.g. after a character switch).
+                tracing::debug!("[CORP] corporation fetch deferred (round in flight)");
+                return;
+            }
+            CorpFetchGate::Drop => {
+                self.state.corporation_fetch_requested = false;
+                self.state.corp_access_check_requested.clear();
+                tracing::debug!("[CORP] corporation fetch skipped (gate closed)");
+                return;
+            }
+            CorpFetchGate::Spawn => {}
         }
+        self.state.corporation_fetch_requested = false;
         let (Some(backends), Some(runtime), Some(character_id)) = (
             self.backends.as_ref(),
             self.runtime.as_ref(),
@@ -4655,6 +4716,14 @@ impl MimirApp {
             .map(|character| character.corporation_id)
             .filter(|id| *id > 0);
         let generation = self.state.corporation_generation;
+        // All lease/clock math in the round uses the state's
+        // clock (demo-anchor deterministic; live = wall UTC).
+        let now = self.state.now_utc().timestamp();
+        // Explicit Check access probes ride this round: a
+        // Denied capability listed here is probed once even
+        // though ordinary fetches never retry a denial.
+        let access_checks: HashSet<CorpCapability> =
+            self.state.corp_access_check_requested.drain(..).collect();
         let esi = backends.esi.clone();
         let db = backends.db.clone();
         let tx = self.tx.clone();
@@ -4665,7 +4734,6 @@ impl MimirApp {
             generation
         );
         runtime.spawn(async move {
-            let now = crate::config::now_unix();
             // Step A: short lock — authority snapshot, then drop.
             let snapshot = {
                 let conn = match db.lock() {
@@ -4688,6 +4756,7 @@ impl MimirApp {
                                         error: Some("Local database unavailable.".to_string()),
                                     })
                                     .collect(),
+                                skyhooks: Vec::new(),
                             }),
                         });
                         return;
@@ -4725,23 +4794,45 @@ impl MimirApp {
                     cached_row.as_ref(),
                     now,
                 );
-                if !decision.may_fetch() {
+                // An explicit Check access probe (once-per-hour
+                // guard lives in the view/state) may revalidate
+                // a Denied capability once; every other locked
+                // panel still issues NO request.
+                let is_access_probe =
+                    decision == AccessDecision::Denied && access_checks.contains(&capability);
+                if !decision.may_fetch() && !is_access_probe {
                     // Locked panels render their own empty state
                     // and issue NO request (zero alt-token use).
                     panels.push(CorpPanelState::locked(capability, decision));
                     continue;
+                }
+                if is_access_probe {
+                    tracing::info!(
+                        "[CORP] check-access probe capability={}",
+                        capability.storage_key()
+                    );
                 }
                 // Step B: lock-free fetch for this one panel.
                 match fetch_corp_capability(&esi, character_id, corporation_id, capability).await {
                     Ok(payload) => {
                         // Step C: short-lock publish. A failed
                         // write is a failed refresh, not a lease.
+                        // A successful Check access probe clears
+                        // the recorded denial in the same lock.
                         let published = {
                             let conn = db.lock().ok();
                             conn.as_ref()
                                 .and_then(|conn| {
-                                    corp_authority::publish_payload(conn, &snapshot, &payload, now)
-                                        .ok()
+                                    let published = corp_authority::publish_payload(
+                                        conn, &snapshot, &payload, now,
+                                    )
+                                    .ok()?;
+                                    if published && is_access_probe {
+                                        let _ = corp_authority::clear_denial(
+                                            conn, &snapshot, capability,
+                                        );
+                                    }
+                                    Some(published)
                                 })
                                 .unwrap_or(false)
                         };
@@ -4768,6 +4859,20 @@ impl MimirApp {
                                 ),
                             });
                         }
+                    }
+                    Err(error) if corp_authority::is_refresh_rejected(&error) => {
+                        // Authentication lapse (spec section 5.3
+                        // 401 rule): hide the rows, purge NOTHING,
+                        // record NO revocation. Only a fresh
+                        // sign-in recovers the panel.
+                        tracing::warn!(
+                            "[CORP] authorization expired capability={}",
+                            capability.storage_key()
+                        );
+                        panels.push(CorpPanelState::locked(
+                            capability,
+                            AccessDecision::AuthorizationExpired,
+                        ));
                     }
                     Err(error) if corp_authority::is_capability_denial(&error) => {
                         // Immediate revocation for this exact
@@ -4837,6 +4942,11 @@ impl MimirApp {
                 data: Box::new(CorpWorkspaceData {
                     character_id,
                     panels,
+                    // No live sovereignty source yet: Skyhook
+                    // observations arrive only with one (demo
+                    // seeds its own); never fabricate them from
+                    // the structures list.
+                    skyhooks: Vec::new(),
                 }),
             });
         });
@@ -7242,6 +7352,21 @@ mod tests {
         assert!(!should_spawn_corp_fetch(false, true, Some(1)));
         assert!(!should_spawn_corp_fetch(false, false, None));
         assert!(!should_spawn_corp_fetch(true, true, None));
+    }
+
+    #[test]
+    fn corp_fetch_requested_mid_flight_defers_instead_of_dropping() {
+        // Repair P2-1: a request arriving while a round is in
+        // flight (the character-switch-mid-fetch scenario)
+        // defers with its flag retained, so the CorpFetched
+        // landing re-triggers it for the new context. Demo and
+        // no-character requests are the only drops.
+        assert_eq!(corp_fetch_gate(false, false, Some(1)), CorpFetchGate::Spawn);
+        assert_eq!(corp_fetch_gate(false, true, Some(1)), CorpFetchGate::Defer);
+        assert_eq!(corp_fetch_gate(true, true, Some(1)), CorpFetchGate::Drop);
+        assert_eq!(corp_fetch_gate(true, false, Some(1)), CorpFetchGate::Drop);
+        assert_eq!(corp_fetch_gate(false, true, None), CorpFetchGate::Drop);
+        assert_eq!(corp_fetch_gate(false, false, None), CorpFetchGate::Drop);
     }
 
     #[test]

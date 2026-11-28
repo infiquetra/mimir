@@ -1426,9 +1426,30 @@ pub fn set_token_meta(conn: &rusqlite::Connection, row: &TokenMetaRow) -> AppRes
                generation = generation + 1, updated_at = excluded.updated_at",
             params![row.character_id, now_iso()],
         )?;
+        // Scope reduction / grant change purge (spec section
+        // 5.3): payloads and revocations stamped under any
+        // earlier generation are deleted in this same
+        // transaction, never left on disk behind the fence
+        // (card #649 repair).
+        let new_generation: i64 = tx.query_row(
+            "SELECT generation FROM corp_grant_generations WHERE character_id = ?1",
+            params![row.character_id],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "DELETE FROM corp_cache \
+             WHERE character_id = ?1 AND grant_generation < ?2",
+            params![row.character_id, new_generation],
+        )?;
+        tx.execute(
+            "DELETE FROM corp_revocations \
+             WHERE character_id = ?1 AND grant_generation < ?2",
+            params![row.character_id, new_generation],
+        )?;
         tracing::debug!(
-            "[CORP] grant generation advanced character_id={}",
-            row.character_id
+            "[CORP] grant generation advanced character_id={} generation={}",
+            row.character_id,
+            new_generation
         );
     }
     tx.commit()?;
@@ -1489,9 +1510,14 @@ pub fn corp_grant_generation(conn: &rusqlite::Connection, character_id: i64) -> 
     Ok(generation.unwrap_or(0))
 }
 
-/// Explicitly advance the grant generation (the shell's step-up
-/// landing: an explicit same-character reauthorization bumps even
-/// when the returned scope set happens to be unchanged).
+/// Explicitly advance the grant generation (the shell's login
+/// and step-up landings: an explicit same-character
+/// reauthorization bumps even when the returned scope set
+/// happens to be unchanged, per spec section 5.2). The bump
+/// purges every earlier-generation cache row and revocation
+/// for the character in the same transaction, so a successful
+/// re-login can never leave a panel stuck Denied and stale
+/// private payloads never linger on disk (card #649 repair).
 pub fn advance_corp_grant_generation(
     conn: &rusqlite::Connection,
     character_id: i64,
@@ -1500,13 +1526,30 @@ pub fn advance_corp_grant_generation(
         "[CORP] advance_corp_grant_generation character_id={}",
         character_id
     );
-    conn.execute(
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
         "INSERT INTO corp_grant_generations (character_id, generation, updated_at) \
          VALUES (?1, 1, ?2) ON CONFLICT(character_id) DO UPDATE SET \
            generation = generation + 1, updated_at = excluded.updated_at",
         params![character_id, now_iso()],
     )?;
-    corp_grant_generation(conn, character_id)
+    let new_generation: i64 = tx.query_row(
+        "SELECT generation FROM corp_grant_generations WHERE character_id = ?1",
+        params![character_id],
+        |r| r.get(0),
+    )?;
+    tx.execute(
+        "DELETE FROM corp_cache \
+         WHERE character_id = ?1 AND grant_generation < ?2",
+        params![character_id, new_generation],
+    )?;
+    tx.execute(
+        "DELETE FROM corp_revocations \
+         WHERE character_id = ?1 AND grant_generation < ?2",
+        params![character_id, new_generation],
+    )?;
+    tx.commit()?;
+    Ok(new_generation)
 }
 
 /// One fenced corporation cache row. `payload_json` is the exact
@@ -1649,6 +1692,29 @@ pub fn revoke_corp_capability(
         params![character_id, grant_generation, capability],
     )?;
     tx.commit()?;
+    Ok(())
+}
+
+/// Remove one revocation marker after a successful explicit
+/// Check access probe (card #649 repair). Cache rows are not
+/// touched: the probe's fresh payload is published separately.
+pub fn clear_corp_revocation(
+    conn: &rusqlite::Connection,
+    character_id: i64,
+    grant_generation: i64,
+    capability: &str,
+) -> AppResult<()> {
+    tracing::debug!(
+        "[CORP] clear_corp_revocation character_id={} generation={} capability={}",
+        character_id,
+        grant_generation,
+        capability
+    );
+    conn.execute(
+        "DELETE FROM corp_revocations \
+         WHERE character_id = ?1 AND grant_generation = ?2 AND capability = ?3",
+        params![character_id, grant_generation, capability],
+    )?;
     Ok(())
 }
 

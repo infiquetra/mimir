@@ -14,21 +14,21 @@
 use egui::{Pos2, Rect, RichText, Vec2};
 
 use crate::app::state::{AppState, LoadState, StepUpRequest};
-use crate::corporation::authority::AccessDecision;
+use crate::corporation::authority::{
+    check_access_due, check_access_seconds_remaining, AccessDecision,
+};
 use crate::corporation::fuel_clocks::{
-    is_metenox, metenox_endurance, observed_fuel_bay, structure_fuel_view, structure_sort_key,
-    FuelBay, FuelSeverity,
+    is_metenox, is_skyhook_type_name, metenox_endurance, observed_fuel_bay, skyhook_clock,
+    structure_fuel_view, structure_sort_key, FuelBay, FuelSeverity,
 };
 use crate::corporation::{
-    format_countdown, format_isk_minor, wallet_total, CorpCapability, CorpPanelState, PanelPayload,
+    format_countdown, format_isk_minor, format_observed_at, wallet_total, CorpCapability,
+    CorpPanelState, PanelPayload,
 };
 use crate::names::resolver::NameResolver;
 
 use super::tokens::TOKENS;
 
-/// Gauge bar height in points (layout constant, not a palette
-/// or type-size decision).
-const BAR_HEIGHT: f32 = 14.0;
 /// Rows shown before an "and N more" fold, per panel.
 const ROW_LIMIT: usize = 24;
 
@@ -46,15 +46,24 @@ pub fn division_bar_fraction(balance_minor: i128, max_abs_minor: i128) -> f64 {
 /// Short human label for each access decision. The locked
 /// copy distinguishes missing scope, server denial, unresolved
 /// membership, and an expired lease (spec §6.6).
-pub fn access_badge_text(decision: &AccessDecision, from_cache: bool) -> &'static str {
+pub fn access_badge_text(
+    decision: &AccessDecision,
+    from_cache: bool,
+    has_payload: bool,
+) -> &'static str {
     match decision {
         AccessDecision::NoCharacter => "No character selected",
         AccessDecision::ResolvingCorporation => "Resolving corporation",
         AccessDecision::MissingScope => "Authorization required",
         AccessDecision::Denied => "Access denied",
+        AccessDecision::AuthorizationExpired => "Authorization expired — sign in again",
         AccessDecision::LeaseExpired => "Connect to verify corporation access",
         AccessDecision::Allowed { .. } => {
-            if from_cache {
+            // "Verified data" is claimed only when a payload is
+            // actually present (review P3-2).
+            if !has_payload {
+                "Verified — no data yet"
+            } else if from_cache {
                 "Stored data (access lease valid)"
             } else {
                 "Verified data"
@@ -248,20 +257,23 @@ fn gauge_bar(
                 .size(TOKENS.typography.small)
                 .color(TOKENS.text_muted),
         );
-        let available = ui.available_width().max(120.0);
-        let bar_width = (available * 0.55).clamp(80.0, 320.0);
-        let (rect, _) =
-            ui.allocate_exact_size(Vec2::new(bar_width, BAR_HEIGHT), egui::Sense::hover());
+        let available = ui.available_width().max(TOKENS.bar_available_min);
+        let bar_width = (available * TOKENS.bar_width_fraction)
+            .clamp(TOKENS.bar_min_width, TOKENS.bar_max_width);
+        let (rect, _) = ui.allocate_exact_size(
+            Vec2::new(bar_width, TOKENS.bar_height),
+            egui::Sense::hover(),
+        );
         let painter = ui.painter();
         painter.rect_filled(rect, TOKENS.radius_control, TOKENS.bg_input);
         painter.rect_stroke(
             rect,
             TOKENS.radius_control,
-            egui::Stroke::new(1.0, TOKENS.stroke_hairline),
+            egui::Stroke::new(TOKENS.bar_stroke, TOKENS.stroke_hairline),
             egui::StrokeKind::Inside,
         );
         let fill_width = rect.width() * fraction.clamp(0.0, 1.0) as f32;
-        if fill_width > 0.5 {
+        if fill_width > TOKENS.bar_fill_min {
             let fill = Rect::from_min_max(rect.min, Pos2::new(rect.min.x + fill_width, rect.max.y));
             painter.rect_filled(fill, TOKENS.radius_control, color);
         }
@@ -287,13 +299,17 @@ fn show_panel(
         ui.horizontal(|ui| {
             super::widgets::section_title(ui, panel.capability.label());
             ui.label(
-                RichText::new(access_badge_text(&panel.access, panel.from_cache))
-                    .size(TOKENS.typography.small)
-                    .color(if panel.access.is_allowed() {
-                        TOKENS.positive
-                    } else {
-                        TOKENS.warning
-                    }),
+                RichText::new(access_badge_text(
+                    &panel.access,
+                    panel.from_cache,
+                    panel.payload.is_some(),
+                ))
+                .size(TOKENS.typography.small)
+                .color(if panel.access.is_allowed() {
+                    TOKENS.positive
+                } else {
+                    TOKENS.warning
+                }),
             );
         });
         if let Some(error) = &panel.error {
@@ -315,6 +331,13 @@ fn show_panel(
                 ui.label(
                     "ESI did not authorize this character for this data. Access for this panel is revoked until a new authorization grant.",
                 );
+                denied_recovery_body(ui, state, panel.capability, now);
+            }
+            (AccessDecision::AuthorizationExpired, _) => {
+                ui.label(
+                    "Authorization expired — sign in again. Stored rows stay hidden until this character signs in again; nothing was deleted.",
+                );
+                sign_in_again_body(ui, state, panel.capability);
             }
             (AccessDecision::ResolvingCorporation, _) => {
                 ui.label("Resolving corporation. Private corporation panels open once membership is confirmed.");
@@ -350,6 +373,69 @@ fn locked_body(ui: &mut egui::Ui, state: &mut AppState, capability: CorpCapabili
     {
         tracing::debug!(
             "[CORP] step-up requested capability={}",
+            capability.storage_key()
+        );
+        state.stepup_requested = Some(StepUpRequest::new(character_id, capability.stepup_scopes()));
+        state.status_message =
+            "EVE SSO requested: your browser should open to login.eveonline.com.".to_string();
+    }
+}
+
+/// Recovery for a Denied panel (review P1-1): an explicit
+/// Check access probe at most once per hour (spec sections
+/// 4.2/5.2; the guard reads `now_utc()` through the caller),
+/// plus sign-in again for a fresh grant. Neither action
+/// widens access locally — the server answer decides.
+fn denied_recovery_body(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    capability: CorpCapability,
+    now: i64,
+) {
+    let due = check_access_due(state.corp_last_access_check_at, now);
+    let enabled = due && !state.auth.is_busy() && !state.demo;
+    if ui
+        .add_enabled(enabled, egui::Button::new("Check access"))
+        .clicked()
+    {
+        tracing::debug!(
+            "[CORP] check access requested capability={}",
+            capability.storage_key()
+        );
+        state.corp_last_access_check_at = Some(now);
+        if !state.corp_access_check_requested.contains(&capability) {
+            state.corp_access_check_requested.push(capability);
+        }
+        state.corporation_fetch_requested = true;
+        state.status_message = "Checking corporation access...".to_string();
+    }
+    if let Some(remaining) = check_access_seconds_remaining(state.corp_last_access_check_at, now) {
+        muted_label(
+            ui,
+            &format!(
+                "Next access check available in {}",
+                format_countdown(remaining)
+            ),
+        );
+    }
+    sign_in_again_body(ui, state, capability);
+}
+
+/// Sign in again for the ACTIVE character through the existing
+/// step-up flow (this panel's single scope). A successful
+/// sign-in advances the grant generation on landing, which is
+/// what clears Denied / AuthorizationExpired for good.
+fn sign_in_again_body(ui: &mut egui::Ui, state: &mut AppState, capability: CorpCapability) {
+    let Some(character_id) = state.active_character_id else {
+        return;
+    };
+    let enabled = !state.auth.is_busy() && !state.demo;
+    if ui
+        .add_enabled(enabled, egui::Button::new("Sign in again"))
+        .clicked()
+    {
+        tracing::debug!(
+            "[CORP] sign in again requested capability={}",
             capability.storage_key()
         );
         state.stepup_requested = Some(StepUpRequest::new(character_id, capability.stepup_scopes()));
@@ -543,6 +629,26 @@ fn show_payload_body(
     }
 }
 
+/// The observed-bay provenance line. Pure so every branch is
+/// unit-pinned: an observed gas count stays visible even when
+/// blocks are unobserved (review P2-4), and nothing observed
+/// reads "unavailable", never zero.
+pub fn observed_bay_line(bay: &FuelBay) -> String {
+    use crate::corporation::fuel_clocks::BayStock;
+    match (bay.fuel_blocks, bay.magmatic_gas) {
+        (BayStock::Observed(blocks), BayStock::Observed(gas)) => {
+            format!("Observed fuel bay: {blocks} fuel blocks, {gas} Magmatic Gas")
+        }
+        (BayStock::Observed(blocks), _) => {
+            format!("Observed fuel bay: {blocks} fuel blocks")
+        }
+        (_, BayStock::Observed(gas)) => {
+            format!("Observed fuel bay: {gas} Magmatic Gas (fuel blocks unavailable)")
+        }
+        _ => "Observed fuel bay: unavailable".to_string(),
+    }
+}
+
 /// Wallet division bars in exact minor units. Missing
 /// divisions render as Unknown (never a zero bar), and the
 /// total is labeled complete only with all seven (R24).
@@ -627,7 +733,9 @@ fn show_wallets(
 
 /// Structure cards sorted by reported-expiry severity, with
 /// the three fuel fields kept visibly distinct (R20-R22) and
-/// Metenox/Skyhook-style dual gauges from exact seconds.
+/// Metenox dual gauges from exact seconds. Orbital Skyhooks
+/// never appear in this fueled list: they render on their
+/// dedicated reagent/vulnerability card below (review P1-2).
 fn show_structures(
     ui: &mut egui::Ui,
     resolver: &NameResolver,
@@ -635,10 +743,25 @@ fn show_structures(
     structures: &[crate::esi::models::CorpStructure],
     now: i64,
 ) {
-    if structures.is_empty() {
+    // Partition Skyhooks out of the fueled list: a structure
+    // is a Skyhook when an observation names it or its resolved
+    // catalogue type name is Orbital Skyhook. The player-chosen
+    // structure name is never the signal.
+    let is_skyhook = |structure: &crate::esi::models::CorpStructure| {
+        data.skyhooks
+            .iter()
+            .any(|observation| observation.structure_id == structure.structure_id)
+            || is_skyhook_type_name(&resolver.name(structure.type_id))
+    };
+    let skyhook_structures: Vec<&crate::esi::models::CorpStructure> =
+        structures.iter().filter(|s| is_skyhook(s)).collect();
+    let fueled: Vec<&crate::esi::models::CorpStructure> =
+        structures.iter().filter(|s| !is_skyhook(s)).collect();
+    if fueled.is_empty() && skyhook_structures.is_empty() && data.skyhooks.is_empty() {
         ui.label("No owned structures reported.");
         return;
     }
+    let structures: Vec<crate::esi::models::CorpStructure> = fueled.into_iter().cloned().collect();
     let assets_panel = data.panel(CorpCapability::CorpAssets);
     let (asset_items, assets_at): (&[crate::esi::models::AssetItem], i64) =
         match assets_panel.and_then(|panel| panel.payload.as_ref()) {
@@ -648,7 +771,6 @@ fn show_structures(
             ),
             _ => (&[], 0),
         };
-    let is_gas = |type_id: i64| resolver.name(type_id) == "Magmatic Gas";
     let mut views: Vec<(
         &crate::esi::models::CorpStructure,
         crate::corporation::fuel_clocks::StructureFuelView,
@@ -661,8 +783,9 @@ fn show_structures(
                 .map(sanitize_eve_text)
                 .filter(|name| !name.is_empty())
                 .unwrap_or_else(|| "Structure name unavailable".to_string());
-            let bay: FuelBay =
-                observed_fuel_bay(asset_items, structure.structure_id, assets_at, is_gas);
+            // Gas matched by SDE type id inside the domain;
+            // no resolved name is load-bearing (review P2-4).
+            let bay: FuelBay = observed_fuel_bay(asset_items, structure.structure_id, assets_at);
             let modeled = if is_metenox(structure) {
                 Some(metenox_endurance(&bay))
             } else {
@@ -703,26 +826,7 @@ fn show_structures(
                 None => muted_label(ui, "Fuel data unavailable"),
             }
         });
-        match (
-            view.observed_bay.fuel_blocks,
-            view.observed_bay.magmatic_gas,
-        ) {
-            (
-                crate::corporation::fuel_clocks::BayStock::Observed(blocks),
-                crate::corporation::fuel_clocks::BayStock::Observed(gas),
-            ) => {
-                muted_label(
-                    ui,
-                    &format!("Observed fuel bay: {blocks} fuel blocks, {gas} Magmatic Gas"),
-                );
-            }
-            (crate::corporation::fuel_clocks::BayStock::Observed(blocks), _) => {
-                muted_label(ui, &format!("Observed fuel bay: {blocks} fuel blocks"));
-            }
-            _ => {
-                muted_label(ui, "Observed fuel bay: unavailable");
-            }
-        }
+        muted_label(ui, &observed_bay_line(&view.observed_bay));
         if let Some(modeled) = &view.modeled {
             let horizon = modeled
                 .fuel_blocks_seconds
@@ -752,7 +856,8 @@ fn show_structures(
             muted_label(
                 ui,
                 &format!(
-                    "Modeled endurance (dated stock estimate): bottleneck {}",
+                    "Modeled endurance (dated stock estimate, observed {}): bottleneck {}",
+                    format_observed_at(modeled.observed_at),
                     modeled.bottleneck.label()
                 ),
             );
@@ -769,6 +874,110 @@ fn show_structures(
                 muted_label(ui, &format!("Services: {rendered}"));
             }
         }
+        ui.separator();
+    }
+    show_skyhook_card(ui, resolver, data, &skyhook_structures, now);
+}
+
+/// Dedicated Orbital Skyhook card (Equinox, review P1-2):
+/// reagent silo stock (mature/immature) and the theft
+/// vulnerability window countdown, with NO fuel expiry line —
+/// Skyhooks burn no fuel. Unobserved Skyhooks (a detected
+/// Skyhook structure with no sovereignty observation) render
+/// "Sovereignty data required" instead of invented stock.
+fn show_skyhook_card(
+    ui: &mut egui::Ui,
+    resolver: &NameResolver,
+    data: &crate::corporation::CorpWorkspaceData,
+    skyhook_structures: &[&crate::esi::models::CorpStructure],
+    now: i64,
+) {
+    if data.skyhooks.is_empty() && skyhook_structures.is_empty() {
+        return;
+    }
+    super::widgets::section_title(ui, "Orbital Skyhook");
+    for observation in &data.skyhooks {
+        let clock = skyhook_clock(observation, now);
+        let display_name = {
+            let cleaned = sanitize_eve_text(&observation.structure_name);
+            if cleaned.is_empty() {
+                "Orbital Skyhook".to_string()
+            } else {
+                cleaned
+            }
+        };
+        ui.horizontal(|ui| {
+            ui.label(display_name);
+            muted_label(ui, "Orbital Skyhook");
+        });
+        if clock.has_stock() {
+            let mature = clock
+                .mature_quantity
+                .map(|quantity| quantity.to_string())
+                .unwrap_or_else(|| "unobserved".to_string());
+            let immature = clock
+                .immature_quantity
+                .map(|quantity| quantity.to_string())
+                .unwrap_or_else(|| "unobserved".to_string());
+            ui.label(format!(
+                "Reagent silo: {} mature {}, {} immature",
+                mature,
+                clock.reagent.label(),
+                immature
+            ));
+            if let Some(total) = clock.total_quantity {
+                muted_label(
+                    ui,
+                    &format!("Total silo stock: {} {}", total, clock.reagent.label()),
+                );
+            }
+        } else {
+            muted_label(ui, "Reagent silo: Sovereignty data required");
+        }
+        match clock.vulnerability_remaining_seconds {
+            Some(remaining) if remaining > 0 => {
+                mono_label(
+                    ui,
+                    &format!(
+                        "Theft vulnerability window opens in {}",
+                        format_countdown(remaining)
+                    ),
+                );
+            }
+            Some(_) => {
+                ui.label(
+                    RichText::new("Theft vulnerability window open")
+                        .size(TOKENS.typography.small)
+                        .color(TOKENS.warning),
+                );
+            }
+            None => muted_label(ui, "Vulnerability window: not reported"),
+        }
+        muted_label(
+            ui,
+            &format!("Observed {}", format_observed_at(clock.observed_at)),
+        );
+        ui.separator();
+    }
+    // Detected Skyhooks without any observation.
+    for structure in skyhook_structures {
+        if data
+            .skyhooks
+            .iter()
+            .any(|observation| observation.structure_id == structure.structure_id)
+        {
+            continue;
+        }
+        let display_name = structure
+            .reported_name()
+            .map(sanitize_eve_text)
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "Structure name unavailable".to_string());
+        ui.horizontal(|ui| {
+            ui.label(display_name);
+            muted_label(ui, &resolver.name(structure.system_id));
+        });
+        muted_label(ui, "Sovereignty data required");
         ui.separator();
     }
 }
@@ -793,15 +1002,19 @@ mod tests {
     #[test]
     fn access_badges_distinguish_every_locked_state() {
         assert_eq!(
-            access_badge_text(&AccessDecision::MissingScope, false),
+            access_badge_text(&AccessDecision::MissingScope, false, false),
             "Authorization required"
         );
         assert_eq!(
-            access_badge_text(&AccessDecision::Denied, false),
+            access_badge_text(&AccessDecision::Denied, false, false),
             "Access denied"
         );
         assert_eq!(
-            access_badge_text(&AccessDecision::LeaseExpired, false),
+            access_badge_text(&AccessDecision::AuthorizationExpired, false, false),
+            "Authorization expired — sign in again"
+        );
+        assert_eq!(
+            access_badge_text(&AccessDecision::LeaseExpired, false, false),
             "Connect to verify corporation access"
         );
         assert_eq!(
@@ -809,9 +1022,59 @@ mod tests {
                 &AccessDecision::Allowed {
                     lease_expires_at: 9
                 },
+                true,
                 true
             ),
             "Stored data (access lease valid)"
+        );
+        // Review P3-2: Allowed without a payload never claims
+        // "Verified data".
+        assert_eq!(
+            access_badge_text(
+                &AccessDecision::Allowed {
+                    lease_expires_at: 9
+                },
+                false,
+                false
+            ),
+            "Verified — no data yet"
+        );
+        assert_eq!(
+            access_badge_text(
+                &AccessDecision::Allowed {
+                    lease_expires_at: 9
+                },
+                false,
+                true
+            ),
+            "Verified data"
+        );
+    }
+
+    #[test]
+    fn observed_bay_line_covers_every_branch() {
+        use crate::corporation::fuel_clocks::BayStock;
+        let bay = |blocks: BayStock, gas: BayStock| FuelBay {
+            fuel_blocks: blocks,
+            magmatic_gas: gas,
+            observed_at: 1,
+        };
+        assert_eq!(
+            observed_bay_line(&bay(BayStock::Observed(420), BayStock::Observed(9_000))),
+            "Observed fuel bay: 420 fuel blocks, 9000 Magmatic Gas"
+        );
+        assert_eq!(
+            observed_bay_line(&bay(BayStock::Observed(420), BayStock::Unavailable)),
+            "Observed fuel bay: 420 fuel blocks"
+        );
+        // Review P2-4: gas stays visible when blocks are missing.
+        assert_eq!(
+            observed_bay_line(&bay(BayStock::Unavailable, BayStock::Observed(750))),
+            "Observed fuel bay: 750 Magmatic Gas (fuel blocks unavailable)"
+        );
+        assert_eq!(
+            observed_bay_line(&bay(BayStock::Unavailable, BayStock::Unavailable)),
+            "Observed fuel bay: unavailable"
         );
     }
 

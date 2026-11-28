@@ -16,6 +16,14 @@ pub enum EsiError {
     Unauthorized,
     #[error("[ESI] re-authorization required (403)")]
     Reauthorize,
+    /// The stored refresh token was rejected by EVE SSO (token
+    /// endpoint 400/401): an authentication lapse, NOT an ESI
+    /// 403 capability denial. Kept distinct from `Reauthorize`
+    /// so corporation authority never purges cached payloads or
+    /// records a revocation for a dead refresh token (spec
+    /// section 5.3, the 401 rule; card #649 repair).
+    #[error("[ESI] authorization expired; sign in again")]
+    RefreshRejected,
     #[error("[ESI] not found (404): {0}")]
     NotFound(String),
     #[error("[ESI] rate limited (retry after {reset_secs}s)")]
@@ -58,6 +66,13 @@ impl EsiError {
 
     pub fn is_scope_error(&self) -> bool {
         matches!(self, EsiError::Reauthorize)
+    }
+
+    /// Whether this error is a rejected refresh token (an
+    /// authentication lapse requiring a fresh sign-in, never a
+    /// scope/role denial).
+    pub fn is_refresh_rejected(&self) -> bool {
+        matches!(self, EsiError::RefreshRejected)
     }
 
     pub fn is_rate_limited(&self) -> bool {
