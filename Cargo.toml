@@ -51,8 +51,6 @@ bytemuck = { version = "1", features = ["derive"] }
 # (`cargo info egui-snarl` -> 0.13.0, depends on egui 0.37)
 # before landing; see docs/engineering-journal/DECISIONS.md.
 egui-snarl = "0.13"
-kurbo = "0.13"
-lyon = "1.0"
 
 [dev-dependencies]
 egui_kittest = { version = "0.37", features = ["snapshot", "wgpu"] }

@@ -171,6 +171,24 @@ pub struct DesignTokens {
     pub polar_axis_pad_left: f32,
     pub polar_axis_pad_bottom: f32,
     pub polar_contour_stroke: f32,
+    // Sankey-DAG canvas geometry (#643): node cards, layout
+    // spacing, coverage rings, and throughput ribbons in
+    // `ui::canvases::sankey_dag` resolve every measurement
+    // through these fields.
+    pub sankey_node_width: f32,
+    pub sankey_node_height: f32,
+    pub sankey_rank_gap: f32,
+    pub sankey_layer_gap: f32,
+    pub sankey_min_height: f32,
+    pub sankey_ring_size: f32,
+    pub sankey_ring_stroke: f32,
+    pub sankey_ring_segments: usize,
+    pub sankey_ribbon_min_width: f32,
+    pub sankey_ribbon_max_width: f32,
+    pub sankey_ribbon_scale: f32,
+    pub sankey_ribbon_segments: usize,
+    pub sankey_ribbon_gamma: f32,
+    pub sankey_bottleneck_stroke: f32,
 }
 
 impl DesignTokens {
@@ -257,6 +275,20 @@ impl DesignTokens {
             polar_axis_pad_left: 44.0,
             polar_axis_pad_bottom: 22.0,
             polar_contour_stroke: 1.0,
+            sankey_node_width: 210.0,
+            sankey_node_height: 92.0,
+            sankey_rank_gap: 72.0,
+            sankey_layer_gap: 26.0,
+            sankey_min_height: 340.0,
+            sankey_ring_size: 22.0,
+            sankey_ring_stroke: 3.0,
+            sankey_ring_segments: 28,
+            sankey_ribbon_min_width: 1.5,
+            sankey_ribbon_max_width: 14.0,
+            sankey_ribbon_scale: 3.2,
+            sankey_ribbon_segments: 14,
+            sankey_ribbon_gamma: 0.42,
+            sankey_bottleneck_stroke: 2.0,
             typography: Typography {
                 heading: 18.0,
                 body: 13.5,
