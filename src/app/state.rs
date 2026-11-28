@@ -926,6 +926,16 @@ pub struct AppState {
     pub industry_chain_search: String,
     pub industry_chain_selected_type_id: Option<i64>,
     pub industry_chain_quantity: String,
+    // Operator-entered System Cost Index percent for the Sankey
+    // flow valuation (#643 repair P2-1): session-only String
+    // draft like the other calculator inputs. Empty (the live
+    // starting state) means "not configured" — job fees and net
+    // profit then render "System Cost Index required" rather
+    // than a silently fee-free estimate. No ESI industry-systems
+    // source exists in the app yet, so the operator types the
+    // index for the system they build in; demo seeding sets a
+    // realistic in-memory value. Nothing is stored.
+    pub industry_sci_percent: String,
     // View-local planetary UI state. The selected planet lives
     // outside `LoadState<PlanetaryData>` so a failed detail fetch
     // cannot lose the selection.

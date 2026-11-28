@@ -45,6 +45,12 @@ petgraph = "0.8"
 kurbo = "0.13"
 lyon = "1.0"
 bytemuck = { version = "1", features = ["derive"] }
+# Sankey-DAG canvas (#643): node chrome on egui 0.37, cubic
+# throughput ribbons, and cached ribbon tessellation. The
+# egui-snarl 0.13.0 pin was verified fresh against crates.io
+# (`cargo info egui-snarl` -> 0.13.0, depends on egui 0.37)
+# before landing; see docs/engineering-journal/DECISIONS.md.
+egui-snarl = "0.13"
 
 [dev-dependencies]
 egui_kittest = { version = "0.37", features = ["snapshot", "wgpu"] }

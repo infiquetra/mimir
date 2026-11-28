@@ -36,18 +36,57 @@ pub struct IndustryProduct {
     pub quantity: i64,
 }
 
+/// One bundled activity row: base seconds per run for one
+/// blueprint at one activity. Only the production activities
+/// (manufacturing 1, reaction 11) are retained — the Sankey
+/// slot-hours readout consumes them (#643 repair P2-1); research
+/// and copying times are not job-run times.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct IndustryActivity {
+    #[serde(rename = "typeId")]
+    pub type_id: i64,
+    #[serde(rename = "activityId")]
+    pub activity_id: i64,
+    #[serde(rename = "time")]
+    pub time: i64,
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 struct IndustryFile {
     #[serde(default)]
     materials: Vec<IndustryMaterial>,
     #[serde(default)]
     products: Vec<IndustryProduct>,
+    #[serde(default, deserialize_with = "de_tolerant_activities")]
+    activities: Vec<IndustryActivity>,
+}
+
+/// Tolerant activities-section parse: the loader's standing
+/// contract is that garbage in a section must never fail the
+/// whole catalogue load (job times simply stay unavailable).
+/// A non-array section yields no rows; malformed rows drop
+/// individually, valid siblings still land.
+fn de_tolerant_activities<'de, D>(deserializer: D) -> Result<Vec<IndustryActivity>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let serde_json::Value::Array(rows) = value else {
+        return Ok(Vec::new());
+    };
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| serde_json::from_value(row).ok())
+        .collect())
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct IndustryRef {
     pub materials: Vec<IndustryMaterial>,
     pub products: Vec<IndustryProduct>,
+    /// Base seconds per run keyed by (blueprint type, activity),
+    /// production activities only, positive times only.
+    activity_times: HashMap<(i64, i64), i64>,
     material_index: HashMap<i64, Vec<usize>>,
     product_index: HashMap<i64, Vec<usize>>,
     reaction_blueprints: Vec<i64>,
@@ -102,6 +141,25 @@ impl IndustryRef {
                 continue;
             }
             products.push(row);
+        }
+
+        // Production activity times (P2-1): first positive row
+        // per (blueprint, activity) wins; zero/negative times and
+        // non-production activities never become job times.
+        let mut activity_times: HashMap<(i64, i64), i64> = HashMap::new();
+        for row in file.activities {
+            if row.activity_id != MANUFACTURING_ACTIVITY_ID
+                && row.activity_id != REACTION_ACTIVITY_ID
+            {
+                continue;
+            }
+            if row.type_id <= 0 || row.time <= 0 {
+                skipped = skipped.saturating_add(1);
+                continue;
+            }
+            activity_times
+                .entry((row.type_id, row.activity_id))
+                .or_insert(row.time);
         }
 
         let mut manufacturing_material_types: HashSet<i64> = HashSet::new();
@@ -211,6 +269,7 @@ impl IndustryRef {
         Ok(Self {
             materials,
             products,
+            activity_times,
             material_index,
             product_index,
             reaction_blueprints,
@@ -218,6 +277,19 @@ impl IndustryRef {
             reverse_blueprint_index,
             buildable_product_type_ids,
         })
+    }
+
+    /// Base seconds per run for one blueprint at one production
+    /// activity, or `None` when the bundled extract carries no
+    /// such row (slot hours then stay honestly unavailable).
+    pub fn activity_time_secs(&self, blueprint_type_id: i64, activity_id: i64) -> Option<i64> {
+        self.activity_times
+            .get(&(blueprint_type_id, activity_id))
+            .copied()
+    }
+
+    pub fn activity_time_count(&self) -> usize {
+        self.activity_times.len()
     }
 
     pub fn material_count(&self) -> usize {
@@ -378,6 +450,26 @@ mod tests {
         let data = IndustryRef::load_bundled().expect("bundled industry data loads");
         assert_eq!(data.material_count(), 27190);
         assert_eq!(data.product_count(), 4917);
+        // Production activity times (P2-1): 4,939 positive rows
+        // at activities 1/11 (one bundled zero-time row is
+        // skipped); spot literals from the extract by hand.
+        assert_eq!(data.activity_time_count(), 4939);
+        assert_eq!(
+            data.activity_time_secs(681, MANUFACTURING_ACTIVITY_ID),
+            Some(600)
+        );
+        assert_eq!(
+            data.activity_time_secs(2813, MANUFACTURING_ACTIVITY_ID),
+            Some(6000)
+        );
+        assert_eq!(
+            data.activity_time_secs(57490, REACTION_ACTIVITY_ID),
+            Some(10800)
+        );
+        // Research/copying times are never job times.
+        assert_eq!(data.activity_time_secs(2813, 3), None);
+        assert_eq!(data.activity_time_secs(2813, REACTION_ACTIVITY_ID), None);
+        assert_eq!(data.activity_time_secs(34, MANUFACTURING_ACTIVITY_ID), None);
         assert_eq!(data.reaction_blueprint_count(), 112);
         assert_eq!(data.manufacturing_blueprint_count(), 4788);
         let ids = data.reaction_blueprint_type_ids();

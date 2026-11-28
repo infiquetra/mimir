@@ -12,6 +12,11 @@ use crate::app::state::{
 };
 use crate::config::EveConfig;
 use crate::esi::models::{CharacterBlueprint, IndustryJob};
+use crate::industry_dag::make_vs_buy::{
+    adjusted_purchases, orders_fingerprint, plan_slot_hours, value_plan, EfficiencyProfile,
+    OrderBooks, PlanValuation, ValuationParams,
+};
+use crate::industry_dag::{graph_from_chain, DagGraph};
 use crate::invention_calculator::{
     invention_calculator_result, parse_base_probability, parse_decryptor_multiplier,
     parse_skill_level,
@@ -19,10 +24,15 @@ use crate::invention_calculator::{
 use crate::names::fitting_types::FittingTypes;
 use crate::names::industry_ref::IndustryRef;
 use crate::names::resolver::NameResolver;
-use crate::production_chain::{parse_quantity, production_chain_result, ChainNode, ChainNodeKind};
+use crate::pantry::indexer::aggregate_available_by_type;
+use crate::production_chain::{
+    build_plan, parse_quantity, production_chain_result, BuildPlan, ChainNode, ChainNodeKind,
+};
 use crate::reaction_calculator::{
     parse_facility_bonus_percent, parse_runs, reaction_calculator_result,
 };
+use crate::ui::canvases::sankey_dag;
+use std::collections::{BTreeMap, HashSet};
 
 /// Invention Calculator block wording (industry calculators design
 /// section 7): heading, input labels, guidance lines, and
@@ -76,6 +86,9 @@ pub const PRODUCTION_CHAIN_INPUT_GUIDANCE: &str =
     "Enter a quantity of at least 1, to see the result.";
 pub const PRODUCTION_CHAIN_NO_RESULT_GUIDANCE: &str =
     "No result: the entered values are too large to calculate with.";
+pub const SANKEY_CHOOSE_GUIDANCE: &str = "Choose an item above to see its production flow.";
+pub const SANKEY_SCI_INPUT_LABEL: &str = "System Cost Index Percent (entered by you)";
+pub const SANKEY_DISCLOSURE: &str = "Flow estimate for the item and quantity you chose: quantities come from the production chain above, buy prices walk the loaded Market view order book for the full batch size, and items without a loaded or deep enough book show Market Quote Needed instead of a price. The product is priced as an instant sell into buy orders, which pays sales tax only (the 7.5% base rate at Accounting level 0) and no broker fee. Purchase quantities apply blueprint material efficiency from blueprints the active character owns where one is loaded (unresearched otherwise) and no structure rig bonus. Job fees use the System Cost Index percent you entered (empty means not configured, so job fees and net profit stay System Cost Index required instead of being estimated as zero); slot hours use the per-run job times in Mimir's bundled industry data with owned-blueprint time efficiency. Pantry rings appear only on items the plan buys and compare demanded quantities with loaded cross-character stock. These numbers can differ from EVE.";
 pub const PRODUCTION_CHAIN_DISCLOSURE: &str = "Estimate for the item and quantity you chose, using the per-run materials and products in Mimir's bundled industry data. Each item the bundled data can make is expanded into the materials for the whole runs needed to make at least the quantity shown, so a run that makes more than the chain needs can leave items over, and leftovers are not subtracted from other lines. Quantities are the bundled per-run amounts with no efficiency adjustment: Mimir does not apply blueprint material efficiency, facility bonuses, or skills, and it does not check that you own the blueprints or materials or can run the jobs. The starting quantity (1) is a starting value to replace with your own. An item with no name in Mimir's bundled item data, or made by more than one bundled blueprint, cannot be chosen, and where such an item appears inside a chain it is shown without expansion. An item that appears inside its own chain is shown once without being expanded again. These numbers can differ from EVE.";
 
 pub fn activity_label(activity_id: i64) -> &'static str {
@@ -976,6 +989,399 @@ fn show_reaction_calculator(
     }
 }
 
+/// Order books from whatever the Market view has actually
+/// loaded. Types without loaded orders stay absent downstream,
+/// which the valuation reads as Market Quote Needed.
+fn sankey_order_books(state: &AppState) -> OrderBooks {
+    let Some(bundle) = state.market.as_ready() else {
+        return OrderBooks::default();
+    };
+    match &bundle.public_orders {
+        Ok(data) => OrderBooks::from_orders(&data.orders),
+        Err(_) => OrderBooks::default(),
+    }
+}
+
+/// Cross-character available-stock totals, or `None` when no
+/// Pantry snapshot is loaded (rings then render unknown).
+fn sankey_pantry_totals(state: &AppState) -> Option<BTreeMap<i64, i64>> {
+    state
+        .pantry
+        .as_ready()
+        .map(|snapshot| aggregate_available_by_type(&snapshot.items))
+}
+
+/// Best owned-blueprint efficiency per blueprint type (highest
+/// ME, then TE, then item id for determinism). Blueprints the
+/// character does not own stay unresearched (zero profile).
+fn sankey_efficiency_profiles(state: &AppState) -> BTreeMap<i64, EfficiencyProfile> {
+    let mut best: BTreeMap<i64, &CharacterBlueprint> = BTreeMap::new();
+    if let LoadState::Ready(bundle) = &state.industry {
+        if let Ok(data) = &bundle.blueprints {
+            for blueprint in &data.blueprints {
+                let replace = match best.get(&blueprint.type_id) {
+                    None => true,
+                    Some(current) => {
+                        (
+                            blueprint.material_efficiency,
+                            blueprint.time_efficiency,
+                            blueprint.item_id,
+                        ) > (
+                            current.material_efficiency,
+                            current.time_efficiency,
+                            current.item_id,
+                        )
+                    }
+                };
+                if replace {
+                    best.insert(blueprint.type_id, blueprint);
+                }
+            }
+        }
+    }
+    best.into_iter()
+        .map(|(type_id, blueprint)| {
+            (
+                type_id,
+                EfficiencyProfile::from_blueprint(blueprint, 0.0, 0.0),
+            )
+        })
+        .collect()
+}
+
+/// One valued flow: the production-chain plan, its
+/// efficiency-adjusted purchase list, market valuation, Pantry
+/// coverage, and slot hours from the bundled per-run job times
+/// (`None` only when a job's blueprint carries no bundled time
+/// — never estimated as zero).
+#[derive(Clone)]
+struct SankeyValued {
+    plan: BuildPlan,
+    purchase_type_ids: HashSet<i64>,
+    valuation: PlanValuation,
+    coverage: Option<sankey_dag::PlanCoverage>,
+    slot_hours: Option<f64>,
+}
+
+/// Parse the operator-entered System Cost Index percent draft
+/// (#643 repair P2-1): `Some(fraction)` for a finite percent in
+/// `0..=100`, `None` for empty or invalid text (not configured).
+fn sankey_sci_fraction(state: &AppState) -> Option<f64> {
+    let percent: f64 = state.industry_sci_percent.trim().parse().ok()?;
+    if percent.is_finite() && (0.0..=100.0).contains(&percent) {
+        Some(percent / 100.0)
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sankey_valued_plan(
+    industry_data: &IndustryRef,
+    tree: &ChainNode,
+    buy_type_ids: &HashSet<i64>,
+    books: &OrderBooks,
+    pantry_totals: Option<&BTreeMap<i64, i64>>,
+    profiles: &BTreeMap<i64, EfficiencyProfile>,
+    sci_fraction: Option<f64>,
+    name_for: &dyn Fn(i64) -> String,
+) -> Option<SankeyValued> {
+    let plan = build_plan(industry_data, tree, buy_type_ids)?;
+    let purchases = adjusted_purchases(industry_data, tree, buy_type_ids, &|blueprint| {
+        profiles.get(&blueprint).copied().unwrap_or_default()
+    })?;
+    let purchase_type_ids: HashSet<i64> = purchases.iter().map(|&(type_id, _)| type_id).collect();
+    let valuation = value_plan(
+        &plan,
+        &purchases,
+        tree.type_id,
+        tree.quantity_required,
+        books,
+        ValuationParams {
+            accounting_level: 0,
+            sci_fraction,
+        },
+    );
+    let coverage =
+        pantry_totals.map(|totals| sankey_dag::plan_coverage(&purchases, totals, name_for));
+    // Real per-run job times from the bundled extract, keyed by
+    // (blueprint, production activity); TE from owned blueprints.
+    let slot_hours = plan_slot_hours(
+        &plan,
+        &|blueprint, activity| {
+            industry_data
+                .activity_time_secs(blueprint, activity)
+                .map(|secs| secs as f64)
+        },
+        &|blueprint| profiles.get(&blueprint).copied().unwrap_or_default(),
+    );
+    Some(SankeyValued {
+        plan,
+        purchase_type_ids,
+        valuation,
+        coverage,
+        slot_hours,
+    })
+}
+
+/// Per-frame host cache for the Sankey flow (#643 repair P2-3):
+/// every expensive input (chain tree + graph, order books,
+/// Pantry totals, efficiency profiles, the valued plan) is
+/// memoized on its real input revision, so an unchanged frame
+/// rebuilds nothing and logs nothing. Kept in egui temp data
+/// with the same move-out/move-back discipline as the canvas
+/// state. Keys: `(selected type, quantity text)` for the chain;
+/// market selection + order-content fingerprint for books; the
+/// Pantry snapshot's own fingerprint; a blueprint-content fold
+/// for profiles; and the tuple of all of those plus the buy
+/// set and SCI draft for the valuation.
+#[derive(Clone, Default)]
+struct IndustryFlowCache {
+    chain: sankey_dag::Memo<(i64, String), Option<(ChainNode, DagGraph)>>,
+    books: sankey_dag::Memo<Option<(i64, i64, u64)>, OrderBooks>,
+    pantry: sankey_dag::Memo<Option<u64>, Option<BTreeMap<i64, i64>>>,
+    profiles: sankey_dag::Memo<u64, BTreeMap<i64, EfficiencyProfile>>,
+    valued: sankey_dag::Memo<IndustryValuedKey, Option<SankeyValued>>,
+}
+
+#[derive(Clone, PartialEq)]
+struct IndustryValuedKey {
+    chain: (i64, String),
+    buy_fingerprint: u64,
+    books: Option<(i64, i64, u64)>,
+    pantry: Option<u64>,
+    profiles: u64,
+    sci_percent: String,
+}
+
+fn take_flow_cache(ctx: &egui::Context, id: egui::Id) -> IndustryFlowCache {
+    ctx.data_mut(|data| std::mem::take(data.get_temp_mut_or_default::<IndustryFlowCache>(id)))
+}
+
+fn put_flow_cache(ctx: &egui::Context, id: egui::Id, cache: IndustryFlowCache) {
+    ctx.data_mut(|data| data.insert_temp(id, cache));
+}
+
+/// Market snapshot identity for the books memo: the Market
+/// selection plus the loaded orders' content fingerprint.
+fn sankey_books_key(state: &AppState) -> Option<(i64, i64, u64)> {
+    let bundle = state.market.as_ready()?;
+    let data = bundle.public_orders.as_ref().ok()?;
+    Some((
+        bundle.selection.type_id,
+        bundle.selection.region_id,
+        orders_fingerprint(&data.orders),
+    ))
+}
+
+/// Owned-blueprint content fold for the profiles memo.
+fn sankey_profiles_key(state: &AppState) -> u64 {
+    fn mix(state: u64, value: u64) -> u64 {
+        (state.rotate_left(5) ^ value).wrapping_mul(0x517C_C1B7_2722_0A95)
+    }
+    let mut key = mix(0x4250_524F_4600_0001, 0);
+    if let LoadState::Ready(bundle) = &state.industry {
+        if let Ok(data) = &bundle.blueprints {
+            key = mix(key, data.blueprints.len() as u64);
+            for blueprint in &data.blueprints {
+                key = mix(key, blueprint.item_id as u64);
+                key = mix(key, blueprint.type_id as u64);
+                key = mix(key, blueprint.material_efficiency as u64);
+                key = mix(key, blueprint.time_efficiency as u64);
+            }
+        }
+    }
+    key
+}
+
+fn buy_set_fingerprint(buy_type_ids: &HashSet<i64>) -> u64 {
+    let mut ids: Vec<i64> = buy_type_ids.iter().copied().collect();
+    ids.sort_unstable();
+    let mut key = (ids.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    for id in ids {
+        key = (key.rotate_left(5) ^ id as u64).wrapping_mul(0x517C_C1B7_2722_0A95);
+    }
+    key
+}
+
+/// The Sankey-DAG flow for the Production Chain selection:
+/// canvas, valuation summary, and Multibuy export. Quantities
+/// come from `production_chain` (never re-derived here), prices
+/// from `industry_dag::make_vs_buy` over the loaded Market
+/// books, coverage from the loaded Pantry snapshot.
+#[allow(clippy::too_many_arguments)]
+fn show_sankey_flow(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    resolver: &NameResolver,
+    industry_data: &IndustryRef,
+    fitting_types: &FittingTypes,
+) {
+    widgets::section_title(ui, sankey_dag::SANKEY_HEADING);
+    let Some(selected) = state.industry_chain_selected_type_id else {
+        ui.label(SANKEY_CHOOSE_GUIDANCE);
+        return;
+    };
+    if parse_quantity(&state.industry_chain_quantity).is_none() {
+        ui.label(PRODUCTION_CHAIN_INPUT_GUIDANCE);
+        return;
+    }
+    let name_for = |type_id: i64| reaction_item_name(type_id, fitting_types, resolver);
+    let sci_fraction = sankey_sci_fraction(state);
+    let canvas_id = egui::Id::unique("industry_sankey_canvas");
+    let cache_id = egui::Id::unique("industry_sankey_flow_cache");
+    let mut canvas = sankey_dag::take_canvas_state(ui.ctx(), canvas_id);
+    let mut cache = take_flow_cache(ui.ctx(), cache_id);
+
+    // Memoized inputs (P2-3): each rebuilds only on its own
+    // input revision and logs only then (the builders' own
+    // debug lines now fire per rebuild, never per frame).
+    let chain_key = (selected, state.industry_chain_quantity.clone());
+    let quantity_text = state.industry_chain_quantity.clone();
+    let (_chain, chain_rebuilt) = cache.chain.ensure(chain_key.clone(), || {
+        let tree = production_chain_result(industry_data, selected, &quantity_text)?;
+        let graph = graph_from_chain(&tree)?;
+        Some((tree, graph))
+    });
+    if chain_rebuilt {
+        tracing::debug!("[INDUSTRY] sankey chain rebuilt for selection change");
+    }
+    let books_key = sankey_books_key(state);
+    let (_books, books_rebuilt) = cache.books.ensure(books_key, || sankey_order_books(state));
+    if books_rebuilt {
+        tracing::debug!("[INDUSTRY] sankey order books rebuilt for market snapshot");
+    }
+    let pantry_key = state.pantry.as_ready().map(|snapshot| snapshot.fingerprint);
+    let (_pantry, pantry_rebuilt) = cache
+        .pantry
+        .ensure(pantry_key, || sankey_pantry_totals(state));
+    if pantry_rebuilt {
+        tracing::debug!("[INDUSTRY] sankey pantry totals rebuilt for snapshot change");
+    }
+    let profiles_key = sankey_profiles_key(state);
+    let (_profiles, profiles_rebuilt) = cache
+        .profiles
+        .ensure(profiles_key, || sankey_efficiency_profiles(state));
+    if profiles_rebuilt {
+        tracing::debug!("[INDUSTRY] sankey efficiency profiles rebuilt");
+    }
+
+    let valued_key = |buy_type_ids: &HashSet<i64>| IndustryValuedKey {
+        chain: chain_key.clone(),
+        buy_fingerprint: buy_set_fingerprint(buy_type_ids),
+        books: books_key,
+        pantry: pantry_key,
+        profiles: profiles_key,
+        sci_percent: state.industry_sci_percent.clone(),
+    };
+    let refresh_valued = |cache: &mut IndustryFlowCache, buy_type_ids: &HashSet<i64>| {
+        let key = valued_key(buy_type_ids);
+        if cache.valued.is_current(&key) {
+            return;
+        }
+        let valued = (|| {
+            let (tree, _graph) = cache.chain.get().and_then(|chain| chain.as_ref())?;
+            sankey_valued_plan(
+                industry_data,
+                tree,
+                buy_type_ids,
+                cache.books.get()?,
+                cache.pantry.get().and_then(|totals| totals.as_ref()),
+                cache.profiles.get()?,
+                sci_fraction,
+                &name_for,
+            )
+        })();
+        cache.valued.store(key, valued);
+        tracing::debug!("[INDUSTRY] sankey valued plan rebuilt");
+    };
+    refresh_valued(&mut cache, &canvas.buy_type_ids);
+
+    let toggles = {
+        let Some((tree, graph)) = cache.chain.get().and_then(|chain| chain.as_ref()) else {
+            put_flow_cache(ui.ctx(), cache_id, cache);
+            sankey_dag::put_canvas_state(ui.ctx(), canvas_id, canvas);
+            ui.label(PRODUCTION_CHAIN_NO_RESULT_GUIDANCE);
+            return;
+        };
+        let purchase_ids = cache
+            .valued
+            .get()
+            .and_then(|valued| valued.as_ref())
+            .map(|valued| &valued.purchase_type_ids);
+        let display = sankey_dag::build_node_display(
+            graph,
+            cache.pantry.get().and_then(|totals| totals.as_ref()),
+            cache.books.get().expect("books ensured above"),
+            &canvas.buy_type_ids,
+            purchase_ids,
+            Some(tree.type_id),
+            &name_for,
+        );
+        sankey_dag::show(
+            ui,
+            &mut canvas,
+            graph,
+            &display,
+            &name_for,
+            Some(tree.type_id),
+            "industry_sankey",
+        )
+    };
+    if !toggles.is_empty() {
+        refresh_valued(&mut cache, &canvas.buy_type_ids);
+    }
+    let stock_loaded = pantry_key.is_some();
+    let valued = cache.valued.get().and_then(|valued| valued.as_ref());
+    let Some(valued) = valued else {
+        put_flow_cache(ui.ctx(), cache_id, cache);
+        sankey_dag::put_canvas_state(ui.ctx(), canvas_id, canvas);
+        ui.label(PRODUCTION_CHAIN_NO_RESULT_GUIDANCE);
+        return;
+    };
+    for line in sankey_dag::sankey_summary_lines(
+        &valued.valuation,
+        &valued.plan,
+        valued.slot_hours,
+        sci_fraction.is_some(),
+        stock_loaded,
+        valued.coverage.as_ref(),
+    ) {
+        ui.label(line);
+    }
+    if let Some(coverage) = &valued.coverage {
+        if coverage.unresolved_missing_count > 0 {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} missing item(s) could not be named and are not in the Multibuy block.",
+                    coverage.unresolved_missing_count
+                ))
+                .color(super::tokens::TOKENS.warning)
+                .font(super::tokens::TOKENS.typography.small_font()),
+            );
+        }
+        if !coverage.multibuy_block.is_empty() {
+            ui.label(
+                egui::RichText::new(sankey_dag::SANKEY_MULTIBUY_HEADING)
+                    .color(super::tokens::TOKENS.text_muted)
+                    .font(super::tokens::TOKENS.typography.small_font()),
+            );
+            ui.label(
+                egui::RichText::new(&coverage.multibuy_block)
+                    .color(super::tokens::TOKENS.text_primary)
+                    .font(super::tokens::TOKENS.typography.mono_font()),
+            );
+            if ui.button("Copy Multibuy block").clicked() {
+                tracing::info!("[INDUSTRY] copied Sankey Multibuy block");
+                ui.ctx().copy_text(coverage.multibuy_block.clone());
+            }
+        }
+    }
+    ui.label(SANKEY_DISCLOSURE);
+    put_flow_cache(ui.ctx(), cache_id, cache);
+    sankey_dag::put_canvas_state(ui.ctx(), canvas_id, canvas);
+}
+
 fn show_production_chain_calculator(
     ui: &mut egui::Ui,
     state: &mut AppState,
@@ -995,8 +1401,10 @@ fn show_production_chain_calculator(
         (Some(a), Some(b)) => (a, b),
     };
     let mut changed = false;
-    ui.label(PRODUCTION_CHAIN_INPUT_LABELS[0]);
-    let response = ui.text_edit_singleline(&mut state.industry_chain_search);
+    let label = ui.label(PRODUCTION_CHAIN_INPUT_LABELS[0]);
+    let response = ui
+        .text_edit_singleline(&mut state.industry_chain_search)
+        .labelled_by(label.id);
     state.text_input_focused |= response.has_focus();
     changed |= response.changed();
     let query = state.industry_chain_search.clone();
@@ -1004,32 +1412,65 @@ fn show_production_chain_calculator(
     if rows.is_empty() {
         ui.label(PRODUCTION_CHAIN_NO_MATCH);
     } else {
-        let shown = rows.len().min(PRODUCTION_CHAIN_CHOICE_RENDER_MAX);
+        // Compact dropdown (was an always-open 180px list
+        // that pushed the Sankey canvas below the fold):
+        // one ComboBox row; the popup scrolls internally.
+        let selected_name = state
+            .industry_chain_selected_type_id
+            .and_then(|id| rows.iter().find(|r| r.type_id == id))
+            .map(|r| r.name.clone())
+            .unwrap_or_else(|| format!("Choose item ({} matches)", rows.len()));
+        let combo_label = ui.label("Item:");
+        let mut combo = egui::ComboBox::from_id_salt("industry_chain_picker")
+            .selected_text(selected_name)
+            .width(ui.available_width());
         if rows.len() > PRODUCTION_CHAIN_CHOICE_RENDER_MAX {
-            ui.label(format!("Showing {shown} of {} items.", rows.len()));
+            combo = combo.height(220.0);
         }
-        egui::ScrollArea::vertical()
-            .id_salt("industry_chain_picker")
-            .max_height(180.0)
-            .show(ui, |ui| {
-                for row in rows.iter().take(PRODUCTION_CHAIN_CHOICE_RENDER_MAX) {
-                    let selected = state.industry_chain_selected_type_id == Some(row.type_id);
-                    if ui.selectable_label(selected, &row.name).clicked() {
-                        tracing::debug!("[INDUSTRY] production chain calculator item chosen");
-                        state.industry_chain_selected_type_id = Some(row.type_id);
-                    }
+        let combo_response = combo.show_ui(ui, |ui| {
+            for row in rows.iter().take(PRODUCTION_CHAIN_CHOICE_RENDER_MAX) {
+                let response = ui.selectable_value(
+                    &mut state.industry_chain_selected_type_id,
+                    Some(row.type_id),
+                    &row.name,
+                );
+                if response.clicked() {
+                    tracing::debug!("[INDUSTRY] production chain calculator item chosen");
                 }
-            });
+            }
+        });
+        combo_response.response.labelled_by(combo_label.id);
+        if rows.len() > PRODUCTION_CHAIN_CHOICE_RENDER_MAX {
+            ui.label(format!(
+                "Showing {} of {} items; refine the search.",
+                PRODUCTION_CHAIN_CHOICE_RENDER_MAX,
+                rows.len()
+            ));
+        }
     }
     ui.horizontal(|ui| {
-        ui.label(PRODUCTION_CHAIN_INPUT_LABELS[1]);
-        let response = ui.text_edit_singleline(&mut state.industry_chain_quantity);
+        let label = ui.label(PRODUCTION_CHAIN_INPUT_LABELS[1]);
+        let response = ui
+            .text_edit_singleline(&mut state.industry_chain_quantity)
+            .labelled_by(label.id);
+        state.text_input_focused |= response.has_focus();
+        changed |= response.changed();
+    });
+    ui.horizontal(|ui| {
+        let label = ui.label(SANKEY_SCI_INPUT_LABEL);
+        let response = ui
+            .text_edit_singleline(&mut state.industry_sci_percent)
+            .labelled_by(label.id);
         state.text_input_focused |= response.has_focus();
         changed |= response.changed();
     });
     if changed {
         tracing::debug!("[INDUSTRY] production chain calculator input changed");
     }
+    // Flow before the chain text (P1-1): the canvas is the
+    // instrument and must land inside the initial viewport;
+    // the indented text tree and its disclosure follow it.
+    show_sankey_flow(ui, state, resolver, industry_data, fitting_types);
     for line in
         production_chain_calculator_lines(state, Some(industry_data), Some(fitting_types), resolver)
     {
@@ -1047,7 +1488,20 @@ pub fn show(
     ui.heading("Industry");
     widgets::mode_notice(ui, state.demo, state.offline);
 
-    // --- Active character Jobs & Blueprints first (above offline calculators) ---
+    // --- Production flow first (#643 repair P1-1): the Sankey
+    // canvas is the view's instrument, open by default directly
+    // under the heading at full pane width; jobs and blueprints
+    // stay reachable below. It is an offline calculator, so it
+    // renders with or without an active character.
+    widgets::card(ui, |ui| {
+        egui::CollapsingHeader::new(PRODUCTION_CHAIN_HEADING)
+            .default_open(true)
+            .show(ui, |ui| {
+                show_production_chain_calculator(ui, state, resolver, industry_data, fitting_types);
+            });
+    });
+
+    // --- Active character Jobs & Blueprints below the flow ---
     if state.active_character().is_none() {
         widgets::card(ui, widgets::no_character_panel);
     } else {
@@ -1102,13 +1556,6 @@ pub fn show(
             .default_open(false)
             .show(ui, |ui| {
                 show_reaction_calculator(ui, state, resolver, industry_data, fitting_types);
-            });
-    });
-    widgets::card(ui, |ui| {
-        egui::CollapsingHeader::new(PRODUCTION_CHAIN_HEADING)
-            .default_open(false)
-            .show(ui, |ui| {
-                show_production_chain_calculator(ui, state, resolver, industry_data, fitting_types);
             });
     });
 }
@@ -2352,5 +2799,84 @@ mod tests {
                 PRODUCTION_CHAIN_DISCLOSURE,
             ]
         );
+    }
+
+    #[test]
+    fn sankey_valued_plan_quotes_nothing_without_loaded_books() {
+        // Real bundled chain (Small Blaster Battery x1) with no
+        // Market orders and no Pantry snapshot loaded: every
+        // purchase leaf is Market Quote Needed and coverage is
+        // unknown — never zero-filled. Slot hours ARE known
+        // (#643 repair P2-1): bundled job times are 6000 s for
+        // blueprint 2813 (the battery) plus 900 s for blueprint
+        // 1115 (its blaster), one run each: 6900/3600 hours.
+        let industry = IndustryRef::load_bundled().expect("bundled industry loads");
+        let tree = crate::production_chain::build_chain(&industry, 17404, 1).expect("chain");
+        let state = AppState::new(false);
+        assert_eq!(sankey_sci_fraction(&state), None);
+        let books = sankey_order_books(&state);
+        assert!(books.asks.is_empty() && books.bids.is_empty());
+        assert_eq!(sankey_pantry_totals(&state), None);
+        let valued = sankey_valued_plan(
+            &industry,
+            &tree,
+            &HashSet::new(),
+            &books,
+            None,
+            &BTreeMap::new(),
+            None,
+            &|type_id| format!("Type {type_id}"),
+        )
+        .expect("valued plan");
+        // Leaves of the pinned tree: 2872 x1, 34 x1596, 35 x690,
+        // 36 x144 — all unquoted without a loaded book.
+        assert_eq!(
+            valued.plan.purchases,
+            vec![(34, 1596), (35, 690), (36, 144), (2872, 1)]
+        );
+        assert_eq!(valued.plan.total_runs, 2);
+        assert_eq!(valued.valuation.buy_cost_isk, None);
+        assert_eq!(valued.valuation.unquoted_type_ids, vec![34, 35, 36, 2872]);
+        assert_eq!(valued.valuation.net_profit_isk, None);
+        assert!(valued.coverage.is_none());
+        let hours = valued.slot_hours.expect("bundled job times are real");
+        assert!((hours - 6900.0 / 3600.0).abs() < 1e-9, "hours={hours}");
+    }
+
+    #[test]
+    fn sankey_sci_fraction_parses_operator_percent_only() {
+        let mut state = AppState::new(false);
+        assert_eq!(sankey_sci_fraction(&state), None);
+        state.industry_sci_percent = "4.12".to_string();
+        assert_eq!(sankey_sci_fraction(&state), Some(0.0412));
+        state.industry_sci_percent = " 0 ".to_string();
+        assert_eq!(sankey_sci_fraction(&state), Some(0.0));
+        for bad in ["-1", "100.1", "abc", "NaN", "inf", ""] {
+            state.industry_sci_percent = bad.to_string();
+            assert_eq!(sankey_sci_fraction(&state), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn sankey_efficiency_profiles_pick_best_owned_blueprint() {
+        let mut state = AppState::new(false);
+        let owned = |item_id: i64, me: i64, te: i64| CharacterBlueprint {
+            item_id,
+            type_id: 681,
+            material_efficiency: me,
+            time_efficiency: te,
+            ..Default::default()
+        };
+        state.industry = LoadState::Ready(crate::app::state::IndustryData {
+            jobs: Ok(crate::app::state::IndustryJobsData::default()),
+            blueprints: Ok(crate::app::state::BlueprintsData {
+                blueprints: vec![owned(1, 5, 10), owned(2, 10, 4), owned(3, 10, 20)],
+                truncated: false,
+            }),
+        });
+        let profiles = sankey_efficiency_profiles(&state);
+        let best = profiles.get(&681).expect("profile for owned blueprint");
+        assert_eq!((best.me_percent, best.te_percent), (10, 20));
+        assert!(!profiles.contains_key(&999));
     }
 }

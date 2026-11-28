@@ -31,6 +31,15 @@
 //! cadence, so per-frame logging would spam the log. Data comes from the
 //! bundled industry data via `&IndustryRef`; tests build graphs through
 //! `IndustryRef::from_json` fixtures.
+//!
+//! The Sankey-DAG card (#643) adds [`build_plan`] below: a pure
+//! aggregation of a built tree into job runs and purchase leaves
+//! under a caller-chosen Build/Buy set. It changes no quantity
+//! the tree already computed — every figure is a checked sum of
+//! `quantity_required` values — so the oracle tests above keep
+//! asserting the same literals.
+
+use std::collections::{BTreeMap, HashSet};
 
 use crate::names::industry_ref::IndustryRef;
 
@@ -221,6 +230,124 @@ pub fn build_chain(
         &[],
         &mut budget,
     )
+}
+
+/// One aggregated job line of a [`BuildPlan`]: how many whole runs
+/// of one blueprint the built part of the tree needs, and the
+/// direct materials those runs consume (the tree's child
+/// quantities, merged by type and sorted by type id).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobLine {
+    pub product_type_id: i64,
+    pub blueprint_type_id: i64,
+    pub production_activity_id: i64,
+    pub runs: i64,
+    pub output_quantity: i64,
+    pub materials: Vec<(i64, i64)>,
+}
+
+/// A built tree aggregated under a Build/Buy choice: the jobs to
+/// run and the items to purchase. Purchase leaves are every
+/// honest tree leaf (raw, cycle, ambiguous, truncated) plus every
+/// produced type the caller chose to buy instead of build — a
+/// bought intermediate is purchased at its full tree quantity and
+/// its subtree is never expanded. Both vectors sort by type id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildPlan {
+    pub jobs: Vec<JobLine>,
+    pub purchases: Vec<(i64, i64)>,
+    pub total_runs: i64,
+}
+
+fn plan_walk(
+    industry_data: &IndustryRef,
+    node: &ChainNode,
+    buy_type_ids: &HashSet<i64>,
+    jobs: &mut BTreeMap<i64, JobLine>,
+    purchases: &mut BTreeMap<i64, i64>,
+) -> Option<()> {
+    let built = node.kind == ChainNodeKind::Produced && !buy_type_ids.contains(&node.type_id);
+    if !built {
+        let entry = purchases.entry(node.type_id).or_insert(0);
+        *entry = entry.checked_add(node.quantity_required)?;
+        return Some(());
+    }
+    let candidates = industry_data.blueprints_producing(node.type_id);
+    if candidates.len() != 1 {
+        return None;
+    }
+    let blueprint = candidates[0];
+    let product_row = industry_data.product_row_for(blueprint, node.type_id)?;
+    let runs = whole_runs(node.quantity_required, product_row.quantity)?;
+    let activity = node.production_activity_id?;
+    match jobs.get_mut(&node.type_id) {
+        Some(existing) => {
+            if existing.blueprint_type_id != blueprint
+                || existing.production_activity_id != activity
+            {
+                return None;
+            }
+            existing.runs = existing.runs.checked_add(runs)?;
+            existing.output_quantity = existing
+                .output_quantity
+                .checked_add(node.quantity_required)?;
+            let mut merged: BTreeMap<i64, i64> = existing.materials.iter().copied().collect();
+            for child in &node.dependencies {
+                let entry = merged.entry(child.type_id).or_insert(0);
+                *entry = entry.checked_add(child.quantity_required)?;
+            }
+            existing.materials = merged.into_iter().collect();
+        }
+        None => {
+            let mut merged: BTreeMap<i64, i64> = BTreeMap::new();
+            for child in &node.dependencies {
+                let entry = merged.entry(child.type_id).or_insert(0);
+                *entry = entry.checked_add(child.quantity_required)?;
+            }
+            jobs.insert(
+                node.type_id,
+                JobLine {
+                    product_type_id: node.type_id,
+                    blueprint_type_id: blueprint,
+                    production_activity_id: activity,
+                    runs,
+                    output_quantity: node.quantity_required,
+                    materials: merged.into_iter().collect(),
+                },
+            );
+        }
+    }
+    for child in &node.dependencies {
+        plan_walk(industry_data, child, buy_type_ids, jobs, purchases)?;
+    }
+    Some(())
+}
+
+/// Aggregate a chain built by [`build_chain`] into job runs and
+/// purchase leaves under the caller's buy set (types to purchase
+/// instead of produce). Returns `None` when any produced node no
+/// longer resolves to exactly one producing blueprint in
+/// `industry_data` (the tree and the data disagree) or any checked
+/// sum overflows `i64`. With an empty buy set the purchases are
+/// exactly the tree's leaves — the Sankey-DAG valuation layer
+/// asserts that equivalence as its own oracle.
+pub fn build_plan(
+    industry_data: &IndustryRef,
+    tree: &ChainNode,
+    buy_type_ids: &HashSet<i64>,
+) -> Option<BuildPlan> {
+    let mut jobs: BTreeMap<i64, JobLine> = BTreeMap::new();
+    let mut purchases: BTreeMap<i64, i64> = BTreeMap::new();
+    plan_walk(industry_data, tree, buy_type_ids, &mut jobs, &mut purchases)?;
+    let mut total_runs: i64 = 0;
+    for job in jobs.values() {
+        total_runs = total_runs.checked_add(job.runs)?;
+    }
+    Some(BuildPlan {
+        jobs: jobs.into_values().collect(),
+        purchases: purchases.into_iter().collect(),
+        total_runs,
+    })
 }
 
 /// The renderer's one call: parse the quantity text and build the chain,
@@ -711,5 +838,92 @@ mod tests {
         assert_eq!(max_depth, 7);
         assert_eq!(max_nodes, 2265);
         assert_eq!(cycle_trees, 51);
+    }
+
+    #[test]
+    fn build_plan_all_build_aggregates_jobs_and_leaves() {
+        let fx = fixture();
+        let tree = build_chain(&fx, 300, 6).expect("300 x6");
+        let plan = build_plan(&fx, &tree, &HashSet::new()).expect("plan");
+        // Hand-derived from the fixture tree above: 300 runs 6
+        // (batch 1), 200 runs ceil(12/10) = 2; raw 34 appears as
+        // 30 direct + 14 through 200 = 44 purchased.
+        assert_eq!(
+            plan.jobs,
+            vec![
+                JobLine {
+                    product_type_id: 200,
+                    blueprint_type_id: 101,
+                    production_activity_id: 11,
+                    runs: 2,
+                    output_quantity: 12,
+                    materials: vec![(34, 14)],
+                },
+                JobLine {
+                    product_type_id: 300,
+                    blueprint_type_id: 100,
+                    production_activity_id: 1,
+                    runs: 6,
+                    output_quantity: 6,
+                    materials: vec![(34, 30), (200, 12)],
+                },
+            ]
+        );
+        assert_eq!(plan.purchases, vec![(34, 44)]);
+        assert_eq!(plan.total_runs, 8);
+    }
+
+    #[test]
+    fn build_plan_buy_toggle_prunes_the_subtree() {
+        let fx = fixture();
+        let tree = build_chain(&fx, 300, 6).expect("300 x6");
+        let buy: HashSet<i64> = [200].into_iter().collect();
+        let plan = build_plan(&fx, &tree, &buy).expect("plan");
+        assert_eq!(plan.jobs.len(), 1);
+        assert_eq!(plan.jobs[0].product_type_id, 300);
+        assert_eq!(plan.jobs[0].runs, 6);
+        // 200 is bought whole (12); its own 14 of raw 34 vanish
+        // from the purchase list, the direct 30 remain.
+        assert_eq!(plan.purchases, vec![(34, 30), (200, 12)]);
+        assert_eq!(plan.total_runs, 6);
+    }
+
+    #[test]
+    fn build_plan_cycle_leaf_stays_a_purchase_credit() {
+        let fx = fixture();
+        let tree = build_chain(&fx, 400, 1).expect("400 x1");
+        let plan = build_plan(&fx, &tree, &HashSet::new()).expect("plan");
+        // The 400 -> 401 -> 400 cycle leaf (quantity 3) is a
+        // purchase demand, never dropped and never expanded.
+        assert_eq!(plan.purchases, vec![(34, 2), (400, 3)]);
+        assert_eq!(plan.jobs.len(), 2);
+        assert_eq!(plan.total_runs, 2);
+    }
+
+    #[test]
+    fn build_plan_overflow_and_stale_data_are_none() {
+        let fx = fixture();
+        let raw = |quantity_required: i64| ChainNode {
+            type_id: 34,
+            quantity_required,
+            production_activity_id: None,
+            kind: ChainNodeKind::RawMaterial,
+            dependencies: Vec::new(),
+        };
+        let tree = ChainNode {
+            type_id: 300,
+            quantity_required: 1,
+            production_activity_id: Some(1),
+            kind: ChainNodeKind::Produced,
+            dependencies: vec![raw(i64::MAX), raw(i64::MAX)],
+        };
+        assert_eq!(build_plan(&fx, &tree, &HashSet::new()), None);
+        // A tree built from richer data must not plan against an
+        // empty catalogue: the single-producer check refuses.
+        let tree = build_chain(&fx, 300, 1).expect("300 x1");
+        assert_eq!(
+            build_plan(&IndustryRef::default(), &tree, &HashSet::new()),
+            None
+        );
     }
 }

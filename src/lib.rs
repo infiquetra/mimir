@@ -20,6 +20,7 @@ pub mod error;
 pub mod esi;
 pub mod exploration;
 pub mod fitting;
+pub mod industry_dag;
 pub mod invention_calculator;
 pub mod mining;
 pub mod names;
