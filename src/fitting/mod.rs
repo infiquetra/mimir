@@ -12,6 +12,7 @@ pub mod dogma_pipeline;
 pub mod dps;
 pub mod editor;
 pub mod eft;
+pub mod polar_envelope;
 pub mod propulsion;
 pub mod resources;
 pub mod saved_copy;
@@ -56,6 +57,11 @@ pub use eft::{
     parse_eft, EftImportOutcome, ImportFatal, ImportFormat, ImportIssue, ImportIssueKind,
     ImportReport, ImportSection, ImportedCharge, ImportedFitting, ImportedItem,
     MAX_EFT_IMPORT_BYTES, MAX_EFT_IMPORT_LINES, MAX_STACK_QUANTITY,
+};
+pub use polar_envelope::{
+    build_grid, expected_hit_multiplier, missile_application, turret_application,
+    turret_chance_to_hit, weapon_options, MissileParams, PolarGrid, TurretParams, WeaponOption,
+    WeaponOptions, WeaponParams, DEFAULT_MAX_TRANSVERSAL_MS, GRID_CELLS,
 };
 pub use propulsion::{
     align_time_secs, fitting_propulsion, mass_with_percent, propelled_max_velocity,

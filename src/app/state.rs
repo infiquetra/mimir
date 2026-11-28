@@ -13,6 +13,7 @@ use std::sync::Arc;
 use crate::daemon::{ClipboardKind, LogEvent, LogEventKind};
 use crate::esi::endpoints::WriteFailureClass;
 use crate::esi::models::*;
+use crate::fitting::dogma_pipeline::ModuleState;
 use crate::fitting::editor::{BrowserRow, ShipRow};
 use crate::fitting::eft::{ImportSection, ImportedFitting};
 use crate::invention_calculator::{
@@ -997,6 +998,25 @@ pub struct AppState {
     pub fittings_write_in_flight: Option<FittingWriteInFlight>,
     pub fittings_write_generation: u64,
     pub fittings_pending_selection: Option<(i64, i64)>,
+    // Radial fitting wheel + polar envelope view state
+    // (#640). Memory only, like the editor state above:
+    // module activation states keyed by (fitting id, slot
+    // flag) with the draft under id -1 (the synthesized
+    // draft fitting id), the envelope's selected weapon
+    // flag per fitting, and the pilot-chosen target
+    // signature radius per fitting in metres (absent
+    // reads as 40 m in the view). Cleared wherever the
+    // editor state clears so no character's wheel bleeds
+    // across.
+    pub fittings_module_states: HashMap<(i64, String), ModuleState>,
+    /// Selected polar weapon flag per fitting id (#640
+    /// repair: keyed by fitting, never one shared flag that
+    /// silently selects whatever sits in that slot on the
+    /// next fitting; the draft keys under -1).
+    pub fittings_polar_weapons: HashMap<i64, String>,
+    /// Chosen polar target signature radius (metres) per
+    /// fitting id; absent reads as the 40 m frigate preset.
+    pub fittings_polar_target_sigs: HashMap<i64, f64>,
     // View-local skill-plan state (design section 7). The loaded
     // plans are storage-confirmed truth (or the demo applier's);
     // everything else is memory-only view state: selection,
@@ -1423,6 +1443,13 @@ impl AppState {
                 self.fittings_editor_quantity.clear();
                 self.fittings_editor_charge.clear();
                 self.fittings_editor_name = None;
+                // Wheel/envelope state is per-character working
+                // state too (#640): module states, the selected
+                // envelope weapon, and the target assumption
+                // never carry across a character switch.
+                self.fittings_module_states.clear();
+                self.fittings_polar_weapons.clear();
+                self.fittings_polar_target_sigs.clear();
                 self.fittings_browser_section = ImportSection::High;
                 self.fittings_browser_search.clear();
                 self.fittings_browser_rows.clear();
@@ -1673,6 +1700,9 @@ impl AppState {
             self.fittings_editor_quantity.clear();
             self.fittings_editor_charge.clear();
             self.fittings_editor_name = None;
+            self.fittings_module_states.clear();
+            self.fittings_polar_weapons.clear();
+            self.fittings_polar_target_sigs.clear();
             self.fittings_browser_section = ImportSection::High;
             self.fittings_browser_search.clear();
             self.fittings_browser_rows.clear();
@@ -1781,6 +1811,9 @@ impl AppState {
             self.fittings_ship_change_search.clear();
             self.fittings_ship_rows.clear();
             self.fittings_ship_rows_built = false;
+            self.fittings_module_states.clear();
+            self.fittings_polar_weapons.clear();
+            self.fittings_polar_target_sigs.clear();
             self.fittings_write_needs_reauthorize = false;
             self.fittings_write_confirm = None;
             self.fittings_write_requested = None;
@@ -1903,6 +1936,9 @@ impl AppState {
         self.fittings_write_needs_reauthorize = false;
         self.fittings_write_confirm = None;
         self.fittings_write_requested = None;
+        self.fittings_module_states.clear();
+        self.fittings_polar_weapons.clear();
+        self.fittings_polar_target_sigs.clear();
         // Preserve `fittings_write_in_flight` across mode switches so the global
         // single-flight guard stays intact until the live HTTP task finishes
         // (matching `set_active_character` and `remove_character`), while bumping

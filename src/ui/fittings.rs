@@ -17,6 +17,8 @@ use crate::fitting::active_repair::{fitting_active_repair, FittingActiveRepair};
 use crate::fitting::bay_usage::{bay_usage, BayBudget, BayUsage, BayUsageOutcome};
 use crate::fitting::calibration::{rig_calibration, CalibrationBudget, CalibrationOutcome};
 use crate::fitting::dna::parse_import;
+use crate::fitting::dogma_catalogue::DogmaCatalogue;
+use crate::fitting::dogma_pipeline::ModuleState;
 use crate::fitting::dps::{fitting_dps, FamilyDps, FittingDps, FittingDpsOutcome};
 use crate::fitting::editor::{
     add_item as editor_add_item, browser_candidates, change_ship as editor_change_ship,
@@ -27,6 +29,7 @@ use crate::fitting::editor::{
 use crate::fitting::eft::{
     EftImportOutcome, ImportFormat, ImportIssue, ImportSection, ImportedFitting,
 };
+use crate::fitting::polar_envelope::{weapon_options, DEFAULT_MAX_TRANSVERSAL_MS};
 #[cfg(test)]
 use crate::fitting::resources::fitting_resources;
 use crate::fitting::resources::{
@@ -62,9 +65,14 @@ use crate::fitting::write_map::{build_save_request, DropReason, DroppedFittingIt
 use crate::names::fitting_types::FittingTypes;
 use crate::names::resolver::NameResolver;
 use crate::names::sde::Sde;
+use crate::ui::canvases::polar_wgpu::{show_polar_envelope, PolarInput};
+use crate::ui::canvases::radial_fit::{
+    build_wheel_model, module_state_label, next_module_state, show_radial_wheel,
+};
 use crate::ui::portraits::{
     ensure_type_icon_requested, show_type_icon, PortraitImageCache, TYPE_ICON_PX,
 };
+use eframe::egui_wgpu::wgpu::TextureFormat;
 use std::collections::HashMap;
 
 pub const FITTINGS_RENDER_MAX: usize = 100;
@@ -1769,6 +1777,8 @@ fn clear_editor_state(state: &mut AppState) {
     state.fittings_ship_rows.clear();
     state.fittings_ship_rows_built = false;
     state.fittings_write_confirm = None;
+    // Draft wheel markers die with the draft (#640).
+    clear_draft_wheel_state(state);
 }
 
 /// Install a created draft exactly as a successful import
@@ -3968,6 +3978,184 @@ fn slot_layout_lines(layout: &SlotLayout) -> Vec<(String, bool)> {
     lines
 }
 
+const FITTINGS_WHEEL_HEADING: &str = "Fitting wheel";
+const FITTINGS_POLAR_HEADING: &str = "Polar damage application";
+
+/// Representative target signature radii (metres) offered
+/// for the polar envelope. Planning assumptions chosen by
+/// the pilot, disclosed as such in the popover — never a
+/// claim about any specific hull's exact radius.
+const POLAR_TARGET_PRESETS: [(&str, f64); 4] = [
+    ("Frigate (40 m)", 40.0),
+    ("Cruiser (130 m)", 130.0),
+    ("Battleship (400 m)", 400.0),
+    ("Capital (3,000 m)", 3000.0),
+];
+
+/// Draft-scoped wheel state (fitting id -1) dies with the
+/// draft, like the editor quantity/charge maps.
+fn clear_draft_wheel_state(state: &mut AppState) {
+    state
+        .fittings_module_states
+        .retain(|(fitting_id, _), _| *fitting_id != -1);
+    state.fittings_polar_weapons.remove(&-1);
+    state.fittings_polar_target_sigs.remove(&-1);
+}
+
+/// Radial fitting wheel + WGSL polar envelope for one
+/// fitting (#640). Fed by the same slot-layout / resources /
+/// calibration / resistance calculators as the text panels
+/// below, and by base dogma weapon values for the envelope.
+#[allow(clippy::too_many_arguments)]
+fn render_radial_wheel_and_polar(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    fitting: &CharacterFitting,
+    imported: Option<&ImportedFitting>,
+    resolver: &NameResolver,
+    fitting_types: Option<&FittingTypes>,
+    dogma: Option<&DogmaCatalogue>,
+    dogma_load_failed: bool,
+    gpu_format: Option<TextureFormat>,
+    levels: Option<ResourceSkillLevels>,
+    salt: &'static str,
+) {
+    ui.heading(FITTINGS_WHEEL_HEADING);
+    widgets::provenance_popover(
+        ui,
+        "About the fitting wheel",
+        "Rings show this hull's real slot layout (High, Medium, Low, Rig, and Subsystem on tech-3 hulls) with fitted modules placed by their slot flags. Clicking a fitted module cycles its planning state (Online, Active, Overheated, Offline) on this wheel only; the saved fitting and the statistics panels below never change. Offline modules contribute no bonuses and no CPU or powergrid need to the wheel's arcs and resist bars. Overheated is a marker only: the bundled calculators behind these arcs carry no overheat bonus data, so an overheated module still reads at its online values here. CPU, powergrid, and calibration arcs and the resist bars otherwise read the same calculators as the text panels below.",
+    );
+    let model = build_wheel_model(
+        fitting,
+        fitting_types,
+        resolver,
+        &state.fittings_module_states,
+        levels,
+    );
+    if let Some(flag) = show_radial_wheel(ui, &model, salt) {
+        let current = state
+            .fittings_module_states
+            .get(&(fitting.fitting_id, flag.clone()))
+            .copied()
+            .unwrap_or(ModuleState::Online);
+        let next = next_module_state(current);
+        tracing::info!(
+            "[FITTING] radial module state cycled to {}",
+            module_state_label(next)
+        );
+        state
+            .fittings_module_states
+            .insert((fitting.fitting_id, flag), next);
+    }
+
+    ui.heading(FITTINGS_POLAR_HEADING);
+    widgets::provenance_popover(
+        ui,
+        "About the polar envelope",
+        "Expected damage application by range (across) and target transversal or velocity (up), from EVE's turret tracking formula (with the wrecking/glancing hit-quality average) and missile application formula at base dogma values: skills, ammo modifiers, hull bonuses, and implants are not applied. Target signature choices are representative planning assumptions. On a GPU frame the same math runs per pixel in WGSL; headless windows draw the identical CPU grid instead. Contours mark 25, 50, 75, and 90 percent application.",
+    );
+    let (Some(catalogue), Some(dogma)) = (fitting_types, dogma) else {
+        if fitting_types.is_none() {
+            ui.label("Polar envelope unavailable: bundled fitting data has not loaded.");
+        } else if dogma_load_failed {
+            // The shared catalogue caches its failure for
+            // the process (OnceLock), so this is a terminal
+            // error state, never eternal loading; a restart
+            // is the only retry the pattern allows.
+            ui.label("Weapon application data failed to load. Restart Alidade to try again; the rest of this fitting still works without the envelope.");
+        } else {
+            ui.label("Weapon application data is still loading.");
+        }
+        return;
+    };
+    let weapons = weapon_options(fitting, imported, catalogue, dogma);
+    if weapons.options.is_empty() {
+        if weapons.unloaded_launchers > 0 {
+            ui.label("No envelope for this fitting yet: missile weapons need their loaded charge recorded in an imported fitting draft, and no turret here carries tracking data.");
+        } else if weapons.excluded_weapons > 0 {
+            ui.label("No envelope for this fitting yet: its weapons carry no bundled tracking or missile application data.");
+        } else {
+            ui.label("No turret or launcher weapons on this fitting.");
+        }
+        return;
+    }
+    // Weapon and target choices are keyed by this fitting
+    // (draft under -1), so switching fittings can never
+    // silently select whatever weapon shares the old flag.
+    let target_sig = state
+        .fittings_polar_target_sigs
+        .get(&fitting.fitting_id)
+        .copied()
+        .filter(|sig| *sig > 0.0 && sig.is_finite())
+        .unwrap_or(40.0);
+    let selected_index = state
+        .fittings_polar_weapons
+        .get(&fitting.fitting_id)
+        .and_then(|flag| {
+            weapons
+                .options
+                .iter()
+                .position(|option| &option.flag == flag)
+        })
+        .unwrap_or(0);
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Weapon:");
+        for (index, option) in weapons.options.iter().enumerate() {
+            let mut label = resolver.name(option.module_type_id).to_string();
+            if let Some(charge_id) = option.charge_type_id {
+                label.push_str(" + ");
+                label.push_str(&resolver.name(charge_id));
+            }
+            if ui
+                .selectable_label(index == selected_index, label)
+                .clicked()
+            {
+                tracing::info!("[FITTING] polar envelope weapon selected");
+                state
+                    .fittings_polar_weapons
+                    .insert(fitting.fitting_id, option.flag.clone());
+            }
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Target:");
+        for (label, sig) in POLAR_TARGET_PRESETS {
+            let selected = (target_sig - sig).abs() < 0.5;
+            if ui.selectable_label(selected, label).clicked() {
+                tracing::info!("[FITTING] polar envelope target selected sig_m={sig}");
+                state
+                    .fittings_polar_target_sigs
+                    .insert(fitting.fitting_id, sig);
+            }
+        }
+    });
+    let chosen = &weapons.options[selected_index];
+    show_polar_envelope(
+        ui,
+        salt,
+        &PolarInput {
+            params: chosen.params,
+            target_sig_radius_m: target_sig,
+            max_transversal_ms: DEFAULT_MAX_TRANSVERSAL_MS,
+        },
+        gpu_format,
+    );
+    ui.label("Damage application by range (across) and transversal or velocity (up); greener applies more.");
+    if weapons.excluded_weapons > 0 {
+        ui.label(format!(
+            "{} fitted weapon(s) have no bundled application data and are not shown.",
+            weapons.excluded_weapons
+        ));
+    }
+    if weapons.unloaded_launchers > 0 {
+        ui.label(format!(
+            "{} launcher(s) are not shown: their loaded charge is not recorded on this surface.",
+            weapons.unloaded_launchers
+        ));
+    }
+}
+
 /// Slot layout block shared by the saved and imported
 /// fitting details (slot layout design section 6). Depends
 /// only on the fitting and the catalogue: no skill levels,
@@ -4017,6 +4205,9 @@ fn fittings_draft_editor_panel(
     state: &mut AppState,
     fitting_types: Option<&FittingTypes>,
     sde: &Sde,
+    dogma: Option<&DogmaCatalogue>,
+    dogma_load_failed: bool,
+    gpu_format: Option<TextureFormat>,
 ) {
     let Some(catalogue) = fitting_types else {
         return;
@@ -4274,6 +4465,20 @@ fn fittings_draft_editor_panel(
             .skills
             .as_ready()
             .map(|data| resource_skill_levels(&data.skills));
+        let draft_resolver = imported.name_resolver();
+        render_radial_wheel_and_polar(
+            ui,
+            state,
+            &synth,
+            Some(&imported),
+            &draft_resolver,
+            fitting_types,
+            dogma,
+            dogma_load_failed,
+            gpu_format,
+            levels,
+            "draft",
+        );
         render_fitting_resources(ui, &synth, fitting_types, levels, sde);
         render_rig_calibration(ui, &synth, fitting_types);
         render_bay_usage(ui, &synth, fitting_types);
@@ -4598,6 +4803,7 @@ fn fittings_import_controls_panel(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_saved_fitting_detail(
     ui: &mut egui::Ui,
     state: &mut AppState,
@@ -4606,6 +4812,9 @@ fn show_saved_fitting_detail(
     fitting_types: Option<&FittingTypes>,
     sde: &Sde,
     cache: &mut PortraitImageCache,
+    dogma: Option<&DogmaCatalogue>,
+    dogma_load_failed: bool,
+    gpu_format: Option<TextureFormat>,
 ) {
     let display_name = fitting_display_name(&selected.name);
     ui.heading(display_name.clone());
@@ -4626,16 +4835,29 @@ fn show_saved_fitting_detail(
             ui.label(sanitized);
         }
     }
+    let levels = state
+        .skills
+        .as_ready()
+        .map(|data| resource_skill_levels(&data.skills));
+    render_radial_wheel_and_polar(
+        ui,
+        state,
+        selected,
+        None,
+        resolver,
+        fitting_types,
+        dogma,
+        dogma_load_failed,
+        gpu_format,
+        levels,
+        "saved",
+    );
     let item_rows = fitting_item_rows(selected, resolver);
     if item_rows.is_empty() {
         ui.label("This fitting has no items to show.");
     } else {
         render_fitting_items(ui, &item_rows, Some((state, cache)));
     }
-    let levels = state
-        .skills
-        .as_ready()
-        .map(|data| resource_skill_levels(&data.skills));
     render_fitting_resources(ui, selected, fitting_types, levels, sde);
     render_rig_calibration(ui, selected, fitting_types);
     render_bay_usage(ui, selected, fitting_types);
@@ -4856,6 +5078,7 @@ fn show_saved_fitting_detail(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_saved_fittings_section(
     ui: &mut egui::Ui,
     state: &mut AppState,
@@ -4863,6 +5086,9 @@ fn show_saved_fittings_section(
     fitting_types: Option<&FittingTypes>,
     sde: &Sde,
     cache: &mut PortraitImageCache,
+    dogma: Option<&DogmaCatalogue>,
+    dogma_load_failed: bool,
+    gpu_format: Option<TextureFormat>,
 ) {
     let snapshot: LoadState<FittingsData> = state.fittings.clone();
     match snapshot {
@@ -4971,6 +5197,9 @@ fn show_saved_fittings_section(
                                     fitting_types,
                                     sde,
                                     cache,
+                                    dogma,
+                                    dogma_load_failed,
+                                    gpu_format,
                                 ),
                                 None => {
                                     widgets::empty_panel(
@@ -5015,6 +5244,7 @@ fn ensure_ship_rows_built(state: &mut AppState, catalogue: &FittingTypes) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut egui::Ui,
     state: &mut AppState,
@@ -5022,6 +5252,9 @@ pub fn show(
     fitting_types: Option<&FittingTypes>,
     sde: &Sde,
     cache: &mut PortraitImageCache,
+    dogma: Option<&DogmaCatalogue>,
+    dogma_load_failed: bool,
+    gpu_format: Option<TextureFormat>,
 ) {
     ui.heading("Fittings");
     cache.prune(state);
@@ -5039,9 +5272,27 @@ pub fn show(
     fittings_write_reauthorize_panel(ui, state);
 
     // 1. Active in-memory draft editor first when a draft exists.
-    fittings_draft_editor_panel(ui, state, fitting_types, sde);
+    fittings_draft_editor_panel(
+        ui,
+        state,
+        fitting_types,
+        sde,
+        dogma,
+        dogma_load_failed,
+        gpu_format,
+    );
     // 2. Saved fittings workspace (two-pane list + stats detail).
-    show_saved_fittings_section(ui, state, resolver, fitting_types, sde, cache);
+    show_saved_fittings_section(
+        ui,
+        state,
+        resolver,
+        fitting_types,
+        sde,
+        cache,
+        dogma,
+        dogma_load_failed,
+        gpu_format,
+    );
     // 3. Import EFT/DNA and collapsed "Start a new fitting" ship chooser.
     fittings_import_controls_panel(ui, state, fitting_types);
 }
@@ -6263,27 +6514,29 @@ mod tests {
         let catalogue = FittingTypes::load_bundled().expect("bundled catalogue loads");
 
         // Demo Brawler (Rifter, 130.0 tf / 41.0 MW): Damage Control
-        // II + 2x Gistum hardener counted; blueprint, ore, and
-        // the catalogue-absent rig excluded on both dimensions
-        // (docs/output-bonuses-design.md pin 4: the absent
-        // rig is counted, not dismissed as a rig).
+        // II (30/1) + 200mm AutoCannon I (9/4; the real turret
+        // the polar envelope needs, #640 repair) + one Gistum
+        // hardener (27/1) counted = 66 CPU, 6 PG; blueprint,
+        // ore, and the catalogue-absent rig excluded on both
+        // dimensions (docs/output-bonuses-design.md pin 4:
+        // the absent rig is counted, not dismissed as a rig).
         let brawler = match fitting_resources(&find("Demo Brawler"), &catalogue) {
             FittingResources::Available { cpu, power } => (cpu, power),
             FittingResources::ShipNoOutput => panic!("Demo Brawler must have ship output"),
         };
-        assert_close(brawler.0.used, 84.0);
+        assert_close(brawler.0.used, 66.0);
         assert_close(brawler.0.output, 130.0);
-        assert_close(brawler.1.used, 3.0);
+        assert_close(brawler.1.used, 6.0);
         assert_close(brawler.1.output, 41.0);
         assert_eq!(brawler.0.excluded_modules, 3);
         assert_eq!(brawler.1.excluded_modules, 3);
         assert_eq!(
             resource_line("CPU", &brawler.0, "tf"),
-            "CPU: 84.0 tf of 130.0 tf used (46.0 tf left)"
+            "CPU: 66.0 tf of 130.0 tf used (64.0 tf left)"
         );
         assert_eq!(
             resource_line("Power grid", &brawler.1, "MW"),
-            "Power grid: 3.0 MW of 41.0 MW used (38.0 MW left)"
+            "Power grid: 6.0 MW of 41.0 MW used (35.0 MW left)"
         );
         // Output-bonus identity (design section 8, pin 4): no
         // demo fitting fits an output carrier, so outputs and
@@ -6836,11 +7089,11 @@ mod tests {
         };
         assert_eq!(
             resource_line("CPU", &brawler.0, "tf"),
-            "CPU: 84.0 tf of 130.0 tf used (46.0 tf left)"
+            "CPU: 66.0 tf of 130.0 tf used (64.0 tf left)"
         );
         assert_eq!(
             resource_line("Power grid", &brawler.1, "MW"),
-            "Power grid: 3.0 MW of 51.3 MW used (48.3 MW left)"
+            "Power grid: 6.0 MW of 51.3 MW used (45.3 MW left)"
         );
         assert_eq!(brawler.0.excluded_modules, 3);
         assert_eq!(brawler.1.excluded_modules, 3);
@@ -6871,11 +7124,11 @@ mod tests {
         assert_eq!(brawler.1.unreduced_modules, 0);
         assert_eq!(
             base_need_line("CPU", &brawler.0, "tf"),
-            "CPU need before skill reductions: 84.0 tf."
+            "CPU need before skill reductions: 66.0 tf."
         );
         assert_eq!(
             base_need_line("Power grid", &brawler.1, "MW"),
-            "Power grid need before skill reductions: 3.0 MW."
+            "Power grid need before skill reductions: 6.0 MW."
         );
         assert_eq!(
             need_reduction_line(
@@ -7791,9 +8044,9 @@ mod tests {
         assert_eq!(
             bonused_for(&find("Demo Brawler")),
             [
-                "Module capacitor use: 5.3 GJ/s",
+                "Module capacitor use: 2.7 GJ/s",
                 "Capacitor peak recharge: 5.0 GJ/s",
-                "Depletes in about 234s",
+                "Stable at 70%",
                 "5 fitted modules are not counted because their base capacitor use is not in Mimir's bundled item data.",
                 "1 fitted module is not in Mimir's bundled item data, so any capacitor bonus from it is not counted.",
             ],
@@ -7812,8 +8065,9 @@ mod tests {
     }
 
     // Demo story (design section 7, verified by the pure
-    // module's pins): Demo Brawler 1 (Rifter 587, 2× type
-    // 2050), Mission Runner 2 (Rifter 587, no counted
+    // module's pins): Demo Brawler 1 (Rifter 587, 1× type
+    // 2050 plus the zero-cap 200mm AutoCannon I, #640
+    // repair), Mission Runner 2 (Rifter 587, no counted
     // drains), Demo Runner 10 (Punisher 597, 1× type 2050).
     // Built from the real demo fixture over the real
     // catalogue, so fixture or catalogue drift fails here.
@@ -7843,16 +8097,16 @@ mod tests {
             cap_stability_lines(&fitting_cap_stability(fitting, &catalogue))
         };
 
-        // 2 × (32.0 / 12.0) = 64.0 / 12.0 = 5.333... GJ/s
-        // already exceeds the 5.0 GJ/s peak, so the event
-        // simulation depletes at the failing activation,
-        // 234.0 s exactly.
+        // One counted drain: 32.0 / 12.0 = 2.666... GJ/s
+        // (the AutoCannon's bundled capacitor need is a
+        // real 0.0) against the Rifter 5.0 GJ/s peak; the
+        // solver's equilibrium renders as stable at 70%.
         assert_eq!(
             lines_for(&find("Demo Brawler")),
             [
-                "Module capacitor use: 5.3 GJ/s",
+                "Module capacitor use: 2.7 GJ/s",
                 "Capacitor peak recharge: 5.0 GJ/s",
-                "Depletes in about 234s",
+                "Stable at 70%",
                 "5 fitted modules are not counted because their base capacitor use is not in Mimir's bundled item data.",
             ]
         );
@@ -8472,13 +8726,17 @@ mod tests {
             }
         };
 
-        // Demo Brawler (Rifter; DC II + two Gistum C-Type
-        // hardeners; rig type 1535 has no catalogue row).
+        // Demo Brawler (Rifter; DC II + one Gistum C-Type
+        // hardener — the other high slot is now the 200mm
+        // AutoCannon I, #640 repair; rig type 1535 has no
+        // catalogue row). Shield resonance = base x0.875
+        // (DC mul) x(1-0.375) (one hardener percent, no
+        // stacking partner): EM (1-1.0x0.546875)=45.3%.
         let brawler = bonused_for(&find("Demo Brawler"));
         assert_eq!(
             ship_resistance_lines(&brawler.resistances),
             [
-                "Shield resistances: EM 63.1%, Thermal 70.5%, Kinetic 77.9%, Explosive 81.6%",
+                "Shield resistances: EM 45.3%, Thermal 56.3%, Kinetic 67.2%, Explosive 72.7%",
                 "Armor resistances: EM 66.0%, Thermal 44.8%, Kinetic 36.3%, Explosive 23.5%",
                 "Hull resistances: EM 59.8%, Thermal 59.8%, Kinetic 59.8%, Explosive 59.8%",
             ]
@@ -10445,10 +10703,12 @@ mod tests {
         // turret 3, launcher 2). Flag-driven counting: LoSlot0
         // 2048 -> low 1 of 4 (4 - 1 = 3 left); MedSlot0 2049
         // and MedSlot1 1225 -> medium 2 of 3 (3 - 2 = 1 left);
-        // HiSlot0/HiSlot1 with 2050 (catalogued, no hardpoint
-        // marker) -> high 2 of 3 (3 - 2 = 1 left), turret 0 of
-        // 3 (3 - 0 = 3 left), launcher 0 of 2 (2 - 0 = 2 left),
-        // excluded 0; RigSlot0 1535 (absent from the
+        // HiSlot0 with the 200mm AutoCannon I (486, turret
+        // hardpoint marker; #640 repair) and HiSlot1 with
+        // 2050 (catalogued, no marker) -> high 2 of 3
+        // (3 - 2 = 1 left), turret 1 of 3 (3 - 1 = 2 left),
+        // launcher 0 of 2 (2 - 0 = 2 left), excluded 0;
+        // RigSlot0 1535 (absent from the
         // catalogue) -> rig 1 of 3 (3 - 1 = 2 left); the
         // SubSystemSlot0 row has no subsystem dimension on the
         // Rifter, so no subsystem line and no exclusion.
@@ -10456,7 +10716,7 @@ mod tests {
         assert!(!brawler.subsystem_layout);
         assert!(brawler.subsystem.is_none());
         let turret = brawler.turret.expect("Rifter carries turret hardpoints");
-        assert_eq!(turret.used, 0);
+        assert_eq!(turret.used, 1);
         assert_eq!(turret.capacity, 3);
         assert_eq!(turret.excluded_modules, 0);
         let launcher = brawler
@@ -10472,7 +10732,7 @@ mod tests {
                 ("Medium slots: 2 of 3 used (1 left)".to_string(), false),
                 ("High slots: 2 of 3 used (1 left)".to_string(), false),
                 ("Rigs: 1 of 3 used (2 left)".to_string(), false),
-                ("Turret hardpoints: 0 of 3 used (3 left)".to_string(), false),
+                ("Turret hardpoints: 1 of 3 used (2 left)".to_string(), false),
                 (
                     "Launcher hardpoints: 0 of 2 used (2 left)".to_string(),
                     false
@@ -10856,7 +11116,15 @@ mod tests {
             FittingDpsOutcome::Unavailable => panic!("demo fitting must have damage data"),
         };
 
-        for name in ["Demo Brawler", "Mission Runner", "Demo Runner"] {
+        // The Demo Brawler now carries a real turret with
+        // no charge recorded on the saved surface (#640
+        // repair), so it is exactly one unloaded weapon;
+        // the other demo fits still have none.
+        for (name, unloaded) in [
+            ("Demo Brawler", 1),
+            ("Mission Runner", 0),
+            ("Demo Runner", 0),
+        ] {
             let dps = dps_for(&find(name));
             assert!(dps.turrets.is_none(), "{name} has no turret family");
             assert!(dps.launchers.is_none(), "{name} has no launcher family");
@@ -10868,7 +11136,7 @@ mod tests {
             );
             assert_eq!(drones.excluded_items, 0, "{name} drone excluded");
             assert!(dps.fighters.is_none(), "{name} has no fighter family");
-            assert_eq!(dps.unloaded_weapons, 0, "{name} unloaded");
+            assert_eq!(dps.unloaded_weapons, unloaded, "{name} unloaded");
             assert_eq!(dps.volley, None, "{name} has no volley on saved surface");
             assert_eq!(
                 dps.optimal_range, None,
@@ -10878,7 +11146,14 @@ mod tests {
                 dps.falloff_range, None,
                 "{name} has no falloff range on saved surface"
             );
-            assert_eq!(dps_lines(&dps), ["Drone DPS: 0.0 DPS".to_string()]);
+            let mut expected = vec!["Drone DPS: 0.0 DPS".to_string()];
+            if unloaded > 0 {
+                expected.push(
+                    "1 fitted weapon has no loaded charge listed, so it is not counted above."
+                        .to_string(),
+                );
+            }
+            assert_eq!(dps_lines(&dps), expected, "{name} lines");
         }
 
         // Sample EFT: three 200mm AutoCannon II candidates, one
@@ -12343,7 +12618,7 @@ mod tests {
                 (2048, "Demo Small Railgun", ImportSection::Low, 1),
                 (2049, "Demo Small Afterburner", ImportSection::Medium, 1),
                 (1225, "Demo Small Shield Booster", ImportSection::Medium, 1),
-                (2050, "Demo Light Missile Launcher", ImportSection::High, 1),
+                (486, "200mm AutoCannon I", ImportSection::High, 1),
                 (2050, "Demo Light Missile Launcher", ImportSection::High, 1),
                 (1535, "Demo Small Auxiliary Thruster", ImportSection::Rig, 1),
                 (

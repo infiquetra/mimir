@@ -12,3 +12,4 @@ mod corporation;
 mod exploration;
 mod mining_hud;
 mod pantry;
+mod radial_fit;

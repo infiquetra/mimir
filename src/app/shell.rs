@@ -432,9 +432,20 @@ pub struct MimirApp {
     /// Shared Dogma catalogue, warmed in the background at startup
     /// (#648 repair: OnceLock-cached, never parsed on the UI thread).
     pub dogma_catalogue: Option<Arc<crate::fitting::dogma_catalogue::DogmaCatalogue>>,
+    /// True once the background warm-up landed `None`
+    /// (bundled Dogma failed to load; the shared OnceLock
+    /// caches that failure process-wide). Distinguishes a
+    /// terminal load error from still-loading so views
+    /// never show eternal loading (#640 repair).
+    pub dogma_load_failed: bool,
     pub dogma_receiver: Option<
         std::sync::mpsc::Receiver<Option<Arc<crate::fitting::dogma_catalogue::DogmaCatalogue>>>,
     >,
+    /// `RenderState` target format for this frame's wgpu pass
+    /// (#640): set from the eframe `Frame` in `ui()`; stays
+    /// `None` in the headless kittest shell so GPU canvases
+    /// take their CPU fallback there truthfully.
+    pub wgpu_target_format: Option<eframe::egui_wgpu::wgpu::TextureFormat>,
     pub industry_data: Option<Arc<IndustryRef>>,
     pub planet_schematics: Option<Arc<PlanetSchematicsRef>>,
     pub resolver: NameResolver,
@@ -1532,7 +1543,9 @@ impl MimirApp {
             sde,
             fitting_types,
             dogma_catalogue: None,
+            dogma_load_failed: false,
             dogma_receiver: Some(dogma_receiver),
+            wgpu_target_format: None,
             industry_data,
             planet_schematics,
             resolver,
@@ -6636,14 +6649,31 @@ impl MimirApp {
                 &self.resolver,
                 self.planet_schematics.as_deref(),
             ),
-            View::Fittings => ui::fittings::show(
-                ui,
-                &mut self.state,
-                &self.resolver,
-                self.fitting_types.as_deref(),
-                &self.sde,
-                &mut self.portrait_textures,
-            ),
+            View::Fittings => {
+                if self.dogma_catalogue.is_none() {
+                    if let Some(receiver) = &self.dogma_receiver {
+                        if let Ok(landed) = receiver.try_recv() {
+                            tracing::debug!(
+                                "[FITTING] shared dogma catalogue landed ready={}",
+                                landed.is_some()
+                            );
+                            self.dogma_load_failed = landed.is_none();
+                            self.dogma_catalogue = landed;
+                        }
+                    }
+                }
+                ui::fittings::show(
+                    ui,
+                    &mut self.state,
+                    &self.resolver,
+                    self.fitting_types.as_deref(),
+                    &self.sde,
+                    &mut self.portrait_textures,
+                    self.dogma_catalogue.as_deref(),
+                    self.dogma_load_failed,
+                    self.wgpu_target_format,
+                )
+            }
             View::Settings => ui::settings::show(ui, &mut self.state),
             View::Exploration => ui::exploration::show(ui, &mut self.state),
             View::Pantry => ui::pantry::show(
@@ -6660,6 +6690,7 @@ impl MimirApp {
                                 "[MINING] shared dogma catalogue landed ready={}",
                                 landed.is_some()
                             );
+                            self.dogma_load_failed = landed.is_none();
                             self.dogma_catalogue = landed;
                         }
                     }
@@ -6686,7 +6717,11 @@ impl Drop for MimirApp {
 }
 
 impl eframe::App for MimirApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        // #640: GPU canvases render through egui_wgpu paint
+        // callbacks only when this frame carries a RenderState;
+        // the format is what their pipelines must target.
+        self.wgpu_target_format = frame.wgpu_render_state().map(|state| state.target_format);
         self.show_shell(ui);
     }
 
