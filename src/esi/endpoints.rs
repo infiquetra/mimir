@@ -775,6 +775,308 @@ pub async fn get_alliance(client: &EsiClient, alliance_id: i64) -> AppResult<All
         .await
 }
 
+// ---------------------------------------------------------------------------
+// Corporation workspace (card #649, corporation-module.md §5.2).
+// Every call is authenticated as ONE character: the token always
+// comes from that character's store entry, so an alt's grant can
+// never be substituted. A 403 surfaces as `EsiError::Reauthorize`
+// and the corporation authority turns it into an immediate
+// per-capability revocation. Corporation ids appear only in
+// paths/logs as internal keys, never in UI text.
+// ---------------------------------------------------------------------------
+
+/// Hard cap for one corporation page/cursor job (spec §5.4).
+/// Hitting it is an error, never a silently complete list.
+pub const CORP_MAX_PAGES: u32 = 100;
+
+/// Walk every page of an authenticated `X-Pages` endpoint.
+/// Complete publication only: any page error propagates, and a
+/// walk that ends by cap (rather than by `X-Pages` or a proving
+/// empty page) fails instead of returning a partial list.
+async fn get_corp_pages<T>(client: &EsiClient, path: &str, character_id: i64) -> AppResult<Vec<T>>
+where
+    Vec<T>: serde::de::DeserializeOwned,
+{
+    let mut page = 1u32;
+    let mut all: Vec<T> = Vec::new();
+    loop {
+        let (items, meta) = client
+            .auth_get_page::<Vec<T>>(path, character_id, Some(page))
+            .await?;
+        let count = items.len();
+        all.extend(items);
+        let exhausted = match meta.pages {
+            Some(total) => page >= total,
+            None => count == 0,
+        };
+        if exhausted {
+            return Ok(all);
+        }
+        if page >= CORP_MAX_PAGES {
+            tracing::warn!(
+                "[CORP] incomplete page set at cap path={} character_id={}",
+                path,
+                character_id
+            );
+            return Err(EsiError::Message(format!("[CORP] incomplete page set for {path}")).into());
+        }
+        page += 1;
+    }
+}
+
+/// `GET /characters/{id}/roles/` (scope
+/// `esi-characters.read_corporation_roles.v1`, self only).
+pub async fn get_character_roles(
+    client: &EsiClient,
+    character_id: i64,
+) -> AppResult<CharacterRoles> {
+    tracing::debug!("[CORP] GET /characters/{}/roles/", character_id);
+    client
+        .auth_get(&format!("/characters/{character_id}/roles/"), character_id)
+        .await
+}
+
+/// `GET /characters/{id}/titles/` (scope
+/// `esi-characters.read_titles.v1`, self only).
+pub async fn get_character_titles(
+    client: &EsiClient,
+    character_id: i64,
+) -> AppResult<Vec<CharacterTitleRef>> {
+    tracing::debug!("[CORP] GET /characters/{}/titles/", character_id);
+    client
+        .auth_get(&format!("/characters/{character_id}/titles/"), character_id)
+        .await
+}
+
+/// `GET /corporations/{id}/members/` (scope
+/// `esi-corporations.read_corporation_membership.v1`; any
+/// member, no Director requirement).
+pub async fn get_corporation_members(
+    client: &EsiClient,
+    character_id: i64,
+    corporation_id: i64,
+) -> AppResult<Vec<i64>> {
+    tracing::debug!("[CORP] GET /corporations/{}/members/", corporation_id);
+    client
+        .auth_get(
+            &format!("/corporations/{corporation_id}/members/"),
+            character_id,
+        )
+        .await
+}
+
+/// `GET /corporations/{id}/roles/` (same membership scope;
+/// Director or Personnel Manager server-side).
+pub async fn get_corporation_roles(
+    client: &EsiClient,
+    character_id: i64,
+    corporation_id: i64,
+) -> AppResult<Vec<CorpMemberRoles>> {
+    tracing::debug!("[CORP] GET /corporations/{}/roles/", corporation_id);
+    client
+        .auth_get(
+            &format!("/corporations/{corporation_id}/roles/"),
+            character_id,
+        )
+        .await
+}
+
+/// `GET /corporations/{id}/membertracking/` (scope
+/// `esi-corporations.track_members.v1`; Director).
+pub async fn get_corporation_member_tracking(
+    client: &EsiClient,
+    character_id: i64,
+    corporation_id: i64,
+) -> AppResult<Vec<CorpMemberTracking>> {
+    tracing::debug!(
+        "[CORP] GET /corporations/{}/membertracking/",
+        corporation_id
+    );
+    client
+        .auth_get(
+            &format!("/corporations/{corporation_id}/membertracking/"),
+            character_id,
+        )
+        .await
+}
+
+/// `GET /corporations/{id}/titles/` (scope
+/// `esi-corporations.read_titles.v1`; Director).
+pub async fn get_corporation_titles(
+    client: &EsiClient,
+    character_id: i64,
+    corporation_id: i64,
+) -> AppResult<Vec<CorpTitle>> {
+    tracing::debug!("[CORP] GET /corporations/{}/titles/", corporation_id);
+    client
+        .auth_get(
+            &format!("/corporations/{corporation_id}/titles/"),
+            character_id,
+        )
+        .await
+}
+
+/// `GET /corporations/{id}/members/titles/` (same titles scope).
+pub async fn get_corporation_member_titles(
+    client: &EsiClient,
+    character_id: i64,
+    corporation_id: i64,
+) -> AppResult<Vec<CorpMemberTitle>> {
+    tracing::debug!(
+        "[CORP] GET /corporations/{}/members/titles/",
+        corporation_id
+    );
+    client
+        .auth_get(
+            &format!("/corporations/{corporation_id}/members/titles/"),
+            character_id,
+        )
+        .await
+}
+
+/// `GET /corporations/{id}/divisions/` (scope
+/// `esi-corporations.read_divisions.v1`; Director).
+pub async fn get_corporation_divisions(
+    client: &EsiClient,
+    character_id: i64,
+    corporation_id: i64,
+) -> AppResult<CorpDivisions> {
+    tracing::debug!("[CORP] GET /corporations/{}/divisions/", corporation_id);
+    client
+        .auth_get(
+            &format!("/corporations/{corporation_id}/divisions/"),
+            character_id,
+        )
+        .await
+}
+
+/// `GET /corporations/{id}/assets/` — every page or an error
+/// (scope `esi-assets.read_corporation_assets.v1`; Director).
+pub async fn get_corporation_assets(
+    client: &EsiClient,
+    character_id: i64,
+    corporation_id: i64,
+) -> AppResult<Vec<AssetItem>> {
+    tracing::debug!(
+        "[CORP] GET /corporations/{}/assets/ (all pages)",
+        corporation_id
+    );
+    get_corp_pages(
+        client,
+        &format!("/corporations/{corporation_id}/assets/"),
+        character_id,
+    )
+    .await
+}
+
+/// `POST /corporations/{id}/assets/names/` (same assets scope;
+/// 1–1000 ids per call, chunking is the caller's job).
+pub async fn get_corporation_asset_names(
+    client: &EsiClient,
+    character_id: i64,
+    corporation_id: i64,
+    item_ids: &[i64],
+) -> AppResult<Vec<AssetName>> {
+    tracing::debug!(
+        "[CORP] POST /corporations/{}/assets/names/ count={}",
+        corporation_id,
+        item_ids.len()
+    );
+    if item_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    client
+        .auth_post(
+            &format!("/corporations/{corporation_id}/assets/names/"),
+            character_id,
+            &item_ids.to_vec(),
+        )
+        .await
+}
+
+/// `GET /corporations/{id}/structures/` — every page or an
+/// error (scope `esi-corporations.read_structures.v1`;
+/// Station Manager or Director). One-hour TTL upstream.
+pub async fn get_corporation_structures(
+    client: &EsiClient,
+    character_id: i64,
+    corporation_id: i64,
+) -> AppResult<Vec<CorpStructure>> {
+    tracing::debug!(
+        "[CORP] GET /corporations/{}/structures/ (all pages)",
+        corporation_id
+    );
+    get_corp_pages(
+        client,
+        &format!("/corporations/{corporation_id}/structures/"),
+        character_id,
+    )
+    .await
+}
+
+/// `GET /corporations/{id}/wallets/` (scope
+/// `esi-wallet.read_corporation_wallets.v1`; Accountant,
+/// Junior Accountant, or Director). Balances stay exact JSON
+/// numbers; minor-unit reduction is the corporation module's.
+pub async fn get_corporation_wallets(
+    client: &EsiClient,
+    character_id: i64,
+    corporation_id: i64,
+) -> AppResult<Vec<CorpWalletBalance>> {
+    tracing::debug!("[CORP] GET /corporations/{}/wallets/", corporation_id);
+    client
+        .auth_get(
+            &format!("/corporations/{corporation_id}/wallets/"),
+            character_id,
+        )
+        .await
+}
+
+/// `GET /corporations/{id}/wallets/{division}/journal/` —
+/// every page of the upstream 30-day window or an error.
+pub async fn get_corporation_wallet_journal(
+    client: &EsiClient,
+    character_id: i64,
+    corporation_id: i64,
+    division: u8,
+) -> AppResult<Vec<CorpWalletJournalItem>> {
+    tracing::debug!(
+        "[CORP] GET /corporations/{}/wallets/{}/journal/ (all pages)",
+        corporation_id,
+        division
+    );
+    get_corp_pages(
+        client,
+        &format!("/corporations/{corporation_id}/wallets/{division}/journal/"),
+        character_id,
+    )
+    .await
+}
+
+/// `GET /corporations/{id}/wallets/{division}/transactions/`
+/// from a cursor. `from_id` pages backwards through older
+/// transactions; a short page proves nothing (spec §4.5).
+pub async fn get_corporation_wallet_transactions_from(
+    client: &EsiClient,
+    character_id: i64,
+    corporation_id: i64,
+    division: u8,
+    from_id: Option<i64>,
+) -> AppResult<Vec<CorpWalletTransactionItem>> {
+    tracing::debug!(
+        "[CORP] GET /corporations/{}/wallets/{}/transactions/",
+        corporation_id,
+        division
+    );
+    let path = match from_id {
+        Some(id) => {
+            format!("/corporations/{corporation_id}/wallets/{division}/transactions/?from_id={id}")
+        }
+        None => format!("/corporations/{corporation_id}/wallets/{division}/transactions/"),
+    };
+    client.auth_get(&path, character_id).await
+}
+
 /// True when an endpoint error means "show the re-authorize prompt".
 pub fn needs_reauthorize(error: &crate::error::AppError) -> bool {
     matches!(

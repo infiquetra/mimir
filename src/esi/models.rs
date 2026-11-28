@@ -260,7 +260,7 @@ pub struct CharacterClones {
     pub home_location: Option<HomeLocation>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Standing {
     #[serde(default)]
     pub from_id: i64,
@@ -395,6 +395,262 @@ pub struct CorporationInfo {
     pub tax_rate: Option<f64>,
 }
 
+/// A zero JSON number for `#[serde(default = ...)]` on the exact
+/// money fields below (card #649). Balances stay
+/// `serde_json::Number` so `arbitrary_precision` preserves the
+/// source lexeme for the lossless minor-unit reduction.
+fn zero_number() -> serde_json::Number {
+    serde_json::Number::from(0)
+}
+
+/// `GET /characters/{id}/roles/` — the character's OWN reported
+/// corporation roles. General/HQ/Base/Other stay separate sets;
+/// they are role evidence, never an endpoint authorization
+/// (corporation-module.md §4.2).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CharacterRoles {
+    #[serde(default)]
+    pub roles: Vec<String>,
+    #[serde(default)]
+    pub roles_at_hq: Vec<String>,
+    #[serde(default)]
+    pub roles_at_base: Vec<String>,
+    #[serde(default)]
+    pub roles_at_other: Vec<String>,
+}
+
+/// `GET /characters/{id}/titles/` — one own title assignment.
+/// The display name comes only from the separately gated
+/// corporation title definitions; the id is never rendered.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CharacterTitleRef {
+    #[serde(default)]
+    pub title_id: i64,
+}
+
+/// `GET /corporations/{id}/roles/` — one member's role sets,
+/// including the separately meaningful grantable sets, which
+/// never prove assigned authority by themselves (spec §4.2).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CorpMemberRoles {
+    #[serde(default)]
+    pub character_id: i64,
+    #[serde(default)]
+    pub roles: Vec<String>,
+    #[serde(default)]
+    pub grantable_roles: Vec<String>,
+    #[serde(default)]
+    pub roles_at_hq: Vec<String>,
+    #[serde(default)]
+    pub grantable_roles_at_hq: Vec<String>,
+    #[serde(default)]
+    pub roles_at_base: Vec<String>,
+    #[serde(default)]
+    pub grantable_roles_at_base: Vec<String>,
+    #[serde(default)]
+    pub roles_at_other: Vec<String>,
+    #[serde(default)]
+    pub grantable_roles_at_other: Vec<String>,
+}
+
+/// `GET /corporations/{id}/membertracking/` — reported activity.
+/// Timestamps are historical observations, never live presence.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CorpMemberTracking {
+    #[serde(default)]
+    pub character_id: i64,
+    #[serde(default)]
+    pub base_id: Option<i64>,
+    #[serde(default)]
+    pub location_id: Option<i64>,
+    #[serde(default)]
+    pub logoff_date: Option<String>,
+    #[serde(default)]
+    pub logon_date: Option<String>,
+    #[serde(default)]
+    pub ship_type_id: Option<i64>,
+    #[serde(default)]
+    pub start_date: Option<String>,
+}
+
+/// `GET /corporations/{id}/titles/` — one title definition.
+/// A title's name confers no authority (spec R11).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CorpTitle {
+    #[serde(default)]
+    pub title_id: i64,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub roles: Vec<String>,
+}
+
+/// `GET /corporations/{id}/members/titles/` — title assignments
+/// for one member (ids resolve through `CorpTitle` only).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CorpMemberTitle {
+    #[serde(default)]
+    pub character_id: i64,
+    #[serde(default)]
+    pub titles: Vec<i64>,
+}
+
+/// One custom division name (`GET /corporations/{id}/divisions/`).
+/// Only custom names are returned; absent means "Division n".
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CorpDivisionName {
+    #[serde(default)]
+    pub division: i64,
+    #[serde(default)]
+    pub name: String,
+}
+
+/// `GET /corporations/{id}/divisions/` — custom hangar/wallet
+/// division names (Director-gated, independent of the data).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CorpDivisions {
+    #[serde(default)]
+    pub hangar: Vec<CorpDivisionName>,
+    #[serde(default)]
+    pub wallet: Vec<CorpDivisionName>,
+}
+
+/// One service on an owned structure. `state` keeps the raw
+/// ESI word (`online`/`offline`/`cleanup`/future values).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CorpStructureService {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub state: String,
+}
+
+/// `GET /corporations/{id}/structures/` — one owned Upwell (or
+/// Equinox) structure. `fuel_expires` is the REPORTED depletion
+/// estimate only; it reports no quantity or burn rate (R20).
+/// `name` is absent when ESI returns `structure_name` instead;
+/// both are kept so either compatibility shape parses.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CorpStructure {
+    #[serde(default)]
+    pub structure_id: i64,
+    #[serde(default)]
+    pub type_id: i64,
+    #[serde(default)]
+    pub system_id: i64,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub structure_name: Option<String>,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub services: Option<Vec<CorpStructureService>>,
+    #[serde(default)]
+    pub state_timer_end: Option<String>,
+    #[serde(default)]
+    pub unanchors_at: Option<String>,
+    #[serde(default)]
+    pub reinforce_hour: Option<i64>,
+    #[serde(default)]
+    pub fuel_expires: Option<String>,
+}
+
+impl CorpStructure {
+    /// Reported structure name across ESI compatibility shapes.
+    pub fn reported_name(&self) -> Option<&str> {
+        self.name
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+            .or(self.structure_name.as_deref())
+            .filter(|name| !name.trim().is_empty())
+    }
+}
+
+/// `GET /corporations/{id}/wallets/` — one division balance.
+/// `balance` stays an exact JSON number; reduction to minor
+/// units happens in `corporation::reduce_wallet_balances`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CorpWalletBalance {
+    #[serde(default)]
+    pub division: i64,
+    #[serde(default = "zero_number")]
+    pub balance: serde_json::Number,
+}
+
+impl Default for CorpWalletBalance {
+    fn default() -> Self {
+        Self {
+            division: 0,
+            balance: zero_number(),
+        }
+    }
+}
+
+/// `GET /corporations/{id}/wallets/{division}/journal/` — one
+/// entry. Amount/balance stay exact JSON numbers (nullable per
+/// spec §4.5); reduction happens in the corporation module.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CorpWalletJournalItem {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default)]
+    pub amount: Option<serde_json::Number>,
+    #[serde(default)]
+    pub balance: Option<serde_json::Number>,
+    #[serde(default)]
+    pub date: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub ref_type: String,
+    #[serde(default)]
+    pub first_party_id: Option<i64>,
+    #[serde(default)]
+    pub second_party_id: Option<i64>,
+}
+
+/// `GET /corporations/{id}/wallets/{division}/transactions/` —
+/// one market transaction. `journal_ref_id == -1` means no link.
+/// `unit_price` stays an exact JSON number.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CorpWalletTransactionItem {
+    #[serde(default)]
+    pub transaction_id: i64,
+    #[serde(default)]
+    pub journal_ref_id: i64,
+    #[serde(default)]
+    pub date: String,
+    #[serde(default)]
+    pub type_id: i64,
+    #[serde(default)]
+    pub quantity: i64,
+    #[serde(default = "zero_number")]
+    pub unit_price: serde_json::Number,
+    #[serde(default)]
+    pub is_buy: bool,
+    #[serde(default)]
+    pub client_id: i64,
+    #[serde(default)]
+    pub location_id: i64,
+}
+
+impl Default for CorpWalletTransactionItem {
+    fn default() -> Self {
+        Self {
+            transaction_id: 0,
+            journal_ref_id: 0,
+            date: String::new(),
+            type_id: 0,
+            quantity: 0,
+            unit_price: zero_number(),
+            is_buy: false,
+            client_id: 0,
+            location_id: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AllianceInfo {
     #[serde(default)]
@@ -407,7 +663,7 @@ pub struct AllianceInfo {
     pub executor_corporation_id: Option<i64>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AssetItem {
     #[serde(default)]
     pub item_id: i64,
