@@ -96,6 +96,47 @@ impl GraphLayout {
     }
 }
 
+/// Fit-to-viewport scale for one solved layout (#643 repair
+/// P1-1): the uniform scale that fits the layout extents plus
+/// `pad` graph units on every side inside the viewport, clamped
+/// to `[min_scale, max_scale]`. Degenerate inputs (zero or
+/// non-finite extents/viewport) fall back to `min_scale` rather
+/// than producing NaN geometry; an empty layout fits at 1.0.
+pub fn fit_scale(
+    layout_width: f32,
+    layout_height: f32,
+    viewport_width: f32,
+    viewport_height: f32,
+    pad: f32,
+    min_scale: f32,
+    max_scale: f32,
+) -> f32 {
+    if !min_scale.is_finite() || !max_scale.is_finite() || min_scale <= 0.0 || min_scale > max_scale
+    {
+        return 1.0;
+    }
+    if layout_width <= 0.0 && layout_height <= 0.0 {
+        return 1.0f32.clamp(min_scale, max_scale);
+    }
+    if !layout_width.is_finite()
+        || !layout_height.is_finite()
+        || !viewport_width.is_finite()
+        || !viewport_height.is_finite()
+        || viewport_width <= 0.0
+        || viewport_height <= 0.0
+    {
+        return min_scale;
+    }
+    let padded_w = layout_width.max(0.0) + pad.max(0.0) * 2.0;
+    let padded_h = layout_height.max(0.0) + pad.max(0.0) * 2.0;
+    let scale = (viewport_width / padded_w).min(viewport_height / padded_h);
+    if scale.is_finite() {
+        scale.clamp(min_scale, max_scale)
+    } else {
+        min_scale
+    }
+}
+
 /// Spec ribbon width: `clamp(log10(volume) * scale, min, max)`
 /// (`visual-design-tokens-and-canvases.md` section 2.3). Volumes
 /// below 1 clamp to the minimum; non-finite parameters fall back
@@ -337,12 +378,24 @@ pub fn compute_layout(graph: &DagGraph, spacing: LayoutSpacing) -> GraphLayout {
         barycenter_sweep(graph, &feedback, &mut layers, false);
     }
 
-    // Phase 4: coordinates, layers vertically centered.
+    // Phase 4: coordinates, layers vertically centered AND the
+    // whole layout centered on the graph origin (#643 repair
+    // P1-1): egui-snarl's initial view and double-click centering
+    // both frame the node bounding box around (0, 0) semantics,
+    // so a layout growing only into positive x/y opened with
+    // its output column off-canvas. Subtracting half extents
+    // puts the layout center at the origin; `width`/`height`
+    // stay the full extents for fit-to-viewport math.
     let tallest = layers.iter().map(Vec::len).max().unwrap_or(0);
     let max_height = if tallest == 0 {
         0.0
     } else {
         tallest as f32 * spacing.node_height + (tallest - 1) as f32 * spacing.layer_gap
+    };
+    let width = if layer_count == 0 {
+        0.0
+    } else {
+        layer_count as f32 * spacing.node_width + (layer_count - 1) as f32 * spacing.rank_gap
     };
     let mut placements = Vec::with_capacity(graph.node_count());
     let mut lookup = HashMap::with_capacity(graph.node_count());
@@ -358,18 +411,14 @@ pub fn compute_layout(graph: &DagGraph, spacing: LayoutSpacing) -> GraphLayout {
                 node,
                 rank: layer_at,
                 order: position,
-                x: layer_at as f32 * (spacing.node_width + spacing.rank_gap),
-                y: y_offset + position as f32 * (spacing.node_height + spacing.layer_gap),
+                x: layer_at as f32 * (spacing.node_width + spacing.rank_gap) - width / 2.0,
+                y: y_offset + position as f32 * (spacing.node_height + spacing.layer_gap)
+                    - max_height / 2.0,
             };
             lookup.insert(node, placements.len());
             placements.push(placement);
         }
     }
-    let width = if layer_count == 0 {
-        0.0
-    } else {
-        layer_count as f32 * spacing.node_width + (layer_count - 1) as f32 * spacing.rank_gap
-    };
     let mut feedback_edges: Vec<EdgeIndex> = feedback.into_iter().collect();
     feedback_edges.sort_by_key(|edge| edge.index());
     tracing::debug!(
@@ -449,6 +498,7 @@ pub fn quantity_fingerprint(graph: &DagGraph) -> u64 {
     for node in sorted_nodes(graph) {
         state = mix_u64(state, graph[node].type_id as u64);
         state = mix_u64(state, graph[node].quantity_required as u64);
+        state = mix_u64(state, graph[node].quantity_supplied as u64);
     }
     finalize_mix(state)
 }
@@ -548,6 +598,7 @@ mod tests {
             kind: DagNodeKind::Produced,
             production_activity_id: None,
             quantity_required: 1,
+            quantity_supplied: 0,
         }
     }
 
@@ -577,6 +628,31 @@ mod tests {
         let placed = first.placement(by_type[&34]).expect("placed");
         assert_eq!(x, placed.x + SPACING.node_width);
         assert_eq!(y, placed.y + SPACING.node_height / 2.0);
+        // Layout is centered on the origin (P1-1): the node
+        // bounding box (placements + card size) is symmetric
+        // about (0, 0) and matches the reported extents.
+        let min_x = first
+            .placements
+            .iter()
+            .map(|p| p.x)
+            .fold(f32::MAX, f32::min);
+        let max_x = first
+            .placements
+            .iter()
+            .map(|p| p.x + SPACING.node_width)
+            .fold(f32::MIN, f32::max);
+        let min_y = first
+            .placements
+            .iter()
+            .map(|p| p.y)
+            .fold(f32::MAX, f32::min);
+        let max_y = first
+            .placements
+            .iter()
+            .map(|p| p.y + SPACING.node_height)
+            .fold(f32::MIN, f32::max);
+        assert_eq!((min_x, max_x), (-first.width / 2.0, first.width / 2.0));
+        assert_eq!((min_y, max_y), (-first.height / 2.0, first.height / 2.0));
     }
 
     #[test]
@@ -666,6 +742,24 @@ mod tests {
     }
 
     #[test]
+    fn fit_scale_fits_extents_and_clamps() {
+        // 1000x500 layout + 16 pad into 516x266 viewport: both
+        // axes give exactly 0.5.
+        assert_eq!(fit_scale(1000.0, 500.0, 516.0, 266.0, 16.0, 0.05, 2.0), 0.5);
+        // Tiny graph in a big viewport clamps at max scale.
+        assert_eq!(fit_scale(100.0, 50.0, 2000.0, 1000.0, 0.0, 0.05, 2.0), 2.0);
+        // Huge graph clamps at min scale instead of vanishing.
+        assert_eq!(
+            fit_scale(2400.0, 4340.0, 545.0, 560.0, 16.0, 0.05, 2.0),
+            560.0 / 4372.0
+        );
+        // Degenerate inputs never produce NaN.
+        assert_eq!(fit_scale(0.0, 0.0, 100.0, 100.0, 0.0, 0.05, 2.0), 1.0);
+        assert_eq!(fit_scale(100.0, 100.0, 0.0, 100.0, 0.0, 0.05, 2.0), 0.05);
+        assert!(fit_scale(f32::NAN, 10.0, 100.0, 100.0, 0.0, 0.05, 2.0).is_finite());
+    }
+
+    #[test]
     fn flow_width_matches_spec_literals() {
         // w = clamp(log10(v) * 3.2, 1.5, 14.0), hand-computed.
         assert_eq!(flow_width(0, 1.5, 14.0, 3.2), 1.5);
@@ -705,6 +799,7 @@ mod tests {
                     kind: DagNodeKind::Produced,
                     production_activity_id: None,
                     quantity_required: (slot * 7 + layer_at + 1) as i64,
+                    quantity_supplied: 0,
                 }));
             }
             layers.push(layer);

@@ -1518,6 +1518,11 @@ pub fn seed_demo_state(state: &mut AppState) {
                 state.set_active_character(first_id);
                 apply_character(state, &bundle, first_id);
             }
+            // Demo System Cost Index for the Sankey flow (#643
+            // repair P2-1): a realistic in-memory percent so the
+            // demo valuation can show job fees; never persisted.
+            state.industry_sci_percent = "4.12".to_string();
+            tracing::debug!("[DEMO] seeded demo System Cost Index percent");
             seed_demo_mining(state);
             seed_demo_exploration(state);
             state.status_message = "Demo mode: sample data, no network.".to_string();

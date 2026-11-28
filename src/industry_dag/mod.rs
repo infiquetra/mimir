@@ -95,7 +95,13 @@ pub enum DagNodeKind {
 }
 
 /// One merged graph node: every tree occurrence of a type summed
-/// into one payload so repeated materials draw once.
+/// into one payload so repeated materials draw once. Demand and
+/// supply stay separate (#643 repair P2-6): `quantity_required`
+/// is what consumers demand of this type, `quantity_supplied`
+/// what producers on this graph make of it (colony factories;
+/// always 0 for production-chain graphs, whose tree quantities
+/// are all demand). A type made and used on one colony carries
+/// both, and coverage rings compare stock against demand only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodePayload {
     pub type_id: i64,
@@ -103,6 +109,7 @@ pub struct NodePayload {
     pub kind: DagNodeKind,
     pub production_activity_id: Option<i64>,
     pub quantity_required: i64,
+    pub quantity_supplied: i64,
 }
 
 /// One material-flow edge (material -> product). Feedback-credit
@@ -169,6 +176,9 @@ fn ensure_node(
             existing.quantity_required = existing
                 .quantity_required
                 .checked_add(payload.quantity_required)?;
+            existing.quantity_supplied = existing
+                .quantity_supplied
+                .checked_add(payload.quantity_supplied)?;
             if kind_precedence(payload.kind) > kind_precedence(existing.kind) {
                 existing.kind = payload.kind;
                 existing.tier = payload.tier;
@@ -216,6 +226,17 @@ fn chain_walk(
     graph: &mut DagGraph,
     index_by_type: &mut BTreeMap<i64, NodeIndex>,
 ) -> Option<NodeIndex> {
+    // A cycle leaf's quantity is a byproduct credit back into
+    // its ancestor, not fresh demand for that ancestor: merging
+    // it into the ancestor's `quantity_required` inflated the
+    // card (400 x1 showed demand 4). The credit lives on the
+    // edge the caller adds, at the leaf's full quantity; the
+    // node merge contributes zero demand (#643 repair P2-6).
+    let demanded = if node.kind == ChainNodeKind::Cycle {
+        0
+    } else {
+        node.quantity_required
+    };
     let node_index = ensure_node(
         graph,
         index_by_type,
@@ -224,7 +245,8 @@ fn chain_walk(
             tier: tier_for_chain_node(node),
             kind: kind_for_chain_node(node),
             production_activity_id: node.production_activity_id,
-            quantity_required: node.quantity_required,
+            quantity_required: demanded,
+            quantity_supplied: 0,
         },
     )?;
     for child in &node.dependencies {
@@ -315,10 +337,16 @@ pub fn infer_pi_tiers(schematics: &PlanetSchematicsRef) -> BTreeMap<i64, Tier> {
 
 /// Build the flow DAG for a set of installed colony factories:
 /// one `(schematic, pin_count)` per distinct installed schematic.
-/// Edge quantities are per-cycle amounts times pin count; node
-/// quantities aggregate the demand (inputs) or supply (output)
-/// each type carries in this colony. Returns `None` on a
-/// checked-arithmetic overflow.
+/// Edge quantities are per-cycle amounts times pin count. Node
+/// demand (`quantity_required`) aggregates INPUT occurrences and
+/// supply (`quantity_supplied`) OUTPUT occurrences separately
+/// (#643 repair P2-6): an intermediate made and used on the same
+/// colony carries both, never their sum. Ribbon-width unit:
+/// per-cycle quantities as-is — PI tiers run different cycle
+/// lengths (P1 30 min, P2 1 h, ...), so widths compare batch
+/// sizes, not per-hour rates; normalizing to a rate would need
+/// cycle-time data per schematic (see DECISIONS #643 repair).
+/// Returns `None` on a checked-arithmetic overflow.
 pub fn graph_from_schematics(
     factories: &[(&PlanetSchematic, i64)],
     pi_tiers: &BTreeMap<i64, Tier>,
@@ -341,7 +369,8 @@ pub fn graph_from_schematics(
                     .unwrap_or(Tier::P1),
                 kind: DagNodeKind::PlanetFactory,
                 production_activity_id: None,
-                quantity_required: output_qty,
+                quantity_required: 0,
+                quantity_supplied: output_qty,
             },
         )?;
         for input in &schematic.inputs {
@@ -364,6 +393,7 @@ pub fn graph_from_schematics(
                     kind: input_kind,
                     production_activity_id: None,
                     quantity_required: input_qty,
+                    quantity_supplied: 0,
                 },
             )?;
             add_flow_edge(&mut graph, input_index, output_index, input_qty, false)?;
@@ -459,6 +489,11 @@ mod tests {
         // Total flow preserved: 1 + 3 + 2 (raw into 401).
         let total: i64 = graph.edge_weights().map(|flow| flow.quantity).sum();
         assert_eq!(total, 6);
+        // The cycle credit is an edge, not demand inflation:
+        // node 400 was built x1, so its card demand stays 1
+        // (before the P2-6 repair the x3 credit merged to 4).
+        assert_eq!(graph[by_type[&400]].quantity_required, 1);
+        assert_eq!(graph[by_type[&401]].quantity_required, 1);
     }
 
     #[test]
@@ -485,12 +520,41 @@ mod tests {
         let graph = graph_from_schematics(&[(water, 3)], &tiers).expect("graph");
         assert_eq!(graph.node_count(), 2);
         let by_type = node_index_by_type(&graph);
-        assert_eq!(graph[by_type[&3645]].quantity_required, 60);
+        // Supply and demand stay separate (P2-6): Water is only
+        // supplied here, Aqueous Liquids only demanded.
+        assert_eq!(graph[by_type[&3645]].quantity_required, 0);
+        assert_eq!(graph[by_type[&3645]].quantity_supplied, 60);
         assert_eq!(graph[by_type[&3645]].tier, Tier::P1);
         assert_eq!(graph[by_type[&2268]].quantity_required, 9_000);
+        assert_eq!(graph[by_type[&2268]].quantity_supplied, 0);
         let edge = graph
             .find_edge(by_type[&2268], by_type[&3645])
             .expect("liquids -> water");
         assert_eq!(graph[edge].quantity, 9_000);
+    }
+
+    #[test]
+    fn schematic_graph_keeps_made_and_used_quantities_separate() {
+        // Water made x2 pins (supplies 40/cycle) and used by one
+        // Coolant factory (demands 40/cycle): the node carries
+        // demand 40 and supply 40, never the summed 80 the
+        // pre-repair merge showed (review P2-6).
+        let schematics = PlanetSchematicsRef::load_bundled().expect("bundled loads");
+        let tiers = infer_pi_tiers(&schematics);
+        let water = schematics.schematic(121).expect("Water schematic");
+        let coolant = schematics.schematic(66).expect("Coolant schematic");
+        let graph = graph_from_schematics(&[(water, 2), (coolant, 1)], &tiers).expect("graph");
+        let by_type = node_index_by_type(&graph);
+        let water_node = &graph[by_type[&3645]];
+        assert_eq!(water_node.quantity_required, 40);
+        assert_eq!(water_node.quantity_supplied, 40);
+        assert_eq!(water_node.kind, DagNodeKind::PlanetFactory);
+        let coolant_node = &graph[by_type[&9832]];
+        assert_eq!(coolant_node.quantity_required, 0);
+        assert_eq!(coolant_node.quantity_supplied, 5);
+        let flow = graph
+            .find_edge(by_type[&3645], by_type[&9832])
+            .expect("water -> coolant");
+        assert_eq!(graph[flow].quantity, 40);
     }
 }

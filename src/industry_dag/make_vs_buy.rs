@@ -11,12 +11,18 @@
 //!   (slippage-aware VWAP). A book that cannot fill the full
 //!   batch is `Market Quote Needed` — the last price is never
 //!   extrapolated and a missing price is never `0 ISK`.
-//! - Selling the product walks the buy-side book the same way;
-//!   broker fee and sales tax come off the gross.
+//! - Selling the product walks the buy-side book the same way:
+//!   an INSTANT sell into existing buy orders. Instant sells pay
+//!   sales tax only — the broker fee is charged when PLACING an
+//!   order, so it never comes off this gross (#643 repair P2-2;
+//!   the summary labels the sale mode so the number is never
+//!   mistaken for a listed-order price).
 //! - Sales tax is the *Revenant* 7.5% base reduced 11% per
 //!   Accounting level (0..5): `0.075 * (1 - 0.11 * level)`.
 //! - Manufacturing material efficiency uses the EVE rule
-//!   `max(runs, ceil(per_run * runs * (1 - ME) * (1 - rig)))`;
+//!   `max(runs, ceil(round2(per_run * runs * (1 - ME) * (1 - rig))))`
+//!   — EVE rounds the scaled quantity to 2 decimals BEFORE the
+//!   ceiling (#643 repair P3-1);
 //!   reactions delegate to the shipped
 //!   [`crate::reaction_calculator::calculate_inputs`] (the
 //!   existing calculator is truth, this module never re-derives
@@ -83,6 +89,26 @@ pub struct BookLevel {
 pub struct OrderBooks {
     pub asks: BTreeMap<i64, Vec<BookLevel>>,
     pub bids: BTreeMap<i64, Vec<BookLevel>>,
+}
+
+/// Cheap content fingerprint of a loaded order set (#643 repair
+/// P2-3): hosts key their per-frame `OrderBooks` memo on it so
+/// the sort in [`OrderBooks::from_orders`] runs per market
+/// snapshot, not per frame. Order-sensitive fold over the fields
+/// the book walk reads; collisions only risk one stale frame of
+/// quotes, never a wrong quantity.
+pub fn orders_fingerprint(orders: &[RegionalOrder]) -> u64 {
+    fn mix(state: u64, value: u64) -> u64 {
+        (state.rotate_left(5) ^ value).wrapping_mul(0x517C_C1B7_2722_0A95)
+    }
+    let mut state = mix(0x4F52_4445_5253_0001, orders.len() as u64);
+    for order in orders {
+        state = mix(state, order.type_id as u64);
+        state = mix(state, order.volume_remain as u64);
+        state = mix(state, order.price.to_bits());
+        state = mix(state, u64::from(order.is_buy_order));
+    }
+    state
 }
 
 impl OrderBooks {
@@ -253,9 +279,12 @@ fn valid_bonus(bonus: f64) -> bool {
 
 /// EVE manufacturing material quantity for `runs` runs of a
 /// blueprint needing `base_per_run` of one material:
-/// `max(runs, ceil(base * runs * (1 - ME%) * (1 - rig)))` — the
-/// floor is one unit per run. `None` on invalid input or
-/// overflow past the exact-integer f64 range.
+/// `max(runs, ceil(round2(base * runs * (1 - ME%) * (1 - rig))))`
+/// — the floor is one unit per run, and EVE rounds the scaled
+/// quantity to 2 decimal places BEFORE the ceiling, so a rig
+/// product like 114.002 ceils to 114, not 115 (#643 repair
+/// P3-1). `None` on invalid input or overflow past the
+/// exact-integer f64 range.
 pub fn adjusted_material_qty(
     base_per_run: i64,
     runs: i64,
@@ -271,12 +300,29 @@ pub fn adjusted_material_qty(
     if total_base > MAX_EXACT_FLOAT_QUANTITY {
         return None;
     }
-    let factor = (1.0 - profile.me_percent as f64 / 100.0) * (1.0 - profile.rig_material_bonus);
-    let scaled = (total_base as f64 * factor).ceil();
-    if !scaled.is_finite() || scaled < 0.0 || scaled > MAX_EXACT_FLOAT_QUANTITY as f64 {
+    // Exact decimal arithmetic, no float in the rounding path:
+    // ME is an integer percent and rig bonuses are exact
+    // decimals, read here at parts-per-million precision (every
+    // facility/rig value in the game and this repo is exact
+    // there). A float product mis-rounds exact ties — 2855 at
+    // ME 5 / rig 2% is exactly 2658.005, which EVE rounds to
+    // 2658.01 -> 2659, while f64 lands a hair below the tie and
+    // yields 2658 (pinned by the brute-force test).
+    // scaled*100 = total * (100-me)/100 * (1e6-rig_ppm)/1e6 * 100
+    //             = total * (100-me) * (1e6-rig_ppm) / 1e6.
+    let rig_ppm = (profile.rig_material_bonus * 1_000_000.0).round() as i128;
+    let numerator =
+        i128::from(total_base) * i128::from(100 - profile.me_percent) * (1_000_000 - rig_ppm);
+    if numerator < 0 {
         return None;
     }
-    Some((scaled as i64).max(runs))
+    // Round half up at the 2-decimal step, then ceil.
+    let rounded100 = (2 * numerator + 1_000_000) / 2_000_000;
+    let ceiled = (rounded100 + 99) / 100;
+    if ceiled > i128::from(MAX_EXACT_FLOAT_QUANTITY) {
+        return None;
+    }
+    Some((ceiled as i64).max(runs))
 }
 
 /// Adjusted direct materials for one job. Reactions delegate to
@@ -332,19 +378,21 @@ pub fn job_seconds(
 }
 
 /// Total slot-hours for a plan when the caller can supply a
-/// per-run base time for every job blueprint; `None` as soon as
-/// one job lacks time data (never a partial sum dressed as the
-/// total). The bundled industry catalogue carries no activity
-/// times through `IndustryRef` today, so the live canvas passes
-/// an always-`None` lookup and labels slot hours unavailable.
+/// per-run base time for every job; `None` as soon as one job
+/// lacks time data (never a partial sum dressed as the total).
+/// The lookup is keyed by (blueprint type, production activity)
+/// because the bundled catalogue carries one time per activity
+/// and blueprints carry several activities — only the job's own
+/// production activity is its build time (#643 repair P2-1:
+/// `IndustryRef::activity_time_secs` now exposes them).
 pub fn plan_slot_hours(
     plan: &BuildPlan,
-    base_seconds_for_blueprint: &dyn Fn(i64) -> Option<f64>,
+    base_seconds_for_job: &dyn Fn(i64, i64) -> Option<f64>,
     profile_for_blueprint: &dyn Fn(i64) -> EfficiencyProfile,
 ) -> Option<f64> {
     let mut total_seconds = 0.0f64;
     for job in &plan.jobs {
-        let base = base_seconds_for_blueprint(job.blueprint_type_id)?;
+        let base = base_seconds_for_job(job.blueprint_type_id, job.production_activity_id)?;
         total_seconds += job_seconds(base, job.runs, profile_for_blueprint(job.blueprint_type_id))?;
     }
     Some(total_seconds / 3600.0)
@@ -425,13 +473,15 @@ pub fn adjusted_purchases(
     Some(purchases.into_iter().collect())
 }
 
-/// Caller-supplied market parameters for one valuation.
+/// Caller-supplied market parameters for one valuation. There
+/// is deliberately no broker-fee rate: the product leg is an
+/// instant sell into buy orders, which pays sales tax only
+/// (#643 repair P2-2).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ValuationParams {
-    pub broker_fee_rate: f64,
     pub accounting_level: i64,
-    /// `None` when no System Cost Index is loaded: job fees and
-    /// net profit stay unknown rather than silently fee-free.
+    /// `None` when no System Cost Index is configured: job fees
+    /// and net profit stay unknown rather than silently fee-free.
     pub sci_fraction: Option<f64>,
 }
 
@@ -454,7 +504,6 @@ pub struct PlanValuation {
     pub priced_buy_subtotal_isk: f64,
     pub unquoted_type_ids: Vec<i64>,
     pub product_quote: BatchQuote,
-    pub broker_fee_isk: Option<f64>,
     pub sales_tax_rate: f64,
     pub sales_tax_isk: Option<f64>,
     pub product_revenue_net_isk: Option<f64>,
@@ -491,18 +540,16 @@ pub fn value_plan(
     }
     let buy_cost = unquoted.is_empty().then_some(priced_subtotal);
 
+    // Instant sell into bids: sales tax only, no broker fee
+    // (that fee is charged for placing an order) — P2-2.
     let product_quote = quote_batch(books.bids_for(product_type_id), product_quantity);
     let tax_rate = sales_tax_rate(params.accounting_level);
-    let (broker_fee, sales_tax, revenue_net) = match product_quote.total_cost() {
-        Some(gross)
-            if params.broker_fee_rate.is_finite()
-                && (0.0..1.0).contains(&params.broker_fee_rate) =>
-        {
-            let broker = gross * params.broker_fee_rate;
+    let (sales_tax, revenue_net) = match product_quote.total_cost() {
+        Some(gross) => {
             let tax = gross * tax_rate;
-            (Some(broker), Some(tax), Some(gross - broker - tax))
+            (Some(tax), Some(gross - tax))
         }
-        _ => (None, None, None),
+        _ => (None, None),
     };
 
     let job_fees = params.sci_fraction.and_then(|sci| {
@@ -528,7 +575,6 @@ pub fn value_plan(
         priced_buy_subtotal_isk: priced_subtotal,
         unquoted_type_ids: unquoted,
         product_quote,
-        broker_fee_isk: broker_fee,
         sales_tax_rate: tax_rate,
         sales_tax_isk: sales_tax,
         product_revenue_net_isk: revenue_net,
@@ -702,6 +748,52 @@ mod tests {
         assert_eq!(sci_job_fee(100.0, f64::NAN), None);
     }
 
+    #[test]
+    fn material_qty_rounds_to_two_decimals_before_ceiling_bruteforce() {
+        // Independent exact reference (review P3-1): EVE computes
+        // ceil(round2(total * (1-ME) * (1-rig))). Computed here
+        // in exact integer rationals — rigs 2% = 1/50, 2.4% =
+        // 3/125, 4.2% = 21/500 — round-half-up at the 2-decimal
+        // step, one-per-run floor at runs = 1.
+        fn reference(total: i64, me_percent: i64, rig_num: i128, rig_den: i128) -> i64 {
+            // scaled * 100 = total*(100-me)*(den-num)/den exactly.
+            let num = i128::from(total) * i128::from(100 - me_percent) * (rig_den - rig_num);
+            let rounded100 = (2 * num + rig_den) / (2 * rig_den);
+            let ceiled = (rounded100 + 99) / 100;
+            (ceiled as i64).max(1)
+        }
+        // The review's witness: 119 at a 4.2% rig is 114.002,
+        // which rounds to 114.00 and ceils to 114 (a bare ceil
+        // of the unrounded product wrongly gives 115).
+        assert_eq!(
+            adjusted_material_qty(
+                119,
+                1,
+                EfficiencyProfile {
+                    rig_material_bonus: 0.042,
+                    ..Default::default()
+                }
+            ),
+            Some(114)
+        );
+        for (rig, num, den) in [(0.02f64, 1i128, 50i128), (0.024, 3, 125), (0.042, 21, 500)] {
+            for me in [0i64, 5, 10] {
+                let profile = EfficiencyProfile {
+                    me_percent: me,
+                    rig_material_bonus: rig,
+                    ..Default::default()
+                };
+                for total in 1..=5_000i64 {
+                    assert_eq!(
+                        adjusted_material_qty(total, 1, profile),
+                        Some(reference(total, me, num, den)),
+                        "total={total} me={me} rig={rig}"
+                    );
+                }
+            }
+        }
+    }
+
     fn fixture() -> IndustryRef {
         let json = r#"{"materials":[{"typeId":100,"activityId":1,"materialTypeId":200,"quantity":2},{"typeId":100,"activityId":1,"materialTypeId":34,"quantity":5},{"typeId":101,"activityId":11,"materialTypeId":34,"quantity":7}],"products":[{"typeId":100,"activityId":1,"productTypeId":300,"quantity":1},{"typeId":101,"activityId":11,"productTypeId":200,"quantity":10}]}"#;
         IndustryRef::from_json(json).expect("fixture loads")
@@ -748,9 +840,10 @@ mod tests {
         //   120 + 120 = 240 ISK buy cost.
         // - One job whose direct materials are that same 100 of
         //   34: EIV proxy 240, SCI 5% -> 12 ISK job fee.
-        // - Sell 4 of product 300 into bids 100 x10: gross 400.
-        //   Broker 1% = 4; Accounting V tax 3.375% = 13.5;
-        //   net revenue 382.5. Net profit 382.5-240-12 = 130.5.
+        // - Instant-sell 4 of product 300 into bids 100 x10:
+        //   gross 400. NO broker fee (instant sells pay none,
+        //   P2-2); Accounting V tax 3.375% = 13.5; net revenue
+        //   386.5. Net profit 386.5-240-12 = 134.5.
         let plan = BuildPlan {
             jobs: vec![JobLine {
                 product_type_id: 300,
@@ -773,7 +866,6 @@ mod tests {
             4,
             &books,
             ValuationParams {
-                broker_fee_rate: 0.01,
                 accounting_level: 5,
                 sci_fraction: Some(0.05),
             },
@@ -781,17 +873,17 @@ mod tests {
     }
 
     #[test]
-    fn valuation_stacks_vwap_broker_tax_and_sci_literally() {
+    fn valuation_stacks_vwap_tax_and_sci_literally() {
         let v = stacked_valuation();
         assert!(approx(v.buy_cost_isk.expect("buy cost"), 240.0));
         assert!(approx(v.priced_buy_subtotal_isk, 240.0));
         assert!(v.unquoted_type_ids.is_empty());
-        assert!(approx(v.broker_fee_isk.expect("broker"), 4.0));
         assert!(approx(v.sales_tax_rate, 0.03375));
         assert!(approx(v.sales_tax_isk.expect("tax"), 13.5));
-        assert!(approx(v.product_revenue_net_isk.expect("revenue"), 382.5));
+        // Instant sell: gross 400 - tax 13.5 = 386.5, no broker fee.
+        assert!(approx(v.product_revenue_net_isk.expect("revenue"), 386.5));
         assert!(approx(v.job_fees_isk.expect("job fees"), 12.0));
-        assert!(approx(v.net_profit_isk.expect("net profit"), 130.5));
+        assert!(approx(v.net_profit_isk.expect("net profit"), 134.5));
         assert_eq!(v.purchase_lines.len(), 1);
         assert!(approx(
             v.purchase_lines[0].quote.unit_vwap().expect("vwap"),
@@ -816,7 +908,6 @@ mod tests {
             1,
             &books,
             ValuationParams {
-                broker_fee_rate: 0.01,
                 accounting_level: 0,
                 sci_fraction: Some(0.05),
             },
@@ -836,7 +927,6 @@ mod tests {
             1,
             &books,
             ValuationParams {
-                broker_fee_rate: 0.01,
                 accounting_level: 0,
                 sci_fraction: None,
             },
@@ -870,12 +960,14 @@ mod tests {
             total_runs: 12,
         };
         let zero = |_blueprint: i64| EfficiencyProfile::default();
-        // 600s x10 + 1800s x2 = 9600s = 2.666.. hours.
+        // 600s x10 + 1800s x2 = 9600s = 2.666.. hours. The
+        // lookup is keyed by (blueprint, production activity):
+        // a time filed under the wrong activity must not count.
         let hours = plan_slot_hours(
             &plan,
-            &|blueprint| match blueprint {
-                100 => Some(600.0),
-                101 => Some(1800.0),
+            &|blueprint, activity| match (blueprint, activity) {
+                (100, 1) => Some(600.0),
+                (101, 11) => Some(1800.0),
                 _ => None,
             },
             &zero,
@@ -886,7 +978,16 @@ mod tests {
         assert_eq!(
             plan_slot_hours(
                 &plan,
-                &|blueprint| (blueprint == 100).then_some(600.0),
+                &|blueprint, _activity| (blueprint == 100).then_some(600.0),
+                &zero
+            ),
+            None
+        );
+        // Wrong-activity times void it too.
+        assert_eq!(
+            plan_slot_hours(
+                &plan,
+                &|_blueprint, activity| (activity == 3).then_some(600.0),
                 &zero
             ),
             None

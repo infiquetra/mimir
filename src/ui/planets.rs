@@ -9,8 +9,8 @@ use super::widgets;
 use crate::app::state::{AppState, LoadState, PlanetaryData, SectionError, StepUpRequest};
 use crate::config::EveConfig;
 use crate::esi::models::{PlanetColony, PlanetPin};
-use crate::industry_dag::make_vs_buy::OrderBooks;
-use crate::industry_dag::{graph_from_schematics, infer_pi_tiers};
+use crate::industry_dag::make_vs_buy::{orders_fingerprint, OrderBooks};
+use crate::industry_dag::{graph_from_schematics, infer_pi_tiers, DagGraph, Tier};
 use crate::names::planet_schematics::{PlanetSchematic, PlanetSchematicsRef};
 use crate::names::resolver::NameResolver;
 use crate::pantry::indexer::aggregate_available_by_type;
@@ -516,6 +516,46 @@ pub fn colony_factory_counts<'a>(
         .collect()
 }
 
+/// Per-frame host cache for the colony flow (#643 repair P2-3),
+/// mirroring the Industry host: PI tiers, the schematic graph,
+/// order books, and Pantry totals rebuild only on their own
+/// input revisions (schematics-catalogue fingerprint, factory
+/// set, market snapshot, Pantry fingerprint) and log only then.
+#[derive(Clone, Default)]
+struct ColonyFlowCache {
+    tiers: sankey_dag::Memo<u64, BTreeMap<i64, Tier>>,
+    graph: sankey_dag::Memo<Vec<(i64, i64)>, Option<DagGraph>>,
+    books: sankey_dag::Memo<Option<(i64, i64, u64)>, OrderBooks>,
+    pantry: sankey_dag::Memo<Option<u64>, Option<BTreeMap<i64, i64>>>,
+}
+
+fn take_colony_cache(ctx: &egui::Context, id: egui::Id) -> ColonyFlowCache {
+    ctx.data_mut(|data| std::mem::take(data.get_temp_mut_or_default::<ColonyFlowCache>(id)))
+}
+
+fn put_colony_cache(ctx: &egui::Context, id: egui::Id, cache: ColonyFlowCache) {
+    ctx.data_mut(|data| data.insert_temp(id, cache));
+}
+
+/// Catalogue identity for the PI-tiers memo (the bundled
+/// extract is process-static, but the key keeps tests honest).
+fn schematics_fingerprint(schematics: &PlanetSchematicsRef) -> u64 {
+    fn mix(state: u64, value: u64) -> u64 {
+        (state.rotate_left(5) ^ value).wrapping_mul(0x517C_C1B7_2722_0A95)
+    }
+    let mut key = mix(0x5049_5449_4552_0001, schematics.schematics.len() as u64);
+    for schematic in &schematics.schematics {
+        key = mix(key, schematic.schematic_id as u64);
+        key = mix(key, schematic.output.type_id as u64);
+        key = mix(key, schematic.output.quantity as u64);
+        for input in &schematic.inputs {
+            key = mix(key, input.type_id as u64);
+            key = mix(key, input.quantity as u64);
+        }
+    }
+    key
+}
+
 /// The colony's installed factories as a Sankey-DAG flow
 /// (per-cycle amounts scaled by pin count, PI tiers inferred
 /// from the bundled catalogue). Coverage rings read the loaded
@@ -534,50 +574,95 @@ fn show_colony_flow(
         ui.label(sankey_dag::SANKEY_EMPTY_GRAPH);
         return;
     }
-    let pi_tiers = infer_pi_tiers(schematics);
-    let Some(graph) = graph_from_schematics(&factories, &pi_tiers) else {
+    let name_for = |type_id: i64| resolver.name(type_id);
+    let canvas_id = egui::Id::unique("planets_sankey_canvas");
+    let cache_id = egui::Id::unique("planets_sankey_flow_cache");
+    let mut canvas = sankey_dag::take_canvas_state(ui.ctx(), canvas_id);
+    let mut cache = take_colony_cache(ui.ctx(), cache_id);
+
+    let (_tiers, tiers_rebuilt) = cache.tiers.ensure(schematics_fingerprint(schematics), || {
+        infer_pi_tiers(schematics)
+    });
+    if tiers_rebuilt {
+        tracing::debug!("[PI] colony flow tiers rebuilt");
+    }
+    let graph_key: Vec<(i64, i64)> = factories
+        .iter()
+        .map(|(schematic, count)| (schematic.schematic_id, *count))
+        .collect();
+    if !cache.graph.is_current(&graph_key) {
+        let graph = cache
+            .tiers
+            .get()
+            .and_then(|tiers| graph_from_schematics(&factories, tiers));
+        cache.graph.store(graph_key, graph);
+        tracing::debug!(
+            "[PI] colony flow graph rebuilt factories={}",
+            factories.len()
+        );
+    }
+    let books_key = state.market.as_ready().and_then(|bundle| {
+        bundle.public_orders.as_ref().ok().map(|data| {
+            (
+                bundle.selection.type_id,
+                bundle.selection.region_id,
+                orders_fingerprint(&data.orders),
+            )
+        })
+    });
+    let (_books, books_rebuilt) = cache
+        .books
+        .ensure(books_key, || match state.market.as_ready() {
+            Some(bundle) => match &bundle.public_orders {
+                Ok(data) => OrderBooks::from_orders(&data.orders),
+                Err(_) => OrderBooks::default(),
+            },
+            None => OrderBooks::default(),
+        });
+    if books_rebuilt {
+        tracing::debug!("[PI] colony flow order books rebuilt");
+    }
+    let pantry_key = state.pantry.as_ready().map(|snapshot| snapshot.fingerprint);
+    let (_pantry, pantry_rebuilt) = cache.pantry.ensure(pantry_key, || {
+        state
+            .pantry
+            .as_ready()
+            .map(|snapshot| aggregate_available_by_type(&snapshot.items))
+    });
+    if pantry_rebuilt {
+        tracing::debug!("[PI] colony flow pantry totals rebuilt");
+    }
+
+    let Some(graph) = cache.graph.get().and_then(|graph| graph.as_ref()) else {
+        put_colony_cache(ui.ctx(), cache_id, cache);
+        sankey_dag::put_canvas_state(ui.ctx(), canvas_id, canvas);
         ui.label(sankey_dag::SANKEY_EMPTY_GRAPH);
         return;
     };
-    let books = match state.market.as_ready() {
-        Some(bundle) => match &bundle.public_orders {
-            Ok(data) => OrderBooks::from_orders(&data.orders),
-            Err(_) => OrderBooks::default(),
-        },
-        None => OrderBooks::default(),
-    };
-    let pantry_totals: Option<BTreeMap<i64, i64>> = state
-        .pantry
-        .as_ready()
-        .map(|snapshot| aggregate_available_by_type(&snapshot.items));
-    let name_for = |type_id: i64| resolver.name(type_id);
+    let stock_loaded = pantry_key.is_some();
     let display = sankey_dag::build_node_display(
-        &graph,
-        pantry_totals.as_ref(),
-        &books,
+        graph,
+        cache.pantry.get().and_then(|totals| totals.as_ref()),
+        cache.books.get().expect("books ensured above"),
         &HashSet::new(),
+        None,
         None,
         &name_for,
     );
-    let canvas_id = egui::Id::unique("planets_sankey_canvas");
-    let mut canvas = sankey_dag::take_canvas_state(ui.ctx(), canvas_id);
     sankey_dag::show(
         ui,
         &mut canvas,
-        &graph,
+        graph,
         &display,
         &name_for,
+        None,
         "planets_sankey",
     );
+    put_colony_cache(ui.ctx(), cache_id, cache);
     sankey_dag::put_canvas_state(ui.ctx(), canvas_id, canvas);
-    if pantry_totals.is_none() {
+    if !stock_loaded {
         ui.label(sankey_dag::SANKEY_STOCK_NOT_LOADED);
     }
-    tracing::debug!(
-        "[PI] colony flow factories={} nodes={}",
-        factories.len(),
-        graph.node_count()
-    );
 }
 
 /// Uniform per-section failure line, copying the industry helper:

@@ -189,6 +189,15 @@ pub struct DesignTokens {
     pub sankey_ribbon_segments: usize,
     pub sankey_ribbon_gamma: f32,
     pub sankey_bottleneck_stroke: f32,
+    // Sankey fit/host geometry (#643 repair): canvas height cap,
+    // fit-to-viewport padding and scale range, and the node card
+    // stroke/min-width literals the review called out.
+    pub sankey_max_height: f32,
+    pub sankey_fit_pad: f32,
+    pub sankey_min_scale: f32,
+    pub sankey_max_scale: f32,
+    pub sankey_node_stroke: f32,
+    pub sankey_node_body_width: f32,
 }
 
 impl DesignTokens {
@@ -276,7 +285,12 @@ impl DesignTokens {
             polar_axis_pad_bottom: 22.0,
             polar_contour_stroke: 1.0,
             sankey_node_width: 340.0,
-            sankey_node_height: 92.0,
+            // Layout pitch must cover the tallest measured card
+            // (header + 4 body lines + toggle button at shell
+            // fonts); a smaller pitch lets cards overlap, and
+            // which card wins the overlap follows snarl's
+            // hash-ordered draw order — nondeterministic pixels.
+            sankey_node_height: 132.0,
             sankey_rank_gap: 72.0,
             sankey_layer_gap: 26.0,
             sankey_min_height: 340.0,
@@ -289,6 +303,15 @@ impl DesignTokens {
             sankey_ribbon_segments: 14,
             sankey_ribbon_gamma: 0.42,
             sankey_bottleneck_stroke: 2.0,
+            sankey_max_height: 560.0,
+            sankey_fit_pad: 16.0,
+            sankey_min_scale: 0.05,
+            sankey_max_scale: 2.0,
+            sankey_node_stroke: 1.0,
+            // Body width pinned below the layout card width so
+            // snarl's frame/pin chrome lands the TOTAL card at
+            // the layout pitch and ribbons keep their gap.
+            sankey_node_body_width: 272.0,
             typography: Typography {
                 heading: 18.0,
                 body: 13.5,
