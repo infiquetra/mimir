@@ -640,6 +640,39 @@ pub async fn delete_character_fitting(
         .await
 }
 
+/// Set or add an in-game autopilot waypoint. Requires
+/// scope `esi-ui.write_waypoint.v1` (progressive step-up,
+/// never first-auth) AND the Star Map's explicit
+/// confirmation guard (`starmap::waypoint_guard`) before
+/// the shell ever spawns this call. Parameters ride in
+/// the query string; success is the ESI 204. The
+/// destination name (never the raw id) is what logs
+/// beyond the character-scoped path note.
+pub async fn set_autopilot_waypoint(
+    client: &EsiClient,
+    character_id: i64,
+    destination_system_id: i64,
+    add_to_beginning: bool,
+    clear_other_waypoints: bool,
+) -> AppResult<()> {
+    tracing::info!(
+        "[STARMAP] POST /ui/autopilot/waypoint character_id={} add_to_beginning={} clear_other={}",
+        character_id,
+        add_to_beginning,
+        clear_other_waypoints
+    );
+    client
+        .auth_post_unit(
+            &format!(
+                "/ui/autopilot/waypoint/?add_to_beginning={add_to_beginning}\
+                 &clear_other_waypoints={clear_other_waypoints}\
+                 &destination_id={destination_system_id}"
+            ),
+            character_id,
+        )
+        .await
+}
+
 pub async fn get_location(client: &EsiClient, character_id: i64) -> AppResult<CharacterLocation> {
     tracing::debug!("[CHAR] GET /characters/{}/location/", character_id);
     client

@@ -13,7 +13,8 @@ use super::state::{
     FittingWriteInFlight, FittingWriteKind, FittingWriteOutcome, FittingWriteRequest, FittingsData,
     IndustryData, IndustryJobsData, LoadState, MarketData, MarketSelection, MiningData,
     PlanetSelection, PlanetaryData, PortraitState, PublicOrdersData, SectionError, SectionResult,
-    SelectedColonyDetail, SkillsData, StepUpRequest, View, WalletData,
+    SelectedColonyDetail, SkillsData, StepUpRequest, View, WalletData, WaypointWriteInFlight,
+    WaypointWriteOutcome, WaypointWriteRequest,
 };
 use crate::auth::callback_server::CallbackServer;
 use crate::auth::jwt_verify::JwtVerifier;
@@ -216,6 +217,15 @@ enum BackendMsg {
         kind: FittingWriteKind,
         outcome: FittingWriteOutcome,
         generation: u64,
+    },
+    /// Guarded autopilot waypoint write finished (#645).
+    WaypointWriteDone {
+        character_id: i64,
+        generation: u64,
+        outcome: WaypointWriteOutcome,
+        /// Resolved system name for the status line
+        /// (never the raw id).
+        system_name: String,
     },
     PortraitFetched {
         kind: ImageKind,
@@ -508,6 +518,15 @@ pub struct MimirApp {
     /// created it, so this cache lives on the app (the view layer)
     /// and is passed into the character views each frame.
     pub portrait_textures: ui::portraits::PortraitImageCache,
+    /// Star Map universe graph + KD picker (#645), built
+    /// once on first Star Map render (bundled extract
+    /// with the SDE table overlay). Shared read-only.
+    starmap_universe: Option<Arc<crate::starmap::UniverseGraph>>,
+    starmap_picker: Option<Arc<crate::starmap::StarPicker>>,
+    /// The frame's wgpu target format, captured from
+    /// `eframe::Frame` each frame (`None` headless, which
+    /// selects the star canvas CPU fallback).
+    wgpu_target_format: Option<eframe::egui_wgpu::wgpu::TextureFormat>,
 }
 
 #[derive(Default)]
@@ -629,6 +648,16 @@ fn fittings_write_stepup_observed(request_scopes: &[String], state: &AppState) -
         .iter()
         .any(|scope| EveConfig::FITTINGS_WRITE_SCOPES.contains(&scope.as_str()))
         && state.fittings_write_needs_reauthorize
+}
+
+/// Waypoint observed-reality arm (#645): a confirmed
+/// waypoint send already refused for the missing write
+/// scope this session while the step-up asks for it.
+fn waypoint_stepup_observed(request_scopes: &[String], state: &AppState) -> bool {
+    request_scopes
+        .iter()
+        .any(|scope| EveConfig::WAYPOINT_SCOPES.contains(&scope.as_str()))
+        && state.starmap_waypoint_needs_reauthorize
 }
 
 /// Decide what applying one `FittingWriteDone` mutates, before
@@ -1579,6 +1608,9 @@ impl MimirApp {
             auth_task: None,
             corp_fetch_in_flight: false,
             portrait_textures: ui::portraits::PortraitImageCache::new(),
+            starmap_universe: None,
+            starmap_picker: None,
+            wgpu_target_format: None,
         };
         // The explicit startup view (saved preference or
         // --view applied later) decides the first workspace;
@@ -2947,6 +2979,62 @@ impl MimirApp {
                         );
                     }
                 }
+                BackendMsg::WaypointWriteDone {
+                    character_id,
+                    generation,
+                    outcome,
+                    system_name,
+                } => {
+                    if self
+                        .state
+                        .starmap_waypoint_in_flight
+                        .as_ref()
+                        .is_some_and(|flight| flight.generation == generation)
+                    {
+                        self.state.starmap_waypoint_in_flight = None;
+                    }
+                    if self.state.demo {
+                        tracing::warn!(
+                            "[STARMAP] dropping live waypoint result in demo mode character_id={}",
+                            character_id
+                        );
+                        continue;
+                    }
+                    let stale = generation != self.state.starmap_waypoint_generation
+                        || self.state.active_character_id != Some(character_id);
+                    if stale {
+                        tracing::info!(
+                            "[STARMAP] stale waypoint result dropped character_id={} generation={}",
+                            character_id,
+                            generation
+                        );
+                        continue;
+                    }
+                    match outcome {
+                        WaypointWriteOutcome::Sent => {
+                            self.state.starmap_waypoint_needs_reauthorize = false;
+                            tracing::info!(
+                                "[STARMAP] waypoint sent character_id={} target={}",
+                                character_id,
+                                system_name
+                            );
+                            self.state.status_message =
+                                format!("Autopilot waypoint sent: {system_name}.");
+                        }
+                        WaypointWriteOutcome::NeedsReauthorize => {
+                            self.state.starmap_waypoint_needs_reauthorize = true;
+                            self.state.status_message =
+                                crate::starmap::waypoint_guard::WaypointError::ScopeNotGranted
+                                    .label()
+                                    .to_string();
+                        }
+                        WaypointWriteOutcome::Failed => {
+                            self.state.status_message = format!(
+                                "Waypoint to {system_name} could not be sent; nothing was changed. Try again."
+                            );
+                        }
+                    }
+                }
                 BackendMsg::LoginFailed { message } => {
                     self.auth_task = None;
                     if self.state.demo {
@@ -3326,6 +3414,9 @@ impl MimirApp {
         }
         if let Some(request) = self.state.fittings_write_requested.take() {
             self.start_fitting_write(request);
+        }
+        if let Some(request) = self.state.starmap_waypoint_requested.take() {
+            self.start_waypoint_write(request);
         }
         if let Some(action) = self.state.skill_plan_action.take() {
             self.drain_skill_plan_action(action);
@@ -5602,6 +5693,7 @@ impl MimirApp {
                 || fittings_stepup_observed(&request.scopes, &self.state)
                 || mining_stepup_observed(&request.scopes, &self.state)
                 || fittings_write_stepup_observed(&request.scopes, &self.state)
+                || waypoint_stepup_observed(&request.scopes, &self.state)
                 || structures_stepup_observed(&request.scopes, &self.state)
                 || (overlaps(EveConfig::MARKET_SCOPES)
                     && matches!(&self.state.market, LoadState::Ready(d) if matches!(&d.character_orders, Err(e) if e.needs_reauthorize)))
@@ -6704,7 +6796,168 @@ impl MimirApp {
                 )
             }
             View::Corporation => ui::corporation::show(ui, &mut self.state, &self.resolver),
+            View::StarMap => {
+                self.ensure_starmap_universe();
+                let data = match (&self.starmap_universe, &self.starmap_picker) {
+                    (Some(graph), Some(picker)) => Some(ui::starmap::StarMapData {
+                        graph,
+                        picker,
+                        target_format: self.wgpu_target_format,
+                    }),
+                    _ => None,
+                };
+                ui::starmap::show(ui, &mut self.state, data)
+            }
         }
+    }
+
+    /// Build the shared Star Map universe + picker once
+    /// (#645): the bundled real extract with the local
+    /// SDE tables overlaid under a short DB lock (never
+    /// held across `.await`; this is synchronous). Any
+    /// failure leaves the options empty and the view
+    /// shows its loading panel.
+    fn ensure_starmap_universe(&mut self) {
+        if self.starmap_universe.is_some() {
+            return;
+        }
+        let graph = match self.backends.as_ref() {
+            Some(backends) => match backends.db.lock() {
+                Ok(conn) => crate::starmap::UniverseGraph::from_db(&conn),
+                Err(error) => {
+                    tracing::warn!("[STARMAP] universe DB lock failed ({error}); bundled only");
+                    crate::starmap::UniverseGraph::bundled()
+                }
+            },
+            None => crate::starmap::UniverseGraph::bundled(),
+        };
+        match graph {
+            Ok(graph) => {
+                let picker = crate::starmap::StarPicker::from_graph(&graph);
+                tracing::info!(
+                    "[STARMAP] universe ready systems={} gates={}",
+                    graph.nodes().len(),
+                    graph.gates().len()
+                );
+                self.starmap_picker = Some(Arc::new(picker));
+                self.starmap_universe = Some(Arc::new(graph));
+            }
+            Err(error) => {
+                tracing::warn!("[STARMAP] universe load failed: {error}");
+            }
+        }
+    }
+
+    /// Start a confirmed autopilot waypoint write (#645).
+    /// Re-runs the full `waypoint_guard` with the stored
+    /// token scopes before any HTTP: ungranted sets the
+    /// reauthorize panel state instead of sending.
+    fn start_waypoint_write(&mut self, request: WaypointWriteRequest) {
+        let character_id = request.character_id;
+        let system_name = self
+            .starmap_universe
+            .as_ref()
+            .and_then(|graph| graph.index_of(request.system_id))
+            .and_then(|index| {
+                self.starmap_universe
+                    .as_ref()
+                    .and_then(|graph| graph.node(index))
+            })
+            .map(|node| node.name.clone())
+            .unwrap_or_else(|| "Unknown Location".to_string());
+        if self.state.demo {
+            tracing::warn!("[STARMAP] waypoint refused in demo mode");
+            self.state.status_message = crate::starmap::waypoint_guard::WaypointError::DemoMode
+                .label()
+                .to_string();
+            return;
+        }
+        if self.state.starmap_waypoint_in_flight.is_some() {
+            tracing::warn!("[STARMAP] waypoint refused: another send is in flight");
+            self.state.status_message =
+                "A waypoint send is already in flight; wait for it to finish.".to_string();
+            return;
+        }
+        let (Some(backends), Some(runtime)) = (self.backends.as_ref(), self.runtime.as_ref())
+        else {
+            self.state.status_message =
+                "Waypoint send unavailable: live backends not wired.".to_string();
+            return;
+        };
+        let granted: Vec<String> = match backends.db.lock() {
+            Ok(conn) => match repositories::get_token_meta(&conn, character_id) {
+                Ok(Some(meta)) => oauth::split_scopes(&meta.scopes),
+                _ => Vec::new(),
+            },
+            Err(_) => Vec::new(),
+        };
+        // The request only exists after the view's
+        // explicit confirmation, so `confirmed` is the
+        // drained flag itself; the guard still re-checks
+        // demo + grant as the last word before HTTP.
+        if let Err(error) =
+            crate::starmap::waypoint_guard::authorize_waypoint(true, &granted, self.state.demo)
+        {
+            tracing::info!(
+                "[STARMAP] waypoint refused character_id={} error={:?}",
+                character_id,
+                error
+            );
+            if error == crate::starmap::waypoint_guard::WaypointError::ScopeNotGranted {
+                self.state.starmap_waypoint_needs_reauthorize = true;
+            }
+            self.state.status_message = error.label().to_string();
+            return;
+        }
+        self.state.starmap_waypoint_generation =
+            self.state.starmap_waypoint_generation.wrapping_add(1);
+        let generation = self.state.starmap_waypoint_generation;
+        self.state.starmap_waypoint_in_flight = Some(WaypointWriteInFlight {
+            character_id,
+            generation,
+        });
+        let esi = backends.esi.clone();
+        let tx = self.tx.clone();
+        let (add_to_beginning, clear_other) = request.action.esi_flags();
+        let destination_id = request.system_id;
+        tracing::info!(
+            "[STARMAP] waypoint send started character_id={} target={} generation={}",
+            character_id,
+            system_name,
+            generation
+        );
+        runtime.spawn(async move {
+            let outcome = match endpoints::set_autopilot_waypoint(
+                &esi,
+                character_id,
+                destination_id,
+                add_to_beginning,
+                clear_other,
+            )
+            .await
+            {
+                Ok(()) => WaypointWriteOutcome::Sent,
+                Err(error) => {
+                    let (class, reauthorize) = endpoints::classify_write_error(&error, false);
+                    tracing::warn!(
+                        "[STARMAP] waypoint send failed class={:?} error={}",
+                        class,
+                        error
+                    );
+                    if reauthorize {
+                        WaypointWriteOutcome::NeedsReauthorize
+                    } else {
+                        WaypointWriteOutcome::Failed
+                    }
+                }
+            };
+            tx.send(BackendMsg::WaypointWriteDone {
+                character_id,
+                generation,
+                outcome,
+                system_name,
+            });
+        });
     }
 }
 
@@ -7319,8 +7572,10 @@ mod tests {
         assert_eq!(view_key_hint(View::Mining), "\u{b7}");
         // Corporation (card #649) also takes no single key.
         assert_eq!(view_key_hint(View::Corporation), "\u{b7}");
+        // Star Map (card #645) likewise: rail and Quick-Sight only.
+        assert_eq!(view_key_hint(View::StarMap), "\u{b7}");
         let mut hints: Vec<&str> = View::ALL.iter().map(|v| view_key_hint(*v)).collect();
-        assert_eq!(hints.len(), 14);
+        assert_eq!(hints.len(), 15);
         hints.sort_unstable();
         hints.dedup();
         assert_eq!(
@@ -9235,7 +9490,7 @@ mod tests {
 
     #[test]
     fn full_shell_smoke_renders_every_view_without_panic() {
-        assert_eq!(View::ALL.len(), 14);
+        assert_eq!(View::ALL.len(), 15);
         let mut app = MimirApp::new(true, Arc::new(Mutex::new(Vec::new())), None, None);
         let ctx = egui::Context::default();
         for view in View::ALL {

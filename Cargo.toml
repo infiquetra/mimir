@@ -51,13 +51,18 @@ bytemuck = { version = "1", features = ["derive"] }
 # (`cargo info egui-snarl` -> 0.13.0, depends on egui 0.37)
 # before landing; see docs/engineering-journal/DECISIONS.md.
 egui-snarl = "0.13"
+# Star Map (#645): `kiddo` immutable KD-tree spatial picking over
+# New Eden, `glam` camera/instance math, `bytemuck` instance and
+# uniform upload layouts for the instanced wgpu canvas.
+kiddo = "6.3"
+glam = "0.34"
 
 [dev-dependencies]
+# Star Map (#645): `naga` validates `star_map.wgsl` in the
+# render-prep tests; pinned to the wgpu 30 line already in the tree.
+naga = { version = "30.0", features = ["wgsl-in"] }
 egui_kittest = { version = "0.37", features = ["snapshot", "wgpu"] }
 # WGSL validation for the polar envelope shader (#640): parses
-# and validates the shipped .wgsl in `cargo test` without a GPU.
-# Same naga major wgpu 30 compiles with; never in release.
-naga = { version = "30.0", features = ["wgsl-in"] }
 tempfile = "3"
 # Test-only fixture signing (design J7): both already transitive via
 # jsonwebtoken/rust_crypto; pinned to the same majors. Never in release.

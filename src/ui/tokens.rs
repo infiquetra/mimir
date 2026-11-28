@@ -205,6 +205,17 @@ pub struct DesignTokens {
     pub sankey_pin_clearance: f32,
     pub sankey_node_stroke: f32,
     pub sankey_node_body_width: f32,
+    // Star Map canvas geometry (#645): billboard sizes,
+    // hover pick radius, canvas floor, and layer alphas
+    // resolve through these fields like every other
+    // canvas measurement.
+    pub starmap_canvas_min_height: f32,
+    pub starmap_star_size_px: f32,
+    pub starmap_star_size_selected_px: f32,
+    pub starmap_pick_radius_px: f32,
+    pub starmap_gate_alpha: f32,
+    pub starmap_sphere_alpha: f32,
+    pub starmap_cpu_star_radius: f32,
 }
 
 impl DesignTokens {
@@ -321,6 +332,13 @@ impl DesignTokens {
             // snarl's frame/pin chrome lands the TOTAL card at
             // the layout pitch and ribbons keep their gap.
             sankey_node_body_width: 122.0,
+            starmap_canvas_min_height: 360.0,
+            starmap_star_size_px: 7.0,
+            starmap_star_size_selected_px: 13.0,
+            starmap_pick_radius_px: 10.0,
+            starmap_gate_alpha: 0.28,
+            starmap_sphere_alpha: 0.16,
+            starmap_cpu_star_radius: 1.6,
             typography: Typography {
                 heading: 18.0,
                 body: 13.5,

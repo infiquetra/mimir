@@ -671,6 +671,20 @@ impl EsiClient {
         Ok(value)
     }
 
+    /// Authenticated POST with no request body and a
+    /// no-content success (ESI UI endpoints such as
+    /// autopilot waypoint, whose parameters ride in the
+    /// query string and whose success is a bare 204).
+    pub async fn auth_post_unit(&self, path: &str, character_id: i64) -> AppResult<()> {
+        tracing::debug!("[ESI] POST {} character_id={}", path, character_id);
+        let token = self.valid_access_token(character_id).await?;
+        let request = self
+            .http
+            .post(self.build_url(path))
+            .bearer_auth(token.as_str());
+        self.send_unit(request, path).await
+    }
+
     pub async fn auth_delete(&self, path: &str, character_id: i64) -> AppResult<()> {
         tracing::debug!("[ESI] DELETE {} character_id={}", path, character_id);
         let token = self.valid_access_token(character_id).await?;

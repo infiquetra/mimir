@@ -52,6 +52,10 @@ fn apply_platform_chrome(viewport: egui::ViewportBuilder) -> egui::ViewportBuild
 fn native_options(viewport: egui::ViewportBuilder, demo: bool) -> eframe::NativeOptions {
     let mut options = eframe::NativeOptions {
         viewport,
+        // 32-bit depth for the Star Map's depth-tested
+        // instanced pass (#645); egui_wgpu maps this to
+        // Depth32Float, matching DEPTH_FORMAT in the canvas.
+        depth_buffer: 32,
         ..Default::default()
     };
     if demo {

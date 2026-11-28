@@ -14,6 +14,7 @@ pub mod portraits;
 pub mod quick_sight;
 pub mod settings;
 pub mod skills;
+pub mod starmap;
 pub mod theme;
 pub mod tiles;
 pub mod tokens;
