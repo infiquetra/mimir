@@ -211,3 +211,37 @@ CREATE TABLE IF NOT EXISTS exploration_connections (
 );
 CREATE INDEX IF NOT EXISTS idx_exploration_signatures_character
     ON exploration_signatures (character_id, system_id);
+-- Corporation workspace authority + cache (card #649,
+-- docs/specs/corporation-module.md section 5.3). Every private row
+-- is fenced by (character_id, grant_generation): reads filter BOTH
+-- keys and writes stamp BOTH, so one character can never inherit
+-- another character's authorization even inside the same
+-- corporation. grant_generation increments on every token grant
+-- change for that character (repositories::set_token_meta); an
+-- ordinary same-scope token refresh never bumps it. No table here
+-- can hold a token value.
+CREATE TABLE IF NOT EXISTS corp_grant_generations (
+    character_id INTEGER PRIMARY KEY,
+    generation INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS corp_cache (
+    character_id INTEGER NOT NULL,
+    grant_generation INTEGER NOT NULL,
+    capability TEXT NOT NULL,
+    payload_json TEXT NOT NULL DEFAULT '',
+    fetched_at INTEGER NOT NULL DEFAULT 0,
+    validated_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (character_id, grant_generation, capability)
+);
+CREATE TABLE IF NOT EXISTS corp_revocations (
+    character_id INTEGER NOT NULL,
+    grant_generation INTEGER NOT NULL,
+    capability TEXT NOT NULL,
+    revoked_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (character_id, grant_generation, capability)
+);
+CREATE INDEX IF NOT EXISTS idx_corp_cache_owner
+    ON corp_cache (character_id, grant_generation);
+CREATE INDEX IF NOT EXISTS idx_corp_revocations_owner
+    ON corp_revocations (character_id, grant_generation);
