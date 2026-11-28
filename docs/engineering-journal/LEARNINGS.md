@@ -31,6 +31,15 @@
 
 ## 2026-11-28
 
+### The SDE tables had no coordinates, glam 0.34 moved its cameras, and debug timing budgets lie (#645)
+
+**Author.** Muse (card #645)
+**Evidence.** `sde_solar_systems` shipped as `(system_id, name, region_id, security_status)` only (`src/storage/schema.sql`, `SdeSolarSystemRow` in `src/sde/http_sync.rs`) despite issue #645 naming SDE `x, y, z` as its input; the bundled SDE assets carry no universe slice either. glam 0.34 removed `Mat4::look_at_rh`/`perspective_rh` inherent constructors — the vendored source exposes only `glam::camera::rh::view::look_at_mat4` and `glam::camera::rh::proj::{opengl,directx,vulkan}::perspective`. kiddo 6.3.2 queries are builder-style (`tree.query(&p).within::<SquaredEuclidean<f32>>(r_sq).unsorted().execute()`, `item: u32`), not the older inherent `within` methods. Timing: 1,000 ray picks measured 271 ms best-of-5 in debug vs single-digit ms in `--release`; instance prep 1.9 ms debug vs well under 1.5 ms release (whole release picking suite 0.06 s). Post-2018 fatigue caps are 5 h / 30 min, not the pre-2018 values (EVE University "Jump drives" worked example: fresh 5 ly jump → blue 6 min, fatigue 60 min; second jump caps fatigue at 300 min).
+**Mechanism.** #654 scoped its SDE slices to names/security for the router, so coordinates were never persisted; glam's camera rework landed between the skill docs and the 0.34 pin; and unoptimized kiddo query internals plus debug iterator overhead inflate numeric budgets by an order of magnitude, so a strict debug assertion trains flakes, not capability.
+**Fix.** Bundled real coordinates + additive `x/y/z` plumbing (see DECISIONS #645); camera built on the verified glam 0.34 free functions with the DirectX-convention projection wgpu expects; timing tests assert the issue budgets strictly in optimized builds and scale them under `debug_assertions` with the reasoning in comments.
+**Validation.** `cargo test starmap::` (25 tests incl. Jita↔Amarr 20.278 ly and Jita↔Perimeter 2.103 ly against the bundled SDE coordinates, the EVE University fatigue chain, naga shader validation), release-mode reruns of both budget tests, SDE position parse/apply round-trip, and the old-shape migration test.
+**Generalizable rule.** Verify third-party APIs and "the data exists" assumptions against vendored source and the actual schema before designing around them; treat debug-build timings as a different unit than the shipped capability and say so in the test.
+**Refs.** `src/starmap/`, `src/ui/canvases/star_map_wgpu.rs`, DECISIONS #645 entry above.
 ### Headless kittest finds real unlabeled inputs, and layout rects are not rendered rects (#653)
 
 **Author.** Muse (card #653)
