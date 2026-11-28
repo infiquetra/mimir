@@ -432,6 +432,12 @@ pub struct MimirApp {
     /// Shared Dogma catalogue, warmed in the background at startup
     /// (#648 repair: OnceLock-cached, never parsed on the UI thread).
     pub dogma_catalogue: Option<Arc<crate::fitting::dogma_catalogue::DogmaCatalogue>>,
+    /// True once the background warm-up landed `None`
+    /// (bundled Dogma failed to load; the shared OnceLock
+    /// caches that failure process-wide). Distinguishes a
+    /// terminal load error from still-loading so views
+    /// never show eternal loading (#640 repair).
+    pub dogma_load_failed: bool,
     pub dogma_receiver: Option<
         std::sync::mpsc::Receiver<Option<Arc<crate::fitting::dogma_catalogue::DogmaCatalogue>>>,
     >,
@@ -1537,6 +1543,7 @@ impl MimirApp {
             sde,
             fitting_types,
             dogma_catalogue: None,
+            dogma_load_failed: false,
             dogma_receiver: Some(dogma_receiver),
             wgpu_target_format: None,
             industry_data,
@@ -6650,6 +6657,7 @@ impl MimirApp {
                                 "[FITTING] shared dogma catalogue landed ready={}",
                                 landed.is_some()
                             );
+                            self.dogma_load_failed = landed.is_none();
                             self.dogma_catalogue = landed;
                         }
                     }
@@ -6662,6 +6670,7 @@ impl MimirApp {
                     &self.sde,
                     &mut self.portrait_textures,
                     self.dogma_catalogue.as_deref(),
+                    self.dogma_load_failed,
                     self.wgpu_target_format,
                 )
             }
@@ -6681,6 +6690,7 @@ impl MimirApp {
                                 "[MINING] shared dogma catalogue landed ready={}",
                                 landed.is_some()
                             );
+                            self.dogma_load_failed = landed.is_none();
                             self.dogma_catalogue = landed;
                         }
                     }

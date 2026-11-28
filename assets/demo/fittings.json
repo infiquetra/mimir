@@ -10,7 +10,7 @@
           { "flag": "LoSlot0", "quantity": 1, "type_id": 2048 },
           { "flag": "MedSlot0", "quantity": 1, "type_id": 2049 },
           { "flag": "MedSlot1", "quantity": 1, "type_id": 1225 },
-          { "flag": "HiSlot0", "quantity": 1, "type_id": 2050 },
+          { "flag": "HiSlot0", "quantity": 1, "type_id": 486 },
           { "flag": "HiSlot1", "quantity": 1, "type_id": 2050 },
           { "flag": "RigSlot0", "quantity": 1, "type_id": 1535 },
           { "flag": "SubSystemSlot0", "quantity": 1, "type_id": 28270 },

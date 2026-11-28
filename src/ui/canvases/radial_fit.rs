@@ -1,21 +1,33 @@
 //! Concentric radial ship fitting wheel (#640).
 //!
-//! Five rings (High, Medium, Low, Rig, Subsystem) are built
-//! from the selected fitting's real slot layout
+//! Rings (High, Medium, Low, Rig, and Subsystem only on
+//! tech-3 hulls whose layout comes from subsystems) are
+//! built from the selected fitting's real slot layout
 //! ([`slot_layout`]): ring capacity is the hull's base slot
 //! count, occupied slots come from distinct fitting flags,
 //! and a fitted module is never hidden when occupancy
-//! exceeds a suppressed or unknown capacity. Ring bands are
-//! `kurbo` arcs tessellated through `lyon` into one
-//! `epaint::Mesh` per ring; interactive 32px slot buttons
-//! sit at polar coordinates with full AccessKit labels
-//! ("High Slot 1: <resolved name> (<state>)"). Clicking an
+//! exceeds a suppressed or unknown capacity. Ring radii
+//! are derived from pixel spacing (slot size + gap between
+//! adjacent ring centers, hub at least the token hub
+//! radius), so the 32px slot hit rects cannot overlap at
+//! the wheel's required size. Ring bands are `kurbo` arcs
+//! tessellated through `lyon` into one `epaint::Mesh` per
+//! ring; interactive 32px slot buttons sit at polar
+//! coordinates with full AccessKit labels ("High Slot 1:
+//! <resolved name> (<state>)"), and empty slots carry
+//! labeled non-interactive AccessKit nodes. Clicking an
 //! occupied slot cycles its module state; the state itself
 //! lives in `AppState` beside the other fitting-editor
 //! fields and is applied by the caller — this canvas holds
-//! no parallel state. CPU / powergrid / calibration gauges
+//! no parallel state. Module states bite (#640 repair):
+//! offline modules are withheld from the gauge/resist
+//! calculators below, matching `dogma_pipeline` (offline
+//! modifiers never apply); overheated stays a disclosed
+//! marker because the wheel's baked calculators carry no
+//! overload operands. CPU / powergrid / calibration gauges
 //! and the 4-channel resist bars read the existing fitting
-//! calculators, never recomputed math.
+//! calculators, never recomputed math. The ship name is a
+//! header above the wheel, never under a ring band.
 //!
 //! A hull with no usable slot data (Capsule) renders muted
 //! empty ring ticks with no slots and no division by zero.
@@ -39,8 +51,8 @@ use crate::names::fitting_types::FittingTypes;
 use crate::names::resolver::NameResolver;
 use crate::ui::tokens::TOKENS;
 
-/// Wheel rings, outermost first (index into
-/// `TOKENS.radial_ring_radius_fracs`).
+/// Wheel rings, outermost first. Radii are derived by
+/// ring position in [`ring_radii`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WheelRing {
     High,
@@ -88,16 +100,6 @@ impl WheelRing {
             WheelRing::Low => "L",
             WheelRing::Rig => "R",
             WheelRing::Subsystem => "S",
-        }
-    }
-
-    fn index(self) -> usize {
-        match self {
-            WheelRing::High => 0,
-            WheelRing::Medium => 1,
-            WheelRing::Low => 2,
-            WheelRing::Rig => 3,
-            WheelRing::Subsystem => 4,
         }
     }
 
@@ -218,8 +220,34 @@ fn capacity_for(layout: Option<&SlotLayout>, ring: WheelRing) -> Option<usize> {
     budget.map(|b| b.capacity)
 }
 
+/// The fitting the wheel's calculators see: items whose
+/// wheel state is Offline are withheld, so they contribute
+/// no resistance/output bonuses and no CPU/powergrid need
+/// — the `dogma_pipeline` rule that offline modifiers
+/// never apply, applied at the one surface the wheel owns.
+/// Online/Active/Overheated (and unstated, i.e. Online)
+/// items pass through unchanged; the saved fitting itself
+/// is never mutated.
+fn fitting_without_offline(
+    fitting: &CharacterFitting,
+    states: &HashMap<(i64, String), ModuleState>,
+) -> CharacterFitting {
+    let mut effective = fitting.clone();
+    effective.items.retain(|item| {
+        states
+            .get(&(fitting.fitting_id, item.flag.clone()))
+            .copied()
+            .unwrap_or(ModuleState::Online)
+            != ModuleState::Offline
+    });
+    effective
+}
+
 /// Build the wheel model for one fitting. Calculator calls
-/// mirror the text panels beside the wheel, so both agree.
+/// mirror the text panels beside the wheel, so both agree
+/// whenever every module is online; offline wheel states
+/// withhold their modules here (see
+/// [`fitting_without_offline`]).
 pub fn build_wheel_model(
     fitting: &CharacterFitting,
     catalogue: Option<&FittingTypes>,
@@ -237,6 +265,13 @@ pub fn build_wheel_model(
 
     let mut rings = Vec::with_capacity(WheelRing::ALL.len());
     for ring in WheelRing::ALL {
+        // The subsystem ring exists only on tech-3 hulls
+        // (layout from subsystems). Every other hull — and
+        // the Capsule — gets four rings and the hub room
+        // that buys, never a dashed phantom fifth ring.
+        if ring == WheelRing::Subsystem && !subsystem_layout {
+            continue;
+        }
         let prefix = ring.flag_prefix();
         // Occupied flags in fitting order, first row wins
         // (the slot_layout occupancy precedent).
@@ -305,10 +340,16 @@ pub fn build_wheel_model(
         rings.push(WheelRingModel { ring, slots });
     }
 
+    // Offline modules contribute nothing to the numbers
+    // below (bonuses or needs); overheated modules are
+    // counted at their online values because these baked
+    // calculators carry no overload operands — disclosed
+    // in the wheel provenance popover, never invented.
+    let effective = fitting_without_offline(fitting, states);
     let mut gauges = Vec::new();
     if let Some(cat) = catalogue {
         if let FittingResources::Available { cpu, power } =
-            fitting_resources_with_skills(fitting, cat, levels)
+            fitting_resources_with_skills(&effective, cat, levels)
         {
             for (label, budget, unit) in [("CPU", cpu, "tf"), ("Powergrid", power, "MW")] {
                 if budget.output > 0.0 {
@@ -321,7 +362,7 @@ pub fn build_wheel_model(
                 }
             }
         }
-        if let CalibrationOutcome::Available(budget) = rig_calibration(fitting, cat) {
+        if let CalibrationOutcome::Available(budget) = rig_calibration(&effective, cat) {
             if budget.capacity > 0.0 {
                 gauges.push(GaugeModel {
                     label: "Calibration",
@@ -336,7 +377,7 @@ pub fn build_wheel_model(
     let mut resists = Vec::new();
     if let Some(cat) = catalogue {
         if let BonusedShipResistancesOutcome::Available(bonused) =
-            ship_resistances_with_module_bonuses(fitting, cat)
+            ship_resistances_with_module_bonuses(&effective, cat)
         {
             let layer = |l: &ResistLayer| [l.em, l.thermal, l.kinetic, l.explosive];
             resists = vec![
@@ -468,37 +509,120 @@ fn polar_pos(center: Pos2, radius: f32, angle_rad: f32) -> Pos2 {
     )
 }
 
+/// Center-to-center spacing between adjacent rings: one
+/// full slot plus the token gap, so slot rects on
+/// neighboring rings can never stack (repair geometry;
+/// the shipped fraction table put rings ~25px apart under
+/// 32px slots and every busy hull overlapped).
+pub fn ring_spacing() -> f32 {
+    TOKENS.radial_slot_size + TOKENS.radial_ring_gap
+}
+
+/// The square wheel size at which every ring keeps full
+/// [`ring_spacing`] and the hub inside the innermost ring
+/// keeps the token hub radius: outer radius = hub +
+/// slot/2 + (rings - 1) * spacing, size = 2 * outer +
+/// slot. Pure, so unit tests lay hulls out exactly as
+/// production does.
+pub fn required_wheel_size(ring_count: usize) -> f32 {
+    let rings = ring_count.max(1) as f32;
+    let outer =
+        TOKENS.radial_hub_radius + TOKENS.radial_slot_size / 2.0 + (rings - 1.0) * ring_spacing();
+    2.0 * outer + TOKENS.radial_slot_size
+}
+
+/// Ring radii for a wheel whose outermost ring center sits
+/// at `outer_radius`, outermost first, each stepped inward
+/// by [`ring_spacing`].
+pub fn ring_radii(outer_radius: f32, ring_count: usize) -> Vec<f32> {
+    (0..ring_count)
+        .map(|index| outer_radius - index as f32 * ring_spacing())
+        .collect()
+}
+
+/// Bearing of slot `index` of `count` on ring position
+/// `ring_position` (0 = outermost): top-start, staggered
+/// per ring so adjacent rings never share a bearing.
+fn slot_angle(ring_position: usize, index: usize, count: usize) -> f32 {
+    let ring_offset = (ring_position as f32) * TOKENS.radial_ring_stagger_deg.to_radians();
+    -FRAC_PI_2 + ring_offset + TAU * (index as f32) / (count.max(1) as f32)
+}
+
+/// Every slot hit rect for rings with `slot_counts` slots
+/// (outermost first) around `center`. Pure layout shared
+/// by the painter and the pairwise no-overlap test.
+pub fn wheel_slot_rects(center: Pos2, slot_counts: &[usize], radii: &[f32]) -> Vec<Rect> {
+    let mut rects = Vec::new();
+    for (position, (count, radius)) in slot_counts.iter().zip(radii.iter()).enumerate() {
+        for index in 0..*count {
+            let slot_center = polar_pos(center, *radius, slot_angle(position, index, *count));
+            rects.push(Rect::from_center_size(
+                slot_center,
+                Vec2::splat(TOKENS.radial_slot_size),
+            ));
+        }
+    }
+    rects
+}
+
+/// One gauge's arc + legend color (CPU cyan, powergrid
+/// brass, calibration emerald; over-budget is danger on
+/// both the arc and its legend line).
+fn gauge_color(index: usize, over: bool) -> Color32 {
+    if over {
+        TOKENS.danger
+    } else {
+        match index {
+            0 => TOKENS.cyan_telemetry,
+            1 => TOKENS.brass_sight,
+            _ => TOKENS.positive,
+        }
+    }
+}
+
 /// Draw the wheel plus its gauge/resist legend. Returns the
 /// flag of the occupied slot clicked this frame, if any;
 /// the caller cycles that module's state in `AppState`.
-pub fn show_radial_wheel(ui: &mut egui::Ui, model: &WheelModel) -> Option<String> {
+/// `salt` must be stable per mounted canvas: it salts slot
+/// widget ids (never on-screen positions, which change on
+/// scroll and drop keyboard focus). The ship name renders
+/// as a header above the wheel so no ring band can ever
+/// cover it. The wheel takes its required size for the
+/// ring count, shrinking only when the pane is narrower.
+pub fn show_radial_wheel(ui: &mut egui::Ui, model: &WheelModel, salt: &str) -> Option<String> {
     let mut clicked: Option<String> = None;
-    let size = TOKENS.radial_wheel_size.min(ui.available_width());
+    ui.colored_label(TOKENS.text_primary, model.ship_name.as_str());
+    let required = required_wheel_size(model.rings.len());
+    let available = ui.available_width();
+    let size = if available > 0.0 {
+        required.min(available)
+    } else {
+        required
+    };
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     let center = rect.center();
     let wheel_radius = ((size - TOKENS.radial_slot_size) / 2.0).max(1.0);
+    let radii = ring_radii(wheel_radius, model.rings.len());
+    let hub_radius = radii
+        .last()
+        .map_or(TOKENS.radial_hub_radius, |inner| {
+            inner - TOKENS.radial_slot_size / 2.0
+        })
+        .max(1.0);
     let painter = ui.painter().clone();
 
     // Gauges first (under rings): three concentric 270° arcs
     // with the gap at the bottom.
     let gauge_start = FRAC_PI_2 + (TAU - TOKENS.radial_gauge_sweep_deg.to_radians()) / 2.0;
     for (index, gauge) in model.gauges.iter().take(3).enumerate() {
-        let radius = wheel_radius * TOKENS.radial_gauge_radius_fracs[index];
+        let radius = hub_radius * TOKENS.radial_gauge_radius_fracs[index];
         let sweep = TOKENS.radial_gauge_sweep_deg.to_radians();
         let background = arc_points(center, radius, gauge_start, sweep);
         painter.add(egui::Shape::line(
             background,
             Stroke::new(TOKENS.radial_gauge_stroke, TOKENS.stroke_hairline),
         ));
-        let color = if gauge.over {
-            TOKENS.danger
-        } else {
-            match index {
-                0 => TOKENS.cyan_telemetry,
-                1 => TOKENS.brass_sight,
-                _ => TOKENS.positive,
-            }
-        };
+        let color = gauge_color(index, gauge.over);
         let value_sweep = sweep * gauge.fraction.clamp(0.0, 1.0);
         if value_sweep > 0.0 {
             let foreground = arc_points(center, radius, gauge_start, value_sweep);
@@ -510,22 +634,13 @@ pub fn show_radial_wheel(ui: &mut egui::Ui, model: &WheelModel) -> Option<String
     }
     painter.circle_filled(
         center,
-        wheel_radius * TOKENS.radial_center_frac,
+        hub_radius * TOKENS.radial_center_frac,
         TOKENS.bg_card_elevated,
     );
     let painter = &painter;
-    // Ship name sits in the gauges' bottom gap, between the
-    // outermost gauge arc and the subsystem ring.
-    painter.text(
-        Pos2::new(
-            center.x,
-            center.y + wheel_radius * TOKENS.radial_name_offset_frac,
-        ),
-        egui::Align2::CENTER_CENTER,
-        model.ship_name.as_str(),
-        TOKENS.typography.small_font(),
-        TOKENS.text_primary,
-    );
+    // No ship-name text inside the hub: the header above
+    // the wheel carries it, so bands and slots can never
+    // cover it at any ring count.
 
     // Ring bands and empty-slot chrome first (painter only),
     // then exact-rect interactive slots on top. Neither
@@ -533,8 +648,9 @@ pub fn show_radial_wheel(ui: &mut egui::Ui, model: &WheelModel) -> Option<String
     // layout, so the legend stays below the wheel (a
     // layout-placed Button per slot would pull it up).
     let mut occupied_slots: Vec<(Rect, &WheelSlot)> = Vec::new();
-    for ring_model in &model.rings {
-        let radius = wheel_radius * TOKENS.radial_ring_radius_fracs[ring_model.ring.index()];
+    let mut empty_slots: Vec<(Rect, &WheelSlot)> = Vec::new();
+    for (position, ring_model) in model.rings.iter().enumerate() {
+        let radius = radii[position];
         let band = wheel_radius * TOKENS.radial_ring_band_frac;
         if ring_model.slots.is_empty() {
             // Muted empty-ring ticks (zero-slot hulls): short
@@ -553,13 +669,8 @@ pub fn show_radial_wheel(ui: &mut egui::Ui, model: &WheelModel) -> Option<String
             Stroke::new(TOKENS.radial_ring_stroke, ring_model.ring.band_color()),
         );
         let count = ring_model.slots.len();
-        // Stagger each ring by 22.5 degrees so 32px slots on
-        // adjacent rings (about 25px apart radially) never
-        // stack on the same bearing.
-        let ring_offset =
-            (ring_model.ring.index() as f32) * TOKENS.radial_ring_stagger_deg.to_radians();
         for (index, slot) in ring_model.slots.iter().enumerate() {
-            let angle = -FRAC_PI_2 + ring_offset + TAU * (index as f32) / (count.max(1) as f32);
+            let angle = slot_angle(position, index, count);
             let slot_center = polar_pos(center, radius, angle);
             let slot_rect =
                 Rect::from_center_size(slot_center, Vec2::splat(TOKENS.radial_slot_size));
@@ -568,6 +679,7 @@ pub fn show_radial_wheel(ui: &mut egui::Ui, model: &WheelModel) -> Option<String
                     occupied_slots.push((slot_rect, slot));
                 }
                 _ => {
+                    empty_slots.push((slot_rect, slot));
                     painter.circle_stroke(
                         slot_center,
                         TOKENS.radial_slot_size / 2.0,
@@ -585,6 +697,18 @@ pub fn show_radial_wheel(ui: &mut egui::Ui, model: &WheelModel) -> Option<String
         }
     }
 
+    // Empty slots: labeled, non-interactive AccessKit
+    // nodes so screen-reader and kittest walks see the
+    // full layout ("High Slot 3: Empty") without pretending
+    // an empty slot is a button.
+    for (slot_rect, slot) in empty_slots {
+        let id = ui.make_persistent_id(("radial_empty_slot", salt, slot.label.as_str()));
+        let response = ui.interact(slot_rect, id, Sense::hover());
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Label, false, slot.label.clone())
+        });
+    }
+
     // Interactive 32px slots: exact-rect interaction (a
     // justified-layout Button would shrink below the slot
     // size) with painter chrome and an explicit AccessKit
@@ -593,12 +717,7 @@ pub fn show_radial_wheel(ui: &mut egui::Ui, model: &WheelModel) -> Option<String
         let (Some(flag), Some(state)) = (slot.flag.as_ref(), slot.state) else {
             continue;
         };
-        let id = ui.make_persistent_id((
-            "radial_slot",
-            flag.as_str(),
-            slot_rect.min.x.to_bits(),
-            slot_rect.min.y.to_bits(),
-        ));
+        let id = ui.make_persistent_id(("radial_slot", salt, flag.as_str()));
         let response = ui.interact(slot_rect, id, Sense::click());
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::Role::Button, true, slot.label.clone())
@@ -660,13 +779,10 @@ pub fn show_radial_wheel(ui: &mut egui::Ui, model: &WheelModel) -> Option<String
             }
         }
     });
-    for gauge in &model.gauges {
-        let color = if gauge.over {
-            TOKENS.danger
-        } else {
-            TOKENS.text_muted
-        };
-        ui.colored_label(color, gauge.text.as_str());
+    // Gauge legend lines are keyed in their arc colors so
+    // a pilot can tell CPU from powergrid at a glance.
+    for (index, gauge) in model.gauges.iter().enumerate() {
+        ui.colored_label(gauge_color(index, gauge.over), gauge.text.as_str());
     }
     if model.subsystem_layout {
         ui.label("Slot counts come from fitted subsystems on this hull.");
@@ -783,7 +899,9 @@ mod tests {
             &HashMap::new(),
             None,
         );
-        assert_eq!(model.rings.len(), 5);
+        // Non-tech-3 hulls (Capsule included) get 4 rings:
+        // no phantom subsystem ring.
+        assert_eq!(model.rings.len(), 4);
         assert!(model.rings.iter().all(|ring| ring.slots.is_empty()));
         assert!(model.layout_unavailable);
         assert!(model.gauges.is_empty());
@@ -814,16 +932,158 @@ mod tests {
         );
         assert_eq!(high.slots[2].label, "High Slot 3: Empty");
         assert_eq!(high.slots[2].flag, None);
-        // Subsystem occupancy renders even with no base
-        // subsystem capacity on this hull (never hidden).
-        let subsystem = &model.rings[4];
-        assert_eq!(subsystem.slots.len(), 1);
-        assert!(subsystem.slots[0]
-            .label
-            .starts_with("Subsystem Slot 1: Fixture Propulsion"));
+        // This hull is not tech-3, so the wheel has no
+        // subsystem ring (the bogus SubSystemSlot0 row is
+        // still visible in the text slot-layout panel).
+        assert_eq!(model.rings.len(), 4);
+        assert!(model
+            .rings
+            .iter()
+            .all(|ring| ring.ring != WheelRing::Subsystem));
         // CPU/PG gauges present from the resources calculator.
         assert_eq!(model.gauges.len(), 2);
         assert!(model.gauges[0].text.starts_with("CPU "));
+    }
+
+    /// Pairwise no-overlap at production geometry for the
+    /// review hull set (task counts plus the bundled
+    /// catalogue's Raven/Megathron counts), laid out through
+    /// the same `required_wheel_size`/`ring_radii`/
+    /// `wheel_slot_rects` production uses.
+    #[test]
+    fn slot_rects_never_overlap_for_real_hull_layouts() {
+        let hulls: [(&str, &[usize]); 7] = [
+            ("Rifter 3/3/4/3", &[3, 3, 4, 3]),
+            ("Raven 8/6/4/3", &[8, 6, 4, 3]),
+            ("Megathron 8/4/7/3", &[8, 4, 7, 3]),
+            ("Raven bundled 7/7/5/3", &[7, 7, 5, 3]),
+            ("Megathron bundled 7/4/8/3", &[7, 4, 8, 3]),
+            ("Loki 7/5/5/3/4 (T3C)", &[7, 5, 5, 3, 4]),
+            ("Capsule", &[]),
+        ];
+        assert!((ring_spacing() - (TOKENS.radial_slot_size + TOKENS.radial_ring_gap)).abs() < 1e-6);
+        for (name, counts) in hulls {
+            let ring_count = counts.len().max(4);
+            let size = required_wheel_size(ring_count);
+            let center = Pos2::new(size / 2.0, size / 2.0);
+            let outer = (size - TOKENS.radial_slot_size) / 2.0;
+            let radii = ring_radii(outer, ring_count);
+            for pair in radii.windows(2) {
+                assert!(
+                    (pair[0] - pair[1] - ring_spacing()).abs() < 1e-4,
+                    "{name}: ring spacing must be slot + gap"
+                );
+            }
+            let hub = radii.last().copied().unwrap_or(0.0) - TOKENS.radial_slot_size / 2.0;
+            assert!(
+                hub >= TOKENS.radial_hub_radius - 1e-4,
+                "{name}: hub {hub} below token hub radius"
+            );
+            let rects = wheel_slot_rects(center, counts, &radii);
+            for (i, a) in rects.iter().enumerate() {
+                assert!(
+                    (a.width() - TOKENS.radial_slot_size).abs() < 0.01,
+                    "{name}: hit target {}",
+                    a.width()
+                );
+                for b in &rects[i + 1..] {
+                    assert!(
+                        !a.intersect(*b).is_positive(),
+                        "{name}: slot rects overlap: {a:?} vs {b:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Offline bites, overheated is disclosed-no-data
+    /// (#640 repair): exact bundled values for a Rifter
+    /// with Damage Control II (2048: shield resonance
+    /// x0.875, armor x0.85, hull x0.6; CPU 30, PG 1).
+    #[test]
+    fn offline_module_drops_resist_and_resource_bonuses() {
+        let catalogue = FittingTypes::load_bundled().expect("bundled catalogue");
+        let resolver = fixture_resolver();
+        let fit = CharacterFitting {
+            fitting_id: 7,
+            name: "State probe".to_string(),
+            description: None,
+            ship_type_id: 587,
+            items: vec![item("LoSlot0", 2048)],
+        };
+        let model_for = |state: Option<ModuleState>| {
+            let mut states = HashMap::new();
+            if let Some(state) = state {
+                states.insert((7, "LoSlot0".to_string()), state);
+            }
+            build_wheel_model(&fit, Some(&catalogue), &resolver, &states, None)
+        };
+        let online = model_for(None);
+        let shield_em = |m: &WheelModel| m.resists[0].channels[0].expect("shield EM");
+        let armor_em = |m: &WheelModel| m.resists[1].channels[0].expect("armor EM");
+        let hull_em = |m: &WheelModel| m.resists[2].channels[0].expect("hull EM");
+        // Rifter base resonances: shield EM 1.0, armor EM
+        // 0.4, hull EM 0.67. Online: (1-1.0*0.875)=12.5%,
+        // (1-0.4*0.85)=66%, (1-0.67*0.6)=59.8%.
+        assert!(
+            (shield_em(&online) - 12.5).abs() < 1e-9,
+            "{}",
+            shield_em(&online)
+        );
+        assert!(
+            (armor_em(&online) - 66.0).abs() < 1e-9,
+            "{}",
+            armor_em(&online)
+        );
+        assert!(
+            (hull_em(&online) - 59.8).abs() < 1e-9,
+            "{}",
+            hull_em(&online)
+        );
+        assert!(
+            online.gauges[0].text.starts_with("CPU 30.0/"),
+            "{}",
+            online.gauges[0].text
+        );
+
+        let offline = model_for(Some(ModuleState::Offline));
+        // Offline: bare-hull resists, zero CPU/PG need.
+        assert!(
+            (shield_em(&offline) - 0.0).abs() < 1e-9,
+            "{}",
+            shield_em(&offline)
+        );
+        assert!(
+            (armor_em(&offline) - 60.0).abs() < 1e-9,
+            "{}",
+            armor_em(&offline)
+        );
+        assert!(
+            (hull_em(&offline) - 33.0).abs() < 1e-9,
+            "{}",
+            hull_em(&offline)
+        );
+        assert!(
+            offline.gauges[0].text.starts_with("CPU 0.0/"),
+            "{}",
+            offline.gauges[0].text
+        );
+        assert!(
+            offline.gauges[1].text.starts_with("Powergrid 0.0/"),
+            "{}",
+            offline.gauges[1].text
+        );
+
+        // Overheated: the wheel's baked calculators carry
+        // no overload operands, so the value honestly stays
+        // at the online figure (the popover discloses this;
+        // fabricating an overheat bonus would be worse).
+        let hot = model_for(Some(ModuleState::Overheated));
+        assert!((shield_em(&hot) - shield_em(&online)).abs() < 1e-9);
+        assert_eq!(hot.gauges[0].text, online.gauges[0].text);
+        // Active behaves like Online for these calculators.
+        let active = model_for(Some(ModuleState::Active));
+        assert!((shield_em(&active) - shield_em(&online)).abs() < 1e-9);
     }
 
     #[test]

@@ -66,7 +66,10 @@ pub const ATTR_FALLOFF: i64 = 158;
 /// divides by the 40,000 small-turret resolution).
 pub const ATTR_TRACKING_SPEED: i64 = 160;
 /// Dogma 620 `signatureResolution`: turret signature
-/// resolution (40,000 small / 125,000 medium / 400,000 large).
+/// resolution. Every bundled turret that carries 620
+/// carries 40,000 (verified against `assets/sde/dogma.json`
+/// for the `turretFitted` types in `fitting_types.json`),
+/// so no small/medium/large split exists in this data.
 pub const ATTR_SIGNATURE_RESOLUTION: i64 = 620;
 /// Dogma 37 `maxVelocity`: missile flight velocity, m/s.
 pub const ATTR_MISSILE_VELOCITY: i64 = 37;
@@ -595,6 +598,134 @@ mod tests {
         let gated = build_grid(&WeaponParams::Missile(short), 100.0, 3_000.0);
         assert_close(f64::from(gated.max_range_km), 10.0);
         assert!(gated.value_at(GRID_CELLS - 1, 0) > 0.0);
+    }
+
+    // --- f32 WGSL emulation for the parity test below ---
+    // Each helper transcribes the named WGSL function in
+    // src/ui/shaders/polar_envelope.wgsl with f32 math
+    // (exp2/pow included), so drift between the shader text
+    // and these expressions is the only unguarded surface;
+    // the GPU pixel-parity kittest covers the real shader.
+
+    fn sane32(x: f32) -> f32 {
+        if x > 0.0 && x < 3.402_823_5e38 {
+            x
+        } else {
+            0.0
+        }
+    }
+
+    fn wgsl_turret(p: &TurretParams, distance_m: f32, angular: f32, sig: f32) -> f32 {
+        let denom = sane32(p.tracking as f32) * sane32(sig);
+        let tracking_term = if denom > 0.0 {
+            let ratio = (sane32(angular) * sane32(p.signature_resolution as f32)) / denom;
+            ratio * ratio
+        } else if sane32(angular) > 0.0 {
+            1e30
+        } else {
+            0.0
+        };
+        let over_optimal = (sane32(distance_m) - sane32(p.optimal_m as f32)).max(0.0);
+        let range_term = if sane32(p.falloff_m as f32) > 0.0 {
+            let ratio = over_optimal / p.falloff_m as f32;
+            ratio * ratio
+        } else if over_optimal > 0.0 {
+            1e30
+        } else {
+            0.0
+        };
+        let chance = (-(tracking_term + range_term)).exp2().clamp(0.0, 1.0);
+        let c = chance;
+        if c <= 0.0 {
+            0.0
+        } else if c < 0.01 {
+            3.0 * c
+        } else {
+            0.03 + (c * c - 0.0001) / 2.0 + 0.49 * (c - 0.01)
+        }
+    }
+
+    fn wgsl_missile(p: &MissileParams, sig: f32, velocity: f32) -> f32 {
+        let sig = sane32(sig);
+        let radius = sane32(p.explosion_radius_m as f32);
+        if radius <= 0.0 || sig <= 0.0 {
+            return 0.0;
+        }
+        let sig_term = sig / radius;
+        let velocity_ratio =
+            (sane32(p.explosion_velocity_ms as f32) * sig) / (radius * sane32(velocity).max(1e-3));
+        let velocity_term = velocity_ratio.powf(sane32(p.damage_reduction_factor as f32));
+        1.0f32.min(sig_term.min(velocity_term)).clamp(0.0, 1.0)
+    }
+
+    /// CPU f64 grid vs emulated WGSL f32 expressions across
+    /// turret + missile fixtures and target sizes: formula
+    /// parity guarded at 1e-5 (the review probe measured a
+    /// worst difference of 1.19e-7 on bundled weapons).
+    #[test]
+    fn wgsl_f32_emulation_matches_cpu_grid_within_1e5() {
+        let turrets = [
+            turret(),
+            TurretParams {
+                tracking: 315.0,
+                signature_resolution: 40_000.0,
+                optimal_m: 1_000.0,
+                falloff_m: 5_160.0,
+            },
+            TurretParams {
+                tracking: 12.5,
+                signature_resolution: 40_000.0,
+                optimal_m: 120_000.0,
+                falloff_m: 40_000.0,
+            },
+        ];
+        let missiles = [
+            missile(),
+            MissileParams {
+                explosion_radius_m: 40.0,
+                explosion_velocity_ms: 170.0,
+                damage_reduction_factor: 0.682,
+                max_range_m: 18_750.0,
+            },
+        ];
+        let mut worst = 0.0f32;
+        for sig in [25.0f64, 40.0, 130.0, 400.0, 3_000.0] {
+            for p in &turrets {
+                let params = WeaponParams::Turret(*p);
+                let grid = build_grid(&params, sig, 3_000.0);
+                let max_range = params.axis_max_range_m();
+                for iy in 0..GRID_CELLS {
+                    let transversal = (iy as f64 + 0.5) / GRID_CELLS as f64 * 3_000.0;
+                    for ix in 0..GRID_CELLS {
+                        let distance = (ix as f64 + 0.5) / GRID_CELLS as f64 * max_range;
+                        let angular = (transversal / distance.max(1.0)) as f32;
+                        let emulated = wgsl_turret(p, distance as f32, angular, sig as f32);
+                        worst = worst.max((emulated - grid.value_at(ix, iy)).abs());
+                    }
+                }
+            }
+            for p in &missiles {
+                let params = WeaponParams::Missile(*p);
+                let grid = build_grid(&params, sig, 3_000.0);
+                let max_range = params.axis_max_range_m();
+                for iy in 0..GRID_CELLS {
+                    let transversal = (iy as f64 + 0.5) / GRID_CELLS as f64 * 3_000.0;
+                    for ix in 0..GRID_CELLS {
+                        let distance = (ix as f64 + 0.5) / GRID_CELLS as f64 * max_range;
+                        let emulated = if distance > p.max_range_m {
+                            0.0
+                        } else {
+                            wgsl_missile(p, sig as f32, transversal as f32)
+                        };
+                        worst = worst.max((emulated - grid.value_at(ix, iy)).abs());
+                    }
+                }
+            }
+        }
+        assert!(
+            worst <= 1e-5,
+            "WGSL f32 emulation drifted from the CPU grid by {worst:e}"
+        );
     }
 
     #[test]

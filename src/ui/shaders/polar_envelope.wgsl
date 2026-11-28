@@ -7,10 +7,21 @@
 //   missile_application    <-> missile_application
 // Denominators are clamped away from zero on both sides so no
 // NaN/Inf pixel can differ between Metal and Lavapipe.
-// Colors arrive as uniforms from DesignTokens converted to
-// linear space (egui::Rgba); the sRGB render target encodes
-// on write, matching egui's own mesh path and the CPU
-// fallback's identical linear lerp.
+//
+// Gamma rule (#640 repair, carried forward for every later
+// wgpu canvas such as the star map): egui-wgpu PREFERS a
+// non-sRGB framebuffer (Rgba8Unorm/Bgra8Unorm via
+// preferred_framebuffer_format) and draws its own meshes with
+// fs_main_gamma_framebuffer, i.e. gamma-encoded bytes written
+// verbatim. A custom CallbackTrait shader therefore does NOT
+// get a free linear->sRGB encode on those targets: writing
+// linear values renders them dark and off-token. Colors here
+// arrive as linear uniforms from DesignTokens, are mixed in
+// linear space exactly like the CPU fallback, and fs_main
+// applies gamma_from_linear_rgb (the exact sRGB curve egui's
+// own egui.wgsl uses) UNLESS target_is_srgb says the render
+// target format encodes on write itself. The flag is derived
+// per frame from the actual RenderState target format.
 
 struct PolarUniforms {
     // 0 = turret, 1 = missile.
@@ -30,6 +41,12 @@ struct PolarUniforms {
     color_mid: vec4<f32>,
     color_high: vec4<f32>,
     contour_color: vec4<f32>,
+    // 1 when the render target format is sRGB (hardware
+    // encodes on write); 0 for Unorm gamma framebuffers.
+    target_is_srgb: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
 }
 
 @group(0) @binding(0) var<uniform> u: PolarUniforms;
@@ -60,6 +77,17 @@ fn sane(x: f32) -> f32 {
         return x;
     }
     return 0.0;
+}
+
+// 0-1 sRGB gamma from 0-1 linear: the exact curve in
+// egui-wgpu's egui.wgsl (gamma_from_linear_rgb), so a
+// gamma-framebuffer write here matches egui's own meshes
+// and the CPU fallback's Color32 bytes.
+fn gamma_from_linear_rgb(rgb: vec3<f32>) -> vec3<f32> {
+    let cutoff = rgb < vec3<f32>(0.0031308);
+    let lower = rgb * vec3<f32>(12.92);
+    let higher = vec3<f32>(1.055) * pow(rgb, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
+    return select(higher, lower, cutoff);
 }
 
 fn turret_chance_to_hit(distance_m: f32, angular_rad_s: f32) -> f32 {
@@ -140,5 +168,11 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
             application = missile_application(transversal_ms);
         }
     }
-    return heat_color(application);
+    let linear = heat_color(application);
+    // Gamma framebuffer (Unorm): encode like egui's meshes.
+    // sRGB framebuffer: the hardware encodes on write.
+    if (u.target_is_srgb == 1u) {
+        return linear;
+    }
+    return vec4<f32>(gamma_from_linear_rgb(linear.rgb), linear.a);
 }

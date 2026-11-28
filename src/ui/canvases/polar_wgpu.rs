@@ -63,9 +63,16 @@ impl PolarInput {
     }
 }
 
-/// Linear-space token color for the shader uniforms: the
-/// sRGB render target encodes on write, exactly like
-/// egui's own mesh path, so both render paths agree.
+/// Linear-space token color for the shader uniforms.
+/// Gamma rule (#640 repair, for every later wgpu canvas):
+/// egui-wgpu prefers a NON-sRGB framebuffer
+/// (`Rgba8Unorm`/`Bgra8Unorm`) and writes gamma bytes
+/// verbatim, so the shader must linear->sRGB encode at the
+/// end of `fs_main` on those targets; on a true sRGB
+/// target the hardware encodes instead. The per-frame
+/// `target_is_srgb` uniform (from the actual `RenderState`
+/// format) selects between them. CPU fallback `Color32`
+/// bytes are the ground truth both paths must match.
 fn linear(color: Color32) -> [f32; 4] {
     egui::Rgba::from(color).to_array()
 }
@@ -114,10 +121,14 @@ struct PolarUniforms {
     color_mid: [f32; 4],
     color_high: [f32; 4],
     contour_color: [f32; 4],
+    target_is_srgb: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
 }
 
 impl PolarUniforms {
-    fn from_input(input: &PolarInput) -> Self {
+    fn from_input(input: &PolarInput, target_format: wgpu::TextureFormat) -> Self {
         let mut uniforms = Self {
             mode: 0,
             optimal_m: 0.0,
@@ -135,6 +146,10 @@ impl PolarUniforms {
             color_mid: linear(TOKENS.warning),
             color_high: linear(TOKENS.positive),
             contour_color: linear(TOKENS.text_primary),
+            target_is_srgb: u32::from(target_format.is_srgb()),
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
         };
         match &input.params {
             WeaponParams::Turret(p) => {
@@ -165,6 +180,7 @@ struct PolarResources {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     canvases: HashMap<u64, CanvasBuffers>,
+    target_format: wgpu::TextureFormat,
 }
 
 impl PolarResources {
@@ -224,6 +240,7 @@ impl PolarResources {
             pipeline,
             bind_group_layout,
             canvases: HashMap::new(),
+            target_format,
         }
     }
 
@@ -266,7 +283,18 @@ impl egui_wgpu::CallbackTrait for PolarCallback {
         _egui_encoder: &mut wgpu::CommandEncoder,
         callback_resources: &mut egui_wgpu::CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
-        if !callback_resources.contains::<PolarResources>() {
+        // Recreate the pipeline when the frame's actual
+        // target format changes (surface reconfigure): a
+        // pipeline baked for another format would fail
+        // validation, and its gamma path would be wrong.
+        let stale = callback_resources
+            .get::<PolarResources>()
+            .is_some_and(|resources| resources.target_format != self.target_format);
+        if stale || !callback_resources.contains::<PolarResources>() {
+            tracing::debug!(
+                "[FITTING] polar pipeline (re)created target_is_srgb={}",
+                self.target_format.is_srgb()
+            );
             callback_resources.insert(PolarResources::new(device, self.target_format));
         }
         if let Some(resources) = callback_resources.get_mut::<PolarResources>() {
@@ -391,7 +419,7 @@ pub fn show_polar_envelope(
                 PolarCallback {
                     key,
                     target_format: format,
-                    uniforms: PolarUniforms::from_input(input),
+                    uniforms: PolarUniforms::from_input(input, format),
                 },
             );
             painter.add(callback);
@@ -503,8 +531,15 @@ mod tests {
             target_sig_radius_m: 40.0,
             max_transversal_ms: 3_000.0,
         };
-        let uniforms = PolarUniforms::from_input(&turret_input);
+        let uniforms = PolarUniforms::from_input(&turret_input, wgpu::TextureFormat::Rgba8Unorm);
         assert_eq!(uniforms.mode, 0);
+        // Unorm gamma framebuffer: shader must encode.
+        assert_eq!(uniforms.target_is_srgb, 0);
+        assert_eq!(
+            PolarUniforms::from_input(&turret_input, wgpu::TextureFormat::Rgba8UnormSrgb)
+                .target_is_srgb,
+            1
+        );
         assert_eq!(uniforms.tracking, 400.0);
         assert_eq!(uniforms.signature_resolution, 40_000.0);
         assert_eq!(uniforms.axis_max_range_m, 20_000.0);
@@ -518,11 +553,135 @@ mod tests {
             }),
             ..turret_input
         };
-        let uniforms = PolarUniforms::from_input(&missile_input);
+        let uniforms = PolarUniforms::from_input(&missile_input, wgpu::TextureFormat::Bgra8Unorm);
         assert_eq!(uniforms.mode, 1);
         assert_eq!(uniforms.missile_max_range_m, 50_000.0);
-        // Uniform block layout: 12 scalars + 4 vec4 = 112 bytes.
-        assert_eq!(std::mem::size_of::<PolarUniforms>(), 112);
+        // Uniform block layout: 12 scalars + 4 vec4 + the
+        // gamma flag vec4 slot = 128 bytes, 16-aligned.
+        assert_eq!(std::mem::size_of::<PolarUniforms>(), 128);
+    }
+
+    /// GPU frame cost, measured not claimed (#640 repair):
+    /// times the real callback's prepare + paint + submit
+    /// on whatever adapter this host exposes (Lavapipe
+    /// software Vulkan in Linux CI). The bound is generous
+    /// software-raster headroom, NOT the issue's 1.5 ms /
+    /// 8.3 ms p95 stop condition, which needs a Metal
+    /// window this host cannot provide (recorded as
+    /// unverified in DECISIONS). No adapter locally skips;
+    /// on CI=true a missing adapter fails loudly, mirroring
+    /// `harness::adapter_available_or_skip`.
+    #[test]
+    fn polar_gpu_callback_frame_cost_measured_on_adapter() {
+        use egui_wgpu::CallbackTrait as _;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let Some((device, queue)) = runtime.block_on(async {
+            let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+            descriptor.backends.remove(wgpu::Backends::BROWSER_WEBGPU);
+            let instance = wgpu::Instance::new(descriptor);
+            let adapter = instance
+                .request_adapter(&wgpu::RequestAdapterOptions::default())
+                .await
+                .ok()?;
+            adapter
+                .request_device(&wgpu::DeviceDescriptor::default())
+                .await
+                .ok()
+        }) else {
+            assert!(
+                std::env::var("CI").is_err() || std::env::var("CI").is_ok_and(|v| v != "true"),
+                "[FITTING] CI=true but no wgpu adapter for polar frame-cost measurement"
+            );
+            eprintln!("[FITTING] no wgpu adapter; polar frame-cost measurement skipped locally");
+            return;
+        };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let input = PolarInput {
+            params: WeaponParams::Turret(TurretParams {
+                tracking: 400.0,
+                signature_resolution: 40_000.0,
+                optimal_m: 10_000.0,
+                falloff_m: 5_000.0,
+            }),
+            target_sig_radius_m: 40.0,
+            max_transversal_ms: 3_000.0,
+        };
+        let callback = PolarCallback {
+            key: 640,
+            target_format: format,
+            uniforms: PolarUniforms::from_input(&input, format),
+        };
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("polar_frame_cost_target"),
+            size: wgpu::Extent3d {
+                width: 856,
+                height: 238,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let screen = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [856, 238],
+            pixels_per_point: 1.0,
+        };
+        let mut resources = egui_wgpu::CallbackResources::default();
+        let info = || egui::PaintCallbackInfo {
+            viewport: Rect::from_min_size(Pos2::ZERO, Vec2::new(856.0, 238.0)),
+            clip_rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(856.0, 238.0)),
+            pixels_per_point: 1.0,
+            screen_size_px: [856, 238],
+        };
+        let iterations = 30u32;
+        let started = std::time::Instant::now();
+        for _ in 0..iterations {
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("polar_frame_cost"),
+            });
+            let user_buffers =
+                callback.prepare(&device, &queue, &screen, &mut encoder, &mut resources);
+            {
+                let mut pass = encoder
+                    .begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("polar_frame_cost_pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                            depth_slice: None,
+                        })],
+                        ..Default::default()
+                    })
+                    .forget_lifetime();
+                callback.paint(info(), &mut pass, &resources);
+            }
+            queue.submit(user_buffers.into_iter().chain([encoder.finish()]));
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(std::time::Duration::from_secs(10)),
+                })
+                .expect("polar frame-cost poll");
+        }
+        let per_frame = started.elapsed() / iterations;
+        eprintln!(
+            "[FITTING] polar GPU prepare+paint+submit measured {per_frame:?}/frame over {iterations} frames on this adapter (Metal unverified)"
+        );
+        assert!(
+            per_frame < std::time::Duration::from_millis(100),
+            "polar GPU frame cost {per_frame:?} exceeds the generous software-adapter bound"
+        );
     }
 
     #[test]

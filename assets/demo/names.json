@@ -95,6 +95,11 @@
     "category": "inventory_type"
   },
   {
+    "id": 486,
+    "name": "200mm AutoCannon I",
+    "category": "inventory_type"
+  },
+  {
     "id": 2050,
     "name": "Demo Light Missile Launcher",
     "category": "inventory_type"

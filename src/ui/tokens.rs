@@ -145,20 +145,24 @@ pub struct DesignTokens {
     pub bar_max_width: f32,
     pub bar_stroke: f32,
     pub bar_fill_min: f32,
-    // Radial fitting wheel geometry (#640): the wheel and
-    // its gauges resolve every measurement through these
-    // fields. Ring radii are fractions of the wheel radius,
-    // outermost (High) to innermost (Subsystem).
-    pub radial_wheel_size: f32,
+    // Radial fitting wheel geometry (#640, repair): the
+    // wheel and its gauges resolve every measurement
+    // through these fields. Ring radii are DERIVED in
+    // `radial_fit` from pixel spacing (`radial_slot_size +
+    // radial_ring_gap` between adjacent ring centers), so
+    // 32px slot hit rects can never overlap at the
+    // wheel's required size; the hub inside the innermost
+    // ring keeps at least `radial_hub_radius`. Gauge and
+    // center fractions are of the actual hub radius.
     pub radial_slot_size: f32,
-    pub radial_ring_radius_fracs: [f32; 5],
+    pub radial_ring_gap: f32,
+    pub radial_hub_radius: f32,
     pub radial_ring_band_frac: f32,
     pub radial_ring_stroke: f32,
     pub radial_gauge_radius_fracs: [f32; 3],
     pub radial_gauge_stroke: f32,
     pub radial_gauge_sweep_deg: f32,
     pub radial_center_frac: f32,
-    pub radial_name_offset_frac: f32,
     pub radial_ring_stagger_deg: f32,
     pub radial_bar_width: f32,
     pub radial_bar_height: f32,
@@ -237,16 +241,15 @@ impl DesignTokens {
             bar_max_width: 320.0,
             bar_stroke: 1.0,
             bar_fill_min: 0.5,
-            radial_wheel_size: 340.0,
             radial_slot_size: 32.0,
-            radial_ring_radius_fracs: [0.96, 0.80, 0.64, 0.48, 0.35],
+            radial_ring_gap: 10.0,
+            radial_hub_radius: 52.0,
             radial_ring_band_frac: 0.055,
             radial_ring_stroke: 1.5,
-            radial_gauge_radius_fracs: [0.26, 0.21, 0.16],
+            radial_gauge_radius_fracs: [0.92, 0.76, 0.60],
             radial_gauge_stroke: 4.0,
             radial_gauge_sweep_deg: 270.0,
-            radial_center_frac: 0.12,
-            radial_name_offset_frac: 0.30,
+            radial_center_frac: 0.45,
             radial_ring_stagger_deg: 22.5,
             radial_bar_width: 120.0,
             radial_bar_height: 10.0,
