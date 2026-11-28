@@ -291,14 +291,14 @@ impl DesignTokens {
             polar_axis_pad_left: 44.0,
             polar_axis_pad_bottom: 22.0,
             polar_contour_stroke: 1.0,
-            sankey_node_width: 340.0,
+            sankey_node_width: 190.0,
             // Layout pitch must cover the tallest measured card
             // (header + 4 body lines + toggle button at shell
             // fonts); a smaller pitch lets cards overlap, and
             // which card wins the overlap follows snarl's
             // hash-ordered draw order — nondeterministic pixels.
             sankey_node_height: 132.0,
-            sankey_rank_gap: 72.0,
+            sankey_rank_gap: 40.0,
             sankey_layer_gap: 26.0,
             sankey_min_height: 340.0,
             sankey_ring_size: 22.0,
@@ -320,7 +320,7 @@ impl DesignTokens {
             // Body width pinned below the layout card width so
             // snarl's frame/pin chrome lands the TOTAL card at
             // the layout pitch and ribbons keep their gap.
-            sankey_node_body_width: 272.0,
+            sankey_node_body_width: 122.0,
             typography: Typography {
                 heading: 18.0,
                 body: 13.5,

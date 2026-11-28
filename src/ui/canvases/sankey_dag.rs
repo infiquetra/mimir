@@ -846,7 +846,7 @@ impl SnarlViewer<SankeyNode> for SankeyViewer<'_> {
         // rendered pixel goldens nondeterministic across
         // processes. Extend keeps one line; the AccessKit name
         // stays the full title either way.
-        ui.add(egui::Label::new(self.title(&snarl[node])).wrap_mode(egui::TextWrapMode::Extend));
+        ui.add(egui::Label::new(self.title(&snarl[node])).wrap_mode(egui::TextWrapMode::Truncate));
     }
 
     fn current_transform(
@@ -959,90 +959,104 @@ impl SnarlViewer<SankeyNode> for SankeyViewer<'_> {
         // mercy of snarl's discard-pass measurement order.
         ui.set_min_width(TOKENS.sankey_node_body_width);
         ui.set_max_width(TOKENS.sankey_node_body_width);
-        ui.horizontal(|ui| {
-            // Ring only on purchase leaves (P1-2): produced and
-            // output cards carry no deficit signal at all.
-            if shown.show_ring {
-                self.paint_coverage_ring(ui, &shown);
-            }
-            ui.vertical(|ui| {
-                // The title bar already names the node (P3): the
-                // body keeps only the quantity. PI factory
-                // outputs demand nothing, so fall back to supply.
-                // Every line is Extend (never wraps): card height
-                // is then a fixed line count, independent of
-                // snarl's discard-pass measurement order.
-                let shown_qty = if shown.quantity_required > 0 {
-                    shown.quantity_required
-                } else {
-                    shown.quantity_supplied
-                };
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(format!("x {}", widgets::format_count(shown_qty)))
-                            .font(TOKENS.typography.body_font())
-                            .color(TOKENS.text_primary),
-                    )
-                    .wrap_mode(egui::TextWrapMode::Extend),
-                );
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(format!(
-                            "{} | Mode: {}",
-                            shown.tier_label,
-                            shown.mode.label()
-                        ))
-                        .font(TOKENS.typography.small_font())
-                        .color(TOKENS.text_muted),
-                    )
-                    .wrap_mode(egui::TextWrapMode::Extend),
-                );
-                let quote_color = if shown.quote_label == MARKET_QUOTE_NEEDED_LABEL {
-                    TOKENS.warning
-                } else {
-                    TOKENS.text_muted
-                };
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(&shown.quote_label)
-                            .font(TOKENS.typography.mono_font())
-                            .color(quote_color),
-                    )
-                    .wrap_mode(egui::TextWrapMode::Extend),
-                );
-                if shown.show_ring {
-                    if let Some(fraction) = shown.coverage {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(format!(
-                                    "Pantry: {}%",
-                                    coverage_percent_display(fraction)
-                                ))
-                                .font(TOKENS.typography.mono_font())
-                                .color(TOKENS.text_muted),
-                            )
-                            .wrap_mode(egui::TextWrapMode::Extend),
-                        );
-                    }
-                }
-            });
-        });
-        if shown.toggleable {
-            // Toggle sits in its own row of the vertical
-            // stack, clear of the in/out pin row: the button
-            // is left-aligned and trailing space reserves
-            // the pin zone so text never collides with pins.
-            let action = match shown.mode {
-                NodeMode::Buy => format!("Build {}", shown.type_name),
-                _ => format!("Buy {}", shown.type_name),
-            };
+        // egui-snarl calls show_body inside a HORIZONTAL
+        // layout: without this outer vertical stack the
+        // stats row and toggle row sit side by side and the
+        // toggle collides with the quantity/out-pin row.
+        ui.vertical(|ui| {
             ui.horizontal(|ui| {
-                if ui.button(action).clicked() {
-                    self.toggles.push(type_id);
+                // Ring only on purchase leaves (P1-2): produced and
+                // output cards carry no deficit signal at all.
+                if shown.show_ring {
+                    self.paint_coverage_ring(ui, &shown);
                 }
-                ui.add_space(TOKENS.sankey_pin_clearance);
+                ui.vertical(|ui| {
+                    // The title bar already names the node (P3): the
+                    // body keeps only the quantity. PI factory
+                    // outputs demand nothing, so fall back to supply.
+                    // Every line is Extend (never wraps): card height
+                    // is then a fixed line count, independent of
+                    // snarl's discard-pass measurement order.
+                    let shown_qty = if shown.quantity_required > 0 {
+                        shown.quantity_required
+                    } else {
+                        shown.quantity_supplied
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!("x {}", widgets::format_count(shown_qty)))
+                                .font(TOKENS.typography.body_font())
+                                .color(TOKENS.text_primary),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Truncate),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!(
+                                "{} | Mode: {}",
+                                shown.tier_label,
+                                shown.mode.label()
+                            ))
+                            .font(TOKENS.typography.small_font())
+                            .color(TOKENS.text_muted),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Truncate),
+                    );
+                    let quote_color = if shown.quote_label == MARKET_QUOTE_NEEDED_LABEL {
+                        TOKENS.warning
+                    } else {
+                        TOKENS.text_muted
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&shown.quote_label)
+                                .font(TOKENS.typography.mono_font())
+                                .color(quote_color),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Truncate),
+                    );
+                    if shown.show_ring {
+                        if let Some(fraction) = shown.coverage {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(format!(
+                                        "Pantry: {}%",
+                                        coverage_percent_display(fraction)
+                                    ))
+                                    .font(TOKENS.typography.mono_font())
+                                    .color(TOKENS.text_muted),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Truncate),
+                            );
+                        }
+                    }
+                });
             });
-        }
+            if shown.toggleable {
+                // Toggle sits in its own row of the vertical
+                // stack, clear of the in/out pin row: the button
+                // is left-aligned and trailing space reserves
+                // the pin zone so text never collides with pins.
+                let action = match shown.mode {
+                    NodeMode::Buy => "Build".to_string(),
+                    _ => "Buy".to_string(),
+                };
+                ui.horizontal(|ui| {
+                    let response = ui.button(&action);
+                    // Visible label stays concise ("Buy"/"Build")
+                    // so the card never widens; the accessible
+                    // name keeps the full per-node action.
+                    let full_action = format!("{action} {}", shown.type_name);
+                    response.widget_info(move || {
+                        egui::WidgetInfo::labeled(egui::Role::Button, true, full_action.clone())
+                    });
+                    if response.clicked() {
+                        self.toggles.push(type_id);
+                    }
+                    ui.add_space(TOKENS.sankey_pin_clearance);
+                });
+            }
+        });
     }
 
     fn final_node_rect(
