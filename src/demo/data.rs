@@ -1130,6 +1130,11 @@ pub fn apply_character(state: &mut AppState, bundle: &DemoBundle, character_id: 
         })
     };
     state.assets_needs_reauthorize = false;
+    // Corporation workspace (card #649): the demo bundle carries
+    // no corporation fixture, so demo shows the honest empty
+    // states with zero fetches and zero disk writes.
+    tracing::debug!("[CORP] demo character has no corporation bundle; empty state");
+    state.corporation = LoadState::Empty;
     // Empty-if-absent, mirroring assets, so switching can never leave
     // the previous demo character's bundle installed.
     tracing::debug!(

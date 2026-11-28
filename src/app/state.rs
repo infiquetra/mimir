@@ -28,7 +28,9 @@ use crate::skills::plans::{SkillPlan, SkillPlanAction};
 use crate::storage::repositories::CharacterRow;
 use crate::trade_calculator::{DEFAULT_BROKER_FEE_PERCENT, DEFAULT_SALES_TAX_PERCENT};
 
-/// The eleven views (keys 1-9, 0 and E in the shell).
+/// The twelve views (the first eleven keep keys 1-9, 0 and E in
+/// the shell; `Corporation` is reached through the workspace
+/// rail and Quick-Sight, so index-based keys give it no digit).
 /// Serialized as `egui_tiles` panes in persisted workspace
 /// layouts (#652); unknown variants in older layout JSON
 /// fail deserialization and fall back to default presets.
@@ -48,10 +50,11 @@ pub enum View {
     Exploration,
     Pantry,
     Mining,
+    Corporation,
 }
 
 impl View {
-    pub const ALL: [View; 13] = [
+    pub const ALL: [View; 14] = [
         View::Dashboard,
         View::Characters,
         View::Skills,
@@ -65,6 +68,7 @@ impl View {
         View::Exploration,
         View::Pantry,
         View::Mining,
+        View::Corporation,
     ];
 
     pub fn label(&self) -> &'static str {
@@ -82,6 +86,7 @@ impl View {
             View::Exploration => "Exploration",
             View::Pantry => "Pantry",
             View::Mining => "Mining",
+            View::Corporation => "Corporation",
         }
     }
 
@@ -120,6 +125,7 @@ impl View {
             "setting" => Some(View::Settings),
             "explore" => Some(View::Exploration),
             "mine" | "mining" => Some(View::Mining),
+            "corp" => Some(View::Corporation),
             _ => None,
         }
     }
@@ -805,6 +811,16 @@ pub struct AppState {
     pub pantry_cache: crate::pantry::indexer::PantryCache,
     pub pantry_search: String,
     pub mining: LoadState<MiningData>,
+    /// Corporation workspace (card #649): ten grant-fenced
+    /// panels for the ACTIVE character. Ownership is stamped
+    /// inside `CorpWorkspaceData`; the shell drops a landing
+    /// whose character or generation no longer matches, and
+    /// every switch/removal/mode reset clears this so one
+    /// character's private rows can never render under another.
+    pub corporation: LoadState<crate::corporation::CorpWorkspaceData>,
+    /// Bumped wherever the corporation context changes identity
+    /// (switch, removal, mode change), fencing late landings.
+    pub corporation_generation: u64,
     pub log_lines: Vec<String>,
     pub status_message: String,
 
@@ -1075,6 +1091,9 @@ pub struct AppState {
     pub market_fetch_requested: bool,
     pub market_lookup_requested: Option<String>,
     pub planetary_detail_fetch_requested: bool,
+    /// Corporation fetch request (card #649), drained by the
+    /// shell in live mode only; demo mode never honors it.
+    pub corporation_fetch_requested: bool,
     // SDE over HTTP state (card #654 wiring). `sde_base_url` is the
     // operator-configured sync base (empty = not configured, embedded
     // baseline only); the contract pins no production URL, so sync
@@ -1433,6 +1452,19 @@ impl AppState {
                 self.skill_plan_picker_open = false;
                 self.skill_plan_picker_search.clear();
                 self.reset_exploration_domain();
+                // Corporation workspace: private, grant-fenced
+                // data for the previous character. Reset before
+                // any frame renders and bump the generation so a
+                // late fetch landing drops whole (spec section 5.3:
+                // never one frame of the old context).
+                tracing::debug!(
+                    "[CORP] clearing corporation on character switch from={} to={}",
+                    previous_id,
+                    character_id
+                );
+                self.corporation = LoadState::Loading;
+                self.corporation_fetch_requested = false;
+                self.corporation_generation = self.corporation_generation.wrapping_add(1);
             }
         }
         self.selected_queue_row = 0;
@@ -1657,6 +1689,10 @@ impl AppState {
             self.skill_plan_picker_open = false;
             self.skill_plan_picker_search.clear();
             self.reset_exploration_domain();
+            tracing::debug!("[CORP] clearing corporation of removed active character");
+            self.corporation = LoadState::Loading;
+            self.corporation_fetch_requested = false;
+            self.corporation_generation = self.corporation_generation.wrapping_add(1);
             self.assets_needs_reauthorize = false;
             self.structures_needs_reauthorize = false;
             if let Some(first) = self.characters.first().map(|c| c.character_id) {
@@ -1745,6 +1781,10 @@ impl AppState {
             self.skill_plan_action = None;
             self.skill_plan_picker_open = false;
             self.skill_plan_picker_search.clear();
+            tracing::debug!("[CORP] clearing corporation when no characters remain");
+            self.corporation = LoadState::Empty;
+            self.corporation_fetch_requested = false;
+            self.corporation_generation = self.corporation_generation.wrapping_add(1);
             self.dashboard = LoadState::Empty;
         }
     }
@@ -1862,6 +1902,10 @@ impl AppState {
         self.skill_plan_action = None;
         self.skill_plan_picker_open = false;
         self.skill_plan_picker_search.clear();
+        tracing::debug!("[CORP] clearing corporation on mode switch");
+        self.corporation = LoadState::Empty;
+        self.corporation_fetch_requested = false;
+        self.corporation_generation = self.corporation_generation.wrapping_add(1);
         self.dashboard = LoadState::Empty;
         self.refresh_requested = false;
         self.retry_requested = false;
@@ -2152,20 +2196,24 @@ mod tests {
     #[test]
     fn view_navigation_wraps_and_indexes() {
         assert_eq!(View::Dashboard.next(), View::Characters);
-        // Exploration is appended after Settings (design section 6.1):
-        // every index 0-9 is unchanged, Settings.next() is now
-        // Exploration and Exploration wraps back to Dashboard.
+        // Exploration is appended after Settings (design section 6.1)
+        // and Corporation after Exploration (card #649): every
+        // index 0-10 is unchanged, so digit keys keep their views
+        // and Corporation takes no digit of its own.
         assert_eq!(View::Settings.next(), View::Exploration);
         // Pantry (#642) then Mining (#648) append after
         // Exploration: indices 0-10 unchanged, Mining wraps.
         assert_eq!(View::Exploration.next(), View::Pantry);
         assert_eq!(View::Pantry.next(), View::Mining);
-        assert_eq!(View::Mining.next(), View::Dashboard);
-        assert_eq!(View::Dashboard.previous(), View::Mining);
         assert_eq!(View::Mining.previous(), View::Pantry);
         assert_eq!(View::Pantry.previous(), View::Exploration);
         assert_eq!(View::Exploration.previous(), View::Settings);
-        assert_eq!(View::ALL.len(), 13);
+        assert_eq!(View::ALL.len(), 14);
+        // Corporation (#649) appends last and wraps around.
+        assert_eq!(View::Mining.next(), View::Corporation);
+        assert_eq!(View::Corporation.next(), View::Dashboard);
+        assert_eq!(View::Dashboard.previous(), View::Corporation);
+        assert_eq!(View::Corporation.previous(), View::Mining);
         assert_eq!(View::from_index(3), Some(View::Wallet));
         assert_eq!(View::from_index(4), Some(View::Assets));
         assert_eq!(View::from_index(5), Some(View::Market));
@@ -2176,7 +2224,8 @@ mod tests {
         assert_eq!(View::from_index(10), Some(View::Exploration));
         assert_eq!(View::from_index(11), Some(View::Pantry));
         assert_eq!(View::from_index(12), Some(View::Mining));
-        assert_eq!(View::from_index(13), None);
+        assert_eq!(View::from_index(13), Some(View::Corporation));
+        assert_eq!(View::from_index(14), None);
         assert_eq!(View::Wallet.index(), 3);
         assert_eq!(View::Assets.index(), 4);
         assert_eq!(View::Market.index(), 5);
@@ -2186,6 +2235,7 @@ mod tests {
         assert_eq!(View::Settings.index(), 9);
         assert_eq!(View::Exploration.index(), 10);
         assert_eq!(View::Mining.index(), 12);
+        assert_eq!(View::Corporation.index(), 13);
         assert_eq!(View::Wallet.next(), View::Assets);
         assert_eq!(View::Assets.next(), View::Market);
         assert_eq!(View::Market.next(), View::Industry);
@@ -4651,7 +4701,40 @@ mod tests {
         assert_eq!(View::from_cli_name("fit"), Some(View::Fittings));
         assert_eq!(View::from_cli_name("fitting"), Some(View::Fittings));
         assert_eq!(View::from_cli_name("explore"), Some(View::Exploration));
+        assert_eq!(View::from_cli_name("corp"), Some(View::Corporation));
         assert_eq!(View::from_cli_name("unknown-view"), None);
+    }
+
+    #[test]
+    fn corporation_clears_on_switch_removal_and_mode_switch() {
+        // Card #649 stop condition: no cached corporation rows
+        // may surface under a switched or replacement character.
+        let corp_data = |character_id: i64| crate::corporation::CorpWorkspaceData {
+            character_id,
+            panels: Vec::new(),
+        };
+        let mut state = AppState::new(false);
+        state.characters = vec![row(1, "One"), row(2, "Two")];
+        state.set_active_character(1);
+        state.corporation = LoadState::Ready(corp_data(1));
+        let generation = state.corporation_generation;
+        // Same-character reselect keeps the loaded workspace.
+        state.set_active_character(1);
+        assert!(state.corporation.is_ready());
+        assert_eq!(state.corporation_generation, generation);
+        // A real switch clears it and fences late landings.
+        state.set_active_character(2);
+        assert!(matches!(state.corporation, LoadState::Loading));
+        assert!(state.corporation_generation > generation);
+        assert!(!state.corporation_fetch_requested);
+
+        state.corporation = LoadState::Ready(corp_data(2));
+        state.remove_character(2);
+        assert!(!state.corporation.is_ready(), "removal drops the workspace");
+
+        state.corporation = LoadState::Ready(corp_data(1));
+        state.reset_for_mode_switch();
+        assert!(matches!(state.corporation, LoadState::Empty));
     }
 
     #[test]

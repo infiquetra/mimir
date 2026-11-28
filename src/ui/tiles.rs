@@ -79,7 +79,9 @@ impl Workspace {
     /// preset), which is the extensibility contract.
     pub fn for_view(view: View) -> Workspace {
         match view {
-            View::Dashboard | View::Characters | View::Wallet => Workspace::CommandDeck,
+            View::Dashboard | View::Characters | View::Wallet | View::Corporation => {
+                Workspace::CommandDeck
+            }
             View::Fittings | View::Assets | View::Pantry => Workspace::FittingHangar,
             View::Industry | View::Planets | View::Market | View::Mining => {
                 Workspace::IndustryTrade
@@ -93,7 +95,15 @@ impl Workspace {
     /// `View::ALL` exactly once (test-pinned).
     pub fn preset_views(&self) -> &'static [View] {
         match self {
-            Workspace::CommandDeck => &[View::Dashboard, View::Characters, View::Wallet],
+            // Corporation tabs with Dashboard/Characters so
+            // the deck stays two columns (never a squeezed
+            // third column); Wallet stands alone.
+            Workspace::CommandDeck => &[
+                View::Dashboard,
+                View::Characters,
+                View::Corporation,
+                View::Wallet,
+            ],
             Workspace::FittingHangar => &[View::Fittings, View::Assets, View::Pantry],
             Workspace::IndustryTrade => {
                 &[View::Industry, View::Planets, View::Market, View::Mining]

@@ -1,6 +1,7 @@
 pub mod assets;
 pub mod canvases;
 pub mod characters;
+pub mod corporation;
 pub mod dashboard;
 pub mod exploration;
 pub mod fittings;
