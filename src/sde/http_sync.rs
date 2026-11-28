@@ -68,13 +68,17 @@ pub struct SdeTypeRow {
     pub published: bool,
 }
 
-/// One parsed `mapSolarSystems` JSONL row.
+/// One parsed `mapSolarSystems` JSONL row. `position`
+/// carries the CCP galactic coordinates (meters) when
+/// the slice provides them (Star Map #645); older
+/// slices without positions leave it `None`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SdeSolarSystemRow {
     pub system_id: i64,
     pub name: String,
     pub region_id: Option<i64>,
     pub security_status: Option<f64>,
+    pub position: Option<(f64, f64, f64)>,
 }
 
 /// One parsed `mapStargates` JSONL row.
@@ -407,14 +411,21 @@ pub fn apply_sde_build(
     }
     {
         let mut stmt = tx.prepare(
-            "INSERT INTO sde_solar_systems (system_id, name, region_id, security_status) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO sde_solar_systems (system_id, name, region_id, security_status, x, y, z) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )?;
         for row in systems {
+            let (x, y, z) = match row.position {
+                Some((x, y, z)) => (Some(x), Some(y), Some(z)),
+                None => (None, None, None),
+            };
             stmt.execute(rusqlite::params![
                 row.system_id,
                 row.name,
                 row.region_id,
-                row.security_status
+                row.security_status,
+                x,
+                y,
+                z
             ])?;
         }
     }
@@ -736,6 +747,20 @@ pub fn parse_solar_systems_jsonl(body: &str) -> AppResult<Vec<SdeSolarSystemRow>
             ],
         )
         .ok_or_else(|| AppError::Message("[SDE] solar system row missing id".to_string()))?;
+        // Galactic position (meters): CCP SDE nests it
+        // under `position: {x, y, z}`; flat x/y/z fields
+        // are accepted too. All three finite components
+        // or no position at all.
+        let position = value.get("position");
+        let axis = |key: &str| -> Option<f64> {
+            let raw =
+                json_f64(value, &[key]).or_else(|| position.and_then(|p| json_f64(p, &[key])))?;
+            raw.is_finite().then_some(raw)
+        };
+        let position = match (axis("x"), axis("y"), axis("z")) {
+            (Some(x), Some(y), Some(z)) => Some((x, y, z)),
+            _ => None,
+        };
         rows.push(SdeSolarSystemRow {
             system_id,
             name: required_name(
@@ -745,6 +770,7 @@ pub fn parse_solar_systems_jsonl(body: &str) -> AppResult<Vec<SdeSolarSystemRow>
             )?,
             region_id: json_i64(value, &["regionID", "regionId", "region_id"]),
             security_status: json_f64(value, &["security", "securityStatus", "security_status"]),
+            position,
         });
     }
     Ok(rows)
@@ -1287,6 +1313,71 @@ mod tests {
         assert!(!redacted.contains("secret"));
         assert!(!redacted.contains("abc123"));
         assert!(!redacted.contains("user"));
+    }
+
+    #[test]
+    fn solar_system_positions_parse_nested_flat_and_absent() {
+        // CCP SDE nests galactic meters under `position`.
+        let nested = parse_solar_systems_jsonl(
+            "{\"solarSystemID\":30000142,\"solarSystemName\":\"Jita\",\"regionID\":10000002,\"security\":0.945,\"position\":{\"x\":-1.29064861735e17,\"y\":6.075530691e16,\"z\":1.1746922706e17}}\n",
+        )
+        .expect("nested parses");
+        assert_eq!(
+            nested[0].position,
+            Some((-1.29064861735e17, 6.075530691e16, 1.1746922706e17))
+        );
+        // Flat fields are accepted; partial or absent stays None.
+        let flat = parse_solar_systems_jsonl(
+            "{\"solarSystemID\":1,\"solarSystemName\":\"A\",\"x\":1.0,\"y\":2.0,\"z\":3.0}\n\
+             {\"solarSystemID\":2,\"solarSystemName\":\"B\",\"x\":1.0,\"y\":2.0}\n\
+             {\"solarSystemID\":3,\"solarSystemName\":\"C\"}\n",
+        )
+        .expect("flat parses");
+        assert_eq!(flat[0].position, Some((1.0, 2.0, 3.0)));
+        assert_eq!(flat[1].position, None, "partial position is no position");
+        assert_eq!(flat[2].position, None);
+
+        // Applied rows round-trip x/y/z (and NULLs) in SQLite.
+        let mut conn = crate::storage::db::open_in_memory().expect("in-memory db opens");
+        let types = vec![SdeTypeRow {
+            type_id: 34,
+            name: "Tritanium".to_string(),
+            group_id: Some(18),
+            published: true,
+        }];
+        let gates = vec![SdeStargateRow {
+            stargate_id: 50000001,
+            name: String::new(),
+            system_id: Some(30000142),
+            destination_stargate_id: Some(50000002),
+            destination_system_id: Some(1),
+        }];
+        let mut systems = nested;
+        systems.extend(flat);
+        apply_sde_build(&mut conn, 7, None, &types, &systems, &gates).expect("apply build");
+        let stored: (Option<f64>, Option<f64>, Option<f64>) = conn
+            .query_row(
+                "SELECT x, y, z FROM sde_solar_systems WHERE system_id = 30000142",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("row stored");
+        assert_eq!(
+            stored,
+            (
+                Some(-1.29064861735e17),
+                Some(6.075530691e16),
+                Some(1.1746922706e17)
+            )
+        );
+        let nulls: (Option<f64>, Option<f64>, Option<f64>) = conn
+            .query_row(
+                "SELECT x, y, z FROM sde_solar_systems WHERE system_id = 3",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("row stored");
+        assert_eq!(nulls, (None, None, None));
     }
 
     #[test]

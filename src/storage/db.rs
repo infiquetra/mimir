@@ -129,6 +129,25 @@ fn migrate_character_assets_columns(conn: &rusqlite::Connection) -> AppResult<()
     Ok(())
 }
 
+/// Additive Star Map position columns (#645) for
+/// `sde_solar_systems` tables created before galactic
+/// coordinates were persisted. Nullable REALs: rows from
+/// older SDE builds simply carry no position and the
+/// star map keeps the bundled extract's coordinates.
+fn migrate_sde_solar_system_position_columns(conn: &rusqlite::Connection) -> AppResult<()> {
+    for (column, ddl) in [
+        ("x", "ALTER TABLE sde_solar_systems ADD COLUMN x REAL"),
+        ("y", "ALTER TABLE sde_solar_systems ADD COLUMN y REAL"),
+        ("z", "ALTER TABLE sde_solar_systems ADD COLUMN z REAL"),
+    ] {
+        if !column_exists(conn, "sde_solar_systems", column)? {
+            tracing::info!("[DB] migrating sde_solar_systems: adding column {}", column);
+            conn.execute(ddl, [])?;
+        }
+    }
+    Ok(())
+}
+
 /// Upgrade v1/v2 single-column wallet PKs (`id` / `transaction_id`) to composite
 /// `(character_id, ...)` PKs so two characters trading together keep both rows.
 fn migrate_wallet_composite_pks(conn: &rusqlite::Connection) -> AppResult<()> {
@@ -208,6 +227,7 @@ pub fn migrate(conn: &rusqlite::Connection) -> AppResult<()> {
     conn.execute_batch(SCHEMA_SQL)?;
     migrate_wallet_composite_pks(conn)?;
     migrate_character_assets_columns(conn)?;
+    migrate_sde_solar_system_position_columns(conn)?;
     if current <= SCHEMA_VERSION {
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
@@ -444,6 +464,39 @@ mod tests {
         assert_eq!(copy, 0);
         assert_eq!(blueprint, 0);
         assert_eq!(quantity, 10);
+        migrate(&conn).expect("second migrate is idempotent");
+    }
+
+    #[test]
+    fn migrate_adds_sde_position_columns_to_old_shape_systems() {
+        // Pre-#645 table shape (no galactic coordinates)
+        // with one live row: migrate() must add nullable
+        // x/y/z in place and keep the row readable.
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory db opens");
+        conn.execute_batch(
+            "CREATE TABLE sde_solar_systems (\
+               system_id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT '', \
+               region_id INTEGER, security_status REAL);\
+             INSERT INTO sde_solar_systems (system_id, name, region_id, security_status) \
+               VALUES (30000142, 'Jita', 10000002, 0.945);",
+        )
+        .expect("old-shape table");
+        migrate(&conn).expect("upgrade migrate");
+        for column in ["x", "y", "z"] {
+            assert!(
+                column_exists(&conn, "sde_solar_systems", column).expect("column check"),
+                "column {column} must exist after migrate"
+            );
+        }
+        let (name, x): (String, Option<f64>) = conn
+            .query_row(
+                "SELECT name, x FROM sde_solar_systems WHERE system_id = 30000142",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("row survived");
+        assert_eq!(name, "Jita");
+        assert_eq!(x, None, "old rows carry no position");
         migrate(&conn).expect("second migrate is idempotent");
     }
 }
