@@ -755,6 +755,12 @@ impl SnarlViewer<SankeyNode> for SankeyViewer<'_> {
         let Some(shown) = self.display.get(&type_id).cloned() else {
             return;
         };
+        // Snarl sizes node cards from first-frame content;
+        // without an explicit floor the body wraps to a
+        // few pixels wide. The layout token width is the
+        // card's designed width.
+        ui.set_min_width(TOKENS.sankey_node_width * 0.85);
+        ui.set_max_width(TOKENS.sankey_node_width);
         ui.horizontal(|ui| {
             self.paint_coverage_ring(ui, &shown);
             ui.vertical(|ui| {

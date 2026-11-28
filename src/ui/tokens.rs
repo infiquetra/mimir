@@ -275,7 +275,7 @@ impl DesignTokens {
             polar_axis_pad_left: 44.0,
             polar_axis_pad_bottom: 22.0,
             polar_contour_stroke: 1.0,
-            sankey_node_width: 210.0,
+            sankey_node_width: 340.0,
             sankey_node_height: 92.0,
             sankey_rank_gap: 72.0,
             sankey_layer_gap: 26.0,
