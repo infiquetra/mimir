@@ -9,9 +9,14 @@ use super::widgets;
 use crate::app::state::{AppState, LoadState, PlanetaryData, SectionError, StepUpRequest};
 use crate::config::EveConfig;
 use crate::esi::models::{PlanetColony, PlanetPin};
-use crate::names::planet_schematics::PlanetSchematicsRef;
+use crate::industry_dag::make_vs_buy::OrderBooks;
+use crate::industry_dag::{graph_from_schematics, infer_pi_tiers};
+use crate::names::planet_schematics::{PlanetSchematic, PlanetSchematicsRef};
 use crate::names::resolver::NameResolver;
+use crate::pantry::indexer::aggregate_available_by_type;
+use crate::ui::canvases::sankey_dag;
 use chrono::{DateTime, Utc};
+use std::collections::{BTreeMap, HashSet};
 
 pub fn planet_type_label(planet_type: &str) -> &'static str {
     match planet_type {
@@ -482,6 +487,98 @@ pub const FACTORY_SCHEMATIC_NOT_IN_EXTRACT: &str =
     "Installed schematic is not in Mimir's bundled planet schematics.";
 pub const FACTORY_PIN_NOT_LISTED: &str =
     "This pin's type is not listed for this schematic in Mimir's bundled data.";
+pub const COLONY_FLOW_HEADING: &str = "Colony Flow (Sankey)";
+
+/// Installed factory schematics of one colony with pin counts,
+/// sorted by schematic id. Pins whose schematic is missing,
+/// non-positive, or absent from the bundled extract contribute
+/// nothing (their factory rows already say so above the canvas).
+pub fn colony_factory_counts<'a>(
+    pins: &[PlanetPin],
+    schematics: &'a PlanetSchematicsRef,
+) -> Vec<(&'a PlanetSchematic, i64)> {
+    let mut counts: BTreeMap<i64, i64> = BTreeMap::new();
+    for pin in pins {
+        let Some(schematic_id) = pin.schematic_id.filter(|id| *id > 0) else {
+            continue;
+        };
+        if schematics.schematic(schematic_id).is_some() {
+            *counts.entry(schematic_id).or_insert(0) += 1;
+        }
+    }
+    counts
+        .into_iter()
+        .filter_map(|(schematic_id, count)| {
+            schematics
+                .schematic(schematic_id)
+                .map(|schematic| (schematic, count))
+        })
+        .collect()
+}
+
+/// The colony's installed factories as a Sankey-DAG flow
+/// (per-cycle amounts scaled by pin count, PI tiers inferred
+/// from the bundled catalogue). Coverage rings read the loaded
+/// Pantry snapshot; quotes read the loaded Market books, with
+/// Market Quote Needed wherever nothing is loaded.
+fn show_colony_flow(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    pins: &[PlanetPin],
+    schematics: &PlanetSchematicsRef,
+    resolver: &NameResolver,
+) {
+    widgets::section_title(ui, COLONY_FLOW_HEADING);
+    let factories = colony_factory_counts(pins, schematics);
+    if factories.is_empty() {
+        ui.label(sankey_dag::SANKEY_EMPTY_GRAPH);
+        return;
+    }
+    let pi_tiers = infer_pi_tiers(schematics);
+    let Some(graph) = graph_from_schematics(&factories, &pi_tiers) else {
+        ui.label(sankey_dag::SANKEY_EMPTY_GRAPH);
+        return;
+    };
+    let books = match state.market.as_ready() {
+        Some(bundle) => match &bundle.public_orders {
+            Ok(data) => OrderBooks::from_orders(&data.orders),
+            Err(_) => OrderBooks::default(),
+        },
+        None => OrderBooks::default(),
+    };
+    let pantry_totals: Option<BTreeMap<i64, i64>> = state
+        .pantry
+        .as_ready()
+        .map(|snapshot| aggregate_available_by_type(&snapshot.items));
+    let name_for = |type_id: i64| resolver.name(type_id);
+    let display = sankey_dag::build_node_display(
+        &graph,
+        pantry_totals.as_ref(),
+        &books,
+        &HashSet::new(),
+        None,
+        &name_for,
+    );
+    let canvas_id = egui::Id::unique("planets_sankey_canvas");
+    let mut canvas = sankey_dag::take_canvas_state(ui.ctx(), canvas_id);
+    sankey_dag::show(
+        ui,
+        &mut canvas,
+        &graph,
+        &display,
+        &name_for,
+        "planets_sankey",
+    );
+    sankey_dag::put_canvas_state(ui.ctx(), canvas_id, canvas);
+    if pantry_totals.is_none() {
+        ui.label(sankey_dag::SANKEY_STOCK_NOT_LOADED);
+    }
+    tracing::debug!(
+        "[PI] colony flow factories={} nodes={}",
+        factories.len(),
+        graph.node_count()
+    );
+}
 
 /// Uniform per-section failure line, copying the industry helper:
 /// a scope failure points at the step-up panel above when it is
@@ -724,6 +821,11 @@ fn show_detail_section(
                             }
                         }
                     }
+                }
+            }
+            if factory_pin_count > 0 {
+                if let Some(schematics) = planet_schematics {
+                    show_colony_flow(ui, state, pins, schematics, resolver);
                 }
             }
             ui.heading("Stored items");
@@ -1613,5 +1715,29 @@ mod tests {
                 resolution: FactoryResolution::NotInExtract,
             }
         );
+    }
+
+    #[test]
+    fn colony_factory_counts_aggregate_resolved_pins_only() {
+        let schematics = PlanetSchematicsRef::load_bundled().expect("bundled loads");
+        let pins = vec![
+            schematic_pin(1, 2480, Some(65)),
+            schematic_pin(2, 2480, Some(65)),
+            schematic_pin(3, 2481, Some(121)),
+            schematic_pin(4, 2480, Some(15462)),
+            schematic_pin(5, 2480, None),
+            schematic_pin(6, 2480, Some(0)),
+            schematic_pin(7, 2480, Some(-2)),
+        ];
+        let counts = colony_factory_counts(&pins, &schematics);
+        let summary: Vec<(i64, i64)> = counts
+            .iter()
+            .map(|(schematic, count)| (schematic.schematic_id, *count))
+            .collect();
+        // Two Superconductors factories, one Water factory; the
+        // not-in-extract and invalid pins contribute nothing.
+        assert_eq!(summary, vec![(65, 2), (121, 1)]);
+        assert_eq!(COLONY_FLOW_HEADING, "Colony Flow (Sankey)");
+        assert!(colony_factory_counts(&[], &schematics).is_empty());
     }
 }
