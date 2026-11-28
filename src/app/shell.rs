@@ -523,10 +523,6 @@ pub struct MimirApp {
     /// with the SDE table overlay). Shared read-only.
     starmap_universe: Option<Arc<crate::starmap::UniverseGraph>>,
     starmap_picker: Option<Arc<crate::starmap::StarPicker>>,
-    /// The frame's wgpu target format, captured from
-    /// `eframe::Frame` each frame (`None` headless, which
-    /// selects the star canvas CPU fallback).
-    wgpu_target_format: Option<eframe::egui_wgpu::wgpu::TextureFormat>,
 }
 
 #[derive(Default)]
@@ -1610,7 +1606,6 @@ impl MimirApp {
             portrait_textures: ui::portraits::PortraitImageCache::new(),
             starmap_universe: None,
             starmap_picker: None,
-            wgpu_target_format: None,
         };
         // The explicit startup view (saved preference or
         // --view applied later) decides the first workspace;

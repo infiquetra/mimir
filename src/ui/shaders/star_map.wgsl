@@ -4,6 +4,11 @@
 // pipelines. All world positions are light-years and
 // the view-projection already carries the flatten
 // (2D<->3D) model scale from the CPU camera rig.
+// Gamma rule (#640 P1-1 carried forward): colors arrive
+// linear; fragment exits encode via encode_for_target
+// unless the target is sRGB. The egui callback pass has
+// NO depth attachment, so pipelines declare no
+// depth-stencil state (draw order: spheres, gates, stars).
 
 struct Uniforms {
     view_proj: mat4x4<f32>,
@@ -11,7 +16,28 @@ struct Uniforms {
     viewport_px: vec2<f32>,
     pixels_per_point: f32,
     sphere_alpha: f32,
+    // 1 when the target encodes sRGB on write; egui_wgpu
+    // prefers non-sRGB Unorm (gamma framebuffer), where
+    // fragment exits must encode manually or linear colors
+    // render dark and off-token (lesson of #640 P1-1).
+    target_is_srgb: u32,
 };
+
+// Exact sRGB curve from egui-wgpu's egui.wgsl
+// (gamma_from_linear_rgb), matching the CPU fallback.
+fn gamma_from_linear_rgb(rgb: vec3<f32>) -> vec3<f32> {
+    let cutoff = rgb < vec3<f32>(0.0031308);
+    let lower = rgb * vec3<f32>(12.92);
+    let higher = vec3<f32>(1.055) * pow(rgb, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
+    return select(higher, lower, cutoff);
+}
+
+fn encode_for_target(color: vec4<f32>) -> vec4<f32> {
+    if (uniforms.target_is_srgb == 1u) {
+        return color;
+    }
+    return vec4<f32>(gamma_from_linear_rgb(color.rgb), color.a);
+}
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 
@@ -81,7 +107,7 @@ fn star_fs(in: StarVsOut) -> @location(0) vec4<f32> {
     if (alpha < 0.004) {
         discard;
     }
-    return vec4<f32>(rgb, alpha);
+    return encode_for_target(vec4<f32>(rgb, alpha));
 }
 
 // ---------- Stargates / route legs: instanced lines ----------
@@ -107,7 +133,7 @@ fn gate_vs(
 
 @fragment
 fn gate_fs(in: GateVsOut) -> @location(0) vec4<f32> {
-    return in.color;
+    return encode_for_target(in.color);
 }
 
 // ---------- Jump spheres: instanced unit-sphere shell ----------
@@ -140,5 +166,5 @@ fn sphere_fs(in: SphereVsOut) -> @location(0) vec4<f32> {
     let facing = abs(dot(normalize(in.normal), view_dir));
     let fresnel = pow(clamp(1.0 - facing, 0.0, 1.0), 2.0);
     let alpha = uniforms.sphere_alpha * (0.30 + 0.70 * fresnel) * in.color.a;
-    return vec4<f32>(in.color.rgb, alpha);
+    return encode_for_target(vec4<f32>(in.color.rgb, alpha));
 }

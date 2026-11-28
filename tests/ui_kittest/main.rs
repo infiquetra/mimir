@@ -14,3 +14,4 @@ mod mining_hud;
 mod pantry;
 mod radial_fit;
 mod sankey_dag;
+mod starmap;

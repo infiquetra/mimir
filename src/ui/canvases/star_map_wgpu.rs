@@ -80,6 +80,10 @@ pub struct StarMapUniforms {
     pub viewport_px: [f32; 2],
     pub pixels_per_point: f32,
     pub sphere_alpha: f32,
+    /// 1 when the render target encodes sRGB on write;
+    /// 0 = gamma framebuffer (Unorm) needing manual encode.
+    pub target_is_srgb: u32,
+    pub _pad: [u32; 3],
 }
 
 /// sRGB token color -> linear RGBA floats for the GPU.
@@ -326,13 +330,10 @@ impl StarMapGpu {
             bind_group_layouts: &[Some(&bind_group_layout)],
             immediate_size: 0,
         });
-        let depth = wgpu::DepthStencilState {
-            format: DEPTH_FORMAT,
-            depth_write_enabled: Some(false),
-            depth_compare: Some(wgpu::CompareFunction::LessEqual),
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
-        };
+        // No depth-stencil state: egui's callback render
+        // pass has no depth attachment (declaring one is a
+        // validation error on real windows too). Draw order
+        // (spheres, gates, stars) provides layering.
         let color_target = |blend: wgpu::BlendState| -> [Option<wgpu::ColorTargetState>; 1] {
             [Some(wgpu::ColorTargetState {
                 format: target_format,
@@ -386,7 +387,7 @@ impl StarMapGpu {
                 topology: wgpu::PrimitiveTopology::TriangleList,
                 ..Default::default()
             },
-            depth_stencil: Some(depth.clone()),
+            depth_stencil: None, // egui callback pass has no depth attachment
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
             cache: None,
@@ -432,7 +433,7 @@ impl StarMapGpu {
                 topology: wgpu::PrimitiveTopology::LineList,
                 ..Default::default()
             },
-            depth_stencil: Some(depth.clone()),
+            depth_stencil: None, // egui callback pass has no depth attachment
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
             cache: None,
@@ -503,7 +504,7 @@ impl StarMapGpu {
                 cull_mode: Some(wgpu::Face::Front),
                 ..Default::default()
             },
-            depth_stencil: Some(depth),
+            depth_stencil: None, // egui callback pass has no depth attachment
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
             cache: None,
@@ -768,6 +769,8 @@ pub fn show_star_map(
                 ],
                 pixels_per_point: ui.ctx().pixels_per_point(),
                 sphere_alpha: TOKENS.starmap_sphere_alpha,
+                target_is_srgb: u32::from(target_format.is_srgb()),
+                _pad: [0; 3],
             };
             let callback = egui_wgpu::Callback::new_paint_callback(
                 rect,
