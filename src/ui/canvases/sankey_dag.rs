@@ -1028,13 +1028,20 @@ impl SnarlViewer<SankeyNode> for SankeyViewer<'_> {
             });
         });
         if shown.toggleable {
+            // Toggle sits in its own row of the vertical
+            // stack, clear of the in/out pin row: the button
+            // is left-aligned and trailing space reserves
+            // the pin zone so text never collides with pins.
             let action = match shown.mode {
                 NodeMode::Buy => format!("Build {}", shown.type_name),
                 _ => format!("Buy {}", shown.type_name),
             };
-            if ui.button(action).clicked() {
-                self.toggles.push(type_id);
-            }
+            ui.horizontal(|ui| {
+                if ui.button(action).clicked() {
+                    self.toggles.push(type_id);
+                }
+                ui.add_space(TOKENS.sankey_pin_clearance);
+            });
         }
     }
 
@@ -1230,7 +1237,10 @@ pub fn show(
             target.width(),
             target.height(),
             TOKENS.sankey_fit_pad,
-            TOKENS.sankey_min_scale,
+            // Initial fit keeps a readable floor: a wide
+            // chain opens readable and pans, instead of
+            // shrinking to smeared sub-0.5x text.
+            TOKENS.sankey_fit_min_scale,
             TOKENS.sankey_max_scale,
         );
         let (stable, attempts) = match canvas.fit_pending {

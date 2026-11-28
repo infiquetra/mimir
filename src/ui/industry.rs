@@ -1412,22 +1412,41 @@ fn show_production_chain_calculator(
     if rows.is_empty() {
         ui.label(PRODUCTION_CHAIN_NO_MATCH);
     } else {
-        let shown = rows.len().min(PRODUCTION_CHAIN_CHOICE_RENDER_MAX);
+        // Compact dropdown (was an always-open 180px list
+        // that pushed the Sankey canvas below the fold):
+        // one ComboBox row; the popup scrolls internally.
+        let selected_name = state
+            .industry_chain_selected_type_id
+            .and_then(|id| rows.iter().find(|r| r.type_id == id))
+            .map(|r| r.name.clone())
+            .unwrap_or_else(|| format!("Choose item ({} matches)", rows.len()));
+        let combo_label = ui.label("Item:");
+        let mut combo = egui::ComboBox::from_id_salt("industry_chain_picker")
+            .selected_text(selected_name)
+            .width(ui.available_width());
         if rows.len() > PRODUCTION_CHAIN_CHOICE_RENDER_MAX {
-            ui.label(format!("Showing {shown} of {} items.", rows.len()));
+            combo = combo.height(220.0);
         }
-        egui::ScrollArea::vertical()
-            .id_salt("industry_chain_picker")
-            .max_height(180.0)
-            .show(ui, |ui| {
-                for row in rows.iter().take(PRODUCTION_CHAIN_CHOICE_RENDER_MAX) {
-                    let selected = state.industry_chain_selected_type_id == Some(row.type_id);
-                    if ui.selectable_label(selected, &row.name).clicked() {
-                        tracing::debug!("[INDUSTRY] production chain calculator item chosen");
-                        state.industry_chain_selected_type_id = Some(row.type_id);
-                    }
+        let combo_response = combo.show_ui(ui, |ui| {
+            for row in rows.iter().take(PRODUCTION_CHAIN_CHOICE_RENDER_MAX) {
+                let response = ui.selectable_value(
+                    &mut state.industry_chain_selected_type_id,
+                    Some(row.type_id),
+                    &row.name,
+                );
+                if response.clicked() {
+                    tracing::debug!("[INDUSTRY] production chain calculator item chosen");
                 }
-            });
+            }
+        });
+        combo_response.response.labelled_by(combo_label.id);
+        if rows.len() > PRODUCTION_CHAIN_CHOICE_RENDER_MAX {
+            ui.label(format!(
+                "Showing {} of {} items; refine the search.",
+                PRODUCTION_CHAIN_CHOICE_RENDER_MAX,
+                rows.len()
+            ));
+        }
     }
     ui.horizontal(|ui| {
         let label = ui.label(PRODUCTION_CHAIN_INPUT_LABELS[1]);

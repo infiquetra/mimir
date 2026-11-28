@@ -196,6 +196,13 @@ pub struct DesignTokens {
     pub sankey_fit_pad: f32,
     pub sankey_min_scale: f32,
     pub sankey_max_scale: f32,
+    /// Initial fit scale floor: readable on open even when
+    /// the graph then extends past the viewport (user zoom
+    /// may still go below this via `sankey_min_scale`).
+    pub sankey_fit_min_scale: f32,
+    /// Horizontal clearance kept beside node-body actions
+    /// so snarl pins never overlap card controls.
+    pub sankey_pin_clearance: f32,
     pub sankey_node_stroke: f32,
     pub sankey_node_body_width: f32,
 }
@@ -307,6 +314,8 @@ impl DesignTokens {
             sankey_fit_pad: 16.0,
             sankey_min_scale: 0.05,
             sankey_max_scale: 2.0,
+            sankey_fit_min_scale: 0.70,
+            sankey_pin_clearance: 28.0,
             sankey_node_stroke: 1.0,
             // Body width pinned below the layout card width so
             // snarl's frame/pin chrome lands the TOTAL card at
