@@ -68,7 +68,7 @@ jobs:
         # per 1000 ray picks on the real universe) only
         # assert strictly in optimized builds; debug runs
         # carry scaled trip-wires, so gate them here.
-        run: cargo test --release --locked --lib starmap::
+        run: "cargo test --release --locked --lib starmap::"
 
       - name: QA shell scripts
         run: |
