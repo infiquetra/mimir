@@ -17,6 +17,8 @@ use crate::fitting::active_repair::{fitting_active_repair, FittingActiveRepair};
 use crate::fitting::bay_usage::{bay_usage, BayBudget, BayUsage, BayUsageOutcome};
 use crate::fitting::calibration::{rig_calibration, CalibrationBudget, CalibrationOutcome};
 use crate::fitting::dna::parse_import;
+use crate::fitting::dogma_catalogue::DogmaCatalogue;
+use crate::fitting::dogma_pipeline::ModuleState;
 use crate::fitting::dps::{fitting_dps, FamilyDps, FittingDps, FittingDpsOutcome};
 use crate::fitting::editor::{
     add_item as editor_add_item, browser_candidates, change_ship as editor_change_ship,
@@ -27,6 +29,7 @@ use crate::fitting::editor::{
 use crate::fitting::eft::{
     EftImportOutcome, ImportFormat, ImportIssue, ImportSection, ImportedFitting,
 };
+use crate::fitting::polar_envelope::{weapon_options, DEFAULT_MAX_TRANSVERSAL_MS};
 #[cfg(test)]
 use crate::fitting::resources::fitting_resources;
 use crate::fitting::resources::{
@@ -62,9 +65,14 @@ use crate::fitting::write_map::{build_save_request, DropReason, DroppedFittingIt
 use crate::names::fitting_types::FittingTypes;
 use crate::names::resolver::NameResolver;
 use crate::names::sde::Sde;
+use crate::ui::canvases::polar_wgpu::{show_polar_envelope, PolarInput};
+use crate::ui::canvases::radial_fit::{
+    build_wheel_model, module_state_label, next_module_state, show_radial_wheel,
+};
 use crate::ui::portraits::{
     ensure_type_icon_requested, show_type_icon, PortraitImageCache, TYPE_ICON_PX,
 };
+use eframe::egui_wgpu::wgpu::TextureFormat;
 use std::collections::HashMap;
 
 pub const FITTINGS_RENDER_MAX: usize = 100;
@@ -1769,6 +1777,8 @@ fn clear_editor_state(state: &mut AppState) {
     state.fittings_ship_rows.clear();
     state.fittings_ship_rows_built = false;
     state.fittings_write_confirm = None;
+    // Draft wheel markers die with the draft (#640).
+    clear_draft_wheel_state(state);
 }
 
 /// Install a created draft exactly as a successful import
@@ -3978,6 +3988,165 @@ fn slot_layout_lines(layout: &SlotLayout) -> Vec<(String, bool)> {
 /// for the fixed unavailable sentence. Renders even when
 /// the fitting has no items. Logs nothing itself: the pure
 /// function logs nothing (render cadence).
+const FITTINGS_WHEEL_HEADING: &str = "Fitting wheel";
+const FITTINGS_POLAR_HEADING: &str = "Polar damage application";
+
+/// Representative target signature radii (metres) offered
+/// for the polar envelope. Planning assumptions chosen by
+/// the pilot, disclosed as such in the popover — never a
+/// claim about any specific hull's exact radius.
+const POLAR_TARGET_PRESETS: [(&str, f64); 4] = [
+    ("Frigate (40 m)", 40.0),
+    ("Cruiser (130 m)", 130.0),
+    ("Battleship (400 m)", 400.0),
+    ("Capital (3,000 m)", 3000.0),
+];
+
+/// Draft-scoped wheel state (fitting id -1) dies with the
+/// draft, like the editor quantity/charge maps.
+fn clear_draft_wheel_state(state: &mut AppState) {
+    state
+        .fittings_module_states
+        .retain(|(fitting_id, _), _| *fitting_id != -1);
+}
+
+/// Radial fitting wheel + WGSL polar envelope for one
+/// fitting (#640). Fed by the same slot-layout / resources /
+/// calibration / resistance calculators as the text panels
+/// below, and by base dogma weapon values for the envelope.
+#[allow(clippy::too_many_arguments)]
+fn render_radial_wheel_and_polar(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    fitting: &CharacterFitting,
+    imported: Option<&ImportedFitting>,
+    resolver: &NameResolver,
+    fitting_types: Option<&FittingTypes>,
+    dogma: Option<&DogmaCatalogue>,
+    gpu_format: Option<TextureFormat>,
+    levels: Option<ResourceSkillLevels>,
+    salt: &'static str,
+) {
+    ui.heading(FITTINGS_WHEEL_HEADING);
+    widgets::provenance_popover(
+        ui,
+        "About the fitting wheel",
+        "Rings show this hull's real slot layout (High, Medium, Low, Rig, Subsystem) with fitted modules placed by their slot flags. Clicking a fitted module cycles its planning state (Online, Active, Overheated, Offline); the state is a marker on this wheel only and never changes the saved fitting or the statistics panels. CPU, powergrid, and calibration arcs and the resist bars read the same calculators as the text panels below.",
+    );
+    let model = build_wheel_model(
+        fitting,
+        fitting_types,
+        resolver,
+        &state.fittings_module_states,
+        levels,
+    );
+    if let Some(flag) = show_radial_wheel(ui, &model) {
+        let current = state
+            .fittings_module_states
+            .get(&(fitting.fitting_id, flag.clone()))
+            .copied()
+            .unwrap_or(ModuleState::Online);
+        let next = next_module_state(current);
+        tracing::info!(
+            "[FITTING] radial module state cycled to {}",
+            module_state_label(next)
+        );
+        state
+            .fittings_module_states
+            .insert((fitting.fitting_id, flag), next);
+    }
+
+    ui.heading(FITTINGS_POLAR_HEADING);
+    widgets::provenance_popover(
+        ui,
+        "About the polar envelope",
+        "Expected damage application by range (across) and target transversal or velocity (up), from EVE's turret tracking formula (with the wrecking/glancing hit-quality average) and missile application formula at base dogma values: skills, ammo modifiers, hull bonuses, and implants are not applied. Target signature choices are representative planning assumptions. On a GPU frame the same math runs per pixel in WGSL; headless windows draw the identical CPU grid instead. Contours mark 25, 50, 75, and 90 percent application.",
+    );
+    let (Some(catalogue), Some(dogma)) = (fitting_types, dogma) else {
+        if fitting_types.is_none() {
+            ui.label("Polar envelope unavailable: bundled fitting data has not loaded.");
+        } else {
+            ui.label("Weapon application data is still loading.");
+        }
+        return;
+    };
+    let weapons = weapon_options(fitting, imported, catalogue, dogma);
+    if weapons.options.is_empty() {
+        if weapons.unloaded_launchers > 0 {
+            ui.label("No envelope for this fitting yet: missile weapons need their loaded charge recorded in an imported fitting draft, and no turret here carries tracking data.");
+        } else if weapons.excluded_weapons > 0 {
+            ui.label("No envelope for this fitting yet: its weapons carry no bundled tracking or missile application data.");
+        } else {
+            ui.label("No turret or launcher weapons on this fitting.");
+        }
+        return;
+    }
+    if state.fittings_polar_target_sig <= 0.0 || !state.fittings_polar_target_sig.is_finite() {
+        state.fittings_polar_target_sig = 40.0;
+    }
+    let selected_index = state
+        .fittings_polar_weapon_flag
+        .as_ref()
+        .and_then(|flag| {
+            weapons
+                .options
+                .iter()
+                .position(|option| &option.flag == flag)
+        })
+        .unwrap_or(0);
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Weapon:");
+        for (index, option) in weapons.options.iter().enumerate() {
+            let mut label = resolver.name(option.module_type_id).to_string();
+            if let Some(charge_id) = option.charge_type_id {
+                label.push_str(" + ");
+                label.push_str(&resolver.name(charge_id));
+            }
+            if ui
+                .selectable_label(index == selected_index, label)
+                .clicked()
+            {
+                tracing::info!("[FITTING] polar envelope weapon selected");
+                state.fittings_polar_weapon_flag = Some(option.flag.clone());
+            }
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Target:");
+        for (label, sig) in POLAR_TARGET_PRESETS {
+            let selected = (state.fittings_polar_target_sig - sig).abs() < 0.5;
+            if ui.selectable_label(selected, label).clicked() {
+                tracing::info!("[FITTING] polar envelope target selected sig_m={sig}");
+                state.fittings_polar_target_sig = sig;
+            }
+        }
+    });
+    let chosen = &weapons.options[selected_index];
+    show_polar_envelope(
+        ui,
+        salt,
+        &PolarInput {
+            params: chosen.params,
+            target_sig_radius_m: state.fittings_polar_target_sig,
+            max_transversal_ms: DEFAULT_MAX_TRANSVERSAL_MS,
+        },
+        gpu_format,
+    );
+    ui.label("Damage application by range (across) and transversal or velocity (up); greener applies more.");
+    if weapons.excluded_weapons > 0 {
+        ui.label(format!(
+            "{} fitted weapon(s) have no bundled application data and are not shown.",
+            weapons.excluded_weapons
+        ));
+    }
+    if weapons.unloaded_launchers > 0 {
+        ui.label(format!(
+            "{} launcher(s) are not shown: their loaded charge is not recorded on this surface.",
+            weapons.unloaded_launchers
+        ));
+    }
+}
+
 fn render_slot_layout(
     ui: &mut egui::Ui,
     fitting: &CharacterFitting,
@@ -4017,6 +4186,8 @@ fn fittings_draft_editor_panel(
     state: &mut AppState,
     fitting_types: Option<&FittingTypes>,
     sde: &Sde,
+    dogma: Option<&DogmaCatalogue>,
+    gpu_format: Option<TextureFormat>,
 ) {
     let Some(catalogue) = fitting_types else {
         return;
@@ -4274,6 +4445,19 @@ fn fittings_draft_editor_panel(
             .skills
             .as_ready()
             .map(|data| resource_skill_levels(&data.skills));
+        let draft_resolver = imported.name_resolver();
+        render_radial_wheel_and_polar(
+            ui,
+            state,
+            &synth,
+            Some(&imported),
+            &draft_resolver,
+            fitting_types,
+            dogma,
+            gpu_format,
+            levels,
+            "draft",
+        );
         render_fitting_resources(ui, &synth, fitting_types, levels, sde);
         render_rig_calibration(ui, &synth, fitting_types);
         render_bay_usage(ui, &synth, fitting_types);
@@ -4598,6 +4782,7 @@ fn fittings_import_controls_panel(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_saved_fitting_detail(
     ui: &mut egui::Ui,
     state: &mut AppState,
@@ -4606,6 +4791,8 @@ fn show_saved_fitting_detail(
     fitting_types: Option<&FittingTypes>,
     sde: &Sde,
     cache: &mut PortraitImageCache,
+    dogma: Option<&DogmaCatalogue>,
+    gpu_format: Option<TextureFormat>,
 ) {
     let display_name = fitting_display_name(&selected.name);
     ui.heading(display_name.clone());
@@ -4626,16 +4813,28 @@ fn show_saved_fitting_detail(
             ui.label(sanitized);
         }
     }
+    let levels = state
+        .skills
+        .as_ready()
+        .map(|data| resource_skill_levels(&data.skills));
+    render_radial_wheel_and_polar(
+        ui,
+        state,
+        selected,
+        None,
+        resolver,
+        fitting_types,
+        dogma,
+        gpu_format,
+        levels,
+        "saved",
+    );
     let item_rows = fitting_item_rows(selected, resolver);
     if item_rows.is_empty() {
         ui.label("This fitting has no items to show.");
     } else {
         render_fitting_items(ui, &item_rows, Some((state, cache)));
     }
-    let levels = state
-        .skills
-        .as_ready()
-        .map(|data| resource_skill_levels(&data.skills));
     render_fitting_resources(ui, selected, fitting_types, levels, sde);
     render_rig_calibration(ui, selected, fitting_types);
     render_bay_usage(ui, selected, fitting_types);
@@ -4856,6 +5055,7 @@ fn show_saved_fitting_detail(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_saved_fittings_section(
     ui: &mut egui::Ui,
     state: &mut AppState,
@@ -4863,6 +5063,8 @@ fn show_saved_fittings_section(
     fitting_types: Option<&FittingTypes>,
     sde: &Sde,
     cache: &mut PortraitImageCache,
+    dogma: Option<&DogmaCatalogue>,
+    gpu_format: Option<TextureFormat>,
 ) {
     let snapshot: LoadState<FittingsData> = state.fittings.clone();
     match snapshot {
@@ -4971,6 +5173,8 @@ fn show_saved_fittings_section(
                                     fitting_types,
                                     sde,
                                     cache,
+                                    dogma,
+                                    gpu_format,
                                 ),
                                 None => {
                                     widgets::empty_panel(
@@ -5015,6 +5219,7 @@ fn ensure_ship_rows_built(state: &mut AppState, catalogue: &FittingTypes) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut egui::Ui,
     state: &mut AppState,
@@ -5022,6 +5227,8 @@ pub fn show(
     fitting_types: Option<&FittingTypes>,
     sde: &Sde,
     cache: &mut PortraitImageCache,
+    dogma: Option<&DogmaCatalogue>,
+    gpu_format: Option<TextureFormat>,
 ) {
     ui.heading("Fittings");
     cache.prune(state);
@@ -5039,9 +5246,18 @@ pub fn show(
     fittings_write_reauthorize_panel(ui, state);
 
     // 1. Active in-memory draft editor first when a draft exists.
-    fittings_draft_editor_panel(ui, state, fitting_types, sde);
+    fittings_draft_editor_panel(ui, state, fitting_types, sde, dogma, gpu_format);
     // 2. Saved fittings workspace (two-pane list + stats detail).
-    show_saved_fittings_section(ui, state, resolver, fitting_types, sde, cache);
+    show_saved_fittings_section(
+        ui,
+        state,
+        resolver,
+        fitting_types,
+        sde,
+        cache,
+        dogma,
+        gpu_format,
+    );
     // 3. Import EFT/DNA and collapsed "Start a new fitting" ship chooser.
     fittings_import_controls_panel(ui, state, fitting_types);
 }

@@ -13,6 +13,7 @@ use std::sync::Arc;
 use crate::daemon::{ClipboardKind, LogEvent, LogEventKind};
 use crate::esi::endpoints::WriteFailureClass;
 use crate::esi::models::*;
+use crate::fitting::dogma_pipeline::ModuleState;
 use crate::fitting::editor::{BrowserRow, ShipRow};
 use crate::fitting::eft::{ImportSection, ImportedFitting};
 use crate::invention_calculator::{
@@ -997,6 +998,18 @@ pub struct AppState {
     pub fittings_write_in_flight: Option<FittingWriteInFlight>,
     pub fittings_write_generation: u64,
     pub fittings_pending_selection: Option<(i64, i64)>,
+    // Radial fitting wheel + polar envelope view state
+    // (#640). Memory only, like the editor state above:
+    // module activation states keyed by (fitting id, slot
+    // flag) with the draft under id -1 (the synthesized
+    // draft fitting id), the envelope's selected weapon
+    // flag, and the pilot-chosen target signature radius
+    // in metres (seeded in `new`, re-seeded by the view
+    // when non-positive). Cleared wherever the editor
+    // state clears so no character's wheel bleeds across.
+    pub fittings_module_states: HashMap<(i64, String), ModuleState>,
+    pub fittings_polar_weapon_flag: Option<String>,
+    pub fittings_polar_target_sig: f64,
     // View-local skill-plan state (design section 7). The loaded
     // plans are storage-confirmed truth (or the demo applier's);
     // everything else is memory-only view state: selection,
@@ -1189,6 +1202,10 @@ impl AppState {
             // (design section 9); the derived default 0 would hand
             // out a zero id first.
             demo_next_plan_id: 1,
+            // Polar envelope target starts at a frigate-sized
+            // 40 m signature radius; the derived default 0.0
+            // would blank the envelope (#640).
+            fittings_polar_target_sig: 40.0,
             status_message: if demo {
                 "Demo mode: sample data, no network.".to_string()
             } else {
@@ -1423,6 +1440,13 @@ impl AppState {
                 self.fittings_editor_quantity.clear();
                 self.fittings_editor_charge.clear();
                 self.fittings_editor_name = None;
+                // Wheel/envelope state is per-character working
+                // state too (#640): module states, the selected
+                // envelope weapon, and the target assumption
+                // never carry across a character switch.
+                self.fittings_module_states.clear();
+                self.fittings_polar_weapon_flag = None;
+                self.fittings_polar_target_sig = 40.0;
                 self.fittings_browser_section = ImportSection::High;
                 self.fittings_browser_search.clear();
                 self.fittings_browser_rows.clear();
@@ -1673,6 +1697,9 @@ impl AppState {
             self.fittings_editor_quantity.clear();
             self.fittings_editor_charge.clear();
             self.fittings_editor_name = None;
+            self.fittings_module_states.clear();
+            self.fittings_polar_weapon_flag = None;
+            self.fittings_polar_target_sig = 40.0;
             self.fittings_browser_section = ImportSection::High;
             self.fittings_browser_search.clear();
             self.fittings_browser_rows.clear();
@@ -1781,6 +1808,9 @@ impl AppState {
             self.fittings_ship_change_search.clear();
             self.fittings_ship_rows.clear();
             self.fittings_ship_rows_built = false;
+            self.fittings_module_states.clear();
+            self.fittings_polar_weapon_flag = None;
+            self.fittings_polar_target_sig = 40.0;
             self.fittings_write_needs_reauthorize = false;
             self.fittings_write_confirm = None;
             self.fittings_write_requested = None;
@@ -1903,6 +1933,9 @@ impl AppState {
         self.fittings_write_needs_reauthorize = false;
         self.fittings_write_confirm = None;
         self.fittings_write_requested = None;
+        self.fittings_module_states.clear();
+        self.fittings_polar_weapon_flag = None;
+        self.fittings_polar_target_sig = 40.0;
         // Preserve `fittings_write_in_flight` across mode switches so the global
         // single-flight guard stays intact until the live HTTP task finishes
         // (matching `set_active_character` and `remove_character`), while bumping
