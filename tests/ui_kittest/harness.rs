@@ -54,8 +54,17 @@ pub fn warm_dogma() {
 
 /// Switch the harness app to `view` and settle a few fixed frames.
 pub fn show_view(harness: &mut Harness<'_, MimirApp>, view: View) {
+    show_view_steps(harness, view, 3);
+}
+
+/// Switch views and run `steps` frames. Pixel tests keep
+/// the full 3-step settle (tile fit, scroll sizing); the
+/// 15-view structural sweep uses 1 step — AccessKit and
+/// paint assertions are complete on the first frame after
+/// a switch, and 90 full-shell frames dominated suite time.
+pub fn show_view_steps(harness: &mut Harness<'_, MimirApp>, view: View, steps: usize) {
     harness.state_mut().apply_initial_view(view);
-    harness.run_steps(3);
+    harness.run_steps(steps.max(1));
 }
 
 /// Per-card snapshot name, e.g. `card_653/dashboard_1440x900`.

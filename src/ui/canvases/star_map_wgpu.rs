@@ -915,12 +915,16 @@ fn paint_cpu_fallback(
     frame: &StarMapFrame<'_>,
     screen_by_node: &[Option<egui::Pos2>],
 ) {
-    let gate_stroke = egui::Stroke::new(
-        TOKENS.starmap_gate_stroke,
-        TOKENS
-            .cyan_telemetry
-            .gamma_multiply(TOKENS.starmap_gate_alpha),
-    );
+    // Gates batched into ONE triangle mesh (thin quads):
+    // per-segment line shapes tessellate 7k tiny meshes
+    // per frame, which dominated headless frame time.
+    let gate_color = TOKENS
+        .cyan_telemetry
+        .gamma_multiply(TOKENS.starmap_gate_alpha);
+    let mut gate_mesh = egui::Mesh::default();
+    gate_mesh.reserve_triangles(frame.graph.gates().len() * 2);
+    gate_mesh.reserve_vertices(frame.graph.gates().len() * 4);
+    let gate_half = TOKENS.starmap_gate_stroke * 0.5;
     let mut drawn_gates = 0usize;
     for &(a, b) in frame.graph.gates() {
         let (Some(start), Some(end)) = (
@@ -929,11 +933,14 @@ fn paint_cpu_fallback(
         ) else {
             continue;
         };
-        painter.line_segment([start, end], gate_stroke);
+        push_line_quad(&mut gate_mesh, start, end, gate_half, gate_color);
         drawn_gates += 1;
         if drawn_gates >= 20_000 {
             break;
         }
+    }
+    if !gate_mesh.is_empty() {
+        painter.add(egui::Shape::mesh(gate_mesh));
     }
 
     // Jump spheres as projected outline circles.
@@ -960,10 +967,17 @@ fn paint_cpu_fallback(
         painter.line_segment([start, end], route_stroke);
     }
 
-    // Stars last so points sit over lines. Colors honor
-    // the active layer exactly like the GPU instances
-    // (#645 repair, P3): layers without real data paint
-    // neutral muted points, never security colors.
+    // Stars last so points sit over lines, batched into
+    // ONE quad mesh (per-star circle tessellation of
+    // 8,490 points dominated headless frame time). Colors
+    // honor the active layer exactly like the GPU
+    // instances (#645 repair, P3): layers without real
+    // data paint neutral muted points, never security
+    // colors.
+    let mut star_mesh = egui::Mesh::default();
+    star_mesh.reserve_triangles(frame.graph.nodes().len() * 2);
+    star_mesh.reserve_vertices(frame.graph.nodes().len() * 4);
+    let mut selected_ring: Option<(egui::Pos2, f32)> = None;
     for (index, node) in frame.graph.nodes().iter().enumerate() {
         let Some(pos) = screen_by_node[index] else {
             continue;
@@ -979,15 +993,66 @@ fn paint_cpu_fallback(
         } else {
             TOKENS.text_muted
         };
-        painter.circle_filled(pos, radius, color);
+        push_point_quad(&mut star_mesh, pos, radius, color);
         if is_selected {
-            painter.circle_stroke(
-                pos,
-                radius + TOKENS.starmap_selected_ring_pad,
-                egui::Stroke::new(TOKENS.starmap_ring_stroke, TOKENS.brass_sight),
-            );
+            selected_ring = Some((pos, radius));
         }
     }
+    if !star_mesh.is_empty() {
+        painter.add(egui::Shape::mesh(star_mesh));
+    }
+    if let Some((pos, radius)) = selected_ring {
+        painter.circle_stroke(
+            pos,
+            radius + TOKENS.starmap_selected_ring_pad,
+            egui::Stroke::new(TOKENS.starmap_ring_stroke, TOKENS.brass_sight),
+        );
+    }
+}
+
+/// Append one colored quad (two triangles) to `mesh`.
+fn push_quad(mesh: &mut egui::Mesh, corners: [egui::Pos2; 4], color: egui::Color32) {
+    let base = mesh.vertices.len() as u32;
+    for corner in corners {
+        mesh.colored_vertex(corner, color);
+    }
+    mesh.add_triangle(base, base + 1, base + 2);
+    mesh.add_triangle(base, base + 2, base + 3);
+}
+
+/// Append one star point quad centered on `center`.
+fn push_point_quad(mesh: &mut egui::Mesh, center: egui::Pos2, radius: f32, color: egui::Color32) {
+    push_quad(
+        mesh,
+        [
+            egui::pos2(center.x - radius, center.y - radius),
+            egui::pos2(center.x + radius, center.y - radius),
+            egui::pos2(center.x + radius, center.y + radius),
+            egui::pos2(center.x - radius, center.y + radius),
+        ],
+        color,
+    );
+}
+
+/// Append one gate line as a thin quad.
+fn push_line_quad(
+    mesh: &mut egui::Mesh,
+    start: egui::Pos2,
+    end: egui::Pos2,
+    half_width: f32,
+    color: egui::Color32,
+) {
+    let delta = end - start;
+    let length = delta.length();
+    if !(length > 0.0) || !length.is_finite() {
+        return;
+    }
+    let normal = egui::vec2(-delta.y, delta.x) / length * half_width;
+    push_quad(
+        mesh,
+        [start + normal, end + normal, end - normal, start - normal],
+        color,
+    );
 }
 
 #[cfg(test)]
