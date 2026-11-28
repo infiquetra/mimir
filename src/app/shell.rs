@@ -252,6 +252,7 @@ enum BackendMsg {
         generation: u64,
         character_id: i64,
         result: SectionResult<Vec<crate::esi::models::CharacterMiningEntry>>,
+    },
     /// One corporation workspace round (card #649). Identity is
     /// the stamped character plus `corporation_generation`; any
     /// mismatch drops the whole message, never a partial merge.

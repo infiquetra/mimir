@@ -130,7 +130,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResolver) {
             .size(TOKENS.typography.heading)
             .color(TOKENS.text_primary),
     );
-    let now = crate::config::now_unix();
+    let now = state.now_utc().timestamp();
     let active = state.active_character().cloned();
     ui.horizontal(|ui| {
         match &active {
@@ -172,11 +172,12 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResolver) {
     });
     if state.demo {
         ui.label(
-            RichText::new("Demo mode: no corporation sample data is bundled, so every panel stays in its empty state (no network, no disk writes).")
-                .size(TOKENS.typography.small)
-                .color(TOKENS.text_muted),
+            RichText::new(
+                "Demo mode: invented sample corporation data (no network, no disk writes).",
+            )
+            .size(TOKENS.typography.small)
+            .color(TOKENS.text_muted),
         );
-        return;
     }
     match &state.corporation {
         LoadState::Loading => {
@@ -209,7 +210,23 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResolver) {
             // Clone so step-up buttons can mutate `state` while
             // the panels render from owned data.
             let data = data.clone();
-            for panel in &data.panels {
+            // Fuel clocks and division wallets are the headline
+            // gauges: render them first so they are above the
+            // fold in the tab pane; the rest keep grant order.
+            let headline = [
+                crate::corporation::CorpCapability::CorpStructures,
+                crate::corporation::CorpCapability::CorpWallets,
+            ];
+            for panel in data
+                .panels
+                .iter()
+                .filter(|p| headline.contains(&p.capability))
+                .chain(
+                    data.panels
+                        .iter()
+                        .filter(|p| !headline.contains(&p.capability)),
+                )
+            {
                 show_panel(ui, state, resolver, &data, panel, now);
             }
         }

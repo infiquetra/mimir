@@ -8,6 +8,7 @@
 mod harness;
 
 mod card_653;
+mod corporation;
 mod exploration;
 mod mining_hud;
 mod pantry;
