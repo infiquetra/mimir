@@ -6904,26 +6904,39 @@ impl MimirApp {
         if self.starmap_universe.is_some() || self.starmap_load_failed {
             return;
         }
+        // Shared bundled base (parsed once per process);
+        // the DB overlay clones it only when rows apply.
         let graph = match self.backends.as_ref() {
             Some(backends) => match backends.db.lock() {
-                Ok(conn) => crate::starmap::UniverseGraph::from_db(&conn),
+                Ok(conn) => crate::starmap::UniverseGraph::from_db_shared(&conn),
                 Err(error) => {
                     tracing::warn!("[STARMAP] universe DB lock failed ({error}); bundled only");
-                    crate::starmap::UniverseGraph::bundled()
+                    crate::starmap::UniverseGraph::shared_bundled().ok_or_else(|| {
+                        crate::error::AppError::Message("bundled universe unavailable".into())
+                    })
                 }
             },
-            None => crate::starmap::UniverseGraph::bundled(),
+            None => crate::starmap::UniverseGraph::shared_bundled().ok_or_else(|| {
+                crate::error::AppError::Message("bundled universe unavailable".into())
+            }),
         };
         match graph {
             Ok(graph) => {
-                let picker = crate::starmap::StarPicker::from_graph(&graph);
+                let shared = crate::starmap::UniverseGraph::shared_bundled();
+                let picker = match &shared {
+                    Some(base) if Arc::ptr_eq(base, &graph) => {
+                        crate::starmap::StarPicker::shared_bundled()
+                            .expect("shared picker builds from shared graph")
+                    }
+                    _ => Arc::new(crate::starmap::StarPicker::from_graph(&graph)),
+                };
                 tracing::info!(
                     "[STARMAP] universe ready systems={} gates={}",
                     graph.nodes().len(),
                     graph.gates().len()
                 );
-                self.starmap_picker = Some(Arc::new(picker));
-                self.starmap_universe = Some(Arc::new(graph));
+                self.starmap_picker = Some(picker);
+                self.starmap_universe = Some(graph);
             }
             Err(error) => {
                 self.starmap_load_failed = true;

@@ -206,6 +206,55 @@ impl UniverseGraph {
         Ok(Self::from_parts(nodes, gates))
     }
 
+    /// Process-shared bundled universe, parsed once
+    /// (mirrors `shared_bundled_dogma` from #648): demo mode
+    /// and every fresh shell (tests construct many apps)
+    /// must open the Star Map in microseconds instead of
+    /// re-parsing 8,490 systems per app. Failure is cached.
+    pub fn shared_bundled() -> Option<std::sync::Arc<Self>> {
+        use std::sync::OnceLock;
+        static SHARED: OnceLock<Result<std::sync::Arc<UniverseGraph>, String>> = OnceLock::new();
+        let result = SHARED.get_or_init(|| {
+            Self::bundled()
+                .map(std::sync::Arc::new)
+                .map_err(|error| error.to_string())
+        });
+        match result {
+            Ok(arc) => Some(std::sync::Arc::clone(arc)),
+            Err(message) => {
+                tracing::warn!("[STARMAP] shared bundled universe unavailable: {message}");
+                None
+            }
+        }
+    }
+
+    /// Shared-base load with the local SDE overlay: clones
+    /// the shared bundled graph, overlays, and returns the
+    /// SHARED arc untouched when the overlay touched
+    /// nothing (empty tables — the demo/test case), so the
+    /// shared picker stays valid and no parse repeats.
+    pub fn from_db_shared(conn: &rusqlite::Connection) -> AppResult<std::sync::Arc<Self>> {
+        let base = Self::shared_bundled().ok_or_else(|| {
+            crate::error::AppError::Message("bundled universe unavailable".into())
+        })?;
+        let mut graph = (*base).clone();
+        match graph.overlay_db(conn) {
+            Ok((0, 0)) => Ok(base),
+            Ok((systems, gates)) => {
+                tracing::info!(
+                    "[STARMAP] SDE overlay applied systems_touched={} db_gates={}",
+                    systems,
+                    gates
+                );
+                Ok(std::sync::Arc::new(graph))
+            }
+            Err(error) => {
+                tracing::warn!("[STARMAP] SDE overlay skipped ({error}); serving bundled universe");
+                Ok(base)
+            }
+        }
+    }
+
     /// Bundled universe with the local SDE tables overlaid:
     /// a synced build refreshes names, security, regions,
     /// positions, and gates without ever dropping systems

@@ -36,6 +36,21 @@ pub struct StarPicker {
 }
 
 impl StarPicker {
+    /// Process-shared picker over the shared bundled
+    /// universe, built once (KD-tree construction is the
+    /// expensive half of first Star Map open). Valid only
+    /// for the shared bundled graph instance.
+    pub fn shared_bundled() -> Option<std::sync::Arc<Self>> {
+        use std::sync::OnceLock;
+        static SHARED: OnceLock<Option<std::sync::Arc<StarPicker>>> = OnceLock::new();
+        SHARED
+            .get_or_init(|| {
+                UniverseGraph::shared_bundled()
+                    .map(|graph| std::sync::Arc::new(Self::from_graph(&graph)))
+            })
+            .clone()
+    }
+
     pub fn from_graph(graph: &UniverseGraph) -> Self {
         let positions_ly: Vec<[f32; 3]> = graph
             .nodes()
