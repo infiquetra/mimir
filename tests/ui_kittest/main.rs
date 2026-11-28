@@ -9,8 +9,10 @@ mod harness;
 
 mod card_653;
 mod corporation;
+mod depth_validation;
 mod exploration;
 mod mining_hud;
 mod pantry;
 mod radial_fit;
 mod sankey_dag;
+mod starmap;

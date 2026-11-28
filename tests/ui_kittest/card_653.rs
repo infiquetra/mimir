@@ -59,12 +59,12 @@ fn bounds_checker_rejects_deliberately_offscreen_and_cutoff_widgets() {
 
 #[test]
 fn every_view_structural_contract_at_both_viewports() {
-    assert_eq!(View::ALL.len(), 14);
+    assert_eq!(View::ALL.len(), 15);
     let started = Instant::now();
     for size in harness::VIEWPORTS {
         let mut harness = harness::shell_harness(harness::demo_app(), size);
         for view in View::ALL {
-            harness::show_view(&mut harness, view);
+            harness::show_view_steps(&mut harness, view, 1);
             harness::assert_structural(&harness, view, size);
         }
     }

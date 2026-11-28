@@ -117,6 +117,13 @@ impl EveConfig {
     /// never imply permission to change them.
     pub const FITTINGS_WRITE_SCOPES: &[&str] = &["esi-fittings.write_fittings.v1"];
 
+    /// Autopilot waypoint write step-up scope (Star Map
+    /// #645): set or add an in-game waypoint from the map.
+    /// Granted after first sign-in via step-up, never at
+    /// first auth, and every send additionally passes the
+    /// confirmation guard in `starmap::waypoint_guard`.
+    pub const WAYPOINT_SCOPES: &[&str] = &["esi-ui.write_waypoint.v1"];
+
     /// Player-structure name step-up scope: look up a
     /// player-built structure's name with the active
     /// character's token. Granted after first sign-in via

@@ -52,10 +52,11 @@ pub enum View {
     Pantry,
     Mining,
     Corporation,
+    StarMap,
 }
 
 impl View {
-    pub const ALL: [View; 14] = [
+    pub const ALL: [View; 15] = [
         View::Dashboard,
         View::Characters,
         View::Skills,
@@ -70,6 +71,7 @@ impl View {
         View::Pantry,
         View::Mining,
         View::Corporation,
+        View::StarMap,
     ];
 
     pub fn label(&self) -> &'static str {
@@ -88,6 +90,7 @@ impl View {
             View::Pantry => "Pantry",
             View::Mining => "Mining",
             View::Corporation => "Corporation",
+            View::StarMap => "Star Map",
         }
     }
 
@@ -127,6 +130,7 @@ impl View {
             "explore" => Some(View::Exploration),
             "mine" | "mining" => Some(View::Mining),
             "corp" => Some(View::Corporation),
+            "map" | "starmap" | "star-map" => Some(View::StarMap),
             _ => None,
         }
     }
@@ -271,6 +275,216 @@ pub struct FittingWriteInFlight {
     pub kind: FittingWriteKind,
     pub fitting_id: Option<i64>,
     pub generation: u64,
+}
+
+/// Star Map view-local state (#645): camera, search and
+/// selection, jump-planner drafts, the computed route,
+/// and the cached GPU instance layers. Memory only,
+/// character-independent (except the armed waypoint,
+/// cleared wherever character drafts die). System
+/// identity is stored as ids for graph lookup; the view
+/// only ever renders resolved names.
+#[derive(Debug, Clone)]
+pub struct StarMapUiState {
+    pub camera: crate::starmap::picking::Camera3d,
+    pub camera_seeded: bool,
+    pub heatmap: crate::starmap::graph::HeatmapMode,
+    pub search: String,
+    pub selected_system_id: Option<i64>,
+    pub hovered_system_id: Option<i64>,
+    pub origin_system_id: Option<i64>,
+    pub origin_search: String,
+    pub destination_system_id: Option<i64>,
+    pub destination_search: String,
+    pub preset_index: usize,
+    pub jdc_level: u8,
+    pub jfc_level: u8,
+    pub fuel_per_ly: f64,
+    pub fuel_bonus_percent: f64,
+    pub show_range_sphere: bool,
+    /// Planner objective (#645 repair, P3): fewest jumps
+    /// by default, because extra jumps at the fatigue
+    /// cap cost up to 30 minutes of blue timer each.
+    pub objective: crate::starmap::jump_planner::PlanObjective,
+    pub route: Option<crate::starmap::jump_planner::JumpRoute>,
+    pub route_message: Option<String>,
+    /// Planner inputs the current `route` was computed
+    /// from; any drift clears the route (#645 repair,
+    /// stale-route P3).
+    pub route_inputs: Option<PlannerInputs>,
+    /// Last find-system query already written to the
+    /// debug log, so per-frame searches log once per
+    /// query change instead of every frame.
+    pub last_logged_search: String,
+    /// Armed (clicked once, awaiting explicit confirm)
+    /// waypoint action + target system id.
+    pub armed_waypoint: Option<(crate::starmap::waypoint_guard::WaypointAction, i64)>,
+    /// Bumped whenever any cached instance layer changes.
+    pub instance_stamp: u64,
+    pub cached_stars: std::sync::Arc<Vec<crate::ui::canvases::star_map_wgpu::StarInstance>>,
+    pub cached_gates: std::sync::Arc<Vec<crate::ui::canvases::star_map_wgpu::GateInstance>>,
+    pub cached_route: std::sync::Arc<Vec<crate::ui::canvases::star_map_wgpu::GateInstance>>,
+    pub cached_spheres: std::sync::Arc<Vec<crate::ui::canvases::star_map_wgpu::SphereInstance>>,
+    /// What the cached layers were built from, so a frame
+    /// rebuilds only on real input changes.
+    pub cache_key: Option<StarMapCacheKey>,
+}
+
+/// Snapshot of every input a planned route derives
+/// from (#645 repair, stale-route P3). Floats compare
+/// by bit pattern so draft edits always register.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlannerInputs {
+    pub origin_system_id: Option<i64>,
+    pub destination_system_id: Option<i64>,
+    pub preset_index: usize,
+    pub jdc_level: u8,
+    pub jfc_level: u8,
+    pub fuel_per_ly_bits: u64,
+    pub fuel_bonus_percent_bits: u64,
+    pub objective: crate::starmap::jump_planner::PlanObjective,
+}
+
+impl StarMapUiState {
+    /// The planner inputs as currently drafted.
+    pub fn planner_inputs(&self) -> PlannerInputs {
+        PlannerInputs {
+            origin_system_id: self.origin_system_id,
+            destination_system_id: self.destination_system_id,
+            preset_index: self.preset_index,
+            jdc_level: self.jdc_level,
+            jfc_level: self.jfc_level,
+            fuel_per_ly_bits: self.fuel_per_ly.to_bits(),
+            fuel_bonus_percent_bits: self.fuel_bonus_percent.to_bits(),
+            objective: self.objective,
+        }
+    }
+
+    /// Clear the computed route (legs + table + range
+    /// spheres all derive from it) when any planner
+    /// input changed since the route was planned.
+    /// Returns whether a stale route was dropped.
+    pub fn invalidate_route_if_stale(&mut self) -> bool {
+        if self.route.is_none() {
+            return false;
+        }
+        if self.route_inputs == Some(self.planner_inputs()) {
+            return false;
+        }
+        tracing::debug!("[STARMAP] planner inputs changed; stale route cleared");
+        self.route = None;
+        self.route_inputs = None;
+        self.route_message =
+            Some("Planner inputs changed; plan again to refresh the route.".to_string());
+        true
+    }
+
+    /// Arm a waypoint action (#645 guardrail): records
+    /// intent only. Arming never emits a shell request
+    /// and never touches the network.
+    pub fn arm_waypoint(
+        &mut self,
+        action: crate::starmap::waypoint_guard::WaypointAction,
+        system_id: i64,
+    ) {
+        self.armed_waypoint = Some((action, system_id));
+    }
+
+    /// Confirm the armed waypoint: the ONLY transition
+    /// that produces a shell-drained write request.
+    /// Without a matching arm it produces nothing.
+    pub fn confirm_waypoint(
+        &mut self,
+        character_id: i64,
+        system_id: i64,
+    ) -> Option<WaypointWriteRequest> {
+        let (action, armed_system) = self.armed_waypoint?;
+        if armed_system != system_id {
+            return None;
+        }
+        self.armed_waypoint = None;
+        Some(WaypointWriteRequest {
+            character_id,
+            system_id,
+            action,
+        })
+    }
+}
+
+/// Inputs the cached Star Map instance layers derive from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StarMapCacheKey {
+    pub node_count: usize,
+    pub heatmap: crate::starmap::graph::HeatmapMode,
+    pub selected_system_id: Option<i64>,
+    pub origin_system_id: Option<i64>,
+    pub sphere_range_milli_ly: i64,
+    pub route_legs: Vec<(u32, u32)>,
+    pub show_range_sphere: bool,
+}
+
+impl Default for StarMapUiState {
+    fn default() -> Self {
+        Self {
+            camera: crate::starmap::picking::Camera3d::default(),
+            camera_seeded: false,
+            heatmap: crate::starmap::graph::HeatmapMode::Security,
+            search: String::new(),
+            selected_system_id: None,
+            hovered_system_id: None,
+            origin_system_id: None,
+            origin_search: String::new(),
+            destination_system_id: None,
+            destination_search: String::new(),
+            preset_index: 0,
+            jdc_level: 5,
+            jfc_level: 5,
+            // Editable draft seed (capital-typical order
+            // of magnitude); the pilot sets the hull's
+            // real per-ly cost before trusting totals.
+            fuel_per_ly: 3000.0,
+            fuel_bonus_percent: 0.0,
+            show_range_sphere: true,
+            objective: crate::starmap::jump_planner::PlanObjective::FewestJumps,
+            route: None,
+            route_message: None,
+            route_inputs: None,
+            last_logged_search: String::new(),
+            armed_waypoint: None,
+            instance_stamp: 0,
+            cached_stars: std::sync::Arc::new(Vec::new()),
+            cached_gates: std::sync::Arc::new(Vec::new()),
+            cached_route: std::sync::Arc::new(Vec::new()),
+            cached_spheres: std::sync::Arc::new(Vec::new()),
+            cache_key: None,
+        }
+    }
+}
+
+/// A confirmed autopilot waypoint write waiting for the
+/// shell to drain (the view sets this only after the
+/// explicit confirmation click; the shell re-runs the
+/// full `waypoint_guard` before any network call).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaypointWriteRequest {
+    pub character_id: i64,
+    pub system_id: i64,
+    pub action: crate::starmap::waypoint_guard::WaypointAction,
+}
+
+/// The one waypoint write currently in flight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaypointWriteInFlight {
+    pub character_id: i64,
+    pub generation: u64,
+}
+
+/// How one waypoint write ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaypointWriteOutcome {
+    Sent,
+    NeedsReauthorize,
+    Failed,
 }
 
 /// How one fitting write ended (design section 8). `Saved`
@@ -1027,6 +1241,15 @@ pub struct AppState {
     /// Chosen polar target signature radius (metres) per
     /// fitting id; absent reads as the 40 m frigate preset.
     pub fittings_polar_target_sigs: HashMap<i64, f64>,
+    // Star Map state (#645): view-local map/planner state
+    // plus the guarded waypoint write channel (armed in
+    // the view, confirmed explicitly, scope-checked and
+    // drained by the shell; never auto-fires).
+    pub starmap: StarMapUiState,
+    pub starmap_waypoint_requested: Option<WaypointWriteRequest>,
+    pub starmap_waypoint_in_flight: Option<WaypointWriteInFlight>,
+    pub starmap_waypoint_generation: u64,
+    pub starmap_waypoint_needs_reauthorize: bool,
     // View-local skill-plan state (design section 7). The loaded
     // plans are storage-confirmed truth (or the demo applier's);
     // everything else is memory-only view state: selection,
@@ -1477,6 +1700,12 @@ impl AppState {
                 self.fittings_write_needs_reauthorize = false;
                 self.fittings_write_confirm = None;
                 self.fittings_write_requested = None;
+                // Star Map waypoint state is per character too (#645):
+                // an armed or queued waypoint never outlives its pilot.
+                self.starmap.armed_waypoint = None;
+                self.starmap_waypoint_requested = None;
+                self.starmap_waypoint_needs_reauthorize = false;
+                self.starmap_waypoint_generation = self.starmap_waypoint_generation.wrapping_add(1);
                 self.fittings_pending_selection = None;
                 // Same ownership argument as the fittings blocks:
                 // the loaded plan list and every piece of
@@ -1726,6 +1955,12 @@ impl AppState {
             self.fittings_write_needs_reauthorize = false;
             self.fittings_write_confirm = None;
             self.fittings_write_requested = None;
+            // Star Map waypoint state is per character too (#645):
+            // an armed or queued waypoint never outlives its pilot.
+            self.starmap.armed_waypoint = None;
+            self.starmap_waypoint_requested = None;
+            self.starmap_waypoint_needs_reauthorize = false;
+            self.starmap_waypoint_generation = self.starmap_waypoint_generation.wrapping_add(1);
             self.fittings_pending_selection = None;
             // Plan state reset (design section 7): the removed
             // active character owned the loaded list and every
@@ -1827,6 +2062,12 @@ impl AppState {
             self.fittings_write_needs_reauthorize = false;
             self.fittings_write_confirm = None;
             self.fittings_write_requested = None;
+            // Star Map waypoint state is per character too (#645):
+            // an armed or queued waypoint never outlives its pilot.
+            self.starmap.armed_waypoint = None;
+            self.starmap_waypoint_requested = None;
+            self.starmap_waypoint_needs_reauthorize = false;
+            self.starmap_waypoint_generation = self.starmap_waypoint_generation.wrapping_add(1);
             self.fittings_pending_selection = None;
             tracing::debug!("[PLANS] clearing skill plans when no characters remain");
             self.skill_plans = LoadState::Empty;
@@ -1949,6 +2190,12 @@ impl AppState {
         self.fittings_module_states.clear();
         self.fittings_polar_weapons.clear();
         self.fittings_polar_target_sigs.clear();
+        // Star Map waypoint state is per character too (#645):
+        // an armed or queued waypoint never outlives its pilot.
+        self.starmap.armed_waypoint = None;
+        self.starmap_waypoint_requested = None;
+        self.starmap_waypoint_needs_reauthorize = false;
+        self.starmap_waypoint_generation = self.starmap_waypoint_generation.wrapping_add(1);
         // Preserve `fittings_write_in_flight` across mode switches so the global
         // single-flight guard stays intact until the live HTTP task finishes
         // (matching `set_active_character` and `remove_character`), while bumping
@@ -2248,6 +2495,88 @@ mod tests {
     use super::*;
     use crate::fitting::eft::{ImportFormat, ImportReport, ImportSection, ImportedItem};
 
+    #[test]
+    fn starmap_route_goes_stale_when_any_planner_input_changes() {
+        // #645 repair (stale-route P3): a planned route
+        // survives only while every input it derived
+        // from is untouched.
+        let mut starmap = StarMapUiState::default();
+        starmap.origin_system_id = Some(30_002_086);
+        starmap.destination_system_id = Some(30_004_759);
+        starmap.route = Some(crate::starmap::jump_planner::JumpRoute {
+            legs: Vec::new(),
+            total_fuel: 0,
+            total_ly: 0.0,
+            total_wait_min: 0.0,
+            final_fatigue_min: 0.0,
+        });
+        starmap.route_inputs = Some(starmap.planner_inputs());
+        assert!(!starmap.invalidate_route_if_stale());
+        assert!(starmap.route.is_some());
+
+        // Each single-input drift clears legs + table.
+        let drifts: [fn(&mut StarMapUiState); 8] = [
+            |s: &mut StarMapUiState| s.origin_system_id = Some(30_000_142),
+            |s: &mut StarMapUiState| s.destination_system_id = Some(30_000_142),
+            |s: &mut StarMapUiState| s.preset_index = 1,
+            |s: &mut StarMapUiState| s.jdc_level = 4,
+            |s: &mut StarMapUiState| s.jfc_level = 4,
+            |s: &mut StarMapUiState| s.fuel_per_ly = 3100.0,
+            |s: &mut StarMapUiState| s.fuel_bonus_percent = 5.0,
+            |s: &mut StarMapUiState| {
+                s.objective = crate::starmap::jump_planner::PlanObjective::LeastFuel
+            },
+        ];
+        for drift in drifts {
+            let mut probe = StarMapUiState::default();
+            probe.origin_system_id = Some(30_002_086);
+            probe.destination_system_id = Some(30_004_759);
+            probe.route = Some(crate::starmap::jump_planner::JumpRoute {
+                legs: Vec::new(),
+                total_fuel: 0,
+                total_ly: 0.0,
+                total_wait_min: 0.0,
+                final_fatigue_min: 0.0,
+            });
+            probe.route_inputs = Some(probe.planner_inputs());
+            drift(&mut probe);
+            assert!(probe.invalidate_route_if_stale(), "drift must clear route");
+            assert!(probe.route.is_none());
+            assert!(probe.route_message.is_some());
+        }
+    }
+
+    #[test]
+    fn waypoint_arm_never_requests_and_confirm_requires_matching_arm() {
+        // #645 repair (P2-4): Set/Add only arms; only
+        // Confirm on the armed system emits a request.
+        use crate::starmap::waypoint_guard::WaypointAction;
+        let mut starmap = StarMapUiState::default();
+        // Confirm without an arm emits nothing.
+        assert_eq!(starmap.confirm_waypoint(42, 30_000_142), None);
+        starmap.arm_waypoint(WaypointAction::Set, 30_000_142);
+        assert_eq!(
+            starmap.armed_waypoint,
+            Some((WaypointAction::Set, 30_000_142))
+        );
+        // Confirm for a different system emits nothing
+        // and keeps the arm.
+        assert_eq!(starmap.confirm_waypoint(42, 30_002_187), None);
+        assert!(starmap.armed_waypoint.is_some());
+        // Matching confirm emits exactly one request and
+        // disarms.
+        assert_eq!(
+            starmap.confirm_waypoint(42, 30_000_142),
+            Some(WaypointWriteRequest {
+                character_id: 42,
+                system_id: 30_000_142,
+                action: WaypointAction::Set,
+            })
+        );
+        assert_eq!(starmap.armed_waypoint, None);
+        assert_eq!(starmap.confirm_waypoint(42, 30_000_142), None);
+    }
+
     fn row(id: i64, name: &str) -> CharacterRow {
         CharacterRow {
             character_id: id,
@@ -2273,11 +2602,15 @@ mod tests {
         assert_eq!(View::Mining.previous(), View::Pantry);
         assert_eq!(View::Pantry.previous(), View::Exploration);
         assert_eq!(View::Exploration.previous(), View::Settings);
-        assert_eq!(View::ALL.len(), 14);
-        // Corporation (#649) appends last and wraps around.
+        assert_eq!(View::ALL.len(), 15);
+        // Corporation (#649) appends after Mining; Star Map
+        // (#645) appends last and wraps around. Indices 0-10
+        // are unchanged, so no view takes a new digit key.
         assert_eq!(View::Mining.next(), View::Corporation);
-        assert_eq!(View::Corporation.next(), View::Dashboard);
-        assert_eq!(View::Dashboard.previous(), View::Corporation);
+        assert_eq!(View::Corporation.next(), View::StarMap);
+        assert_eq!(View::StarMap.next(), View::Dashboard);
+        assert_eq!(View::Dashboard.previous(), View::StarMap);
+        assert_eq!(View::StarMap.previous(), View::Corporation);
         assert_eq!(View::Corporation.previous(), View::Mining);
         assert_eq!(View::from_index(3), Some(View::Wallet));
         assert_eq!(View::from_index(4), Some(View::Assets));
@@ -2290,7 +2623,8 @@ mod tests {
         assert_eq!(View::from_index(11), Some(View::Pantry));
         assert_eq!(View::from_index(12), Some(View::Mining));
         assert_eq!(View::from_index(13), Some(View::Corporation));
-        assert_eq!(View::from_index(14), None);
+        assert_eq!(View::from_index(14), Some(View::StarMap));
+        assert_eq!(View::from_index(15), None);
         assert_eq!(View::Wallet.index(), 3);
         assert_eq!(View::Assets.index(), 4);
         assert_eq!(View::Market.index(), 5);

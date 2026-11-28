@@ -69,10 +69,10 @@ use crate::ui::canvases::polar_wgpu::{show_polar_envelope, PolarInput};
 use crate::ui::canvases::radial_fit::{
     build_wheel_model, module_state_label, next_module_state, show_radial_wheel,
 };
+use crate::ui::canvases::GpuFormats;
 use crate::ui::portraits::{
     ensure_type_icon_requested, show_type_icon, PortraitImageCache, TYPE_ICON_PX,
 };
-use eframe::egui_wgpu::wgpu::TextureFormat;
 use std::collections::HashMap;
 
 pub const FITTINGS_RENDER_MAX: usize = 100;
@@ -4016,7 +4016,7 @@ fn render_radial_wheel_and_polar(
     fitting_types: Option<&FittingTypes>,
     dogma: Option<&DogmaCatalogue>,
     dogma_load_failed: bool,
-    gpu_format: Option<TextureFormat>,
+    gpu_format: Option<GpuFormats>,
     levels: Option<ResourceSkillLevels>,
     salt: &'static str,
 ) {
@@ -4207,7 +4207,7 @@ fn fittings_draft_editor_panel(
     sde: &Sde,
     dogma: Option<&DogmaCatalogue>,
     dogma_load_failed: bool,
-    gpu_format: Option<TextureFormat>,
+    gpu_format: Option<GpuFormats>,
 ) {
     let Some(catalogue) = fitting_types else {
         return;
@@ -4814,7 +4814,7 @@ fn show_saved_fitting_detail(
     cache: &mut PortraitImageCache,
     dogma: Option<&DogmaCatalogue>,
     dogma_load_failed: bool,
-    gpu_format: Option<TextureFormat>,
+    gpu_format: Option<GpuFormats>,
 ) {
     let display_name = fitting_display_name(&selected.name);
     ui.heading(display_name.clone());
@@ -5088,7 +5088,7 @@ fn show_saved_fittings_section(
     cache: &mut PortraitImageCache,
     dogma: Option<&DogmaCatalogue>,
     dogma_load_failed: bool,
-    gpu_format: Option<TextureFormat>,
+    gpu_format: Option<GpuFormats>,
 ) {
     let snapshot: LoadState<FittingsData> = state.fittings.clone();
     match snapshot {
@@ -5254,7 +5254,7 @@ pub fn show(
     cache: &mut PortraitImageCache,
     dogma: Option<&DogmaCatalogue>,
     dogma_load_failed: bool,
-    gpu_format: Option<TextureFormat>,
+    gpu_format: Option<GpuFormats>,
 ) {
     ui.heading("Fittings");
     cache.prune(state);

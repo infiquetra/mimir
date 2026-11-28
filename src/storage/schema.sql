@@ -146,7 +146,10 @@ CREATE TABLE IF NOT EXISTS sde_solar_systems (
     system_id INTEGER PRIMARY KEY,
     name TEXT NOT NULL DEFAULT '',
     region_id INTEGER,
-    security_status REAL
+    security_status REAL,
+    x REAL,
+    y REAL,
+    z REAL
 );
 CREATE TABLE IF NOT EXISTS sde_stargates (
     stargate_id INTEGER PRIMARY KEY,

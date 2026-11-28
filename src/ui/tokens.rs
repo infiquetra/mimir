@@ -205,6 +205,34 @@ pub struct DesignTokens {
     pub sankey_pin_clearance: f32,
     pub sankey_node_stroke: f32,
     pub sankey_node_body_width: f32,
+    // Star Map canvas geometry (#645): billboard sizes,
+    // hover pick radius, canvas floor, and layer alphas
+    // resolve through these fields like every other
+    // canvas measurement.
+    pub starmap_canvas_min_height: f32,
+    pub starmap_star_size_px: f32,
+    pub starmap_star_size_selected_px: f32,
+    pub starmap_pick_radius_px: f32,
+    pub starmap_gate_alpha: f32,
+    pub starmap_sphere_alpha: f32,
+    pub starmap_cpu_star_radius: f32,
+    // Star Map layout/interaction literals (#645 repair,
+    // P3): canvas sizing, CPU-fallback strokes, ring
+    // pads, camera input sensitivities, and the
+    // off-canvas cull margin all resolve here.
+    pub starmap_canvas_height_frac: f32,
+    pub starmap_canvas_max_height: f32,
+    pub starmap_canvas_min_width: f32,
+    pub starmap_border_stroke: f32,
+    pub starmap_gate_stroke: f32,
+    pub starmap_sphere_stroke: f32,
+    pub starmap_route_stroke: f32,
+    pub starmap_ring_stroke: f32,
+    pub starmap_hover_ring_pad: f32,
+    pub starmap_selected_ring_pad: f32,
+    pub starmap_orbit_sensitivity: f32,
+    pub starmap_zoom_sensitivity: f32,
+    pub starmap_cull_margin_px: f32,
 }
 
 impl DesignTokens {
@@ -321,6 +349,26 @@ impl DesignTokens {
             // snarl's frame/pin chrome lands the TOTAL card at
             // the layout pitch and ribbons keep their gap.
             sankey_node_body_width: 122.0,
+            starmap_canvas_min_height: 360.0,
+            starmap_star_size_px: 7.0,
+            starmap_star_size_selected_px: 13.0,
+            starmap_pick_radius_px: 10.0,
+            starmap_gate_alpha: 0.28,
+            starmap_sphere_alpha: 0.16,
+            starmap_cpu_star_radius: 1.6,
+            starmap_canvas_height_frac: 0.46,
+            starmap_canvas_max_height: 540.0,
+            starmap_canvas_min_width: 120.0,
+            starmap_border_stroke: 1.0,
+            starmap_gate_stroke: 1.0,
+            starmap_sphere_stroke: 1.5,
+            starmap_route_stroke: 2.0,
+            starmap_ring_stroke: 1.5,
+            starmap_hover_ring_pad: 2.0,
+            starmap_selected_ring_pad: 2.5,
+            starmap_orbit_sensitivity: 0.0055,
+            starmap_zoom_sensitivity: 0.0012,
+            starmap_cull_margin_px: 20.0,
             typography: Typography {
                 heading: 18.0,
                 body: 13.5,

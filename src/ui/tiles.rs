@@ -86,7 +86,9 @@ impl Workspace {
             View::Industry | View::Planets | View::Market | View::Mining => {
                 Workspace::IndustryTrade
             }
-            View::Exploration | View::Skills | View::Settings => Workspace::ExplorationOps,
+            View::Exploration | View::Skills | View::StarMap | View::Settings => {
+                Workspace::ExplorationOps
+            }
         }
     }
 
@@ -108,7 +110,15 @@ impl Workspace {
             Workspace::IndustryTrade => {
                 &[View::Industry, View::Planets, View::Market, View::Mining]
             }
-            Workspace::ExplorationOps => &[View::Exploration, View::Skills, View::Settings],
+            // Star Map (#645) tabs with Exploration/Skills
+            // under the general all-but-last rule; Settings
+            // stands alone.
+            Workspace::ExplorationOps => &[
+                View::Exploration,
+                View::Skills,
+                View::StarMap,
+                View::Settings,
+            ],
         }
     }
 }

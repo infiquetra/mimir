@@ -63,6 +63,13 @@ jobs:
       - name: UI kittest snapshots (Tier 1)
         run: cargo test --test ui_kittest --locked
 
+      - name: Star Map release timing budgets (#645)
+        # The issue budgets (1.5 ms instance prep, 20 ms
+        # per 1000 ray picks on the real universe) only
+        # assert strictly in optimized builds; debug runs
+        # carry scaled trip-wires, so gate them here.
+        run: "cargo test --release --locked --lib starmap::"
+
       - name: QA shell scripts
         run: |
           sudo apt-get install -y shellcheck

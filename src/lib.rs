@@ -30,6 +30,7 @@ pub mod production_chain;
 pub mod reaction_calculator;
 pub mod sde;
 pub mod skills;
+pub mod starmap;
 pub mod storage;
 pub mod trade_calculator;
 pub mod ui;
