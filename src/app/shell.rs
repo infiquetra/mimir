@@ -266,6 +266,9 @@ enum BackendMsg {
     /// One corporation workspace round (card #649). Identity is
     /// the stamped character plus `corporation_generation`; any
     /// mismatch drops the whole message, never a partial merge.
+    CampaignsFetched {
+        result: Result<crate::campaigns::CampaignSnapshot, String>,
+    },
     CorpFetched {
         generation: u64,
         character_id: i64,
@@ -706,6 +709,7 @@ pub struct MimirApp {
     /// spawn and cleared when the `CorpFetched` landing drains
     /// (applied or dropped), like the SDE sync flag.
     corp_fetch_in_flight: bool,
+    campaigns_fetch_in_flight: bool,
     /// Uploaded portrait textures, one per character with a Ready
     /// portrait. A `TextureHandle` must outlive the frame that
     /// created it, so this cache lives on the app (the view layer)
@@ -1834,6 +1838,7 @@ impl MimirApp {
             last_clipboard_poll: None,
             auth_task: None,
             corp_fetch_in_flight: false,
+            campaigns_fetch_in_flight: false,
             portrait_textures: ui::portraits::PortraitImageCache::new(),
             starmap_universe: None,
             starmap_picker: None,
@@ -2766,6 +2771,20 @@ impl MimirApp {
                     // drops the flag without spawning.
                     if self.state.corporation_fetch_requested {
                         self.start_corporation_fetch();
+                    }
+                }
+                BackendMsg::CampaignsFetched { result } => {
+                    self.campaigns_fetch_in_flight = false;
+                    if self.state.demo {
+                        tracing::warn!("[CAMPAIGNS] dropping live result in demo");
+                    } else {
+                        match result {
+                            Ok(snap) => self.state.campaigns.on_success(snap),
+                            Err(e) => self
+                                .state
+                                .campaigns
+                                .on_error(e, self.state.now_utc().timestamp()),
+                        }
                     }
                 }
                 BackendMsg::NamesResolved { names, rejected } => {
@@ -3784,6 +3803,7 @@ impl MimirApp {
         if self.state.corporation_fetch_requested {
             self.start_corporation_fetch();
         }
+        self.maybe_spawn_campaigns_fetch();
         self.sync_daemon_state();
     }
 
@@ -5432,6 +5452,43 @@ impl MimirApp {
     /// success, immediate revoke+purge on a 403, fenced cache
     /// fallback on any other failure. The DB mutex is never
     /// held across an await.
+    fn maybe_spawn_campaigns_fetch(&mut self) {
+        if self.state.demo
+            || self.campaigns_fetch_in_flight
+            || self.state.campaigns.snapshot.is_some()
+        {
+            return;
+        }
+        let (Some(backends), Some(runtime)) = (self.backends.as_ref(), self.runtime.as_ref())
+        else {
+            return;
+        };
+        let esi = backends.esi.clone();
+        let tx = self.tx.clone();
+        self.campaigns_fetch_in_flight = true;
+        tracing::info!("[CAMPAIGNS] fetch started");
+        runtime.spawn(async move {
+            let result = async {
+                let fw_systems = crate::esi::endpoints::get_fw_systems(&esi)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let fw_stats = crate::esi::endpoints::get_fw_stats(&esi)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let sov_campaigns = crate::esi::endpoints::get_sov_campaigns(&esi)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(crate::campaigns::CampaignSnapshot {
+                    fw_systems,
+                    fw_stats,
+                    sov_campaigns,
+                    fetched_at_unix: chrono::Utc::now().timestamp(),
+                })
+            }
+            .await;
+            tx.send(BackendMsg::CampaignsFetched { result });
+        });
+    }
     fn start_corporation_fetch(&mut self) {
         match corp_fetch_gate(
             self.state.demo,

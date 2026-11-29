@@ -160,6 +160,23 @@ pub fn build_star_instances(
     highlighted: Option<&[u32]>,
     threats: Option<&std::collections::HashMap<i64, f32>>,
 ) -> Vec<StarInstance> {
+    build_star_instances_weighted(graph, mode, selected, highlighted, threats, None)
+}
+
+/// Weighted variant carrying BOTH live layers: intel
+/// `threats` (#647 pulse attribute/tint/growth, drawn
+/// in every heatmap mode) and campaign
+/// `contested_weights` (#650, the base fill when the
+/// Contested Frontlines heatmap is selected). Either
+/// may be absent independently.
+pub fn build_star_instances_weighted(
+    graph: &UniverseGraph,
+    mode: HeatmapMode,
+    selected: Option<u32>,
+    highlighted: Option<&[u32]>,
+    threats: Option<&std::collections::HashMap<i64, f32>>,
+    contested_weights: Option<&std::collections::HashMap<i64, f32>>,
+) -> Vec<StarInstance> {
     // Palette resolved once (the sRGB power curve is the
     // hot cost per star otherwise).
     let muted = linear_rgba(TOKENS.text_muted, 0.9);
@@ -184,6 +201,12 @@ pub fn build_star_instances(
                 .clamp(0.0, 1.0);
             let base_color = if is_highlighted {
                 brass
+            } else if mode == HeatmapMode::Contested {
+                match contested_weights.and_then(|w| w.get(&node.system_id)) {
+                    Some(w) if *w > 0.5 => sec_null,
+                    Some(_) => sec_low,
+                    None => muted,
+                }
             } else if mode == HeatmapMode::Security {
                 if node.is_wormhole_space() {
                     sec_wh

@@ -1210,6 +1210,21 @@ pub fn classify_write_error(
     }
 }
 
+pub async fn get_fw_systems(client: &EsiClient) -> AppResult<Vec<crate::campaigns::FwSystem>> {
+    tracing::debug!("[CAMPAIGNS] GET /fw/systems/");
+    client.public_get("/fw/systems/").await
+}
+pub async fn get_fw_stats(client: &EsiClient) -> AppResult<Vec<crate::campaigns::FwFactionStats>> {
+    tracing::debug!("[CAMPAIGNS] GET /fw/stats/");
+    client.public_get("/fw/stats/").await
+}
+pub async fn get_sov_campaigns(
+    client: &EsiClient,
+) -> AppResult<Vec<crate::campaigns::SovCampaign>> {
+    tracing::debug!("[CAMPAIGNS] GET /sovereignty/campaigns/");
+    client.public_get("/sovereignty/campaigns/").await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -435,6 +435,10 @@ pub struct StarMapCacheKey {
     /// threat instance layer rebuilds on new intel and
     /// as scores decay, never per frame.
     pub intel_stamp: u64,
+    /// Campaigns snapshot fetch stamp (#650): the
+    /// contested-frontlines layer rebuilds when a fresh
+    /// public snapshot lands, never per frame.
+    pub campaigns_stamp: i64,
 }
 
 impl Default for StarMapUiState {
@@ -1167,6 +1171,7 @@ pub struct AppState {
     pub pantry_cache: crate::pantry::indexer::PantryCache,
     pub pantry_search: String,
     pub mining: LoadState<MiningData>,
+    pub campaigns: crate::campaigns::CampaignTracker,
     /// Corporation workspace (card #649): ten grant-fenced
     /// panels for the ACTIVE character. Ownership is stamped
     /// inside `CorpWorkspaceData`; the shell drops a landing
@@ -1607,6 +1612,22 @@ impl AppState {
                 "SDE not configured: set a base URL in Settings to enable sync \
                  (embedded baseline only)."
                     .to_string()
+            },
+            campaigns: if demo {
+                let mut tr = crate::campaigns::CampaignTracker::default();
+                {
+                    use chrono::TimeZone;
+                    tr.snapshot = Some(crate::campaigns::demo_snapshot(
+                        chrono::Utc
+                            .with_ymd_and_hms(2026, 11, 28, 12, 0, 0)
+                            .single()
+                            .map(|d| d.timestamp())
+                            .unwrap_or(0),
+                    ));
+                }
+                tr
+            } else {
+                crate::campaigns::CampaignTracker::default()
             },
             daemon_logs_enabled: true,
             clipboard_opt_in: false,

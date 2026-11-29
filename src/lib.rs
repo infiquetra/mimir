@@ -13,6 +13,7 @@
 pub mod ai;
 pub mod app;
 pub mod auth;
+pub mod campaigns;
 pub mod combat_aar;
 pub mod config;
 pub mod corporation;
