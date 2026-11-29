@@ -7,6 +7,7 @@ pub mod dashboard;
 pub mod exploration;
 pub mod fittings;
 pub mod industry;
+pub mod intel;
 pub mod market;
 pub mod mining;
 pub mod pantry;

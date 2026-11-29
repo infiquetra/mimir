@@ -187,6 +187,22 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, data: Option<StarMapData<'_
         }
     }
 
+    // Intel threat layer (#647): decayed scores from the
+    // fused chat feed, keyed by intel generation plus a
+    // 15-second decay bucket so pulses fade without a
+    // per-frame instance rebuild.
+    let now_unix = state.now_utc().timestamp();
+    let threats = state.intel.threat_map(now_unix);
+    let intel_stamp =
+        state
+            .intel
+            .generation
+            .wrapping_mul(1_000_000)
+            .wrapping_add(if threats.is_empty() {
+                0
+            } else {
+                (now_unix / 15).rem_euclid(1_000_000) as u64
+            });
     let key = StarMapCacheKey {
         node_count: graph.nodes().len(),
         heatmap: state.starmap.heatmap,
@@ -195,6 +211,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, data: Option<StarMapData<'_
         sphere_range_milli_ly: (range_ly * 1000.0) as i64,
         route_legs: route_legs.clone(),
         show_range_sphere: state.starmap.show_range_sphere,
+        intel_stamp,
     };
     if state.starmap.cache_key.as_ref() != Some(&key) {
         let selected = node_index(graph, state.starmap.selected_system_id);
@@ -215,6 +232,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, data: Option<StarMapData<'_
                 None
             } else {
                 Some(highlighted.as_slice())
+            },
+            if threats.is_empty() {
+                None
+            } else {
+                Some(&threats)
             },
         ));
         state.starmap.cached_gates = Arc::new(star_map_wgpu::build_gate_instances(graph));
@@ -346,6 +368,17 @@ fn toolbar(
         }
         ui.separator();
         location_pill(ui, state, graph, location_link);
+        // Intel pulse legend (#647): the coral rings on the
+        // canvas are decayed threats from the Intel feed.
+        let threat_count = state.intel.threat_map(state.now_utc().timestamp()).len();
+        if threat_count > 0 {
+            widgets::badge(
+                ui,
+                &format!("Intel pulses · {threat_count} threatened"),
+                TOKENS.negative_bg,
+                TOKENS.negative,
+            );
+        }
     });
 }
 

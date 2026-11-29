@@ -241,6 +241,12 @@ pub struct DesignTokens {
     pub aar_bar_height: f32,
     pub aar_bar_min_width: f32,
     pub aar_scrub_stroke: f32,
+    // Intel threat pulse geometry (#647): CPU-fallback
+    // ring stroke/pad and the GPU billboard size boost at
+    // full threat resolve through these fields.
+    pub starmap_threat_stroke: f32,
+    pub starmap_threat_ring_pad: f32,
+    pub starmap_threat_size_boost: f32,
 }
 
 impl DesignTokens {
@@ -382,6 +388,9 @@ impl DesignTokens {
             aar_bar_height: 14.0,
             aar_bar_min_width: 120.0,
             aar_scrub_stroke: 1.5,
+            starmap_threat_stroke: 1.5,
+            starmap_threat_ring_pad: 3.0,
+            starmap_threat_size_boost: 0.8,
             typography: Typography {
                 heading: 18.0,
                 body: 13.5,

@@ -273,6 +273,12 @@ enum BackendMsg {
     },
     /// One EVE log line from the log-worker thread (card #655).
     LogEvent(LogEvent),
+    /// Public ESI system-kills snapshot for intel fusion
+    /// (#647): universe kill counts only — the lookup
+    /// never carries chat content.
+    IntelKillsFetched {
+        result: Result<Vec<crate::starmap::intel_fusion::SystemKills>, String>,
+    },
     /// Human-readable daemon status label from the log-worker thread.
     DaemonStatus(String),
     /// Explicit-CTA AI coaching finished (#641). The
@@ -712,6 +718,11 @@ pub struct MimirApp {
     /// corrupt extract is attempted once per shell
     /// lifetime, never retried every frame.
     starmap_load_failed: bool,
+    /// Intel chat parser (#647), built lazily on the first
+    /// chat log event from the shared bundled universe and
+    /// fitting-types catalogue. Parsing is in-memory only;
+    /// the parser index holds names, never chat text.
+    intel_parser: Option<crate::starmap::intel_fusion::IntelParser>,
 }
 
 #[derive(Default)]
@@ -1820,6 +1831,7 @@ impl MimirApp {
             starmap_universe: None,
             starmap_picker: None,
             starmap_load_failed: false,
+            intel_parser: None,
         };
         // The explicit startup view (saved preference or
         // --view applied later) decides the first workspace;
@@ -3386,7 +3398,41 @@ impl MimirApp {
                         continue;
                     }
                     tracing::debug!("[DAEMON] log event drained kind={:?}", event.kind);
+                    // Intel fusion (#647): chat lines parse in
+                    // memory into derived records; the event's
+                    // raw body/speaker never enter intel state.
+                    self.ingest_intel_event(&event);
                     self.state.push_log_event(event);
+                }
+                BackendMsg::IntelKillsFetched { result } => {
+                    self.state.intel_kills_in_flight = false;
+                    if self.state.demo {
+                        continue;
+                    }
+                    match result {
+                        Ok(kills) => {
+                            let landed_at = self.state.now_utc().timestamp();
+                            match self
+                                .starmap_universe
+                                .clone()
+                                .or_else(crate::starmap::UniverseGraph::shared_bundled)
+                            {
+                                Some(graph) => {
+                                    self.state.intel.apply_kills(&kills, &graph, landed_at)
+                                }
+                                None => tracing::warn!(
+                                    "[INTEL] kills snapshot dropped: universe unavailable"
+                                ),
+                            }
+                            self.state.intel.kills_status =
+                                "Kills enrichment current (public ESI, hourly).".to_string();
+                        }
+                        Err(message) => {
+                            tracing::warn!("[INTEL] kills lookup failed: {message}");
+                            self.state.intel.kills_status =
+                                "Kills lookup failed; chat intel continues.".to_string();
+                        }
+                    }
                 }
                 BackendMsg::DaemonStatus(label) => {
                     if self.state.demo {
@@ -4110,6 +4156,10 @@ impl MimirApp {
                 .as_ready()
                 .map(|data| std::sync::Arc::clone(&data.reference));
             let snapshot = self.state.exploration_snapshot.clone();
+            // Intel avoidance snapshot (#647), taken at drain
+            // time so the background route honors the toggle.
+            let threats = self.state.intel.threat_map(now);
+            let avoid_threatened = self.state.intel.avoid_threatened;
             tracing::debug!("[EXPLORE] background route spawned");
             runtime.spawn_blocking(move || {
                 let route = (|| -> Option<crate::exploration::router::Route> {
@@ -4137,7 +4187,7 @@ impl MimirApp {
                             snap, now, false,
                         ));
                     }
-                    crate::exploration::router::find_route(
+                    crate::exploration::router::find_route_with_threats(
                         &nodes,
                         &edges,
                         request.origin_id,
@@ -4145,6 +4195,8 @@ impl MimirApp {
                         request.mode,
                         request.ship,
                         now,
+                        &threats,
+                        avoid_threatened,
                     )
                 })();
                 let message = if route.is_some() {
@@ -4427,6 +4479,90 @@ impl MimirApp {
         if let Some(mut worker) = self.log_worker.take() {
             worker.stop_and_join();
         }
+    }
+
+    /// Fuse one drained log event into intel state (#647).
+    /// ChatLog chat lines parse in memory against the
+    /// bundled universe/hull indexes; only the derived
+    /// record is kept. A fresh hostile record may spawn
+    /// the rate-limited public kills lookup.
+    fn ingest_intel_event(&mut self, event: &LogEvent) {
+        use crate::starmap::intel_fusion::IntelParser;
+        if self.intel_parser.is_none() {
+            let built = match (
+                self.starmap_universe
+                    .clone()
+                    .or_else(crate::starmap::UniverseGraph::shared_bundled),
+                self.fitting_types.as_deref(),
+            ) {
+                (Some(graph), Some(types)) => Some(IntelParser::new(&graph, types)),
+                _ => {
+                    tracing::debug!("[INTEL] parser unavailable: catalogues not loaded yet");
+                    None
+                }
+            };
+            self.intel_parser = built;
+        }
+        let Some(parser) = self.intel_parser.as_ref() else {
+            return;
+        };
+        let received = self.state.now_utc().timestamp();
+        let Some(report) = parser.parse_event(event, received) else {
+            return;
+        };
+        let hostile = !report.clear;
+        self.state.intel.ingest(report);
+        if hostile {
+            self.try_spawn_intel_kills();
+        }
+    }
+
+    /// Spawn the public ESI system-kills lookup (#647)
+    /// when the rate limiter allows: live mode only,
+    /// single flight, >= 60 s between fetches, polite
+    /// `Alidade/<version>` agent. The request URL carries
+    /// no system id and no chat content. Failures land in
+    /// `kills_status` and never disturb chat intel.
+    fn try_spawn_intel_kills(&mut self) {
+        use crate::starmap::intel_fusion::{may_fetch_kills, parse_system_kills, system_kills_url};
+        let now = self.state.now_utc().timestamp();
+        if !may_fetch_kills(
+            self.state.demo,
+            self.state.intel_kills_in_flight,
+            self.state.intel.last_kills_fetch_unix,
+            now,
+        ) {
+            return;
+        }
+        let Some(runtime) = self.runtime.as_ref() else {
+            return;
+        };
+        self.state.intel_kills_in_flight = true;
+        self.state.intel.last_kills_fetch_unix = Some(now);
+        let tx = self.tx.clone();
+        tracing::info!("[INTEL] system kills lookup spawned");
+        runtime.spawn(async move {
+            let result = async {
+                let client = reqwest::Client::builder()
+                    .user_agent(EveConfig::USER_AGENT)
+                    .build()
+                    .map_err(|error| error.to_string())?;
+                let response = client
+                    .get(system_kills_url())
+                    .header("X-Compatibility-Date", EveConfig::esi_compatibility_date())
+                    .send()
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let status = response.status();
+                let body = response.text().await.map_err(|error| error.to_string())?;
+                if !status.is_success() {
+                    return Err(format!("kills lookup HTTP {status}"));
+                }
+                parse_system_kills(&body)
+            }
+            .await;
+            tx.send(BackendMsg::IntelKillsFetched { result });
+        });
     }
 
     /// Reconcile the log-worker thread and clipboard poller for this
@@ -7360,6 +7496,7 @@ impl MimirApp {
                 };
                 ui::starmap::show(ui, &mut self.state, data)
             }
+            View::Intel => ui::intel::show(ui, &mut self.state),
         }
     }
 
@@ -8180,8 +8317,10 @@ mod tests {
         assert_eq!(view_key_hint(View::StarMap), "\u{b7}");
         // Combat AAR (card #641) likewise takes no single key.
         assert_eq!(view_key_hint(View::CombatAar), "\u{b7}");
+        // Intel (card #647) likewise takes no digit.
+        assert_eq!(view_key_hint(View::Intel), "\u{b7}");
         let mut hints: Vec<&str> = View::ALL.iter().map(|v| view_key_hint(*v)).collect();
-        assert_eq!(hints.len(), 16);
+        assert_eq!(hints.len(), 17);
         hints.sort_unstable();
         hints.dedup();
         assert_eq!(
@@ -10236,7 +10375,7 @@ mod tests {
 
     #[test]
     fn full_shell_smoke_renders_every_view_without_panic() {
-        assert_eq!(View::ALL.len(), 16);
+        assert_eq!(View::ALL.len(), 17);
         let mut app = MimirApp::new(true, Arc::new(Mutex::new(Vec::new())), None, None);
         let ctx = egui::Context::default();
         for view in View::ALL {
