@@ -632,6 +632,43 @@ pub struct CombatAarUiState {
     pub ai_selected_candidate: usize,
 }
 
+/// AI Pantry advisor UI state (#644): the explicit Generate
+/// request flag, the in-flight fence, and the last validated
+/// report. Provider configuration itself stays in
+/// `CombatAarUiState` (the shared #641 settings seam); this
+/// struct never holds key material. Cleared atomically beside
+/// the #641/#647 clears on character switch, active-character
+/// removal, and demo/mode exit (`clear_pantry_advisor_state`)
+/// so one pilot's or mode's recommendations — and its Sankey
+/// highlight — never render in another context.
+#[derive(Debug, Clone, Default)]
+pub struct PantryAdvisorUiState {
+    pub generate_requested: bool,
+    /// The unconfigured CTA was clicked: the shell drains
+    /// this into `activate_view(View::Settings)` so the
+    /// workspace/dock focus actually moves (a bare
+    /// `switch_view` from inside a pane is overwritten by
+    /// the dock focus sync in the same frame).
+    pub configure_requested: bool,
+    pub in_flight: bool,
+    /// Fencing generation for in-flight landings (the #641
+    /// pattern): bumped at spawn and on every clear.
+    pub generation: u64,
+    pub report: Option<crate::pantry::ai_advisor::AdvisorReport>,
+    /// Snapshot SHA-256 the in-flight/last request was built
+    /// from; landings must match it (plus generation,
+    /// character, and the live Pantry fingerprint).
+    pub snapshot_sha256: Option<String>,
+    pub error: Option<String>,
+    /// Type ids highlighted on the Sankey canvas by the last
+    /// clicked validated recommendation. Display-only: names
+    /// are what render, ids only key the canvas nodes.
+    pub highlighted_type_ids: std::collections::HashSet<i64>,
+    /// True when the displayed report came from the SQLite
+    /// snapshot cache instead of a fresh model call.
+    pub from_cache: bool,
+}
+
 /// How one fitting write ended (design section 8). `Saved`
 /// and `Deleted` carry the receipt the server returned (for a
 /// delete, the target that was deleted); `Failed` carries the
@@ -1170,6 +1207,9 @@ pub struct AppState {
     /// frame never rebuilds or re-sorts (card #642 repair).
     pub pantry_cache: crate::pantry::indexer::PantryCache,
     pub pantry_search: String,
+    /// AI Pantry advisor (#644): explicit-CTA request/outcome
+    /// state layered over the Pantry snapshot + industry DAG.
+    pub pantry_advisor: PantryAdvisorUiState,
     pub mining: LoadState<MiningData>,
     pub campaigns: crate::campaigns::CampaignTracker,
     /// Corporation workspace (card #649): ten grant-fenced
@@ -1924,6 +1964,12 @@ impl AppState {
                     character_id
                 );
                 self.clear_combat_aar_state();
+                // AI Pantry advisor (#644): recommendations
+                // and the Sankey highlight were ranked for the
+                // previous pilot's context; clear beside the
+                // AAR state (the bump fences any in-flight
+                // advisor landing for the old pilot).
+                self.clear_pantry_advisor_state();
                 // Campaign snapshots refetch per pilot
                 // session (#650): public data, but the
                 // previous session's (or demo's invented)
@@ -1976,6 +2022,11 @@ impl AppState {
         if let LoadState::Ready(snapshot) = &mut self.pantry {
             snapshot.remove_character(character_id);
         }
+        // AI Pantry advisor (#644): the ranking cited the
+        // removed character's holdings, so it can never stay
+        // displayed (or highlighted) after any removal —
+        // active or not, since the snapshot already changed.
+        self.clear_pantry_advisor_state();
         // Demo plans are keyed per character (design section 7):
         // removing a character drops its demo entry too, so a
         // late landing can never resurrect plans for a gone
@@ -2443,6 +2494,9 @@ impl AppState {
         self.recent_log_events.clear();
         self.daemon_event_count = 0;
         self.clear_combat_aar_state();
+        // AI Pantry advisor (#644): one mode's recommendations
+        // and highlight never render in the other mode.
+        self.clear_pantry_advisor_state();
         self.campaigns.clear();
         // Derived intel is session truth for one mode only:
         // live threats must not pulse in demo (or demo seeds
@@ -2495,6 +2549,23 @@ impl AppState {
             ..CombatAarUiState::default()
         };
         tracing::debug!("[AAR] combat aar state cleared generation={}", generation);
+    }
+
+    /// Clear AI Pantry advisor state (#644) so one pilot's or
+    /// mode's recommendations and Sankey highlight never render
+    /// in another context. The generation bump fences any
+    /// in-flight advisor landing (the #641 pattern); provider
+    /// configuration in `combat_aar` is untouched.
+    pub fn clear_pantry_advisor_state(&mut self) {
+        let generation = self.pantry_advisor.generation.wrapping_add(1);
+        self.pantry_advisor = PantryAdvisorUiState {
+            generation,
+            ..PantryAdvisorUiState::default()
+        };
+        tracing::debug!(
+            "[AI] pantry advisor state cleared generation={}",
+            generation
+        );
     }
 
     /// Clear session-only mining view state (survey, cache, quotes,
@@ -3219,6 +3290,60 @@ mod tests {
         state.remove_character(90000001);
         assert!(!state.demo_skill_plans.contains_key(&90000001));
         assert!(state.demo_skill_plans.is_empty());
+    }
+
+    // #644 hygiene: AI Pantry advisor recommendations and
+    // the Sankey highlight clear atomically beside the #641
+    // clears — on character switch, on ANY character removal
+    // (the snapshot already changed), and on demo/mode exit.
+    // The generation bump fences an in-flight landing.
+    #[test]
+    fn pantry_advisor_clears_on_switch_removal_and_mode_reset() {
+        fn seed_advisor(state: &mut AppState) -> u64 {
+            state.pantry_advisor.report = Some(crate::pantry::ai_advisor::AdvisorReport {
+                summary: "ranked".to_string(),
+                actions: Vec::new(),
+                snapshot_sha256: "hash".to_string(),
+                model_id: "m".to_string(),
+            });
+            state.pantry_advisor.snapshot_sha256 = Some("hash".to_string());
+            state.pantry_advisor.in_flight = true;
+            state.pantry_advisor.generate_requested = true;
+            state.pantry_advisor.highlighted_type_ids.insert(34);
+            state.pantry_advisor.generation
+        }
+        fn assert_cleared(state: &AppState, generation_before: u64) {
+            assert!(state.pantry_advisor.report.is_none());
+            assert!(state.pantry_advisor.snapshot_sha256.is_none());
+            assert!(!state.pantry_advisor.in_flight);
+            assert!(!state.pantry_advisor.generate_requested);
+            assert!(state.pantry_advisor.highlighted_type_ids.is_empty());
+            assert_eq!(
+                state.pantry_advisor.generation,
+                generation_before.wrapping_add(1),
+                "clear must fence any in-flight advisor landing"
+            );
+        }
+
+        let mut state = AppState::new(false);
+        state.characters = vec![row(1, "Aria Voss"), row(2, "Marcus Hale"), row(3, "Third")];
+        state.set_active_character(1);
+        let before = seed_advisor(&mut state);
+        state.set_active_character(2);
+        assert_cleared(&state, before);
+
+        // Any removal changes the cited snapshot.
+        let before = seed_advisor(&mut state);
+        state.remove_character(3);
+        assert_cleared(&state, before);
+
+        let before = seed_advisor(&mut state);
+        state.remove_character(2);
+        assert_cleared(&state, before);
+
+        let before = seed_advisor(&mut state);
+        state.reset_for_mode_switch();
+        assert_cleared(&state, before);
     }
 
     // #641 repair (P1-1): Combat AAR state is per pilot.

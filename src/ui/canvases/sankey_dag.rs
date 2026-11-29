@@ -759,6 +759,10 @@ struct SankeyViewer<'a> {
     display: &'a HashMap<i64, NodeDisplay>,
     ribbons: &'a [RibbonMesh],
     bottleneck_targets: HashSet<i64>,
+    /// Advisor-highlighted node types (#644): a clicked
+    /// validated recommendation marks its bottleneck nodes
+    /// with the brass selection frame.
+    highlighted_type_ids: &'a HashSet<i64>,
     toggles: Vec<i64>,
     /// Fit-to-viewport override for this frame only (first frame
     /// / layout revision change); `None` leaves pan/zoom to the
@@ -874,16 +878,25 @@ impl SnarlViewer<SankeyNode> for SankeyViewer<'_> {
         let mut frame = default;
         frame.fill = TOKENS.bg_card;
         frame.stroke = egui::Stroke::new(TOKENS.sankey_node_stroke, TOKENS.stroke_hairline);
-        if let Some(shown) = snarl
-            .get_node(node)
-            .and_then(|n| self.display.get(&n.type_id))
-        {
-            if shown.bottleneck {
-                // Red bottleneck glow: deficit nodes get the
-                // negative frame so the constraint is visible
-                // before any number is read.
-                frame.fill = TOKENS.negative_bg;
-                frame.stroke = egui::Stroke::new(TOKENS.sankey_bottleneck_stroke, TOKENS.negative);
+        if let Some(payload) = snarl.get_node(node) {
+            if let Some(shown) = self.display.get(&payload.type_id) {
+                if shown.bottleneck {
+                    // Red bottleneck glow: deficit nodes get the
+                    // negative frame so the constraint is visible
+                    // before any number is read.
+                    frame.fill = TOKENS.negative_bg;
+                    frame.stroke =
+                        egui::Stroke::new(TOKENS.sankey_bottleneck_stroke, TOKENS.negative);
+                }
+            }
+            if self.highlighted_type_ids.contains(&payload.type_id) {
+                // Advisor highlight (#644) wins over the
+                // bottleneck frame: the click must visibly
+                // change the node (its targets usually ARE
+                // deficits, already red before the click).
+                frame.fill = TOKENS.bg_card_elevated;
+                frame.stroke =
+                    egui::Stroke::new(TOKENS.sankey_bottleneck_stroke, TOKENS.brass_sight);
             }
         }
         frame
@@ -1180,6 +1193,7 @@ pub fn show(
     display: &HashMap<i64, NodeDisplay>,
     name_for: &dyn Fn(i64) -> String,
     root_type_id: Option<i64>,
+    highlighted_type_ids: &HashSet<i64>,
     id_salt: &'static str,
 ) -> Vec<i64> {
     if canvas.scope_to_root(root_type_id) {
@@ -1280,6 +1294,7 @@ pub fn show(
         display,
         ribbons: &canvas.ribbon_cache.meshes,
         bottleneck_targets,
+        highlighted_type_ids,
         toggles: Vec::new(),
         fit,
         graph_ui_id: None,
@@ -1704,6 +1719,7 @@ mod tests {
                         &hosted.display,
                         &name_for,
                         Some(300),
+                        &HashSet::new(),
                         "structural_sankey",
                     );
                 },

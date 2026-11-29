@@ -1325,6 +1325,7 @@ fn show_sankey_flow(
             &display,
             &name_for,
             Some(tree.type_id),
+            &state.pantry_advisor.highlighted_type_ids,
             "industry_sankey",
         )
     };
@@ -1500,6 +1501,12 @@ pub fn show(
                 show_production_chain_calculator(ui, state, resolver, industry_data, fitting_types);
             });
     });
+
+    // AI Pantry Advisor (#644): the same explicit-CTA surface
+    // as the Pantry view; clicking a validated recommendation
+    // highlights its bottleneck nodes on the flow canvas
+    // above. Deterministic Sankey cards render regardless.
+    super::pantry::advisor_panel(ui, state);
 
     // --- Active character Jobs & Blueprints below the flow ---
     if state.active_character().is_none() {

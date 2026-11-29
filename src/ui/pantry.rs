@@ -387,6 +387,137 @@ fn readiness_panel(ui: &mut egui::Ui, state: &AppState, resolver: &NameResolver)
     });
 }
 
+/// AI Pantry Advisor surface (#644), shared by the Pantry and
+/// Industry views. Explicit-click only: rendering this panel
+/// makes zero network calls — the Generate button sets a
+/// request flag the shell drains (live: `generate_advice`
+/// through the #641 provider settings; demo: the deterministic
+/// offline report). When no local endpoint model and no
+/// keychain key are configured, a one-click CTA routes to
+/// Settings while every deterministic card keeps rendering.
+/// Clicking a validated recommendation highlights its
+/// bottleneck nodes on the Sankey canvas. All rendered text
+/// is resolved names and solver figures — zero raw ids.
+pub(crate) fn advisor_panel(ui: &mut egui::Ui, state: &mut AppState) {
+    widgets::card(ui, |ui| {
+        widgets::section_title(ui, "AI Pantry Advisor");
+        let configured = state.demo
+            || crate::pantry::ai_advisor::advisor_configured(
+                state.combat_aar.ai_mode,
+                &state.combat_aar.ai_base_url,
+                &state.combat_aar.ai_model,
+                state.combat_aar.ai_key_present,
+            );
+        if !configured {
+            ui.label(
+                egui::RichText::new(
+                    "No local or keychain AI endpoint is configured yet. Deterministic Pantry and Sankey recommendations stay active.",
+                )
+                .color(TOKENS.text_muted)
+                .font(TOKENS.typography.small_font()),
+            );
+            if ui
+                .button("Configure Local / Keychain AI")
+                .on_hover_text(
+                    "Open Settings to choose a local endpoint or save a keychain API key.",
+                )
+                .clicked()
+            {
+                tracing::info!("[AI] advisor configure CTA clicked; routing to Settings");
+                state.pantry_advisor.configure_requested = true;
+            }
+            return;
+        }
+        let can_generate = !state.pantry_advisor.in_flight;
+        if ui
+            .add_enabled(can_generate, egui::Button::new("Generate advisor recommendations"))
+            .on_hover_text(
+                "Sends the deterministic snapshot (item names and counts only) to the configured endpoint. Nothing is sent until you press this.",
+            )
+            .clicked()
+        {
+            tracing::info!("[AI] advisor generation requested by explicit action");
+            state.pantry_advisor.generate_requested = true;
+            state.pantry_advisor.error = None;
+        }
+        if state.pantry_advisor.in_flight {
+            ui.label("Generating advisor recommendations...");
+        }
+        if state.demo {
+            ui.label(
+                egui::RichText::new(
+                    "Demo mode: the advisor answers from the deterministic solver snapshot offline; nothing is fetched or written.",
+                )
+                .color(TOKENS.text_muted)
+                .font(TOKENS.typography.small_font()),
+            );
+        }
+        if let Some(error) = &state.pantry_advisor.error {
+            let error = error.clone();
+            widgets::error_panel(ui, &error);
+        }
+        if let Some(report) = state.pantry_advisor.report.clone() {
+            if !report.summary.is_empty() {
+                ui.label(
+                    egui::RichText::new(&report.summary)
+                        .color(TOKENS.text_primary)
+                        .font(TOKENS.typography.body_font()),
+                );
+            }
+            if state.pantry_advisor.from_cache {
+                ui.label(
+                    egui::RichText::new("Loaded from the cached snapshot report.")
+                        .color(TOKENS.text_muted)
+                        .font(TOKENS.typography.small_font()),
+                );
+            }
+            for action in &report.actions {
+                ui.horizontal_wrapped(|ui| {
+                    let label = format!(
+                        "{} {} x {}",
+                        action.kind.label(),
+                        widgets::format_count(action.quantity),
+                        action.item_name
+                    );
+                    if ui
+                        .button(label)
+                        .on_hover_text("Highlight this bottleneck on the production flow canvas.")
+                        .clicked()
+                    {
+                        tracing::info!(
+                            "[AI] advisor recommendation clicked item={} bottlenecks={}",
+                            action.item_name,
+                            action.bottleneck_type_ids.len()
+                        );
+                        state.pantry_advisor.highlighted_type_ids =
+                            action.bottleneck_type_ids.iter().copied().collect();
+                    }
+                    if let Some(isk) = action.isk_value {
+                        ui.label(
+                            egui::RichText::new(widgets::format_isk(isk as f64))
+                                .color(TOKENS.brass_sight)
+                                .font(TOKENS.typography.mono_font()),
+                        );
+                    }
+                });
+                if !action.rationale.is_empty() {
+                    ui.label(
+                        egui::RichText::new(&action.rationale)
+                            .color(TOKENS.text_muted)
+                            .font(TOKENS.typography.small_font()),
+                    );
+                }
+            }
+            if !state.pantry_advisor.highlighted_type_ids.is_empty()
+                && ui.button("Clear bottleneck highlight").clicked()
+            {
+                tracing::debug!("[AI] advisor bottleneck highlight cleared");
+                state.pantry_advisor.highlighted_type_ids.clear();
+            }
+        }
+    });
+}
+
 fn step_up_badges(ui: &mut egui::Ui, state: &mut AppState, step_up_character_ids: &[i64]) {
     for character_id in step_up_character_ids {
         let Some(name) = state
@@ -472,6 +603,7 @@ pub fn show(
     }
     ensure_pantry_cache(state, resolver);
     readiness_panel(ui, state, resolver);
+    advisor_panel(ui, state);
     let focus = widgets::search_box(
         ui,
         &mut state.pantry_search,

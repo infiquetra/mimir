@@ -132,6 +132,79 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
         }
     });
 
+    // --- AI provider (local / keychain BYOK; shared #641 seam) ---
+    // The advisor surfaces' "Configure Local / Keychain AI" CTA
+    // lands here (#644). These controls edit the SAME drafts
+    // the Combat AAR coaching tab uses, so there is exactly
+    // one provider configuration; the key itself lives only
+    // in the OS keyring and is never shown or logged.
+    super::widgets::card(ui, |ui| {
+        super::widgets::section_title(ui, "AI provider (local / keychain)");
+        ui.horizontal(|ui| {
+            ui.label("Route:");
+            ui.selectable_value(
+                &mut state.combat_aar.ai_mode,
+                crate::ai::AiMode::Local,
+                "Local endpoint",
+            );
+            ui.selectable_value(
+                &mut state.combat_aar.ai_mode,
+                crate::ai::AiMode::Byok,
+                "BYOK endpoint",
+            );
+        });
+        ui.horizontal(|ui| {
+            let label = ui.label("Base URL:");
+            let response = ui.text_edit_singleline(&mut state.combat_aar.ai_base_url);
+            let response = response.labelled_by(label.id);
+            state.text_input_focused |= response.has_focus();
+        });
+        ui.horizontal(|ui| {
+            let label = ui.label("Model:");
+            let response = ui.text_edit_singleline(&mut state.combat_aar.ai_model);
+            let response = response.labelled_by(label.id);
+            state.text_input_focused |= response.has_focus();
+        });
+        let status = match state.combat_aar.ai_mode {
+            crate::ai::AiMode::Local => "Local endpoint: no key required.".to_string(),
+            crate::ai::AiMode::Byok if state.combat_aar.ai_key_present => {
+                "BYOK key stored in the OS keychain.".to_string()
+            }
+            crate::ai::AiMode::Byok => "BYOK key missing: save one to the OS keychain.".to_string(),
+        };
+        ui.label(format!("Provider status: {status}"));
+        if state.combat_aar.ai_mode == crate::ai::AiMode::Byok {
+            ui.horizontal(|ui| {
+                let label = ui.label("API key:");
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut state.combat_aar.ai_key_draft)
+                        .password(true)
+                        .hint_text("Stored only in the OS keychain"),
+                );
+                let response = response.labelled_by(label.id);
+                state.text_input_focused |= response.has_focus();
+                let can_save = !state.demo && !state.combat_aar.ai_key_draft.trim().is_empty();
+                if ui
+                    .add_enabled(can_save, egui::Button::new("Save key to keychain"))
+                    .clicked()
+                {
+                    tracing::info!("[AI] keychain save requested from Settings view");
+                    state.combat_aar.ai_key_save_requested = true;
+                }
+                if ui
+                    .add_enabled(!state.demo, egui::Button::new("Remove key"))
+                    .clicked()
+                {
+                    tracing::info!("[AI] keychain remove requested from Settings view");
+                    state.combat_aar.ai_key_delete_requested = true;
+                }
+            });
+            if state.demo {
+                ui.label("Demo mode: key storage and AI requests are off; nothing is written or fetched.");
+            }
+        }
+    });
+
     // --- Static data (SDE over HTTP) ---
     super::widgets::card(ui, |ui| {
         super::widgets::section_title(ui, "Static data (SDE)");

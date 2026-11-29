@@ -656,6 +656,7 @@ fn show_colony_flow(
         &display,
         &name_for,
         None,
+        &HashSet::new(),
         "planets_sankey",
     );
     put_colony_cache(ui.ctx(), cache_id, cache);

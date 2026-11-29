@@ -310,6 +310,19 @@ enum BackendMsg {
         present: bool,
         error: Option<String>,
     },
+    /// Explicit-CTA AI Pantry advisor finished (#644). The
+    /// request identity (`character_id`, snapshot SHA-256, and
+    /// the Pantry content fingerprint) is captured at spawn
+    /// time; landings are fenced by generation AND character
+    /// AND both fingerprints before anything displays or
+    /// persists (the #641 landing pattern).
+    PantryAdvisorFinished {
+        generation: u64,
+        character_id: Option<i64>,
+        snapshot_sha256: String,
+        pantry_fingerprint: u64,
+        outcome: Result<crate::pantry::ai_advisor::AdvisorReport, String>,
+    },
 }
 
 /// Outcome of one background SDE sync, carried by `BackendMsg::SdeSynced`.
@@ -361,6 +374,33 @@ fn aar_landing_disposition(
         Some(selected) if selected == landing_encounter_key => AarLanding::PersistAndShow,
         _ => AarLanding::PersistOnly,
     }
+}
+
+/// Whether one landed AI Pantry advisor result may display
+/// and persist (#644). Pure fencing decision over the
+/// identity captured at request time: demo, generation
+/// mismatch (character switch, removal, mode switch, newer
+/// request), character mismatch, snapshot-hash mismatch, or
+/// a Pantry fingerprint change (holdings moved while the
+/// model answered) drops the landing untouched — including
+/// `in_flight`, which a newer request may own.
+#[allow(clippy::too_many_arguments)]
+fn advisor_landing_accepted(
+    demo: bool,
+    landing_generation: u64,
+    current_generation: u64,
+    landing_character_id: Option<i64>,
+    active_character_id: Option<i64>,
+    landing_snapshot_sha256: &str,
+    current_snapshot_sha256: Option<&str>,
+    landing_pantry_fingerprint: u64,
+    current_pantry_fingerprint: Option<u64>,
+) -> bool {
+    !demo
+        && landing_generation == current_generation
+        && landing_character_id == active_character_id
+        && current_snapshot_sha256 == Some(landing_snapshot_sha256)
+        && current_pantry_fingerprint == Some(landing_pantry_fingerprint)
 }
 
 /// Deterministic evidence summary for one coaching
@@ -3556,6 +3596,63 @@ impl MimirApp {
                     }
                     tracing::debug!("[AI] key presence updated present={}", present);
                 }
+                BackendMsg::PantryAdvisorFinished {
+                    generation,
+                    character_id,
+                    snapshot_sha256,
+                    pantry_fingerprint,
+                    outcome,
+                } => {
+                    let accepted = advisor_landing_accepted(
+                        self.state.demo,
+                        generation,
+                        self.state.pantry_advisor.generation,
+                        character_id,
+                        self.state.active_character_id,
+                        &snapshot_sha256,
+                        self.state.pantry_advisor.snapshot_sha256.as_deref(),
+                        pantry_fingerprint,
+                        self.state
+                            .pantry
+                            .as_ready()
+                            .map(|snapshot| snapshot.fingerprint),
+                    );
+                    if !accepted {
+                        tracing::debug!("[AI] dropping stale advisor landing");
+                        // Same generation + character but the
+                        // stock moved mid-flight: this request
+                        // still owns `in_flight`, so release it
+                        // with an honest retry message instead
+                        // of wedging the Generate button.
+                        if !self.state.demo
+                            && generation == self.state.pantry_advisor.generation
+                            && character_id == self.state.active_character_id
+                            && self.state.pantry_advisor.in_flight
+                        {
+                            self.state.pantry_advisor.in_flight = false;
+                            self.state.pantry_advisor.error = Some(
+                                "Pantry stock changed while the advisor was generating; press Generate again for the current snapshot."
+                                    .to_string(),
+                            );
+                        }
+                        continue;
+                    }
+                    self.state.pantry_advisor.in_flight = false;
+                    match outcome {
+                        Ok(report) => {
+                            tracing::info!("[AI] advisor landed actions={}", report.actions.len());
+                            self.persist_advisor_report(&report);
+                            self.state.pantry_advisor.report = Some(report);
+                            self.state.pantry_advisor.from_cache = false;
+                            self.state.pantry_advisor.error = None;
+                            self.state.pantry_advisor.highlighted_type_ids.clear();
+                        }
+                        Err(message) => {
+                            tracing::warn!("[AI] advisor failed: {}", message);
+                            self.state.pantry_advisor.error = Some(message);
+                        }
+                    }
+                }
             }
         }
         // Drain logout/delete FIRST so any active-character promotion runs
@@ -3803,6 +3900,7 @@ impl MimirApp {
         }
         self.drain_exploration_requests();
         self.drain_aar_ai_requests();
+        self.drain_pantry_advisor_requests();
         if self.state.corporation_fetch_requested {
             self.start_corporation_fetch();
         }
@@ -4029,6 +4127,264 @@ impl MimirApp {
                 Err(error) => {
                     tracing::warn!("[AAR] report persist failed: {}", error);
                 }
+            }
+        });
+    }
+
+    /// Build the deterministic advisor snapshot (#644) from
+    /// the shipped solvers: the Industry production-chain DAG
+    /// when a product is selected (demand/supply from
+    /// `industry_dag`, batch values from `make_vs_buy` over
+    /// the loaded market books, coverage from the Pantry
+    /// snapshot), otherwise the Pantry-only aggregate. Names
+    /// resolve catalogue-first like the Sankey host, falling
+    /// back to `NameResolver` ("Unknown Item", never an id).
+    fn build_advisor_snapshot(&self) -> crate::pantry::ai_advisor::PantryDagSnapshot {
+        use crate::pantry::ai_advisor::PantryDagSnapshot;
+        let name_for = |type_id: i64| -> String {
+            if let Some(types) = self.fitting_types.as_deref() {
+                if let Some(row) = types.lookup_by_id(type_id) {
+                    let trimmed = row.name.trim();
+                    if !trimmed.is_empty() && trimmed.parse::<i64>().is_err() {
+                        return trimmed.to_string();
+                    }
+                }
+            }
+            self.resolver.name(type_id)
+        };
+        let pantry_totals =
+            self.state.pantry.as_ready().map(|snapshot| {
+                crate::pantry::indexer::aggregate_available_by_type(&snapshot.items)
+            });
+        if let (Some(industry_data), Some(selected)) = (
+            self.industry_data.as_deref(),
+            self.state.industry_chain_selected_type_id,
+        ) {
+            let quantity = self
+                .state
+                .industry_chain_quantity
+                .trim()
+                .parse::<i64>()
+                .ok()
+                .filter(|value| *value >= 1)
+                .unwrap_or(1);
+            if let Some(tree) =
+                crate::production_chain::build_chain(industry_data, selected, quantity)
+            {
+                if let Some(graph) = crate::industry_dag::graph_from_chain(&tree) {
+                    let books = self.state.market.as_ready().and_then(|bundle| {
+                        match &bundle.public_orders {
+                            Ok(data) => {
+                                Some(crate::industry_dag::make_vs_buy::OrderBooks::from_orders(
+                                    &data.orders,
+                                ))
+                            }
+                            Err(_) => None,
+                        }
+                    });
+                    let snapshot = PantryDagSnapshot::from_dag(
+                        &graph,
+                        pantry_totals.as_ref(),
+                        books.as_ref(),
+                        &name_for,
+                        Some(name_for(selected)),
+                    );
+                    tracing::debug!(
+                        "[AI] advisor snapshot built from dag entries={}",
+                        snapshot.entries.len()
+                    );
+                    return snapshot;
+                }
+            }
+        }
+        let items: &[crate::pantry::indexer::PantryItem] = self
+            .state
+            .pantry
+            .as_ready()
+            .map(|snapshot| snapshot.items.as_slice())
+            .unwrap_or(&[]);
+        PantryDagSnapshot::from_pantry_items(items, &name_for)
+    }
+
+    /// Drain the explicit AI Pantry advisor Generate action
+    /// (#644). Demo answers in memory from the deterministic
+    /// snapshot (zero network, zero DB). Live checks the
+    /// SQLite snapshot cache first (short lock, never across
+    /// `.await`; a hit is re-validated through the
+    /// hallucination guard before display), and only a cache
+    /// miss spawns `generate_advice` on the async runtime.
+    fn drain_pantry_advisor_requests(&mut self) {
+        use crate::pantry::ai_advisor as advisor;
+        if self.state.pantry_advisor.configure_requested {
+            self.state.pantry_advisor.configure_requested = false;
+            tracing::info!("[AI] advisor configure drained; activating Settings view");
+            self.activate_view(View::Settings);
+        }
+        if !self.state.pantry_advisor.generate_requested {
+            return;
+        }
+        self.state.pantry_advisor.generate_requested = false;
+        if self.state.pantry_advisor.in_flight {
+            tracing::debug!("[AI] advisor already in flight; extra request dropped");
+            return;
+        }
+        let snapshot = self.build_advisor_snapshot();
+        let snapshot_sha256 = snapshot.sha256_hex();
+        if self.state.demo {
+            let report = advisor::demo_report(&snapshot);
+            tracing::info!(
+                "[AI] demo advisor answered offline actions={}",
+                report.actions.len()
+            );
+            self.state.pantry_advisor.snapshot_sha256 = Some(snapshot_sha256);
+            self.state.pantry_advisor.report = Some(report);
+            self.state.pantry_advisor.from_cache = false;
+            self.state.pantry_advisor.error = None;
+            self.state.pantry_advisor.highlighted_type_ids.clear();
+            return;
+        }
+        // Cache first: an identical solver snapshot replays
+        // its validated report with zero model calls.
+        if let Some(backends) = self.backends.as_ref() {
+            let cached = {
+                let locked = backends.db.lock();
+                match locked {
+                    Ok(conn) => {
+                        crate::storage::repositories::get_ai_pantry_report(&conn, &snapshot_sha256)
+                            .ok()
+                            .flatten()
+                    }
+                    Err(_) => {
+                        tracing::warn!("[AI] advisor cache read skipped: db lock poisoned");
+                        None
+                    }
+                }
+            };
+            if let Some(row) = cached {
+                if let Some(payload) = row.payload_json.as_deref() {
+                    if let Some(report) = Self::revalidate_cached_advisor(payload, &snapshot) {
+                        tracing::info!("[AI] advisor cache hit actions={}", report.actions.len());
+                        self.state.pantry_advisor.snapshot_sha256 = Some(snapshot_sha256);
+                        self.state.pantry_advisor.report = Some(report);
+                        self.state.pantry_advisor.from_cache = true;
+                        self.state.pantry_advisor.error = None;
+                        self.state.pantry_advisor.highlighted_type_ids.clear();
+                        return;
+                    }
+                    tracing::warn!("[AI] advisor cache row failed revalidation; regenerating");
+                }
+            }
+        }
+        let Some(runtime) = self.runtime.as_ref() else {
+            self.state.pantry_advisor.error =
+                Some("AI advisor is unavailable in this session.".to_string());
+            return;
+        };
+        let config = crate::ai::AiConfig {
+            mode: self.state.combat_aar.ai_mode,
+            base_url: self.state.combat_aar.ai_base_url.trim().to_string(),
+            model: self.state.combat_aar.ai_model.trim().to_string(),
+            timeout_seconds: 60,
+        };
+        let character_id = self.state.active_character_id;
+        let pantry_fingerprint = self
+            .state
+            .pantry
+            .as_ready()
+            .map(|snapshot| snapshot.fingerprint)
+            .unwrap_or(0);
+        self.state.pantry_advisor.in_flight = true;
+        self.state.pantry_advisor.snapshot_sha256 = Some(snapshot_sha256.clone());
+        self.state.pantry_advisor.generation = self.state.pantry_advisor.generation.wrapping_add(1);
+        let generation = self.state.pantry_advisor.generation;
+        let tx = self.tx.clone();
+        tracing::info!("[AI] advisor spawned from explicit action");
+        runtime.spawn(async move {
+            let transport = crate::ai::ReqwestTransport;
+            let secrets = crate::ai::KeyringSecretStore;
+            let outcome = advisor::generate_advice(&config, &transport, &secrets, &snapshot)
+                .await
+                .map_err(|error| error.to_string());
+            tx.send(BackendMsg::PantryAdvisorFinished {
+                generation,
+                character_id,
+                snapshot_sha256,
+                pantry_fingerprint,
+                outcome,
+            });
+        });
+    }
+
+    /// Re-run the hallucination guard over one cached payload
+    /// against the current snapshot: only a report whose
+    /// every figure still matches may display from cache.
+    fn revalidate_cached_advisor(
+        payload_json: &str,
+        snapshot: &crate::pantry::ai_advisor::PantryDagSnapshot,
+    ) -> Option<crate::pantry::ai_advisor::AdvisorReport> {
+        use crate::pantry::ai_advisor as advisor;
+        let cached: advisor::AdvisorReport = serde_json::from_str(payload_json).ok()?;
+        if cached.snapshot_sha256 != snapshot.sha256_hex() {
+            return None;
+        }
+        let raw = advisor::RawAdvisorReport {
+            summary: cached.summary,
+            actions: cached
+                .actions
+                .iter()
+                .map(|action| advisor::RawAdvisorAction {
+                    action: action.kind.label().to_ascii_lowercase(),
+                    item_name: action.item_name.clone(),
+                    type_id: Some(action.type_id),
+                    quantity: action.quantity,
+                    isk_value: action.isk_value,
+                    rationale: action.rationale.clone(),
+                    bottleneck_names: action
+                        .bottleneck_type_ids
+                        .iter()
+                        .filter_map(|type_id| {
+                            snapshot
+                                .entry(*type_id)
+                                .map(|entry| entry.item_name.clone())
+                        })
+                        .collect(),
+                })
+                .collect(),
+        };
+        advisor::hallucination_guard::validate_report(&raw, snapshot, &cached.model_id).ok()
+    }
+
+    /// Persist one landed advisor report off the UI thread
+    /// (#644): keyed by its snapshot SHA-256 so an identical
+    /// solver snapshot replays without a model call. Demo
+    /// never reaches here (landings drop in demo).
+    fn persist_advisor_report(&self, report: &crate::pantry::ai_advisor::AdvisorReport) {
+        let (Some(backends), Some(runtime)) = (self.backends.as_ref(), self.runtime.as_ref())
+        else {
+            return;
+        };
+        let Ok(payload_json) = serde_json::to_string(report) else {
+            tracing::warn!("[AI] advisor persist skipped: report did not serialize");
+            return;
+        };
+        let snapshot_sha256 = report.snapshot_sha256.clone();
+        let model_id = report.model_id.clone();
+        let created_at = self.state.now_utc().timestamp();
+        let db = backends.db.clone();
+        runtime.spawn_blocking(move || {
+            let Ok(conn) = db.lock() else {
+                tracing::warn!("[AI] advisor persist skipped: db lock poisoned");
+                return;
+            };
+            match crate::storage::repositories::save_ai_pantry_report(
+                &conn,
+                &snapshot_sha256,
+                &model_id,
+                created_at,
+                &payload_json,
+            ) {
+                Ok(()) => tracing::info!("[AI] advisor report persisted to snapshot cache"),
+                Err(error) => tracing::warn!("[AI] advisor persist failed: {}", error),
             }
         });
     }
@@ -8745,6 +9101,138 @@ mod tests {
             "{:?}",
             demo_app.state.combat_aar.ai_error
         );
+    }
+
+    // #644: advisor landings are fenced by generation,
+    // character, snapshot hash, AND the Pantry fingerprint.
+    #[test]
+    fn advisor_landing_fences_generation_character_and_fingerprints() {
+        let sha = "abc123";
+        assert!(advisor_landing_accepted(
+            false,
+            7,
+            7,
+            Some(42),
+            Some(42),
+            sha,
+            Some(sha),
+            99,
+            Some(99)
+        ));
+        // Demo, stale generation, wrong character.
+        assert!(!advisor_landing_accepted(
+            true,
+            7,
+            7,
+            Some(42),
+            Some(42),
+            sha,
+            Some(sha),
+            99,
+            Some(99)
+        ));
+        assert!(!advisor_landing_accepted(
+            false,
+            6,
+            7,
+            Some(42),
+            Some(42),
+            sha,
+            Some(sha),
+            99,
+            Some(99)
+        ));
+        assert!(!advisor_landing_accepted(
+            false,
+            7,
+            7,
+            Some(42),
+            Some(43),
+            sha,
+            Some(sha),
+            99,
+            Some(99)
+        ));
+        // Snapshot hash or Pantry fingerprint moved.
+        assert!(!advisor_landing_accepted(
+            false,
+            7,
+            7,
+            Some(42),
+            Some(42),
+            sha,
+            Some("other"),
+            99,
+            Some(99)
+        ));
+        assert!(!advisor_landing_accepted(
+            false,
+            7,
+            7,
+            Some(42),
+            Some(42),
+            sha,
+            Some(sha),
+            99,
+            Some(100)
+        ));
+        assert!(!advisor_landing_accepted(
+            false,
+            7,
+            7,
+            Some(42),
+            Some(42),
+            sha,
+            Some(sha),
+            99,
+            None
+        ));
+    }
+
+    // #644: opening Pantry/Industry fires ZERO advisor
+    // requests (drain inert without the flag), and the demo
+    // Generate path answers offline from the real seeded
+    // snapshot with no runtime and no database.
+    #[test]
+    fn advisor_open_never_spawns_and_demo_generate_answers_offline() {
+        let mut app = MimirApp::new(false, Arc::new(Mutex::new(Vec::new())), None, None);
+        app.state.daemon_logs_enabled = false; // test isolation: never watch real EVE logs
+        let generation = app.state.pantry_advisor.generation;
+        for _ in 0..3 {
+            app.drain_pantry_advisor_requests();
+        }
+        assert_eq!(app.state.pantry_advisor.generation, generation);
+        assert!(!app.state.pantry_advisor.in_flight);
+        assert!(app.state.pantry_advisor.report.is_none());
+
+        let mut demo_app = MimirApp::new(true, Arc::new(Mutex::new(Vec::new())), None, None);
+        demo_app.state.daemon_logs_enabled = false;
+        assert!(
+            demo_app.state.pantry.as_ready().is_some(),
+            "demo seeds a real Pantry snapshot"
+        );
+        demo_app.state.pantry_advisor.generate_requested = true;
+        demo_app.drain_pantry_advisor_requests();
+        assert!(!demo_app.state.pantry_advisor.in_flight);
+        let report = demo_app
+            .state
+            .pantry_advisor
+            .report
+            .as_ref()
+            .expect("demo Generate produces an offline report");
+        assert_eq!(report.model_id, crate::pantry::ai_advisor::DEMO_MODEL_ID);
+        assert!(!report.summary.is_empty());
+        assert_eq!(
+            demo_app.state.pantry_advisor.snapshot_sha256.as_deref(),
+            Some(report.snapshot_sha256.as_str())
+        );
+        // Every demo action is grounded in the snapshot the
+        // shell just built (names resolve, no invented rows).
+        let snapshot = demo_app.build_advisor_snapshot();
+        assert_eq!(report.snapshot_sha256, snapshot.sha256_hex());
+        for action in &report.actions {
+            assert!(snapshot.entry(action.type_id).is_some());
+        }
     }
 
     #[test]
