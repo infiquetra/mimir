@@ -1916,6 +1916,18 @@ impl AppState {
                     character_id
                 );
                 self.clear_combat_aar_state();
+                // Derived intel came from the previous
+                // pilot's chat channels (#647): clear beside
+                // the AAR state so one pilot's threats never
+                // render (or route) under another.
+                tracing::debug!(
+                    "[INTEL] clearing intel on character switch from={} to={}",
+                    previous_id,
+                    character_id
+                );
+                self.intel.clear();
+                self.intel_channel_filter = None;
+                self.intel_kills_in_flight = false;
             }
         }
         self.selected_queue_row = 0;
@@ -2163,6 +2175,10 @@ impl AppState {
             // ownership change itself.
             tracing::debug!("[AAR] clearing combat aar of removed active character");
             self.clear_combat_aar_state();
+            tracing::debug!("[INTEL] clearing intel of removed active character");
+            self.intel.clear();
+            self.intel_channel_filter = None;
+            self.intel_kills_in_flight = false;
             self.assets_needs_reauthorize = false;
             self.structures_needs_reauthorize = false;
             if let Some(first) = self.characters.first().map(|c| c.character_id) {
@@ -3264,6 +3280,44 @@ mod tests {
         assert!(state.combat_aar.encounters.is_empty());
         assert!(state.combat_aar.ai_summary.is_none());
         assert!(state.combat_aar.ai_generation > generation_before);
+    }
+
+    // #647 hygiene: derived intel belongs to the active
+    // pilot's chat channels. A character switch and
+    // active-character removal clear records, filter, and
+    // the kills flag; non-active removal keeps intel.
+    #[test]
+    fn character_switch_and_active_removal_clear_intel_state() {
+        let mut state = AppState::new(false);
+        state.characters = vec![row(1, "Aria Voss"), row(2, "Marcus Hale"), row(3, "Third")];
+        state.set_active_character(1);
+        let now = 1_700_000_000;
+        state.intel.seed_demo(now);
+        assert!(
+            !state.intel.threat_map(now + 60).is_empty(),
+            "seeded intel must produce threats"
+        );
+        state.intel_channel_filter = Some("intel".to_string());
+        state.intel_kills_in_flight = true;
+
+        // Non-active removal: intel survives.
+        state.remove_character(3);
+        assert!(!state.intel.threat_map(now + 60).is_empty());
+        assert!(state.intel_channel_filter.is_some());
+
+        // Switch: intel cleared for the new pilot.
+        state.set_active_character(2);
+        assert!(state.intel.threat_map(now + 60).is_empty());
+        assert!(state.intel_channel_filter.is_none());
+        assert!(!state.intel_kills_in_flight);
+
+        // Active removal: promoted pilot starts clean.
+        state.intel.seed_demo(now);
+        state.intel_channel_filter = Some("intel".to_string());
+        state.remove_character(2);
+        assert_eq!(state.active_character_id, Some(1));
+        assert!(state.intel.threat_map(now + 60).is_empty());
+        assert!(state.intel_channel_filter.is_none());
     }
 
     #[test]
