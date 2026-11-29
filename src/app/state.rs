@@ -53,10 +53,11 @@ pub enum View {
     Mining,
     Corporation,
     StarMap,
+    CombatAar,
 }
 
 impl View {
-    pub const ALL: [View; 15] = [
+    pub const ALL: [View; 16] = [
         View::Dashboard,
         View::Characters,
         View::Skills,
@@ -72,6 +73,7 @@ impl View {
         View::Mining,
         View::Corporation,
         View::StarMap,
+        View::CombatAar,
     ];
 
     pub fn label(&self) -> &'static str {
@@ -91,6 +93,7 @@ impl View {
             View::Mining => "Mining",
             View::Corporation => "Corporation",
             View::StarMap => "Star Map",
+            View::CombatAar => "Combat AAR",
         }
     }
 
@@ -131,6 +134,7 @@ impl View {
             "mine" | "mining" => Some(View::Mining),
             "corp" => Some(View::Corporation),
             "map" | "starmap" | "star-map" => Some(View::StarMap),
+            "aar" | "combat" | "combat-aar" => Some(View::CombatAar),
             _ => None,
         }
     }
@@ -485,6 +489,133 @@ pub enum WaypointWriteOutcome {
     Sent,
     NeedsReauthorize,
     Failed,
+}
+
+/// Combat AAR tabs (#641). `Damage` is the offline-first
+/// landing tab: it renders fully with AI and zKillboard
+/// unreachable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AarTab {
+    #[default]
+    Damage,
+    Timeline,
+    FitComparison,
+    Coaching,
+}
+
+impl AarTab {
+    pub fn label(&self) -> &'static str {
+        match self {
+            AarTab::Damage => "Damage",
+            AarTab::Timeline => "Timeline",
+            AarTab::FitComparison => "Fit comparison",
+            AarTab::Coaching => "AI coaching",
+        }
+    }
+}
+
+/// One telemetry sample for timeline series the combat
+/// log itself does not carry (capacitor, range). Live
+/// logs yield none — EVE gamelogs record neither — so
+/// those plots honestly report "not recorded"; the demo
+/// fixture supplies samples so goldens exercise them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AarTelemetrySample {
+    pub second: f64,
+    pub capacitor_percent: Option<f64>,
+    pub range_km: Option<f64>,
+}
+
+/// Fingerprint of every input the per-encounter Combat
+/// AAR analysis (typed split, correlation, evidence
+/// assessment) reads (#641 repair). The cache is reused
+/// only on an exact match, so a steady frame never
+/// re-correlates unchanged input and a character or
+/// encounter switch can never serve a stale analysis:
+/// the encounters cache key already carries the active
+/// character, and selection/killmail/baseline facts are
+/// part of the fingerprint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AarAnalysisKey {
+    pub encounters_key: Option<(usize, usize, u64, Option<i64>)>,
+    pub selected_encounter: usize,
+    /// Deterministic hash of the killmail attacker inputs
+    /// plus the searched flag (names never logged here).
+    pub killmail_fingerprint: u64,
+    pub baseline_present: bool,
+    pub baseline_complete: bool,
+    pub has_fitting_types: bool,
+}
+
+/// Cached deterministic per-encounter analysis outputs.
+/// Domain values only; rebuilt whenever
+/// [`AarAnalysisKey`] changes and dropped wholesale with
+/// the rest of the Combat AAR state on character and
+/// mode switches.
+#[derive(Debug, Clone)]
+pub struct AarAnalysisCache {
+    pub key: AarAnalysisKey,
+    pub typed: [crate::combat_aar::Tenths; 4],
+    pub untyped: crate::combat_aar::Tenths,
+    pub unknown_weapons: Vec<String>,
+    pub correlation: crate::combat_aar::CorrelationOutcome,
+    pub assessment: crate::combat_aar::EvidenceAssessment,
+}
+
+/// Combat AAR view-local state (#641). Encounters derive
+/// from the session log ring through the domain parser;
+/// the cache key fences rebuilds so a frame never
+/// re-segments unchanged input. AI fields hold drafts and
+/// the last outcome only — never key material (the key
+/// draft is spent into the keyring and cleared in the
+/// same frame it is submitted).
+#[derive(Debug, Clone, Default)]
+pub struct CombatAarUiState {
+    pub tab: AarTab,
+    pub encounters: Vec<crate::combat_aar::Encounter>,
+    pub selected_encounter: usize,
+    /// `(log event count, daemon event count, demo stamp,
+    /// active character)` the encounters were segmented
+    /// from. The character fence (repo invariant 3) means
+    /// a pilot switch always re-segments under the new
+    /// listener even at equal ring lengths.
+    pub cache_key: Option<(usize, usize, u64, Option<i64>)>,
+    /// Last deterministic analysis, keyed by
+    /// [`AarAnalysisKey`] (#641 repair).
+    pub analysis_cache: Option<AarAnalysisCache>,
+    /// Stable key of the encounter the displayed AI
+    /// outcome belongs to; `None` until a coaching result
+    /// lands on the selected encounter.
+    pub ai_encounter_key: Option<String>,
+    /// Bumped by demo seeding so fixture encounters
+    /// rebuild even at equal ring lengths.
+    pub demo_stamp: u64,
+    pub killmail_attackers: Vec<crate::combat_aar::KillmailAttackerInput>,
+    pub killmail_searched: bool,
+    pub telemetry: Vec<AarTelemetrySample>,
+    pub scrub_seconds: f64,
+    pub pilot_defense: Option<crate::combat_aar::DefenseProfile>,
+    pub baseline_fit: Option<crate::combat_aar::FitInventory>,
+    pub candidate_fit: Option<crate::combat_aar::FitInventory>,
+    pub candidate_label: Option<String>,
+    pub bom_mode: crate::combat_aar::BomMode,
+    pub hangar_spares: std::collections::HashMap<i64, i64>,
+    // AI coaching drafts + outcome (no secrets held).
+    pub ai_mode: crate::ai::AiMode,
+    pub ai_base_url: String,
+    pub ai_model: String,
+    pub ai_key_draft: String,
+    pub ai_key_present: bool,
+    pub ai_key_save_requested: bool,
+    pub ai_key_delete_requested: bool,
+    pub ai_generate_requested: bool,
+    pub ai_in_flight: bool,
+    pub ai_generation: u64,
+    pub ai_summary: Option<String>,
+    pub ai_candidates: Vec<crate::ai::ValidatedCandidate>,
+    pub ai_rejections: Vec<crate::ai::CandidateRejection>,
+    pub ai_error: Option<String>,
+    pub ai_selected_candidate: usize,
 }
 
 /// How one fitting write ended (design section 8). `Saved`
@@ -1250,6 +1381,10 @@ pub struct AppState {
     pub starmap_waypoint_in_flight: Option<WaypointWriteInFlight>,
     pub starmap_waypoint_generation: u64,
     pub starmap_waypoint_needs_reauthorize: bool,
+    // Combat AAR state (#641): parsed encounters, timeline
+    // scrub, fit-comparison selection, and AI coaching
+    // drafts/outcome. No secret material is ever stored here.
+    pub combat_aar: CombatAarUiState,
     // View-local skill-plan state (design section 7). The loaded
     // plans are storage-confirmed truth (or the demo applier's);
     // everything else is memory-only view state: selection,
@@ -1463,6 +1598,10 @@ impl AppState {
                 "Demo mode: log watcher and clipboard monitoring off.".to_string()
             } else {
                 "EVE logs watcher not started yet.".to_string()
+            },
+            combat_aar: CombatAarUiState {
+                ai_base_url: crate::ai::DEFAULT_LOCAL_BASE_URL.to_string(),
+                ..CombatAarUiState::default()
             },
             ..Self::default()
         }
@@ -1744,6 +1883,20 @@ impl AppState {
                 self.corp_last_access_check_at = None;
                 self.corp_access_check_requested.clear();
                 self.corporation_generation = self.corporation_generation.wrapping_add(1);
+                // Combat AAR encounters, killmail inputs,
+                // baseline fit, and AI outcome belong to the
+                // previous pilot's gamelogs (#641 repair,
+                // repo invariant 3): never show one pilot's
+                // fights under another. The clear bumps
+                // `ai_generation`, so an in-flight coaching
+                // result for the previous pilot drops whole
+                // instead of persisting under the new pilot.
+                tracing::debug!(
+                    "[AAR] clearing combat aar on character switch from={} to={}",
+                    previous_id,
+                    character_id
+                );
+                self.clear_combat_aar_state();
             }
         }
         self.selected_queue_row = 0;
@@ -1983,6 +2136,14 @@ impl AppState {
             self.corp_last_access_check_at = None;
             self.corp_access_check_requested.clear();
             self.corporation_generation = self.corporation_generation.wrapping_add(1);
+            // The removed active character owned the Combat
+            // AAR encounters and any in-flight coaching
+            // generation (#641 repair): clear here because
+            // the `set_active_character` promotion below
+            // sees `previous == None` and cannot detect the
+            // ownership change itself.
+            tracing::debug!("[AAR] clearing combat aar of removed active character");
+            self.clear_combat_aar_state();
             self.assets_needs_reauthorize = false;
             self.structures_needs_reauthorize = false;
             if let Some(first) = self.characters.first().map(|c| c.character_id) {
@@ -2234,8 +2395,50 @@ impl AppState {
         // demo (or back into live) across a mode switch.
         self.recent_log_events.clear();
         self.daemon_event_count = 0;
+        self.clear_combat_aar_state();
         self.focus_search = false;
         self.reset_exploration_domain();
+    }
+
+    /// Drop the displayed AI coaching outcome (summary,
+    /// candidates, rejections, error, encounter stamp)
+    /// without touching encounters or provider drafts.
+    /// Called when the selected encounter changes so one
+    /// fight's coaching never renders under another
+    /// (#641 repair). In-flight generation fencing stays
+    /// with `ai_generation` and the shell landing checks.
+    pub fn clear_aar_ai_outcome(&mut self) {
+        self.combat_aar.ai_summary = None;
+        self.combat_aar.ai_candidates.clear();
+        self.combat_aar.ai_rejections.clear();
+        self.combat_aar.ai_error = None;
+        self.combat_aar.ai_encounter_key = None;
+        self.combat_aar.ai_selected_candidate = 0;
+        tracing::debug!("[AAR] ai coaching outcome cleared on encounter change");
+    }
+
+    /// Clear encounter-derived Combat AAR state so one
+    /// mode's or pilot's fights never render in the other.
+    /// AI endpoint drafts (URL/model/mode, no secrets)
+    /// survive; any in-flight generation is fenced by a
+    /// generation bump.
+    pub fn clear_combat_aar_state(&mut self) {
+        let keep = (
+            self.combat_aar.ai_mode,
+            std::mem::take(&mut self.combat_aar.ai_base_url),
+            std::mem::take(&mut self.combat_aar.ai_model),
+            self.combat_aar.ai_key_present,
+        );
+        let generation = self.combat_aar.ai_generation.wrapping_add(1);
+        self.combat_aar = CombatAarUiState {
+            ai_mode: keep.0,
+            ai_base_url: keep.1,
+            ai_model: keep.2,
+            ai_key_present: keep.3,
+            ai_generation: generation,
+            ..CombatAarUiState::default()
+        };
+        tracing::debug!("[AAR] combat aar state cleared generation={}", generation);
     }
 
     /// Clear session-only mining view state (survey, cache, quotes,
@@ -2602,14 +2805,17 @@ mod tests {
         assert_eq!(View::Mining.previous(), View::Pantry);
         assert_eq!(View::Pantry.previous(), View::Exploration);
         assert_eq!(View::Exploration.previous(), View::Settings);
-        assert_eq!(View::ALL.len(), 15);
+        assert_eq!(View::ALL.len(), 16);
         // Corporation (#649) appends after Mining; Star Map
-        // (#645) appends last and wraps around. Indices 0-10
-        // are unchanged, so no view takes a new digit key.
+        // (#645) then Combat AAR (#641) append last and wrap
+        // around. Indices 0-10 are unchanged, so no view
+        // takes a new digit key.
         assert_eq!(View::Mining.next(), View::Corporation);
         assert_eq!(View::Corporation.next(), View::StarMap);
-        assert_eq!(View::StarMap.next(), View::Dashboard);
-        assert_eq!(View::Dashboard.previous(), View::StarMap);
+        assert_eq!(View::StarMap.next(), View::CombatAar);
+        assert_eq!(View::CombatAar.next(), View::Dashboard);
+        assert_eq!(View::Dashboard.previous(), View::CombatAar);
+        assert_eq!(View::CombatAar.previous(), View::StarMap);
         assert_eq!(View::StarMap.previous(), View::Corporation);
         assert_eq!(View::Corporation.previous(), View::Mining);
         assert_eq!(View::from_index(3), Some(View::Wallet));
@@ -2624,7 +2830,8 @@ mod tests {
         assert_eq!(View::from_index(12), Some(View::Mining));
         assert_eq!(View::from_index(13), Some(View::Corporation));
         assert_eq!(View::from_index(14), Some(View::StarMap));
-        assert_eq!(View::from_index(15), None);
+        assert_eq!(View::from_index(15), Some(View::CombatAar));
+        assert_eq!(View::from_index(16), None);
         assert_eq!(View::Wallet.index(), 3);
         assert_eq!(View::Assets.index(), 4);
         assert_eq!(View::Market.index(), 5);
@@ -2952,6 +3159,82 @@ mod tests {
         state.remove_character(90000001);
         assert!(!state.demo_skill_plans.contains_key(&90000001));
         assert!(state.demo_skill_plans.is_empty());
+    }
+
+    // #641 repair (P1-1): Combat AAR state is per pilot.
+    // A character switch must drop encounters, killmail
+    // inputs, baseline fit, and the AI outcome, and bump
+    // the AI generation so an in-flight result can never
+    // land (or persist) under the new pilot. Provider
+    // drafts (URL/model, no secrets) survive.
+    #[test]
+    fn character_switch_clears_combat_aar_state_and_fences_ai() {
+        let mut state = AppState::new(false);
+        state.characters = vec![row(1, "Aria Voss"), row(2, "Marcus Hale")];
+        state.set_active_character(1);
+        state.combat_aar.encounters = vec![crate::combat_aar::Encounter::default()];
+        state.combat_aar.cache_key = Some((3, 3, 1, Some(1)));
+        state.combat_aar.killmail_searched = true;
+        state.combat_aar.ai_summary = Some("Aria coaching".to_string());
+        state.combat_aar.ai_encounter_key = Some("fight-1".to_string());
+        state.combat_aar.ai_in_flight = true;
+        state.combat_aar.ai_base_url = "http://localhost:11434/v1".to_string();
+        state.combat_aar.ai_model = "local-model".to_string();
+        let generation_before = state.combat_aar.ai_generation;
+
+        state.set_active_character(2);
+
+        assert!(state.combat_aar.encounters.is_empty());
+        assert_eq!(state.combat_aar.cache_key, None);
+        assert!(!state.combat_aar.killmail_searched);
+        assert!(state.combat_aar.killmail_attackers.is_empty());
+        assert!(state.combat_aar.baseline_fit.is_none());
+        assert!(state.combat_aar.ai_summary.is_none());
+        assert!(state.combat_aar.ai_encounter_key.is_none());
+        assert!(!state.combat_aar.ai_in_flight);
+        assert_eq!(
+            state.combat_aar.ai_generation,
+            generation_before.wrapping_add(1),
+            "switch must fence any in-flight coaching landing"
+        );
+        assert_eq!(
+            state.combat_aar.ai_base_url, "http://localhost:11434/v1",
+            "endpoint drafts survive a pilot switch"
+        );
+        // Same-character reselect keeps the (empty) state
+        // and does not bump the generation again.
+        state.set_active_character(2);
+        assert_eq!(
+            state.combat_aar.ai_generation,
+            generation_before.wrapping_add(1)
+        );
+    }
+
+    // #641 repair (P1-1): removing the active character
+    // clears Combat AAR state for the promoted pilot;
+    // removing a non-active character leaves the active
+    // pilot's review untouched.
+    #[test]
+    fn removing_active_character_clears_combat_aar_state() {
+        let mut state = AppState::new(false);
+        state.characters = vec![row(1, "Aria Voss"), row(2, "Marcus Hale"), row(3, "Third")];
+        state.set_active_character(1);
+        state.combat_aar.encounters = vec![crate::combat_aar::Encounter::default()];
+        state.combat_aar.ai_summary = Some("Aria coaching".to_string());
+        let generation_before = state.combat_aar.ai_generation;
+
+        // Non-active removal: active pilot's AAR survives.
+        state.remove_character(3);
+        assert_eq!(state.combat_aar.encounters.len(), 1);
+        assert!(state.combat_aar.ai_summary.is_some());
+        assert_eq!(state.combat_aar.ai_generation, generation_before);
+
+        // Active removal: promoted pilot starts clean.
+        state.remove_character(1);
+        assert_eq!(state.active_character_id, Some(2));
+        assert!(state.combat_aar.encounters.is_empty());
+        assert!(state.combat_aar.ai_summary.is_none());
+        assert!(state.combat_aar.ai_generation > generation_before);
     }
 
     #[test]

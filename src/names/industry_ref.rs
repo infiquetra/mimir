@@ -101,6 +101,32 @@ impl IndustryRef {
         Self::from_json(include_str!("../../assets/sde/industry.json"))
     }
 
+    /// Shared bundled industry data (#641 repair, the
+    /// #648 dogma pattern): parsed at most once per
+    /// process, failure cached too.
+    pub fn shared_bundled() -> Option<std::sync::Arc<Self>> {
+        use std::sync::OnceLock;
+        static SHARED: OnceLock<Result<std::sync::Arc<IndustryRef>, String>> = OnceLock::new();
+        let result = SHARED.get_or_init(|| match Self::load_bundled() {
+            Ok(catalogue) => {
+                tracing::info!(
+                    "[INDUSTRY] bundled industry data loaded manufacturing={} reactions={}",
+                    catalogue.manufacturing_blueprint_count(),
+                    catalogue.reaction_blueprint_count()
+                );
+                Ok(std::sync::Arc::new(catalogue))
+            }
+            Err(error) => Err(error.to_string()),
+        });
+        match result {
+            Ok(arc) => Some(std::sync::Arc::clone(arc)),
+            Err(message) => {
+                tracing::warn!("[INDUSTRY] shared industry data unavailable: {message}");
+                None
+            }
+        }
+    }
+
     pub fn from_json(json: &str) -> AppResult<Self> {
         let file: IndustryFile = serde_json::from_str(json)?;
         let mut materials = Vec::new();

@@ -67,6 +67,32 @@ impl PlanetSchematicsRef {
         Self::from_json(include_str!("../../assets/sde/planet_schematics.json"))
     }
 
+    /// Shared bundled planet schematics (#641 repair, the
+    /// #648 dogma pattern): parsed at most once per
+    /// process, failure cached too.
+    pub fn shared_bundled() -> Option<std::sync::Arc<Self>> {
+        use std::sync::OnceLock;
+        static SHARED: OnceLock<Result<std::sync::Arc<PlanetSchematicsRef>, String>> =
+            OnceLock::new();
+        let result = SHARED.get_or_init(|| match Self::load_bundled() {
+            Ok(catalogue) => {
+                tracing::info!(
+                    "[PI] bundled planet schematics loaded schematics={}",
+                    catalogue.schematic_count()
+                );
+                Ok(std::sync::Arc::new(catalogue))
+            }
+            Err(error) => Err(error.to_string()),
+        });
+        match result {
+            Ok(arc) => Some(std::sync::Arc::clone(arc)),
+            Err(message) => {
+                tracing::warn!("[PI] shared planet schematics unavailable: {message}");
+                None
+            }
+        }
+    }
+
     pub fn from_json(json: &str) -> AppResult<Self> {
         let file: PlanetSchematicsFile = serde_json::from_str(json)?;
         let manifest = file.manifest.ok_or_else(|| {

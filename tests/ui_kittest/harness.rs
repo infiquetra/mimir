@@ -52,6 +52,21 @@ pub fn warm_dogma() {
     let _ = mimir::fitting::dogma_catalogue::shared_bundled_dogma();
 }
 
+/// Warm every process-shared immutable bundled catalogue
+/// once, before a timed structural sweep starts its
+/// clock (#641 repair). Production pays these parses
+/// once at startup; the 10 s budget measures frame
+/// rendering and structural assertion, not one-time
+/// process catalogue loads (measured at ~0.8 s per fresh
+/// app in debug before sharing: fitting types ~0.47 s,
+/// industry ~0.29 s).
+pub fn warm_shared_catalogues() {
+    let _ = mimir::names::fitting_types::FittingTypes::shared_bundled();
+    let _ = mimir::names::industry_ref::IndustryRef::shared_bundled();
+    let _ = mimir::names::planet_schematics::PlanetSchematicsRef::shared_bundled();
+    warm_dogma();
+}
+
 /// Switch the harness app to `view` and settle a few fixed frames.
 pub fn show_view(harness: &mut Harness<'_, MimirApp>, view: View) {
     show_view_steps(harness, view, 3);

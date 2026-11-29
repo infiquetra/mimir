@@ -375,6 +375,7 @@ fn polar_cpu_fallback_paints_heatmap_mesh_headless() {
         }),
         target_sig_radius_m: 40.0,
         max_transversal_ms: 3_000.0,
+        pin_range_km: None,
     };
     let mut harness = Harness::builder()
         .with_size(egui::vec2(900.0, 400.0))
@@ -461,6 +462,7 @@ fn polar_gpu_pixels_match_cpu_fallback_on_unorm_target() {
         }),
         target_sig_radius_m: 40.0,
         max_transversal_ms: 3_000.0,
+        pin_range_km: None,
     };
     let cpu = polar_render(turret, None);
     let gpu = polar_render(
@@ -503,6 +505,7 @@ fn polar_gpu_pixels_match_cpu_fallback_on_unorm_target() {
         }),
         target_sig_radius_m: 40.0,
         max_transversal_ms: 3_000.0,
+        pin_range_km: None,
     };
     let cpu = polar_render(missile, None);
     let gpu = polar_render(
@@ -552,6 +555,7 @@ fn card_640_pixel_snapshots_linux() {
         }),
         target_sig_radius_m: 40.0,
         max_transversal_ms: 3_000.0,
+        pin_range_km: None,
     };
     let mut polar_harness = Harness::builder()
         .with_size(egui::vec2(900.0, 400.0))

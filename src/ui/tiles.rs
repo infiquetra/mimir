@@ -86,7 +86,7 @@ impl Workspace {
             View::Industry | View::Planets | View::Market | View::Mining => {
                 Workspace::IndustryTrade
             }
-            View::Exploration | View::Skills | View::StarMap | View::Settings => {
+            View::Exploration | View::Skills | View::StarMap | View::CombatAar | View::Settings => {
                 Workspace::ExplorationOps
             }
         }
@@ -110,13 +110,15 @@ impl Workspace {
             Workspace::IndustryTrade => {
                 &[View::Industry, View::Planets, View::Market, View::Mining]
             }
-            // Star Map (#645) tabs with Exploration/Skills
-            // under the general all-but-last rule; Settings
-            // stands alone.
+            // Star Map (#645) and Combat AAR (#641) tab with
+            // Exploration/Skills under the general
+            // all-but-last rule; Settings stands alone, so
+            // the workspace stays two columns.
             Workspace::ExplorationOps => &[
                 View::Exploration,
                 View::Skills,
                 View::StarMap,
+                View::CombatAar,
                 View::Settings,
             ],
         }

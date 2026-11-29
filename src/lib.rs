@@ -10,8 +10,10 @@
 //! `Debug` output. User interface code shows resolved EVE names, never raw
 //! numeric IDs (unresolved skills show "Unknown Skill").
 
+pub mod ai;
 pub mod app;
 pub mod auth;
+pub mod combat_aar;
 pub mod config;
 pub mod corporation;
 pub mod daemon;

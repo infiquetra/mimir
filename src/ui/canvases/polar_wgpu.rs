@@ -40,6 +40,28 @@ pub struct PolarInput {
     pub params: WeaponParams,
     pub target_sig_radius_m: f64,
     pub max_transversal_ms: f64,
+    /// Optional range-pin marker in kilometres (#641):
+    /// the Combat AAR timeline pins the scrub range on
+    /// the envelope's range axis. `None` draws no pin
+    /// (fittings view, unrecorded range). Rendered as a
+    /// painter overlay line on BOTH the GPU callback and
+    /// CPU fallback paths so the marker is identical at
+    /// any renderer.
+    pub pin_range_km: Option<f64>,
+}
+
+/// Screen x of the range pin inside `plot`, or `None`
+/// when no usable pin is set. The x axis is linear range
+/// across the full plot width (the hover mapping below),
+/// so the pin is a clamped linear position; non-finite
+/// pins and degenerate axes draw nothing.
+pub fn pin_range_x(plot: Rect, axis_max_range_m: f64, pin_range_km: Option<f64>) -> Option<f32> {
+    let pin_km = pin_range_km?;
+    if !pin_km.is_finite() || !axis_max_range_m.is_finite() || axis_max_range_m <= 0.0 {
+        return None;
+    }
+    let frac = (pin_km * 1000.0 / axis_max_range_m).clamp(0.0, 1.0) as f32;
+    Some(plot.left() + frac * plot.width())
 }
 
 impl PolarInput {
@@ -451,6 +473,27 @@ pub fn show_polar_envelope(
         Stroke::new(TOKENS.polar_contour_stroke, TOKENS.stroke_hairline),
         egui::StrokeKind::Inside,
     );
+    // Range pin (#641): one brass vertical at the pinned
+    // range, painted after the heatmap/callback shape so
+    // it lands on top on both render paths.
+    if let Some(pin_x) = pin_range_x(plot, input.params.axis_max_range_m(), input.pin_range_km) {
+        painter.line_segment(
+            [
+                Pos2::new(pin_x, plot.top()),
+                Pos2::new(pin_x, plot.bottom()),
+            ],
+            Stroke::new(TOKENS.polar_contour_stroke, TOKENS.brass_sight),
+        );
+        if let Some(pin_km) = input.pin_range_km {
+            painter.text(
+                Pos2::new(pin_x, plot.top() + TOKENS.spacing_item_y),
+                egui::Align2::CENTER_TOP,
+                format!("{pin_km:.1} km"),
+                TOKENS.typography.mono_font(),
+                TOKENS.brass_sight,
+            );
+        }
+    }
     let font = TOKENS.typography.small_font();
     painter.text(
         Pos2::new(plot.right(), outer.bottom()),
@@ -549,6 +592,7 @@ mod tests {
             }),
             target_sig_radius_m: 40.0,
             max_transversal_ms: 3_000.0,
+            pin_range_km: None,
         };
         let uniforms = PolarUniforms::from_input(&turret_input, wgpu::TextureFormat::Rgba8Unorm);
         assert_eq!(uniforms.mode, 0);
@@ -627,6 +671,7 @@ mod tests {
             }),
             target_sig_radius_m: 40.0,
             max_transversal_ms: 3_000.0,
+            pin_range_km: None,
         };
         let callback = PolarCallback {
             key: 640,
@@ -704,6 +749,24 @@ mod tests {
             per_frame < std::time::Duration::from_millis(100),
             "polar GPU frame cost {per_frame:?} exceeds the generous software-adapter bound"
         );
+    }
+
+    #[test]
+    fn range_pin_maps_linearly_onto_the_range_axis() {
+        // #641 repair (P2-7): the scrub range pin is a
+        // position on the same linear range axis the
+        // hover readout uses; absent/degenerate pins
+        // draw nothing instead of a misleading marker.
+        let plot = Rect::from_min_max(Pos2::new(100.0, 10.0), Pos2::new(300.0, 110.0));
+        assert_eq!(pin_range_x(plot, 50_000.0, None), None);
+        assert_eq!(pin_range_x(plot, 50_000.0, Some(0.0)), Some(100.0));
+        assert_eq!(pin_range_x(plot, 50_000.0, Some(25.0)), Some(200.0));
+        assert_eq!(pin_range_x(plot, 50_000.0, Some(50.0)), Some(300.0));
+        // Beyond-axis pins clamp to the edge, never off-canvas.
+        assert_eq!(pin_range_x(plot, 50_000.0, Some(500.0)), Some(300.0));
+        assert_eq!(pin_range_x(plot, 50_000.0, Some(-5.0)), Some(100.0));
+        assert_eq!(pin_range_x(plot, 50_000.0, Some(f64::NAN)), None);
+        assert_eq!(pin_range_x(plot, 0.0, Some(10.0)), None);
     }
 
     #[test]
