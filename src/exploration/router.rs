@@ -1,9 +1,13 @@
 //! Tuple-cost Dijkstra router (#646).
-//! Cost is lexicographic `(security_penalty, jump_count,
-//! wormhole_uncertainty_penalty, path_system_ids)`; per-mode
-//! edge penalties below. Spec R24 uses (jumps, riskSum, seq);
-//! brief tuple reorders security first — Safest/LessSecure
-//! differ only by security mapping, Shortest zeroes it.
+//! Cost is lexicographic `(security_penalty, threat_penalty,
+//! jump_count, wormhole_uncertainty_penalty,
+//! path_system_ids)`; per-mode edge penalties below. Spec
+//! R24 uses (jumps, riskSum, seq); brief tuple reorders
+//! security first — Safest/LessSecure differ only by
+//! security mapping, Shortest zeroes it. `threat_penalty`
+//! (#647) is zero unless the caller opts into Avoid
+//! Threatened Systems with a live intel threat map, so
+//! default routing is byte-identical to #646.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
@@ -221,11 +225,22 @@ pub fn edge_traversable(edge: &RouterEdge, ship: Option<ShipClass>, now: i64) ->
     true
 }
 
+/// Integer threat weight for *entering* a system under
+/// Avoid Threatened Systems (#647): the decayed intel
+/// score (`0.0..=1.0`) scaled by 100. Sits second in the
+/// cost tuple so an opted-in route detours around a hot
+/// system even at equal security, while security-mode
+/// ordering stays dominant.
+pub fn threat_penalty(score: f32) -> u32 {
+    (score.clamp(0.0, 1.0) * 100.0) as u32
+}
+
 /// Lexicographic route cost; `path` is the deterministic
 /// system-id tiebreak (full entered-system sequence).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RouteCost {
     pub security_penalty: u32,
+    pub threat_penalty: u32,
     pub jumps: u32,
     pub wormhole_uncertainty: u32,
     pub path: Vec<i64>,
@@ -272,10 +287,40 @@ pub fn find_route(
     ship: Option<ShipClass>,
     now: i64,
 ) -> Option<Route> {
+    find_route_with_threats(
+        nodes,
+        edges,
+        origin,
+        destination,
+        mode,
+        ship,
+        now,
+        &HashMap::new(),
+        false,
+    )
+}
+
+/// [`find_route`] with live intel avoidance (#647):
+/// `threats` maps system id to decayed score and only
+/// contributes cost when `avoid_threatened` is true
+/// (opt-in, default off at every call site).
+#[allow(clippy::too_many_arguments)]
+pub fn find_route_with_threats(
+    nodes: &[SystemNode],
+    edges: &[RouterEdge],
+    origin: i64,
+    destination: i64,
+    mode: RouteMode,
+    ship: Option<ShipClass>,
+    now: i64,
+    threats: &HashMap<i64, f32>,
+    avoid_threatened: bool,
+) -> Option<Route> {
     tracing::debug!(
-        "[EXPLORE] find_route mode={mode:?} ship={ship:?} nodes={} edges={}",
+        "[EXPLORE] find_route mode={mode:?} ship={ship:?} nodes={} edges={} avoid_threatened={}",
         nodes.len(),
-        edges.len()
+        edges.len(),
+        avoid_threatened
     );
     if origin == destination && nodes.iter().any(|n| n.system_id == origin) {
         return Some(Route {
@@ -286,6 +331,7 @@ pub fn find_route(
             }],
             cost: RouteCost {
                 security_penalty: 0,
+                threat_penalty: 0,
                 jumps: 0,
                 wormhole_uncertainty: 0,
                 path: vec![origin],
@@ -317,6 +363,7 @@ pub fn find_route(
 
     let start = RouteCost {
         security_penalty: 0,
+        threat_penalty: 0,
         jumps: 0,
         wormhole_uncertainty: 0,
         path: vec![origin],
@@ -383,6 +430,15 @@ pub fn find_route(
             path.push(edge.to_id);
             let next = RouteCost {
                 security_penalty: cost.security_penalty + security_penalty(mode, dest_node),
+                threat_penalty: cost.threat_penalty
+                    + if avoid_threatened {
+                        threats
+                            .get(&edge.to_id)
+                            .map(|score| threat_penalty(*score))
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    },
                 jumps: cost.jumps + 1,
                 wormhole_uncertainty: cost.wormhole_uncertainty + wormhole_uncertainty(edge),
                 path,

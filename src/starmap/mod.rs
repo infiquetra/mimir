@@ -7,10 +7,12 @@
 //! `[STARMAP]` tag.
 
 pub mod graph;
+pub mod intel_fusion;
 pub mod jump_planner;
 pub mod picking;
 
 pub use graph::{HeatmapMode, SystemNode, UniverseGraph};
+pub use intel_fusion::{IntelParser, IntelReport, IntelState};
 pub use jump_planner::{
     distance_ly, plan_route, plan_route_with_objective, JumpPreset, JumpRoute, JumpShip, PlanError,
     PlanObjective,
@@ -198,7 +200,7 @@ mod render_prep {
         let mut sizes = (0, 0);
         for _ in 0..25 {
             let started = Instant::now();
-            let stars = build_star_instances(&graph, HeatmapMode::Security, None, None);
+            let stars = build_star_instances(&graph, HeatmapMode::Security, None, None, None);
             let gates = build_gate_instances(&graph);
             best = best.min(started.elapsed());
             sizes = (stars.len(), gates.len());
@@ -258,7 +260,7 @@ mod render_prep {
     #[test]
     fn bundled_universe_prep_is_finite_and_colored() {
         let graph = crate::starmap::UniverseGraph::bundled().expect("bundled");
-        let stars = build_star_instances(&graph, HeatmapMode::Security, None, None);
+        let stars = build_star_instances(&graph, HeatmapMode::Security, None, None, None);
         assert_eq!(stars.len(), graph.nodes().len());
         for star in &stars {
             assert!(star.position.iter().all(|v| v.is_finite()));
@@ -268,7 +270,296 @@ mod render_prep {
         // Selection enlarges exactly one star.
         let selected = stars.iter().filter(|s| s.selected()).count();
         assert_eq!(selected, 0);
-        let stars = build_star_instances(&graph, HeatmapMode::Security, Some(7), None);
+        let stars = build_star_instances(&graph, HeatmapMode::Security, Some(7), None, None);
         assert_eq!(stars.iter().filter(|s| s.selected()).count(), 1);
+        assert!(stars.iter().all(|s| s.threat == 0.0), "quiet without intel");
+        // #647: a threat map lands on exactly the named system.
+        let hot_id = graph.nodes()[3].system_id;
+        let threats: std::collections::HashMap<i64, f32> = [(hot_id, 0.9)].into_iter().collect();
+        let stars = build_star_instances(&graph, HeatmapMode::Security, None, None, Some(&threats));
+        assert_eq!(stars[3].threat, 0.9);
+        assert_eq!(stars.iter().filter(|s| s.threat > 0.0).count(), 1);
+    }
+}
+
+#[cfg(test)]
+mod threat_decay {
+    use super::intel_fusion::tests::{fixture_graph, NOW};
+    use super::intel_fusion::*;
+    use std::collections::HashMap;
+
+    fn report(at_unix: i64, clear: bool) -> IntelReport {
+        IntelReport {
+            system_id: 30_005_196,
+            system_name: "Ahbazon".to_string(),
+            gate_system_name: None,
+            ships: vec!["Machariel".to_string()],
+            hostile_count: None,
+            clear,
+            gatecamp: !clear,
+            smartbomb: false,
+            dictor: false,
+            source: IntelSource::Chat,
+            channel: Some("Intel".to_string()),
+            at_unix,
+        }
+    }
+
+    #[test]
+    fn decay_windows_match_five_fifteen_thirty_boundaries() {
+        assert_eq!(decay_weight(0), 1.0);
+        // 5m: 0.5^(300/450) = 0.62996..., 15m: 0.25, 30m: 0.0625.
+        assert!((decay_weight(300) - 0.629_960_5).abs() < 1e-6);
+        assert!((decay_weight(900) - 0.25).abs() < 1e-9);
+        assert!((decay_weight(1800) - 0.0625).abs() < 1e-9);
+        assert_eq!(decay_weight(1801), 0.0, "past 30m window is exactly zero");
+        assert_eq!(decay_weight(-60), 0.0, "future stamps never contribute");
+        let mut state = IntelState::default();
+        state.ingest(report(NOW, false));
+        let severity = report(NOW, false).severity();
+        for (age, weight) in [
+            (0, 1.0),
+            (300, decay_weight(300)),
+            (900, 0.25),
+            (1800, 0.0625),
+        ] {
+            let score = f64::from(state.score(30_005_196, NOW + age));
+            assert!(
+                (score - severity * weight).abs() < 1e-6,
+                "age {age}: score {score} != severity*weight {}",
+                severity * weight
+            );
+        }
+        assert_eq!(state.score(30_005_196, NOW + 1801), 0.0);
+        assert_eq!(state.score(30_005_196, NOW - 10), 0.0);
+        assert!(state.threat_map(NOW + 1801).is_empty());
+    }
+
+    #[test]
+    fn clear_resets_and_reports_stack_without_exceeding_one() {
+        let mut state = IntelState::default();
+        state.ingest(report(NOW, false));
+        let single = state.score(30_005_196, NOW);
+        state.ingest(report(NOW, false));
+        let stacked = state.score(30_005_196, NOW);
+        assert!(stacked > single && stacked <= 1.0);
+        state.ingest(report(NOW + 60, true));
+        assert_eq!(
+            state.score(30_005_196, NOW + 60),
+            0.0,
+            "clr resets everything at or before it"
+        );
+        state.ingest(report(NOW + 120, false));
+        assert!(
+            state.score(30_005_196, NOW + 120) > 0.0,
+            "new sighting after clr counts"
+        );
+        let feed = state.feed(NOW + 120);
+        assert_eq!(feed.len(), 1);
+        assert!(!feed[0].report.clear && feed[0].score > 0.0);
+        assert_eq!(threat_band(0.9), "Critical");
+        assert_eq!(threat_band(0.5), "Elevated");
+        assert_eq!(threat_band(0.25), "Watch");
+        assert_eq!(threat_band(0.05), "Fading");
+        assert_eq!(threat_band(0.0), "Clear");
+    }
+
+    #[test]
+    fn avoid_threatened_reroutes_around_red_alert_system() {
+        use crate::exploration::router::{
+            find_route, find_route_with_threats, RouteMode, RouterEdge, SystemNode,
+        };
+        // Diamond: 1 -> 2 (threatened) -> 4 vs 1 -> 3 -> 4.
+        let nodes: Vec<SystemNode> = (1..=4)
+            .map(|id| SystemNode {
+                system_id: id,
+                name: format!("Sys{id}"),
+                security: Some(0.9),
+                wormhole_class: None,
+            })
+            .collect();
+        let edges = vec![
+            RouterEdge::stargate(1, 2),
+            RouterEdge::stargate(2, 4),
+            RouterEdge::stargate(1, 3),
+            RouterEdge::stargate(3, 4),
+        ];
+        let plain = find_route(&nodes, &edges, 1, 4, RouteMode::Shortest, None, NOW).unwrap();
+        assert_eq!(
+            plain.system_ids,
+            vec![1, 2, 4],
+            "baseline takes either arm by id"
+        );
+        let threats: HashMap<i64, f32> = [(2, 0.9)].into_iter().collect();
+        let off = find_route_with_threats(
+            &nodes,
+            &edges,
+            1,
+            4,
+            RouteMode::Shortest,
+            None,
+            NOW,
+            &threats,
+            false,
+        )
+        .unwrap();
+        assert_eq!(off.system_ids, vec![1, 2, 4], "toggle off ignores threats");
+        assert_eq!(off.cost.threat_penalty, 0);
+        let on = find_route_with_threats(
+            &nodes,
+            &edges,
+            1,
+            4,
+            RouteMode::Shortest,
+            None,
+            NOW,
+            &threats,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            on.system_ids,
+            vec![1, 3, 4],
+            "0.9-threat system routed around"
+        );
+        // A threat map built from live intel state feeds the same weights.
+        let mut state = IntelState::default();
+        let mut hot = report(NOW, false);
+        hot.system_id = 30_002_813;
+        hot.system_name = "Tama".to_string();
+        state.ingest(hot);
+        let _ = fixture_graph();
+        assert!(state.threat_map(NOW)[&30_002_813] > 0.0);
+    }
+}
+
+#[cfg(test)]
+mod intel_privacy {
+    use std::cell::Cell;
+
+    use super::intel_fusion::tests::{fixture_graph, parser, NOW};
+    use super::intel_fusion::*;
+    use crate::config::EveConfig;
+    use crate::daemon::{LogEvent, LogEventKind, LogSource};
+
+    #[test]
+    fn raw_chat_line_and_speaker_never_persist_in_state() {
+        let raw = "Ahbazon Machariel secret-fleet-password on the hykkota gate";
+        let event = LogEvent {
+            source: LogSource::ChatLog,
+            kind: LogEventKind::Chat,
+            timestamp: None,
+            listener: Some("Listener Name".to_string()),
+            channel: Some("Corp Intel".to_string()),
+            speaker: Some("Secret Pilot Name".to_string()),
+            body: raw.to_string(),
+        };
+        let mut state = IntelState::default();
+        let report = parser().parse_event(&event, NOW).expect("parses");
+        state.ingest(report);
+        let debug = format!("{state:?}");
+        for forbidden in [
+            "secret-fleet-password",
+            "Secret Pilot Name",
+            "Listener Name",
+            raw,
+        ] {
+            assert!(
+                !debug.contains(forbidden),
+                "intel state leaked `{forbidden}` into Debug output"
+            );
+        }
+        // Only derived names survive.
+        assert!(debug.contains("Ahbazon") && debug.contains("Machariel"));
+        let feed_debug = format!("{:?}", state.feed(NOW));
+        assert!(!feed_debug.contains("secret-fleet-password"));
+    }
+
+    struct CountingTransport {
+        calls: Cell<usize>,
+        seen_urls: std::cell::RefCell<Vec<String>>,
+        seen_agents: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl KillsTransport for CountingTransport {
+        fn get(&self, url: &str, user_agent: &str) -> Result<String, String> {
+            self.calls.set(self.calls.get() + 1);
+            self.seen_urls.borrow_mut().push(url.to_string());
+            self.seen_agents.borrow_mut().push(user_agent.to_string());
+            Ok(
+                r#"[{"system_id":30005196,"ship_kills":14,"npc_kills":2,"pod_kills":3},
+                    {"system_id":30000142,"ship_kills":1,"npc_kills":0,"pod_kills":0}]"#
+                    .to_string(),
+            )
+        }
+    }
+
+    #[test]
+    fn kills_lookup_is_rate_limited_and_carries_no_chat() {
+        let transport = CountingTransport {
+            calls: Cell::new(0),
+            seen_urls: Default::default(),
+            seen_agents: Default::default(),
+        };
+        let mut client = KillsClient::new();
+        let first = client
+            .fetch_if_due(&transport, NOW)
+            .expect("first fetch runs")
+            .expect("fixture body parses");
+        assert_eq!(first.len(), 2);
+        assert_eq!(transport.calls.get(), 1);
+        let second = client.fetch_if_due(&transport, NOW + 30);
+        assert!(second.is_none(), "inside 60s: no fetch");
+        assert_eq!(
+            transport.calls.get(),
+            1,
+            "rate-limited lookup made zero HTTP calls"
+        );
+        let third = client.fetch_if_due(&transport, NOW + 60);
+        assert!(third.is_some(), "at 60s the lookup runs again");
+        assert_eq!(transport.calls.get(), 2);
+        for url in transport.seen_urls.borrow().iter() {
+            assert!(url.contains("/universe/system_kills/"), "url: {url}");
+            assert!(
+                !url.contains("30005196"),
+                "no system id, let alone chat text: {url}"
+            );
+        }
+        for agent in transport.seen_agents.borrow().iter() {
+            assert_eq!(agent, EveConfig::USER_AGENT);
+            assert!(agent.starts_with("Alidade/"));
+        }
+        assert!(
+            !may_fetch_kills(true, false, None, NOW),
+            "demo never fetches"
+        );
+        assert!(!may_fetch_kills(false, true, None, NOW), "single flight");
+        assert!(may_fetch_kills(false, false, None, NOW));
+        assert!(parse_system_kills("not json").is_err());
+        assert!(parse_system_kills("[]").expect("empty ok").is_empty());
+    }
+
+    #[test]
+    fn kills_snapshots_become_derived_feed_records() {
+        let graph = fixture_graph();
+        let mut state = IntelState::default();
+        let kills = parse_system_kills(
+            r#"[{"system_id":30005196,"ship_kills":14,"npc_kills":2,"pod_kills":3},
+                {"system_id":30000142,"ship_kills":1,"npc_kills":0,"pod_kills":0},
+                {"system_id":39999999,"ship_kills":99,"npc_kills":0,"pod_kills":0}]"#,
+        )
+        .expect("kills fixture");
+        state.apply_kills(&kills, &graph, NOW);
+        // Ahbazon (14 >= threshold) lands; Jita (1, untracked)
+        // and the unknown id do not.
+        assert_eq!(state.reports().len(), 1);
+        let report = &state.reports()[0];
+        assert_eq!(report.system_name, "Ahbazon");
+        assert_eq!(report.source, IntelSource::SystemKills);
+        assert_eq!(report.hostile_count, Some(14));
+        assert!(state.score(30_005_196, NOW) > 0.0);
+        state.seed_demo(NOW);
+        assert!(state.feed(NOW).len() >= 3, "demo seed feeds");
+        assert!(state.channels().contains(&"Demo Intel".to_string()));
     }
 }
