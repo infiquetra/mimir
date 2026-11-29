@@ -1409,6 +1409,15 @@ fn show_domain_panels(ui: &mut egui::Ui, state: &mut AppState, reference: &Explo
                 }
             }
         });
+        // Intel route avoidance (#647): opt-in, default off.
+        let mut avoid_threatened = state.intel.avoid_threatened;
+        if ui
+            .checkbox(&mut avoid_threatened, "Avoid threatened systems")
+            .changed()
+        {
+            tracing::info!("[INTEL] avoid threatened toggled enabled={avoid_threatened}");
+            state.intel.avoid_threatened = avoid_threatened;
+        }
         if ui.button("Find route").clicked() {
             let origin = resolve_system_id(reference, &state.exploration_route_origin);
             let destination = resolve_system_id(reference, &state.exploration_route_destination);
@@ -1427,7 +1436,7 @@ fn show_domain_panels(ui: &mut egui::Ui, state: &mut AppState, reference: &Explo
                             .unwrap_or_default();
                         let mut edges = state.exploration_chain_edges.clone();
                         edges.extend(snapshot_edges);
-                        let route = crate::exploration::router::find_route(
+                        let route = crate::exploration::router::find_route_with_threats(
                             &router_nodes(reference),
                             &edges,
                             origin_id,
@@ -1435,6 +1444,8 @@ fn show_domain_panels(ui: &mut egui::Ui, state: &mut AppState, reference: &Explo
                             state.exploration_route_mode,
                             state.exploration_route_ship,
                             now,
+                            &state.intel.threat_map(now),
+                            state.intel.avoid_threatened,
                         );
                         state.exploration_route_message = if route.is_some() {
                             None

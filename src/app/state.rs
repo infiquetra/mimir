@@ -54,10 +54,13 @@ pub enum View {
     Corporation,
     StarMap,
     CombatAar,
+    /// Live intel fusion feed (#647), appended last so
+    /// every earlier index (and digit key) is unchanged.
+    Intel,
 }
 
 impl View {
-    pub const ALL: [View; 16] = [
+    pub const ALL: [View; 17] = [
         View::Dashboard,
         View::Characters,
         View::Skills,
@@ -74,6 +77,7 @@ impl View {
         View::Corporation,
         View::StarMap,
         View::CombatAar,
+        View::Intel,
     ];
 
     pub fn label(&self) -> &'static str {
@@ -94,6 +98,7 @@ impl View {
             View::Corporation => "Corporation",
             View::StarMap => "Star Map",
             View::CombatAar => "Combat AAR",
+            View::Intel => "Intel",
         }
     }
 
@@ -135,6 +140,7 @@ impl View {
             "corp" => Some(View::Corporation),
             "map" | "starmap" | "star-map" => Some(View::StarMap),
             "aar" | "combat" | "combat-aar" => Some(View::CombatAar),
+            "intel" => Some(View::Intel),
             _ => None,
         }
     }
@@ -425,6 +431,10 @@ pub struct StarMapCacheKey {
     pub sphere_range_milli_ly: i64,
     pub route_legs: Vec<(u32, u32)>,
     pub show_range_sphere: bool,
+    /// Intel generation + decay time bucket (#647): the
+    /// threat instance layer rebuilds on new intel and
+    /// as scores decay, never per frame.
+    pub intel_stamp: u64,
 }
 
 impl Default for StarMapUiState {
@@ -1385,6 +1395,15 @@ pub struct AppState {
     // scrub, fit-comparison selection, and AI coaching
     // drafts/outcome. No secret material is ever stored here.
     pub combat_aar: CombatAarUiState,
+    // Live intel fusion state (#647): derived threat
+    // records parsed from local chat by the shell (raw
+    // lines and speakers never stored), the channel
+    // filter, and the kills-lookup single-flight flag.
+    // Session-only; cleared on mode switches beside the
+    // daemon log ring.
+    pub intel: crate::starmap::intel_fusion::IntelState,
+    pub intel_channel_filter: Option<String>,
+    pub intel_kills_in_flight: bool,
     // View-local skill-plan state (design section 7). The loaded
     // plans are storage-confirmed truth (or the demo applier's);
     // everything else is memory-only view state: selection,
@@ -1897,6 +1916,17 @@ impl AppState {
                     character_id
                 );
                 self.clear_combat_aar_state();
+                // Derived intel came from the previous
+                // pilot's chat channels (#647): clear beside
+                // the AAR state so one pilot's threats never
+                // render (or route) under another.
+                tracing::debug!(
+                    "[INTEL] clearing intel on character switch from={} to={}",
+                    previous_id,
+                    character_id
+                );
+                self.intel.clear();
+                self.intel_channel_filter = None;
             }
         }
         self.selected_queue_row = 0;
@@ -2144,6 +2174,9 @@ impl AppState {
             // ownership change itself.
             tracing::debug!("[AAR] clearing combat aar of removed active character");
             self.clear_combat_aar_state();
+            tracing::debug!("[INTEL] clearing intel of removed active character");
+            self.intel.clear();
+            self.intel_channel_filter = None;
             self.assets_needs_reauthorize = false;
             self.structures_needs_reauthorize = false;
             if let Some(first) = self.characters.first().map(|c| c.character_id) {
@@ -2396,6 +2429,14 @@ impl AppState {
         self.recent_log_events.clear();
         self.daemon_event_count = 0;
         self.clear_combat_aar_state();
+        // Derived intel is session truth for one mode only:
+        // live threats must not pulse in demo (or demo seeds
+        // in live) across the switch (#647). The kills
+        // single-flight flag deliberately survives: only
+        // its generation-matched landing may clear it
+        // (#647 repair).
+        self.intel.clear();
+        self.intel_channel_filter = None;
         self.focus_search = false;
         self.reset_exploration_domain();
     }
@@ -2805,16 +2846,19 @@ mod tests {
         assert_eq!(View::Mining.previous(), View::Pantry);
         assert_eq!(View::Pantry.previous(), View::Exploration);
         assert_eq!(View::Exploration.previous(), View::Settings);
-        assert_eq!(View::ALL.len(), 16);
+        assert_eq!(View::ALL.len(), 17);
         // Corporation (#649) appends after Mining; Star Map
-        // (#645) then Combat AAR (#641) append last and wrap
+        // (#645), then Combat AAR (#641), then Intel (#647)
+        // append last and wrap
         // around. Indices 0-10 are unchanged, so no view
         // takes a new digit key.
         assert_eq!(View::Mining.next(), View::Corporation);
         assert_eq!(View::Corporation.next(), View::StarMap);
         assert_eq!(View::StarMap.next(), View::CombatAar);
-        assert_eq!(View::CombatAar.next(), View::Dashboard);
-        assert_eq!(View::Dashboard.previous(), View::CombatAar);
+        assert_eq!(View::CombatAar.next(), View::Intel);
+        assert_eq!(View::Intel.next(), View::Dashboard);
+        assert_eq!(View::Dashboard.previous(), View::Intel);
+        assert_eq!(View::Intel.previous(), View::CombatAar);
         assert_eq!(View::CombatAar.previous(), View::StarMap);
         assert_eq!(View::StarMap.previous(), View::Corporation);
         assert_eq!(View::Corporation.previous(), View::Mining);
@@ -2831,7 +2875,8 @@ mod tests {
         assert_eq!(View::from_index(13), Some(View::Corporation));
         assert_eq!(View::from_index(14), Some(View::StarMap));
         assert_eq!(View::from_index(15), Some(View::CombatAar));
-        assert_eq!(View::from_index(16), None);
+        assert_eq!(View::from_index(16), Some(View::Intel));
+        assert_eq!(View::from_index(17), None);
         assert_eq!(View::Wallet.index(), 3);
         assert_eq!(View::Assets.index(), 4);
         assert_eq!(View::Market.index(), 5);
@@ -3235,6 +3280,47 @@ mod tests {
         assert!(state.combat_aar.encounters.is_empty());
         assert!(state.combat_aar.ai_summary.is_none());
         assert!(state.combat_aar.ai_generation > generation_before);
+    }
+
+    // #647 hygiene: derived intel belongs to the active
+    // pilot's chat channels. A character switch and
+    // active-character removal clear records, filter, and
+    // the kills flag; non-active removal keeps intel.
+    #[test]
+    fn character_switch_and_active_removal_clear_intel_state() {
+        let mut state = AppState::new(false);
+        state.characters = vec![row(1, "Aria Voss"), row(2, "Marcus Hale"), row(3, "Third")];
+        state.set_active_character(1);
+        let now = 1_700_000_000;
+        state.intel.seed_demo(now);
+        assert!(
+            !state.intel.threat_map(now + 60).is_empty(),
+            "seeded intel must produce threats"
+        );
+        state.intel_channel_filter = Some("intel".to_string());
+        state.intel_kills_in_flight = true;
+
+        // Non-active removal: intel survives.
+        state.remove_character(3);
+        assert!(!state.intel.threat_map(now + 60).is_empty());
+        assert!(state.intel_channel_filter.is_some());
+
+        // Switch: intel cleared for the new pilot. The
+        // single-flight flag is NOT state hygiene: only
+        // its generation-matched landing clears it
+        // (#647 repair).
+        state.set_active_character(2);
+        assert!(state.intel.threat_map(now + 60).is_empty());
+        assert!(state.intel_channel_filter.is_none());
+        assert!(state.intel_kills_in_flight);
+
+        // Active removal: promoted pilot starts clean.
+        state.intel.seed_demo(now);
+        state.intel_channel_filter = Some("intel".to_string());
+        state.remove_character(2);
+        assert_eq!(state.active_character_id, Some(1));
+        assert!(state.intel.threat_map(now + 60).is_empty());
+        assert!(state.intel_channel_filter.is_none());
     }
 
     #[test]

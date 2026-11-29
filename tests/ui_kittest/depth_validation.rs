@@ -83,6 +83,7 @@ fn validation_error_for(depth: Option<wgpu::TextureFormat>) -> Option<String> {
         HeatmapMode::Security,
         Some(0),
         None,
+        None,
     ));
     let gates = Arc::new(build_gate_instances(&graph));
     let spheres = Arc::new(build_sphere_instances(&[(Vec3::ZERO, 2.0)]));

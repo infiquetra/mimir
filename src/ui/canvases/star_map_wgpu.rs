@@ -58,7 +58,9 @@ fn depth_state(
 // ---------------------------------------------------------------------
 
 /// Per-star instance: galactic position (ly), billboard
-/// size (points), linear RGBA, selection flag.
+/// size (points), linear RGBA, selection flag, and the
+/// decayed intel threat (`0.0..=1.0`, #647) driving the
+/// shader pulse ring (zero for quiet systems).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct StarInstance {
@@ -66,7 +68,8 @@ pub struct StarInstance {
     pub size_px: f32,
     pub color: [f32; 4],
     pub flags: f32,
-    pub _pad: [f32; 3],
+    pub threat: f32,
+    pub _pad: [f32; 2],
 }
 
 impl StarInstance {
@@ -106,7 +109,10 @@ pub struct StarMapUniforms {
     /// 1 when the render target encodes sRGB on write;
     /// 0 = gamma framebuffer (Unorm) needing manual encode.
     pub target_is_srgb: u32,
-    pub _pad: [u32; 3],
+    /// Shader clock in seconds (egui input time) for the
+    /// expanding intel pulse rings (#647).
+    pub time_secs: f32,
+    pub _pad: [u32; 2],
 }
 
 /// sRGB token color -> linear RGBA floats for the GPU.
@@ -143,17 +149,22 @@ fn security_color(node: &crate::starmap::graph::SystemNode) -> egui::Color32 {
 
 /// Build star billboard instances. Modes without real
 /// data render neutral muted points — never a fabricated
-/// heat ramp (the view badges "Awaiting data").
+/// heat ramp (the view badges "Awaiting data"). `threats`
+/// (#647) maps system id to decayed intel score: hit
+/// systems tint toward the danger token, grow by the
+/// threat boost, and carry the pulse attribute.
 pub fn build_star_instances(
     graph: &UniverseGraph,
     mode: HeatmapMode,
     selected: Option<u32>,
     highlighted: Option<&[u32]>,
+    threats: Option<&std::collections::HashMap<i64, f32>>,
 ) -> Vec<StarInstance> {
     // Palette resolved once (the sRGB power curve is the
     // hot cost per star otherwise).
     let muted = linear_rgba(TOKENS.text_muted, 0.9);
     let brass = linear_rgba(TOKENS.brass_sight, 1.0);
+    let danger = linear_rgba(TOKENS.negative, 1.0);
     let sec_high = linear_rgba(TOKENS.sec_high, 0.95);
     let sec_low = linear_rgba(TOKENS.sec_low, 0.95);
     let sec_null = linear_rgba(TOKENS.sec_null, 0.95);
@@ -166,7 +177,12 @@ pub fn build_star_instances(
             let index = index as u32;
             let is_selected = selected == Some(index);
             let is_highlighted = highlighted.is_some_and(|set| set.contains(&index));
-            let color = if is_highlighted {
+            let threat = threats
+                .and_then(|map| map.get(&node.system_id))
+                .copied()
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0);
+            let base_color = if is_highlighted {
                 brass
             } else if mode == HeatmapMode::Security {
                 if node.is_wormhole_space() {
@@ -181,20 +197,33 @@ pub fn build_star_instances(
             } else {
                 muted
             };
+            // Threat tint: halfway toward danger at full
+            // score, so the pulse ring (drawn in this color
+            // by the shader) reads coral without a shader
+            // color literal.
+            let tint = threat * 0.5;
+            let color = [
+                base_color[0] + (danger[0] - base_color[0]) * tint,
+                base_color[1] + (danger[1] - base_color[1]) * tint,
+                base_color[2] + (danger[2] - base_color[2]) * tint,
+                base_color[3],
+            ];
+            let size_px = if is_selected {
+                TOKENS.starmap_star_size_selected_px
+            } else if is_highlighted {
+                // Route member midpoint between the two
+                // token sizes (both values stay tokens).
+                (TOKENS.starmap_star_size_px + TOKENS.starmap_star_size_selected_px) * 0.5
+            } else {
+                TOKENS.starmap_star_size_px
+            };
             StarInstance {
                 position: node.position_ly().to_array(),
-                size_px: if is_selected {
-                    TOKENS.starmap_star_size_selected_px
-                } else if is_highlighted {
-                    // Route member midpoint between the two
-                    // token sizes (both values stay tokens).
-                    (TOKENS.starmap_star_size_px + TOKENS.starmap_star_size_selected_px) * 0.5
-                } else {
-                    TOKENS.starmap_star_size_px
-                },
+                size_px: size_px * (1.0 + threat * TOKENS.starmap_threat_size_boost),
                 color,
                 flags: if is_selected { 1.0 } else { 0.0 },
-                _pad: [0.0; 3],
+                threat,
+                _pad: [0.0; 2],
             }
         })
         .collect()
@@ -396,6 +425,11 @@ impl StarMapGpu {
                 wgpu::VertexAttribute {
                     offset: 32,
                     shader_location: 3,
+                    format: wgpu::VertexFormat::Float32,
+                },
+                wgpu::VertexAttribute {
+                    offset: 36,
+                    shader_location: 4,
                     format: wgpu::VertexFormat::Float32,
                 },
             ],
@@ -786,6 +820,11 @@ pub fn show_star_map(
         response.hovered() && ui.input(|input| input.pointer.delta() != egui::Vec2::ZERO);
     if response.dragged() || frame.camera.is_animating() || pointer_moved {
         ui.ctx().request_repaint();
+    } else if frame.stars.iter().any(|star| star.threat > 0.01) {
+        // Threat pulses animate on a slow tick (#647):
+        // enough for the expanding ring, never a busy loop.
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(120));
     }
 
     // --- Project for hover picking (visible subset).
@@ -862,7 +901,8 @@ pub fn show_star_map(
                 pixels_per_point: ui.ctx().pixels_per_point(),
                 sphere_alpha: TOKENS.starmap_sphere_alpha,
                 target_is_srgb: u32::from(target_format.is_srgb()),
-                _pad: [0; 3],
+                time_secs: ui.input(|input| input.time) as f32,
+                _pad: [0; 2],
             };
             let callback = egui_wgpu::Callback::new_paint_callback(
                 rect,
@@ -1001,6 +1041,30 @@ fn paint_cpu_fallback(
     if !star_mesh.is_empty() {
         painter.add(egui::Shape::mesh(star_mesh));
     }
+    // Intel threat pulse rings (#647 CPU parity with the
+    // shader ring): the instance vector is node-aligned
+    // by construction, so threat rides the same index.
+    if frame.stars.len() == frame.graph.nodes().len() {
+        for (index, star) in frame.stars.iter().enumerate() {
+            if star.threat <= 0.05 {
+                continue;
+            }
+            let Some(Some(pos)) = screen_by_node.get(index) else {
+                continue;
+            };
+            let radius = TOKENS.starmap_cpu_star_radius
+                + TOKENS.starmap_threat_ring_pad
+                + star.threat * TOKENS.starmap_threat_ring_pad;
+            painter.circle_stroke(
+                *pos,
+                radius,
+                egui::Stroke::new(
+                    TOKENS.starmap_threat_stroke,
+                    TOKENS.negative.gamma_multiply(0.4 + 0.6 * star.threat),
+                ),
+            );
+        }
+    }
     if let Some((pos, radius)) = selected_ring {
         painter.circle_stroke(
             pos,
@@ -1077,5 +1141,16 @@ mod tests {
         assert_eq!(live.depth_compare, Some(wgpu::CompareFunction::LessEqual));
         let sphere = depth_state(Some(DEPTH_FORMAT), false).expect("sphere state");
         assert_eq!(sphere.depth_write_enabled, Some(false));
+    }
+
+    #[test]
+    fn instance_and_uniform_layouts_match_wgsl_offsets() {
+        // #647: threat rides at offset 36 (location 4) and
+        // time_secs at uniform offset 100; sizes must stay
+        // byte-identical to the WGSL blocks.
+        assert_eq!(std::mem::size_of::<StarInstance>(), 48);
+        assert_eq!(std::mem::offset_of!(StarInstance, threat), 36);
+        assert_eq!(std::mem::size_of::<StarMapUniforms>(), 112);
+        assert_eq!(std::mem::offset_of!(StarMapUniforms, time_secs), 100);
     }
 }

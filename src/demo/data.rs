@@ -1429,6 +1429,11 @@ pub fn seed_demo_state(state: &mut AppState) {
     // (it leaks into screenshots and pixel goldens).
     state.eve_logs_dir = "~/Documents/EVE/logs".to_string();
     state.offline = false;
+    // Demo intel (#647): invented derived records against
+    // the demo clock so the feed and Star Map pulses render
+    // offline; zero fetch, consistent with demo isolation.
+    let anchor = state.now_utc().timestamp();
+    state.intel.seed_demo(anchor);
     match load_demo_bundle() {
         Ok(bundle) => {
             state.characters = bundle

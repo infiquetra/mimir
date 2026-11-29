@@ -43,6 +43,7 @@ fn parity_render(gpu_format: Option<GpuFormats>) -> image::RgbaImage {
         HeatmapMode::Security,
         Some(0),
         None,
+        None,
     ));
     let mut harness = Harness::builder()
         .with_size(egui::vec2(900.0, 400.0))

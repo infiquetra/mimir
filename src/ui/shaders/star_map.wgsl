@@ -21,6 +21,8 @@ struct Uniforms {
     // fragment exits must encode manually or linear colors
     // render dark and off-token (lesson of #640 P1-1).
     target_is_srgb: u32,
+    // Shader clock (seconds) for intel pulse rings (#647).
+    time_secs: f32,
 };
 
 // Exact sRGB curve from egui-wgpu's egui.wgsl
@@ -48,6 +50,7 @@ struct StarVsOut {
     @location(0) uv: vec2<f32>,
     @location(1) color: vec4<f32>,
     @location(2) flags: f32,
+    @location(3) threat: f32,
 };
 
 fn quad_corner(vertex_index: u32) -> vec2<f32> {
@@ -68,6 +71,7 @@ fn star_vs(
     @location(1) size_px: f32,
     @location(2) color: vec4<f32>,
     @location(3) flags: f32,
+    @location(4) threat: f32,
 ) -> StarVsOut {
     var out: StarVsOut;
     let corner = quad_corner(vertex_index);
@@ -84,6 +88,7 @@ fn star_vs(
     out.uv = corner * 0.5 + 0.5;
     out.color = color;
     out.flags = flags;
+    out.threat = threat;
     return out;
 }
 
@@ -98,6 +103,18 @@ fn star_fs(in: StarVsOut) -> @location(0) vec4<f32> {
     let glow = pow(max(0.0, 1.0 - d), 2.2) * 0.55;
     var rgb = in.color.rgb;
     var alpha = clamp(core + glow, 0.0, 1.0) * in.color.a;
+    if (in.threat > 0.01) {
+        // Expanding intel pulse ring (#647): radius cycles
+        // outward and fades, strength scaled by the decayed
+        // threat score. The pulse luminance is added
+        // equally to every channel, so it reads as a
+        // brightening wash over the CPU-tinted base.
+        let cycle = fract(uniforms.time_secs * 0.45);
+        let ring_r = 0.25 + cycle * 0.70;
+        let pulse = smoothstep(0.09, 0.01, abs(d - ring_r)) * (1.0 - cycle) * in.threat;
+        rgb = rgb + pulse * 0.9;
+        alpha = max(alpha, pulse);
+    }
     if (in.flags > 0.5) {
         // Selection ring at the billboard rim.
         let ring = smoothstep(0.10, 0.02, abs(d - 0.86));

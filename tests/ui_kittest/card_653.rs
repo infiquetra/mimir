@@ -59,10 +59,10 @@ fn bounds_checker_rejects_deliberately_offscreen_and_cutoff_widgets() {
 
 #[test]
 fn every_view_structural_contract_at_both_viewports() {
-    assert_eq!(View::ALL.len(), 16);
+    assert_eq!(View::ALL.len(), 17);
     // One-time process catalogue parses happen before
     // the clock (production startup pays them once);
-    // the budget below measures the 32 frame renders.
+    // the budget below measures the 34 frame renders.
     harness::warm_shared_catalogues();
     let started = Instant::now();
     for size in harness::VIEWPORTS {
