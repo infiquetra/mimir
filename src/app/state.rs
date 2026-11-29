@@ -1606,6 +1606,16 @@ pub struct AppState {
     pub recent_log_events: Vec<LogEvent>,
     pub clipboard_suggestion: Option<ClipboardKind>,
     pub clipboard_last_hash: u64,
+    // Multi-viewport pop-out state (#656): detach flags
+    // and saved `[x, y, width, height]` geometry for
+    // Fittings, Combat AAR, Star Map, and Intel. This is
+    // workspace (window arrangement) state like the
+    // tiles layout shell-side: it carries no character
+    // data, so character switches keep pop-outs open
+    // while the payloads they render clear at the
+    // #641/#647 sites. Persisted by the shell through
+    // `app_settings` in live mode only.
+    pub viewports: crate::app::viewports::ViewportState,
 }
 
 /// Cap for the session-only recent log-event ring.
@@ -3529,6 +3539,53 @@ mod tests {
         assert_eq!(state.active_character_id, Some(1));
         assert!(state.intel.threat_map(now + 60).is_empty());
         assert!(state.intel_channel_filter.is_none());
+    }
+
+    // #656 hygiene: pop-out detach flags and geometry are
+    // workspace arrangement, not character data. They
+    // survive a character switch (the window keeps
+    // showing, now for the new pilot) while the payload
+    // inside - derived intel here - still clears at the
+    // switch like every per-character surface, so a
+    // popped-out Intel window can never render the
+    // previous pilot's threats.
+    #[test]
+    fn popout_windows_survive_switch_while_payload_clears() {
+        let mut state = AppState::new(false);
+        state.characters = vec![row(1, "Aria Voss"), row(2, "Marcus Hale")];
+        state.set_active_character(1);
+        let now = 1_700_000_000;
+        state.intel.seed_demo(now);
+        assert!(!state.intel.threat_map(now + 60).is_empty());
+        assert!(state.viewports.detach(View::Intel));
+        assert!(state.viewports.detach(View::Fittings));
+        state.viewports.record_geometry(
+            View::Intel,
+            crate::app::viewports::ViewportGeometry::new(10.0, 20.0, 900.0, 700.0),
+        );
+
+        state.set_active_character(2);
+        assert!(
+            state.viewports.is_detached(View::Intel),
+            "window arrangement is not per-character state"
+        );
+        assert!(state.viewports.is_detached(View::Fittings));
+        assert_eq!(
+            state.viewports.geometry(View::Intel).to_array(),
+            [10.0, 20.0, 900.0, 700.0]
+        );
+        assert!(
+            state.intel.threat_map(now + 60).is_empty(),
+            "the popped-out payload cleared with the pilot"
+        );
+
+        // Mode switches also keep arrangement only; the
+        // shell restores the persisted live set on demo
+        // exit beside the tiles layout.
+        state.reset_for_mode_switch();
+        assert!(state.viewports.is_detached(View::Intel));
+        assert!(state.viewports.redock(View::Intel));
+        assert!(!state.viewports.is_detached(View::Intel));
     }
 
     #[test]

@@ -72,3 +72,12 @@ tempfile = "3"
 # jsonwebtoken/rust_crypto; pinned to the same majors. Never in release.
 rsa = "0.10"
 p256 = { version = "0.14", features = ["ecdsa"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Menu-bar tray (#656): macOS-only by contract so Linux
+# ubuntu-latest CI never needs libgtk-3-dev or
+# libappindicator. Non-macOS targets compile the
+# headless-safe no-op backend in src/app/tray.rs.
+# Fresh pin verified this session: `cargo info tray-icon`
+# resolved 0.27.0; see docs/engineering-journal/DECISIONS.md.
+tray-icon = "0.27"

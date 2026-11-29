@@ -205,6 +205,44 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
         }
     });
 
+    // --- Pop-out windows & tray (#656) ---
+    super::widgets::card(ui, |ui| {
+        super::widgets::section_title(ui, "Pop-out windows");
+        ui.label(
+            "Open a workspace in its own window (handy on a second monitor). \
+             Closing that window, or its Redock button, returns the pane here.",
+        );
+        for view in crate::app::viewports::POPOUT_VIEWS {
+            let mut detached = state.viewports.is_detached(view);
+            if ui
+                .add(egui::Checkbox::new(
+                    &mut detached,
+                    format!("{} in its own window", view.label()),
+                ))
+                .changed()
+            {
+                tracing::info!(
+                    "[UI] pop-out toggle view={} detached={}",
+                    view.label(),
+                    detached
+                );
+                state.viewports.set_detached(view, detached);
+                state.status_message = if detached {
+                    format!("{} popped out into its own window.", view.label())
+                } else {
+                    format!("{} redocked into the main window.", view.label())
+                };
+            }
+        }
+        ui.label(format!(
+            "Menu-bar tray status: {}",
+            crate::app::tray::TrayStatus::from_state(state).line()
+        ));
+        if state.demo {
+            ui.label("Pop-out placement is remembered only in live mode.");
+        }
+    });
+
     // --- Static data (SDE over HTTP) ---
     super::widgets::card(ui, |ui| {
         super::widgets::section_title(ui, "Static data (SDE)");

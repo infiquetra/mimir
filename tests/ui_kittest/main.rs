@@ -17,6 +17,7 @@ mod exploration;
 mod intel_overlay;
 mod mining_hud;
 mod pantry;
+mod popouts;
 mod radial_fit;
 mod sankey_dag;
 mod starmap;
