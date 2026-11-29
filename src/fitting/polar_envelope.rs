@@ -747,9 +747,18 @@ mod tests {
                 std::hint::black_box(build_grid(&params, 40.0, 3_000.0));
                 best = best.min(started.elapsed());
             }
+            // The 0.5ms capability budget is a RELEASE
+            // contract (enforced by the CI release step,
+            // the #645 starmap pattern); debug keeps a 5ms
+            // regression tripwire so shared CI CPUs in
+            // unoptimized builds cannot flake it.
+            #[cfg(not(debug_assertions))]
+            let budget = std::time::Duration::from_micros(500);
+            #[cfg(debug_assertions)]
+            let budget = std::time::Duration::from_micros(5_000);
             assert!(
-                best < std::time::Duration::from_micros(500),
-                "64x64 grid best-of-25 was {best:?}, budget 0.5ms"
+                best < budget,
+                "64x64 grid best-of-25 was {best:?}, budget {budget:?}"
             );
         }
     }
