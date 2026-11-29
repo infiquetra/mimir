@@ -56,6 +56,10 @@ egui-snarl = "0.13"
 # uniform upload layouts for the instanced wgpu canvas.
 kiddo = "6.3"
 glam = "0.34"
+# Combat AAR (#641): synchronized egui_plot timeline scrubber.
+# egui_plot 0.38.0's vendored Cargo.toml depends on egui 0.37,
+# matching the shipped eframe/egui stack (verified fresh).
+egui_plot = "0.38"
 
 [dev-dependencies]
 # Star Map (#645): `naga` validates `star_map.wgsl` in the

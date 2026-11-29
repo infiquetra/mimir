@@ -275,6 +275,18 @@ enum BackendMsg {
     LogEvent(LogEvent),
     /// Human-readable daemon status label from the log-worker thread.
     DaemonStatus(String),
+    /// Explicit-CTA AI coaching finished (#641). Fenced by
+    /// `generation` against mode switches and newer requests.
+    AarAiFinished {
+        generation: u64,
+        outcome: Result<crate::ai::CoachingOutcome, String>,
+    },
+    /// BYOK keyring write finished (#641): presence only,
+    /// never the key value.
+    AarKeyUpdated {
+        present: bool,
+        error: Option<String>,
+    },
 }
 
 /// Outcome of one background SDE sync, carried by `BackendMsg::SdeSynced`.
@@ -1615,6 +1627,15 @@ impl MimirApp {
                 Err(e) => tracing::warn!("[DEMO] bundle load failed: {}", e),
             }
             crate::demo::data::seed_demo_state(&mut state);
+        } else {
+            // One keyring presence probe at startup (#641):
+            // presence boolean only, never the key value.
+            use crate::ai::SecretStore as _;
+            state.combat_aar.ai_key_present = crate::ai::KeyringSecretStore.has_key();
+            tracing::debug!(
+                "[AI] byok key presence probed present={}",
+                state.combat_aar.ai_key_present
+            );
         }
         // Background Dogma warm-up (#648 repair): the shared
         // OnceLock catalogue parses off-thread; Mining reads the
@@ -3244,6 +3265,44 @@ impl MimirApp {
                     tracing::debug!("[DAEMON] daemon status update");
                     self.state.daemon_status = label;
                 }
+                BackendMsg::AarAiFinished {
+                    generation,
+                    outcome,
+                } => {
+                    if self.state.demo || generation != self.state.combat_aar.ai_generation {
+                        tracing::debug!("[AI] dropping stale coaching landing");
+                        continue;
+                    }
+                    self.state.combat_aar.ai_in_flight = false;
+                    match outcome {
+                        Ok(outcome) => {
+                            tracing::info!(
+                                "[AI] coaching landed candidates={} rejections={}",
+                                outcome.candidates.len(),
+                                outcome.rejections.len()
+                            );
+                            self.persist_aar_outcome(&outcome);
+                            self.state.combat_aar.ai_summary = Some(outcome.summary);
+                            self.state.combat_aar.ai_candidates = outcome.candidates;
+                            self.state.combat_aar.ai_rejections = outcome.rejections;
+                            self.state.combat_aar.ai_error = None;
+                        }
+                        Err(message) => {
+                            tracing::warn!("[AI] coaching failed: {}", message);
+                            self.state.combat_aar.ai_error = Some(message);
+                        }
+                    }
+                }
+                BackendMsg::AarKeyUpdated { present, error } => {
+                    if self.state.demo {
+                        continue;
+                    }
+                    self.state.combat_aar.ai_key_present = present;
+                    if let Some(message) = error {
+                        self.state.combat_aar.ai_error = Some(message);
+                    }
+                    tracing::debug!("[AI] key presence updated present={}", present);
+                }
             }
         }
         // Drain logout/delete FIRST so any active-character promotion runs
@@ -3490,10 +3549,221 @@ impl MimirApp {
             self.try_spawn_sde_sync();
         }
         self.drain_exploration_requests();
+        self.drain_aar_ai_requests();
         if self.state.corporation_fetch_requested {
             self.start_corporation_fetch();
         }
         self.sync_daemon_state();
+    }
+
+    /// Drain Combat AAR AI requests (#641): keyring writes on
+    /// the blocking pool, coaching on the async runtime. Demo
+    /// mode never spawns either (zero disk, zero network);
+    /// the view's buttons are disabled there and this drain
+    /// is the backstop. Key material moves out of state and
+    /// is cleared in this same frame; it is never logged.
+    fn drain_aar_ai_requests(&mut self) {
+        use crate::ai::SecretStore as _;
+        if self.state.combat_aar.ai_key_save_requested {
+            self.state.combat_aar.ai_key_save_requested = false;
+            let draft = std::mem::take(&mut self.state.combat_aar.ai_key_draft);
+            if self.state.demo {
+                tracing::debug!("[AI] key save dropped in demo mode");
+            } else if let Some(runtime) = self.runtime.as_ref() {
+                let tx = self.tx.clone();
+                runtime.spawn_blocking(move || {
+                    let store = crate::ai::KeyringSecretStore;
+                    let error = store.set_key(&draft).err();
+                    tx.send(BackendMsg::AarKeyUpdated {
+                        present: store.has_key(),
+                        error,
+                    });
+                });
+            }
+        }
+        if self.state.combat_aar.ai_key_delete_requested {
+            self.state.combat_aar.ai_key_delete_requested = false;
+            self.state.combat_aar.ai_key_draft.clear();
+            if self.state.demo {
+                tracing::debug!("[AI] key delete dropped in demo mode");
+            } else if let Some(runtime) = self.runtime.as_ref() {
+                let tx = self.tx.clone();
+                runtime.spawn_blocking(move || {
+                    let store = crate::ai::KeyringSecretStore;
+                    let error = store.delete_key().err();
+                    tx.send(BackendMsg::AarKeyUpdated {
+                        present: store.has_key(),
+                        error,
+                    });
+                });
+            }
+        }
+        if !self.state.combat_aar.ai_generate_requested {
+            return;
+        }
+        self.state.combat_aar.ai_generate_requested = false;
+        if self.state.demo {
+            self.state.combat_aar.ai_error =
+                Some("Demo mode: AI coaching is offline and nothing was sent.".to_string());
+            tracing::debug!("[AI] coaching dropped in demo mode");
+            return;
+        }
+        if self.state.combat_aar.ai_in_flight {
+            tracing::debug!("[AI] coaching already in flight; extra request dropped");
+            return;
+        }
+        let (Some(runtime), Some(types)) = (self.runtime.as_ref(), self.fitting_types.clone())
+        else {
+            self.state.combat_aar.ai_error =
+                Some("AI coaching is unavailable in this session.".to_string());
+            return;
+        };
+        let Some(encounter) = self
+            .state
+            .combat_aar
+            .encounters
+            .get(self.state.combat_aar.selected_encounter)
+            .cloned()
+        else {
+            self.state.combat_aar.ai_error =
+                Some("Select an encounter before generating coaching.".to_string());
+            return;
+        };
+        let config = crate::ai::AiConfig {
+            mode: self.state.combat_aar.ai_mode,
+            base_url: self.state.combat_aar.ai_base_url.trim().to_string(),
+            model: self.state.combat_aar.ai_model.trim().to_string(),
+            timeout_seconds: 60,
+        };
+        let actors: Vec<String> = encounter
+            .incoming_actors()
+            .iter()
+            .map(|actor| {
+                format!(
+                    "{} dealt {} incoming damage",
+                    actor.display_name,
+                    crate::combat_aar::format_tenths(actor.damage_tenths)
+                )
+            })
+            .collect();
+        let request = crate::ai::CoachingRequest {
+            encounter_label: encounter
+                .started_at
+                .clone()
+                .unwrap_or_else(|| "Untimed encounter".to_string()),
+            evidence_summary: format!(
+                "Incoming {} / outgoing {} over {}s. {}",
+                crate::combat_aar::format_tenths(encounter.total_incoming_tenths()),
+                crate::combat_aar::format_tenths(encounter.total_outgoing_tenths()),
+                encounter.duration_seconds(),
+                actors.join("; ")
+            ),
+            baseline_eft: None,
+        };
+        self.state.combat_aar.ai_in_flight = true;
+        self.state.combat_aar.ai_generation = self.state.combat_aar.ai_generation.wrapping_add(1);
+        let generation = self.state.combat_aar.ai_generation;
+        let tx = self.tx.clone();
+        tracing::info!("[AI] coaching spawned from explicit action");
+        runtime.spawn(async move {
+            let transport = crate::ai::ReqwestTransport;
+            let secrets = crate::ai::KeyringSecretStore;
+            let outcome = crate::ai::generate_coaching(
+                &config,
+                &transport,
+                &secrets,
+                types.as_ref(),
+                &request,
+            )
+            .await
+            .map_err(|error| error.to_string());
+            tx.send(BackendMsg::AarAiFinished {
+                generation,
+                outcome,
+            });
+        });
+    }
+
+    /// Persist one landed coaching outcome off the UI thread
+    /// (#641): the report row freezes its evidence snapshot
+    /// at first insert; candidates land in their own table.
+    /// Demo never reaches here (landings drop in demo).
+    fn persist_aar_outcome(&self, outcome: &crate::ai::CoachingOutcome) {
+        let (Some(backends), Some(runtime), Some(character_id)) = (
+            self.backends.as_ref(),
+            self.runtime.as_ref(),
+            self.state.active_character_id,
+        ) else {
+            return;
+        };
+        let Some(encounter) = self
+            .state
+            .combat_aar
+            .encounters
+            .get(self.state.combat_aar.selected_encounter)
+        else {
+            return;
+        };
+        let encounter_key = encounter
+            .started_at
+            .clone()
+            .unwrap_or_else(|| "untimed".to_string());
+        let evidence_json = serde_json::json!({
+            "encounter": encounter_key,
+            "incomingTenths": encounter.total_incoming_tenths(),
+            "outgoingTenths": encounter.total_outgoing_tenths(),
+            "eventCount": encounter.events.len(),
+            "generatedAtUnix": self.state.now_utc().timestamp(),
+        })
+        .to_string();
+        let report_json = serde_json::json!({ "summary": outcome.summary }).to_string();
+        let candidates: Vec<(String, String)> = outcome
+            .candidates
+            .iter()
+            .enumerate()
+            .map(|(index, candidate)| {
+                (
+                    format!("candidate-{index}"),
+                    serde_json::json!({
+                        "name": candidate.name,
+                        "rationale": candidate.rationale,
+                        "warnings": candidate.warnings,
+                        "hull": candidate.inventory.hull_name,
+                    })
+                    .to_string(),
+                )
+            })
+            .collect();
+        let created_at = self.state.now_utc().timestamp();
+        let db = backends.db.clone();
+        runtime.spawn_blocking(move || {
+            let Ok(conn) = db.lock() else {
+                tracing::warn!("[AAR] report persist skipped: db lock poisoned");
+                return;
+            };
+            match crate::storage::repositories::save_aar_report(
+                &conn,
+                character_id,
+                &encounter_key,
+                &evidence_json,
+                &report_json,
+                created_at,
+            ) {
+                Ok(report_id) => {
+                    for (key, payload) in &candidates {
+                        if let Err(error) = crate::storage::repositories::save_aar_candidate(
+                            &conn, report_id, key, payload, created_at,
+                        ) {
+                            tracing::warn!("[AAR] candidate persist failed: {}", error);
+                        }
+                    }
+                    tracing::info!("[AAR] report persisted candidates={}", candidates.len());
+                }
+                Err(error) => {
+                    tracing::warn!("[AAR] report persist failed: {}", error);
+                }
+            }
+        });
     }
 
     /// Drain exploration requests (#646 repair) on the blocking
@@ -6858,6 +7128,28 @@ impl MimirApp {
                 )
             }
             View::Corporation => ui::corporation::show(ui, &mut self.state, &self.resolver),
+            View::CombatAar => {
+                if self.dogma_catalogue.is_none() {
+                    if let Some(receiver) = &self.dogma_receiver {
+                        if let Ok(landed) = receiver.try_recv() {
+                            tracing::debug!(
+                                "[AAR] shared dogma catalogue landed ready={}",
+                                landed.is_some()
+                            );
+                            self.dogma_load_failed = landed.is_none();
+                            self.dogma_catalogue = landed;
+                        }
+                    }
+                }
+                ui::combat_aar::show(
+                    ui,
+                    &mut self.state,
+                    &self.resolver,
+                    self.fitting_types.as_deref(),
+                    self.dogma_catalogue.as_deref(),
+                    self.wgpu_formats,
+                )
+            }
             View::StarMap => {
                 if self.starmap_load_failed {
                     ui.heading("Star Map");
@@ -7707,8 +7999,10 @@ mod tests {
         assert_eq!(view_key_hint(View::Corporation), "\u{b7}");
         // Star Map (card #645) likewise: rail and Quick-Sight only.
         assert_eq!(view_key_hint(View::StarMap), "\u{b7}");
+        // Combat AAR (card #641) likewise takes no single key.
+        assert_eq!(view_key_hint(View::CombatAar), "\u{b7}");
         let mut hints: Vec<&str> = View::ALL.iter().map(|v| view_key_hint(*v)).collect();
-        assert_eq!(hints.len(), 15);
+        assert_eq!(hints.len(), 16);
         hints.sort_unstable();
         hints.dedup();
         assert_eq!(
@@ -9623,7 +9917,7 @@ mod tests {
 
     #[test]
     fn full_shell_smoke_renders_every_view_without_panic() {
-        assert_eq!(View::ALL.len(), 15);
+        assert_eq!(View::ALL.len(), 16);
         let mut app = MimirApp::new(true, Arc::new(Mutex::new(Vec::new())), None, None);
         let ctx = egui::Context::default();
         for view in View::ALL {

@@ -233,6 +233,14 @@ pub struct DesignTokens {
     pub starmap_orbit_sensitivity: f32,
     pub starmap_zoom_sensitivity: f32,
     pub starmap_cull_margin_px: f32,
+    // Combat AAR geometry (#641): timeline plot heights,
+    // damage-share bar, and scrubber thumb stroke resolve
+    // through these fields like every other canvas.
+    pub aar_plot_height: f32,
+    pub aar_plot_height_compact: f32,
+    pub aar_bar_height: f32,
+    pub aar_bar_min_width: f32,
+    pub aar_scrub_stroke: f32,
 }
 
 impl DesignTokens {
@@ -369,6 +377,11 @@ impl DesignTokens {
             starmap_orbit_sensitivity: 0.0055,
             starmap_zoom_sensitivity: 0.0012,
             starmap_cull_margin_px: 20.0,
+            aar_plot_height: 150.0,
+            aar_plot_height_compact: 110.0,
+            aar_bar_height: 14.0,
+            aar_bar_min_width: 120.0,
+            aar_scrub_stroke: 1.5,
             typography: Typography {
                 heading: 18.0,
                 body: 13.5,

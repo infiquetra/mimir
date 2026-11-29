@@ -8,6 +8,7 @@
 mod harness;
 
 mod card_653;
+mod combat_aar;
 mod corporation;
 mod depth_validation;
 mod exploration;

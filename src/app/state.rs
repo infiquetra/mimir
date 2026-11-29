@@ -53,10 +53,11 @@ pub enum View {
     Mining,
     Corporation,
     StarMap,
+    CombatAar,
 }
 
 impl View {
-    pub const ALL: [View; 15] = [
+    pub const ALL: [View; 16] = [
         View::Dashboard,
         View::Characters,
         View::Skills,
@@ -72,6 +73,7 @@ impl View {
         View::Mining,
         View::Corporation,
         View::StarMap,
+        View::CombatAar,
     ];
 
     pub fn label(&self) -> &'static str {
@@ -91,6 +93,7 @@ impl View {
             View::Mining => "Mining",
             View::Corporation => "Corporation",
             View::StarMap => "Star Map",
+            View::CombatAar => "Combat AAR",
         }
     }
 
@@ -131,6 +134,7 @@ impl View {
             "mine" | "mining" => Some(View::Mining),
             "corp" => Some(View::Corporation),
             "map" | "starmap" | "star-map" => Some(View::StarMap),
+            "aar" | "combat" | "combat-aar" => Some(View::CombatAar),
             _ => None,
         }
     }
@@ -485,6 +489,87 @@ pub enum WaypointWriteOutcome {
     Sent,
     NeedsReauthorize,
     Failed,
+}
+
+/// Combat AAR tabs (#641). `Damage` is the offline-first
+/// landing tab: it renders fully with AI and zKillboard
+/// unreachable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AarTab {
+    #[default]
+    Damage,
+    Timeline,
+    FitComparison,
+    Coaching,
+}
+
+impl AarTab {
+    pub fn label(&self) -> &'static str {
+        match self {
+            AarTab::Damage => "Damage",
+            AarTab::Timeline => "Timeline",
+            AarTab::FitComparison => "Fit comparison",
+            AarTab::Coaching => "AI coaching",
+        }
+    }
+}
+
+/// One telemetry sample for timeline series the combat
+/// log itself does not carry (capacitor, range). Live
+/// logs yield none — EVE gamelogs record neither — so
+/// those plots honestly report "not recorded"; the demo
+/// fixture supplies samples so goldens exercise them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AarTelemetrySample {
+    pub second: f64,
+    pub capacitor_percent: Option<f64>,
+    pub range_km: Option<f64>,
+}
+
+/// Combat AAR view-local state (#641). Encounters derive
+/// from the session log ring through the domain parser;
+/// the cache key fences rebuilds so a frame never
+/// re-segments unchanged input. AI fields hold drafts and
+/// the last outcome only — never key material (the key
+/// draft is spent into the keyring and cleared in the
+/// same frame it is submitted).
+#[derive(Debug, Clone, Default)]
+pub struct CombatAarUiState {
+    pub tab: AarTab,
+    pub encounters: Vec<crate::combat_aar::Encounter>,
+    pub selected_encounter: usize,
+    /// `(log event count, daemon event count, demo stamp)`
+    /// the encounters were segmented from.
+    pub cache_key: Option<(usize, usize, u64)>,
+    /// Bumped by demo seeding so fixture encounters
+    /// rebuild even at equal ring lengths.
+    pub demo_stamp: u64,
+    pub killmail_attackers: Vec<crate::combat_aar::KillmailAttackerInput>,
+    pub killmail_searched: bool,
+    pub telemetry: Vec<AarTelemetrySample>,
+    pub scrub_seconds: f64,
+    pub pilot_defense: Option<crate::combat_aar::DefenseProfile>,
+    pub baseline_fit: Option<crate::combat_aar::FitInventory>,
+    pub candidate_fit: Option<crate::combat_aar::FitInventory>,
+    pub candidate_label: Option<String>,
+    pub bom_mode: crate::combat_aar::BomMode,
+    pub hangar_spares: std::collections::HashMap<i64, i64>,
+    // AI coaching drafts + outcome (no secrets held).
+    pub ai_mode: crate::ai::AiMode,
+    pub ai_base_url: String,
+    pub ai_model: String,
+    pub ai_key_draft: String,
+    pub ai_key_present: bool,
+    pub ai_key_save_requested: bool,
+    pub ai_key_delete_requested: bool,
+    pub ai_generate_requested: bool,
+    pub ai_in_flight: bool,
+    pub ai_generation: u64,
+    pub ai_summary: Option<String>,
+    pub ai_candidates: Vec<crate::ai::ValidatedCandidate>,
+    pub ai_rejections: Vec<crate::ai::CandidateRejection>,
+    pub ai_error: Option<String>,
+    pub ai_selected_candidate: usize,
 }
 
 /// How one fitting write ended (design section 8). `Saved`
@@ -1250,6 +1335,10 @@ pub struct AppState {
     pub starmap_waypoint_in_flight: Option<WaypointWriteInFlight>,
     pub starmap_waypoint_generation: u64,
     pub starmap_waypoint_needs_reauthorize: bool,
+    // Combat AAR state (#641): parsed encounters, timeline
+    // scrub, fit-comparison selection, and AI coaching
+    // drafts/outcome. No secret material is ever stored here.
+    pub combat_aar: CombatAarUiState,
     // View-local skill-plan state (design section 7). The loaded
     // plans are storage-confirmed truth (or the demo applier's);
     // everything else is memory-only view state: selection,
@@ -1463,6 +1552,10 @@ impl AppState {
                 "Demo mode: log watcher and clipboard monitoring off.".to_string()
             } else {
                 "EVE logs watcher not started yet.".to_string()
+            },
+            combat_aar: CombatAarUiState {
+                ai_base_url: crate::ai::DEFAULT_LOCAL_BASE_URL.to_string(),
+                ..CombatAarUiState::default()
             },
             ..Self::default()
         }
@@ -2234,8 +2327,32 @@ impl AppState {
         // demo (or back into live) across a mode switch.
         self.recent_log_events.clear();
         self.daemon_event_count = 0;
+        self.clear_combat_aar_state();
         self.focus_search = false;
         self.reset_exploration_domain();
+    }
+
+    /// Clear encounter-derived Combat AAR state so one
+    /// mode's fights never render in the other. AI endpoint
+    /// drafts (URL/model/mode, no secrets) survive; any
+    /// in-flight generation is fenced by a generation bump.
+    pub fn clear_combat_aar_state(&mut self) {
+        let keep = (
+            self.combat_aar.ai_mode,
+            std::mem::take(&mut self.combat_aar.ai_base_url),
+            std::mem::take(&mut self.combat_aar.ai_model),
+            self.combat_aar.ai_key_present,
+        );
+        let generation = self.combat_aar.ai_generation.wrapping_add(1);
+        self.combat_aar = CombatAarUiState {
+            ai_mode: keep.0,
+            ai_base_url: keep.1,
+            ai_model: keep.2,
+            ai_key_present: keep.3,
+            ai_generation: generation,
+            ..CombatAarUiState::default()
+        };
+        tracing::debug!("[AAR] combat aar state cleared for mode switch");
     }
 
     /// Clear session-only mining view state (survey, cache, quotes,
@@ -2602,14 +2719,17 @@ mod tests {
         assert_eq!(View::Mining.previous(), View::Pantry);
         assert_eq!(View::Pantry.previous(), View::Exploration);
         assert_eq!(View::Exploration.previous(), View::Settings);
-        assert_eq!(View::ALL.len(), 15);
+        assert_eq!(View::ALL.len(), 16);
         // Corporation (#649) appends after Mining; Star Map
-        // (#645) appends last and wraps around. Indices 0-10
-        // are unchanged, so no view takes a new digit key.
+        // (#645) then Combat AAR (#641) append last and wrap
+        // around. Indices 0-10 are unchanged, so no view
+        // takes a new digit key.
         assert_eq!(View::Mining.next(), View::Corporation);
         assert_eq!(View::Corporation.next(), View::StarMap);
-        assert_eq!(View::StarMap.next(), View::Dashboard);
-        assert_eq!(View::Dashboard.previous(), View::StarMap);
+        assert_eq!(View::StarMap.next(), View::CombatAar);
+        assert_eq!(View::CombatAar.next(), View::Dashboard);
+        assert_eq!(View::Dashboard.previous(), View::CombatAar);
+        assert_eq!(View::CombatAar.previous(), View::StarMap);
         assert_eq!(View::StarMap.previous(), View::Corporation);
         assert_eq!(View::Corporation.previous(), View::Mining);
         assert_eq!(View::from_index(3), Some(View::Wallet));
@@ -2624,7 +2744,8 @@ mod tests {
         assert_eq!(View::from_index(12), Some(View::Mining));
         assert_eq!(View::from_index(13), Some(View::Corporation));
         assert_eq!(View::from_index(14), Some(View::StarMap));
-        assert_eq!(View::from_index(15), None);
+        assert_eq!(View::from_index(15), Some(View::CombatAar));
+        assert_eq!(View::from_index(16), None);
         assert_eq!(View::Wallet.index(), 3);
         assert_eq!(View::Assets.index(), 4);
         assert_eq!(View::Market.index(), 5);

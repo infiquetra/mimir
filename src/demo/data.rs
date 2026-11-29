@@ -1525,6 +1525,7 @@ pub fn seed_demo_state(state: &mut AppState) {
             tracing::debug!("[DEMO] seeded demo System Cost Index percent");
             seed_demo_mining(state);
             seed_demo_exploration(state);
+            seed_demo_combat_aar(state);
             state.status_message = "Demo mode: sample data, no network.".to_string();
             tracing::info!(
                 "[DEMO] seed complete characters={} summaries={}",
@@ -1545,6 +1546,233 @@ pub fn seed_demo_state(state: &mut AppState) {
             state.fittings = LoadState::Error(format!("Demo data failed to load: {e}"));
         }
     }
+}
+
+/// Seed one complete demo combat encounter (#641): gamelog
+/// damage lines through the same parser path as live logs
+/// (two named player attackers, one ship-type actor, one
+/// NPC, plus outgoing fire), a matching killmail attacker
+/// set for correlation, capacitor/range telemetry samples,
+/// a catalogue-grounded pilot defense, and baseline +
+/// candidate fits copied from the bundled demo fittings.
+/// In-memory only; AI and zKillboard stay fully off.
+fn seed_demo_combat_aar(state: &mut AppState) {
+    use crate::app::state::AarTelemetrySample;
+    use crate::combat_aar::{DefenseLayer, DefenseProfile, KillmailAttackerInput};
+    use crate::daemon::{LogEvent, LogEventKind, LogSource};
+    let Some(listener) = state.active_character().map(|c| c.name.clone()) else {
+        tracing::debug!("[DEMO] demo combat aar seed skipped: no active character");
+        return;
+    };
+    let anchor = state.now_utc() - chrono::Duration::hours(2);
+    let stamp = |second: i64| {
+        (anchor + chrono::Duration::seconds(second))
+            .format("%Y.%m.%d %H:%M:%S")
+            .to_string()
+    };
+    // (second, body) — totals: Artem 4200, Kite 3100,
+    // Sabre 1100, Watchman 1400 incoming; 3000 outgoing.
+    let mut lines: Vec<(i64, String)> = Vec::new();
+    let mut push = |second: i64, body: String| lines.push((second, body));
+    for i in 0..14 {
+        push(
+            2 + i * 6,
+            "300 from Artem S3 - 720mm Howitzer Artillery II - Penetrates".to_string(),
+        );
+    }
+    for i in 0..10 {
+        let weapon = if i % 2 == 0 {
+            "Scourge Light Missile"
+        } else {
+            "Mjolnir Light Missile"
+        };
+        push(4 + i * 9, format!("310 from Kite Mondeo - {weapon} - Hits"));
+    }
+    for i in 0..10 {
+        push(6 + i * 8, "110 from Sabre - Nova Rocket - Hits".to_string());
+    }
+    for i in 0..10 {
+        push(
+            8 + i * 8,
+            "140 from Serpentis Watchman - Inferno Light Missile - Hits".to_string(),
+        );
+    }
+    for i in 0..12 {
+        push(
+            3 + i * 7,
+            "250 to Artem S3 - Scourge Heavy Missile - Smashes".to_string(),
+        );
+    }
+    // Final blow: Kite Mondeo lands the last incoming hit.
+    push(
+        96,
+        "310 from Kite Mondeo - Scourge Light Missile - Wrecks".to_string(),
+    );
+    lines.sort_by_key(|(second, _)| *second);
+    for (second, body) in lines {
+        state.recent_log_events.push(LogEvent {
+            source: LogSource::GameLog,
+            kind: LogEventKind::Combat,
+            timestamp: Some(stamp(second)),
+            listener: Some(listener.clone()),
+            channel: None,
+            speaker: None,
+            body,
+        });
+    }
+    state.combat_aar.demo_stamp = state.combat_aar.demo_stamp.wrapping_add(1);
+    state.combat_aar.cache_key = None;
+    state.combat_aar.killmail_searched = true;
+    state.combat_aar.killmail_attackers = vec![
+        KillmailAttackerInput {
+            character_name: Some("Artem S3".to_string()),
+            ship_name: Some("Hurricane".to_string()),
+            weapon_name: Some("720mm Howitzer Artillery II".to_string()),
+            damage_done_tenths: 42_000,
+            final_blow: false,
+            is_player: true,
+            sort_key: 1,
+        },
+        KillmailAttackerInput {
+            character_name: Some("Kite Mondeo".to_string()),
+            ship_name: Some("Jackdaw".to_string()),
+            weapon_name: Some("Scourge Light Missile".to_string()),
+            damage_done_tenths: 34_100,
+            final_blow: true,
+            is_player: true,
+            sort_key: 2,
+        },
+        KillmailAttackerInput {
+            character_name: Some("Dax Rho".to_string()),
+            ship_name: Some("Sabre".to_string()),
+            weapon_name: Some("Nova Rocket".to_string()),
+            damage_done_tenths: 11_000,
+            final_blow: false,
+            is_player: true,
+            sort_key: 3,
+        },
+        KillmailAttackerInput {
+            character_name: Some("Pell Ivo".to_string()),
+            ship_name: Some("Sabre".to_string()),
+            weapon_name: None,
+            damage_done_tenths: 5_000,
+            final_blow: false,
+            is_player: true,
+            sort_key: 4,
+        },
+        KillmailAttackerInput {
+            character_name: None,
+            ship_name: Some("Serpentis Watchman".to_string()),
+            weapon_name: Some("Inferno Light Missile".to_string()),
+            damage_done_tenths: 14_000,
+            final_blow: false,
+            is_player: false,
+            sort_key: 5,
+        },
+    ];
+    state.combat_aar.telemetry = (0..=12)
+        .map(|i| {
+            let second = (i * 8) as f64;
+            AarTelemetrySample {
+                second,
+                capacitor_percent: Some(92.0 - (i as f64) * 4.5),
+                range_km: Some(45.0 - (i as f64) * 2.75),
+            }
+        })
+        .collect();
+    state.combat_aar.scrub_seconds = 48.0;
+    // Pilot defense from the bundled Rifter hull row
+    // (base HP + resonances; demo fit hull is a Rifter).
+    if let Ok(types) = crate::names::fitting_types::FittingTypes::load_bundled() {
+        if let Some(hull) = types.lookup_by_id(587) {
+            let layer = |hp: Option<f64>, res: [Option<f64>; 4]| DefenseLayer {
+                hp: hp.unwrap_or(0.0),
+                resists_percent: res.map(|r| (1.0 - r.unwrap_or(1.0)) * 100.0),
+            };
+            let profile = DefenseProfile {
+                shield: layer(
+                    hull.shield_capacity,
+                    [
+                        hull.shield_em_resonance,
+                        hull.shield_thermal_resonance,
+                        hull.shield_kinetic_resonance,
+                        hull.shield_explosive_resonance,
+                    ],
+                ),
+                armor: layer(
+                    hull.armor_hp,
+                    [
+                        hull.armor_em_resonance,
+                        hull.armor_thermal_resonance,
+                        hull.armor_kinetic_resonance,
+                        hull.armor_explosive_resonance,
+                    ],
+                ),
+                hull: layer(
+                    hull.hull_hp,
+                    [
+                        hull.hull_em_resonance,
+                        hull.hull_thermal_resonance,
+                        hull.hull_kinetic_resonance,
+                        hull.hull_explosive_resonance,
+                    ],
+                ),
+                tank_layer: 1,
+            };
+            state.combat_aar.pilot_defense = Some(profile);
+        }
+    }
+    // Baseline + candidate copied from bundled demo fittings.
+    if let LoadState::Ready(data) = &state.fittings {
+        if let Ok(list) = &data.fittings {
+            if let Ok(resolver) = demo_resolver() {
+                let mut inventories = list.iter().map(|fitting| {
+                    let group_for = |flag: &str| {
+                        use crate::combat_aar::InventoryGroup;
+                        if flag.starts_with("HiSlot") {
+                            InventoryGroup::High
+                        } else if flag.starts_with("MedSlot") {
+                            InventoryGroup::Medium
+                        } else if flag.starts_with("LoSlot") {
+                            InventoryGroup::Low
+                        } else if flag.starts_with("RigSlot") {
+                            InventoryGroup::Rig
+                        } else if flag.starts_with("SubSystemSlot") {
+                            InventoryGroup::Subsystem
+                        } else if flag == "DroneBay" {
+                            InventoryGroup::Drone
+                        } else if flag == "FighterBay" {
+                            InventoryGroup::Fighter
+                        } else {
+                            InventoryGroup::Cargo
+                        }
+                    };
+                    crate::combat_aar::FitInventory {
+                        hull_type_id: fitting.ship_type_id,
+                        hull_name: resolver.name(fitting.ship_type_id),
+                        fit_name: fitting.name.clone(),
+                        items: fitting
+                            .items
+                            .iter()
+                            .map(|item| crate::combat_aar::InventoryItem {
+                                type_id: item.type_id,
+                                name: resolver.name(item.type_id),
+                                group: group_for(&item.flag),
+                                quantity: item.quantity,
+                                charge_name: None,
+                                state_label: "Online".to_string(),
+                            })
+                            .collect(),
+                        complete: true,
+                    }
+                });
+                state.combat_aar.baseline_fit = inventories.next();
+                state.combat_aar.candidate_fit = inventories.next();
+                state.combat_aar.candidate_label = Some("Saved reference".to_string());
+            }
+        }
+    }
+    tracing::info!("[DEMO] demo combat encounter seeded attackers=5 telemetry=13");
 }
 
 /// Seed a realistic demo mining session (#648 repair): timestamped
