@@ -1739,6 +1739,139 @@ pub fn list_corp_revocations(
     Ok(keys)
 }
 
+// ---------------------------------------------------------------------------
+// Combat AAR reports (#641): frozen evidence + editable candidates
+// ---------------------------------------------------------------------------
+
+/// One stored AAR report row. `evidence_at_generation` is
+/// the frozen JSON snapshot from generation time.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AarReportRow {
+    pub report_id: i64,
+    pub character_id: i64,
+    pub encounter_key: String,
+    pub evidence_at_generation: String,
+    pub report_json: String,
+    pub created_at: i64,
+}
+
+/// Insert one AAR report, freezing `evidence_json` at
+/// insert. An existing `(character_id, encounter_key)`
+/// report keeps its original frozen evidence byte for
+/// byte; only `report_json` refreshes (re-analysis text),
+/// so no later write can rewrite history. Returns the
+/// report id either way.
+pub fn save_aar_report(
+    conn: &rusqlite::Connection,
+    character_id: i64,
+    encounter_key: &str,
+    evidence_json: &str,
+    report_json: &str,
+    created_at: i64,
+) -> AppResult<i64> {
+    tracing::debug!(
+        "[AAR] save_aar_report character_id={} encounter_key={}",
+        character_id,
+        encounter_key
+    );
+    conn.execute(
+        "INSERT INTO aar_reports \
+         (character_id, encounter_key, evidence_at_generation, report_json, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5) \
+         ON CONFLICT(character_id, encounter_key) \
+         DO UPDATE SET report_json = excluded.report_json",
+        params![
+            character_id,
+            encounter_key,
+            evidence_json,
+            report_json,
+            created_at
+        ],
+    )?;
+    let report_id: i64 = conn.query_row(
+        "SELECT report_id FROM aar_reports WHERE character_id = ?1 AND encounter_key = ?2",
+        params![character_id, encounter_key],
+        |row| row.get(0),
+    )?;
+    Ok(report_id)
+}
+
+/// Load one stored AAR report by character + encounter key.
+pub fn get_aar_report(
+    conn: &rusqlite::Connection,
+    character_id: i64,
+    encounter_key: &str,
+) -> AppResult<Option<AarReportRow>> {
+    tracing::debug!(
+        "[AAR] get_aar_report character_id={} encounter_key={}",
+        character_id,
+        encounter_key
+    );
+    let row = conn
+        .query_row(
+            "SELECT report_id, character_id, encounter_key, evidence_at_generation, \
+             report_json, created_at FROM aar_reports \
+             WHERE character_id = ?1 AND encounter_key = ?2",
+            params![character_id, encounter_key],
+            |row| {
+                Ok(AarReportRow {
+                    report_id: row.get(0)?,
+                    character_id: row.get(1)?,
+                    encounter_key: row.get(2)?,
+                    evidence_at_generation: row.get(3)?,
+                    report_json: row.get(4)?,
+                    created_at: row.get(5)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row)
+}
+
+/// Upsert one candidate comparison fit. Writes ONLY to
+/// `aar_candidates`; the parent report's frozen evidence
+/// column is structurally out of reach from here.
+pub fn save_aar_candidate(
+    conn: &rusqlite::Connection,
+    report_id: i64,
+    candidate_key: &str,
+    candidate_json: &str,
+    updated_at: i64,
+) -> AppResult<()> {
+    tracing::debug!(
+        "[AAR] save_aar_candidate report_id={} candidate_key={}",
+        report_id,
+        candidate_key
+    );
+    conn.execute(
+        "INSERT INTO aar_candidates (report_id, candidate_key, candidate_json, updated_at) \
+         VALUES (?1, ?2, ?3, ?4) \
+         ON CONFLICT(report_id, candidate_key) \
+         DO UPDATE SET candidate_json = excluded.candidate_json, \
+                       updated_at = excluded.updated_at",
+        params![report_id, candidate_key, candidate_json, updated_at],
+    )?;
+    Ok(())
+}
+
+/// List candidate keys + payloads for one report, key order.
+pub fn list_aar_candidates(
+    conn: &rusqlite::Connection,
+    report_id: i64,
+) -> AppResult<Vec<(String, String)>> {
+    tracing::debug!("[AAR] list_aar_candidates report_id={}", report_id);
+    let mut stmt = conn.prepare(
+        "SELECT candidate_key, candidate_json FROM aar_candidates \
+         WHERE report_id = ?1 ORDER BY candidate_key",
+    )?;
+    let rows = stmt
+        .query_map(params![report_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -248,3 +248,29 @@ CREATE INDEX IF NOT EXISTS idx_corp_cache_owner
     ON corp_cache (character_id, grant_generation);
 CREATE INDEX IF NOT EXISTS idx_corp_revocations_owner
     ON corp_revocations (character_id, grant_generation);
+-- Combat AAR reports (#641). `evidence_at_generation` is the
+-- FROZEN evidence snapshot recorded when the report was
+-- generated: it is written exactly once at insert and no
+-- code path updates it. Candidate comparison fits live in
+-- `aar_candidates`, so editing a candidate can never mutate
+-- the frozen evidence (fit-comparison spec §3.4). No token
+-- or API-key material is ever stored here.
+CREATE TABLE IF NOT EXISTS aar_reports (
+    report_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    character_id INTEGER NOT NULL,
+    encounter_key TEXT NOT NULL,
+    evidence_at_generation TEXT NOT NULL,
+    report_json TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (character_id, encounter_key)
+);
+CREATE TABLE IF NOT EXISTS aar_candidates (
+    report_id INTEGER NOT NULL,
+    candidate_key TEXT NOT NULL,
+    candidate_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (report_id, candidate_key),
+    FOREIGN KEY (report_id) REFERENCES aar_reports(report_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_aar_reports_character
+    ON aar_reports (character_id);
