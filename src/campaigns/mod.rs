@@ -1,4 +1,15 @@
-//! Campaigns (#650): FW + sovereignty campaign snapshot, honest ratios.
+//! Campaigns (#650): faction-warfare frontlines and
+//! sovereignty campaign trackers over the public ESI
+//! `/fw/systems/`, `/fw/stats/`, and
+//! `/sovereignty/campaigns/` lists. Structs bind
+//! strictly to the published OpenAPI 3.1 field sets —
+//! required fields are required, so schema drift fails
+//! the fetch (prior snapshot + error badge cover it)
+//! instead of rendering silent zeroes. Legion
+//! Freelance jobs/standings and Fractured Skies client
+//! progress are not exposed by ESI and are badged
+//! "In-Client Telemetry Only" in the UI; nothing here
+//! invents them. Every tracing line uses `[CAMPAIGNS]`.
 use serde::Deserialize;
 use std::collections::HashMap;
 
@@ -34,54 +45,48 @@ pub fn clamp_ratio(v: f64) -> f64 {
     }
 }
 
+/// One `/fw/systems/` row. Every field is required in
+/// the published schema, so none is `Option` here:
+/// drift must fail the fetch visibly, never render as
+/// a silent zero (#650 repair).
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct FwSystem {
     pub solar_system_id: i64,
-    #[serde(default)]
-    pub occupier_faction_id: Option<i64>,
-    #[serde(default)]
-    pub owner_faction_id: Option<i64>,
-    #[serde(default)]
-    pub contested: Option<String>,
-    #[serde(default)]
-    pub victory_points: Option<i64>,
-    #[serde(default)]
-    pub victory_points_threshold: Option<i64>,
+    pub occupier_faction_id: i64,
+    pub owner_faction_id: i64,
+    pub contested: String,
+    pub victory_points: i64,
+    pub victory_points_threshold: i64,
 }
 impl FwSystem {
     pub fn victory_ratio(&self) -> f64 {
-        match (self.victory_points, self.victory_points_threshold) {
-            (Some(vp), Some(th)) if th > 0 => clamp_ratio(vp as f64 / th as f64),
-            _ => 0.0,
+        if self.victory_points_threshold > 0 {
+            clamp_ratio(self.victory_points as f64 / self.victory_points_threshold as f64)
+        } else {
+            0.0
         }
     }
+    /// Only the published live-contest values count:
+    /// `captured` is a finished system, `uncontested`
+    /// is quiet — neither is a live frontline.
     pub fn is_contested(&self) -> bool {
-        self.contested
-            .as_deref()
-            .map(|c| c != "uncontested")
-            .unwrap_or(false)
+        matches!(self.contested.as_str(), "contested" | "vulnerable")
     }
 }
 #[derive(Debug, Clone, Deserialize, PartialEq, Default)]
 pub struct FwPeriod {
-    #[serde(default)]
-    pub yesterday: Option<i64>,
-    #[serde(default)]
-    pub last_week: Option<i64>,
-    #[serde(default)]
-    pub total: Option<i64>,
+    pub yesterday: i64,
+    pub last_week: i64,
+    pub total: i64,
 }
+/// One `/fw/stats/` row (all fields published-required).
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct FwFactionStats {
     pub faction_id: i64,
-    #[serde(default)]
-    pub pilots: Option<i64>,
-    #[serde(default)]
-    pub systems_controlled: Option<i64>,
-    #[serde(default)]
-    pub victory_points: Option<FwPeriod>,
-    #[serde(default)]
-    pub kills: Option<FwPeriod>,
+    pub pilots: i64,
+    pub systems_controlled: i64,
+    pub victory_points: FwPeriod,
+    pub kills: FwPeriod,
 }
 /// Strictly the published `/sovereignty/campaigns/`
 /// participant shape: `alliance_id` + `score`
@@ -170,14 +175,56 @@ impl CampaignSnapshot {
         v.truncate(n);
         v
     }
+    /// Hottest sovereignty campaigns by attacker
+    /// progress (Command Deck rows), progress first.
+    pub fn top_sov_campaigns(&self, n: usize) -> Vec<&SovCampaign> {
+        let mut v: Vec<&SovCampaign> = self.sov_campaigns.iter().collect();
+        v.sort_by(|a, b| {
+            b.attacker_score_ratio()
+                .partial_cmp(&a.attacker_score_ratio())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        v.truncate(n);
+        v
+    }
+}
+
+/// Display name for an FW faction id. The six
+/// faction-warfare factions are fixed game data; any
+/// other id is "Unknown Faction" — never rendered raw.
+pub fn faction_name(faction_id: i64) -> &'static str {
+    match faction_id {
+        500001 => "Caldari State",
+        500002 => "Minmatar Republic",
+        500003 => "Amarr Empire",
+        500004 => "Gallente Federation",
+        500010 => "Guristas Pirates",
+        500011 => "Angel Cartel",
+        _ => "Unknown Faction",
+    }
+}
+
+/// Relative snapshot age in intel-feed style (`just
+/// now`, `5m ago`, `1h 2m ago`), never raw seconds.
+fn age_label(age_secs: i64) -> String {
+    let age = age_secs.max(0);
+    if age < 60 {
+        "just now".to_string()
+    } else if age < 3600 {
+        format!("{}m ago", age / 60)
+    } else if age % 3600 < 60 {
+        format!("{}h ago", age / 3600)
+    } else {
+        format!("{}h {}m ago", age / 3600, (age % 3600) / 60)
+    }
 }
 
 pub fn staleness_label(now_unix: i64, fetched_at_unix: i64) -> String {
     let age = (now_unix - fetched_at_unix).max(0);
     if age > STALE_THRESHOLD_SECS {
-        format!("stale — updated {age}s ago")
+        format!("stale — updated {}", age_label(age))
     } else {
-        format!("updated {age}s ago")
+        format!("updated {}", age_label(age))
     }
 }
 pub fn is_stale(now_unix: i64, fetched_at_unix: i64) -> bool {
@@ -217,27 +264,49 @@ impl CampaignTracker {
 }
 
 pub fn demo_snapshot(now_unix: i64) -> CampaignSnapshot {
+    // Real FW frontline systems from the bundled
+    // universe (Tama, Amamake, Heydieles) so demo bars
+    // resolve offline and teach true geography.
     CampaignSnapshot {
         fw_systems: vec![
             FwSystem {
-                solar_system_id: 30000142,
-                occupier_faction_id: Some(500001),
-                owner_faction_id: Some(500001),
-                contested: Some("contested".into()),
-                victory_points: Some(2400),
-                victory_points_threshold: Some(3000),
+                solar_system_id: 30002813, // Tama
+                occupier_faction_id: 500004,
+                owner_faction_id: 500001,
+                contested: "contested".into(),
+                victory_points: 2400,
+                victory_points_threshold: 3000,
             },
             FwSystem {
-                solar_system_id: 30002659,
-                occupier_faction_id: Some(500002),
-                owner_faction_id: Some(500002),
-                contested: Some("vulnerable".into()),
-                victory_points: Some(600),
-                victory_points_threshold: Some(3000),
+                solar_system_id: 30002537, // Amamake
+                occupier_faction_id: 500003,
+                owner_faction_id: 500002,
+                contested: "vulnerable".into(),
+                victory_points: 600,
+                victory_points_threshold: 3000,
+            },
+            FwSystem {
+                solar_system_id: 30004979, // Heydieles
+                occupier_faction_id: 500001,
+                owner_faction_id: 500004,
+                contested: "contested".into(),
+                victory_points: 1500,
+                victory_points_threshold: 3000,
             },
         ],
         fw_stats: vec![],
-        sov_campaigns: vec![],
+        sov_campaigns: vec![SovCampaign {
+            campaign_id: 900001,
+            attackers_score: Some(0.35),
+            constellation_id: None,
+            defender_id: None,
+            defender_score: Some(0.65),
+            event_type: Some("ihub_defense".into()),
+            solar_system_id: Some(30002813),
+            start_time: None,
+            structure_id: None,
+            participants: vec![],
+        }],
         fetched_at_unix: now_unix,
     }
 }
@@ -260,9 +329,21 @@ mod tests {
         let defense: Vec<SovCampaign> = serde_json::from_str(r#"[{"attackers_score":0.4,"campaign_id":32833,"constellation_id":20000125,"defender_id":1695357456,"defender_score":0.6,"event_type":"station_defense","solar_system_id":30000856,"start_time":"2016-10-29T14:34:40Z","structure_id":61001096}]"#).unwrap();
         assert_eq!(defense[0].attacker_score_ratio(), 0.4);
         assert!(defense[0].participants.is_empty());
-        let s: FwSystem = serde_json::from_str(r#"{"solar_system_id":1}"#).unwrap();
-        assert_eq!(s.victory_ratio(), 0.0);
-        assert!(!s.is_contested());
+        // Strict binding: a row missing published-required
+        // fields must fail the fetch, never read as zeroes.
+        assert!(serde_json::from_str::<FwSystem>(r#"{"solar_system_id":1}"#).is_err());
+        assert!(serde_json::from_str::<FwSystem>(
+            r#"{"solar_system_id":1,"occupier_faction_id":500001,"owner_faction_id":500001,"contested":"uncontested"}"#
+        )
+        .is_err());
+        let captured: FwSystem = serde_json::from_str(
+            r#"{"solar_system_id":30002813,"occupier_faction_id":500004,"owner_faction_id":500001,"contested":"captured","victory_points":3000,"victory_points_threshold":3000}"#,
+        )
+        .unwrap();
+        assert!(!captured.is_contested(), "captured is finished, not live");
+        assert_eq!(faction_name(500001), "Caldari State");
+        assert_eq!(faction_name(500004), "Gallente Federation");
+        assert_eq!(faction_name(999999), "Unknown Faction");
     }
     #[test]
     fn campaigns_clamp_out_of_range() {
@@ -271,11 +352,11 @@ mod tests {
         assert_eq!(clamp_ratio(f64::NAN), 0.0);
         let s = FwSystem {
             solar_system_id: 1,
-            occupier_faction_id: None,
-            owner_faction_id: None,
-            contested: Some("contested".into()),
-            victory_points: Some(9999),
-            victory_points_threshold: Some(3000),
+            occupier_faction_id: 500001,
+            owner_faction_id: 500001,
+            contested: "contested".into(),
+            victory_points: 9999,
+            victory_points_threshold: 3000,
         };
         assert_eq!(s.victory_ratio(), 1.0);
     }
@@ -309,10 +390,14 @@ mod tests {
     fn campaigns_weights_and_staleness() {
         let snap = demo_snapshot(1000);
         let w = snap.contested_weights();
-        assert!((w[&30000142] - 0.8).abs() < 1e-6);
-        assert_eq!(staleness_label(1010, 1000), "updated 10s ago");
+        assert!((w[&30002813] - 0.8).abs() < 1e-6, "Tama demo weight");
+        assert_eq!(staleness_label(1010, 1000), "updated just now");
+        assert_eq!(staleness_label(1300, 1000), "updated 5m ago");
+        assert_eq!(staleness_label(4600, 1000), "stale — updated 1h ago");
         assert!(is_stale(3000, 1000));
-        assert_eq!(snap.top_contested(1)[0].solar_system_id, 30000142);
+        assert_eq!(snap.top_contested(1)[0].solar_system_id, 30002813);
+        assert_eq!(snap.top_contested(3).len(), 3);
+        assert_eq!(snap.top_sov_campaigns(1)[0].campaign_id, 900001);
     }
 }
 
@@ -325,7 +410,7 @@ mod error_isolation {
         t.on_success(demo_snapshot(1000));
         t.on_error("ESI 503".into(), 1100);
         assert!(t.snapshot.is_some());
-        assert_eq!(t.snapshot.as_ref().unwrap().fw_systems.len(), 2);
+        assert_eq!(t.snapshot.as_ref().unwrap().fw_systems.len(), 3);
         assert!(t.last_error.is_some());
         // refresh-unaffected contract: tracker error does not clear snapshot
         t.on_error("ESI 420".into(), 1200);

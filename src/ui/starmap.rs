@@ -382,7 +382,14 @@ fn toolbar(
                 state.starmap.camera.set_flatten_goal(1.0);
             }
         }
-        ui.separator();
+    });
+    // Dedicated second row (#650 repair): with five
+    // heatmap layers the wrapped row above can leave the
+    // location pill and intel badge a sliver of width at
+    // 1280x800 (the badge wrapped to one letter per line
+    // and pushed the canvas below the fold). Their own
+    // row can never squeeze.
+    ui.horizontal(|ui| {
         location_pill(ui, state, graph, location_link);
         // Intel pulse legend (#647): the coral rings on the
         // canvas are decayed threats from the Intel feed.

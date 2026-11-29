@@ -8,6 +8,7 @@
 //! by construction.
 
 use mimir::app::state::View;
+use mimir::starmap::graph::HeatmapMode;
 
 use crate::harness;
 
@@ -51,8 +52,25 @@ fn campaign_command_deck_structural_at_both_viewports() {
             );
         }
         assert!(
-            any_contains(&texts, "updated 0s ago"),
+            any_contains(&texts, "updated just now"),
             "pinned demo freshness age missing at {size:?}; texts: {texts:?}"
+        );
+        // Real demo frontline bars with resolved names
+        // and percentages (P1-1): no bar may fall back
+        // to the resolver's placeholder or a raw id.
+        for expected in ["Tama", "Amamake", "Heydieles", "80%", "20%"] {
+            assert!(
+                any_contains(&texts, expected),
+                "dashboard bar content {expected:?} missing at {size:?}"
+            );
+        }
+        assert!(
+            !any_contains(&texts, "Unknown Location"),
+            "known systems must resolve offline at {size:?}; texts: {texts:?}"
+        );
+        assert!(
+            !any_contains(&texts, "30002813"),
+            "raw system id rendered at {size:?}"
         );
         assert!(
             !any_contains(&texts, "Awaiting campaign data"),
@@ -64,6 +82,46 @@ fn campaign_command_deck_structural_at_both_viewports() {
         // fetch-originated error.
         assert!(harness.state().state.campaigns.snapshot.is_some());
         assert!(harness.state().state.campaigns.last_error.is_none());
+    }
+}
+
+fn text_min_y(harness: &egui_kittest::Harness<'_, mimir::MimirApp>, needle: &str) -> Option<f32> {
+    harness
+        .output()
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.galley.job.text.contains(needle) => Some(text.pos.y),
+            _ => None,
+        })
+        .fold(None, |acc: Option<f32>, y| {
+            Some(acc.map_or(y, |best| best.min(y)))
+        })
+}
+
+#[test]
+fn starmap_contested_layer_and_toolbar_fit_both_viewports() {
+    harness::warm_dogma();
+    for size in harness::VIEWPORTS {
+        let mut harness = harness::shell_harness(harness::demo_app(), size);
+        harness.state_mut().state.starmap.heatmap = HeatmapMode::Contested;
+        harness::show_view(&mut harness, View::StarMap);
+        harness::assert_structural(&harness, View::StarMap, size);
+        let texts = accesskit_texts(&harness);
+        assert!(
+            any_contains(&texts, "Contested Frontlines"),
+            "contested layer label missing at {size:?}"
+        );
+        // The 1280x800 regression (#650 P1-2): the intel
+        // badge wrapped into a one-letter column and
+        // pushed Find-system halfway down the window.
+        // The canvas header must start near the toolbar.
+        let find_y = text_min_y(&harness, "Find system")
+            .expect("Find system label must render as painter text");
+        assert!(
+            find_y < 340.0,
+            "Star Map canvas pushed below the fold at {size:?}: Find system at y={find_y}"
+        );
     }
 }
 

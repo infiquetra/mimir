@@ -263,12 +263,15 @@ enum BackendMsg {
         character_id: i64,
         result: SectionResult<Vec<crate::esi::models::CharacterMiningEntry>>,
     },
-    /// One corporation workspace round (card #649). Identity is
-    /// the stamped character plus `corporation_generation`; any
-    /// mismatch drops the whole message, never a partial merge.
+    /// One public campaigns snapshot round (#650):
+    /// applies on success, records the error on failure
+    /// (prior snapshot wins).
     CampaignsFetched {
         result: Result<crate::campaigns::CampaignSnapshot, String>,
     },
+    /// One corporation workspace round (card #649). Identity is
+    /// the stamped character plus `corporation_generation`; any
+    /// mismatch drops the whole message, never a partial merge.
     CorpFetched {
         generation: u64,
         character_id: i64,
@@ -5444,14 +5447,11 @@ impl MimirApp {
         });
     }
 
-    /// Spawn one corporation workspace round (card #649).
-    /// Step A snapshots the authority fence under a short lock,
-    /// Step B fetches ONLY fetch-eligible panels lock-free (an
-    /// ungranted panel issues zero network calls), and each
-    /// result lands through a fresh short lock: publish on
-    /// success, immediate revoke+purge on a 403, fenced cache
-    /// fallback on any other failure. The DB mutex is never
-    /// held across an await.
+    /// Spawn the public campaigns fetch (#650) when
+    /// due: live mode only, single flight, first load or
+    /// stale refresh under the failure backoff. The
+    /// three public GETs carry no character data; any
+    /// failure keeps the prior snapshot rendering.
     fn maybe_spawn_campaigns_fetch(&mut self) {
         // First load, or refresh once stale — always
         // under the failure backoff, so a persistent
@@ -5502,6 +5502,14 @@ impl MimirApp {
             tx.send(BackendMsg::CampaignsFetched { result });
         });
     }
+    /// Spawn one corporation workspace round (card #649).
+    /// Step A snapshots the authority fence under a short lock,
+    /// Step B fetches ONLY fetch-eligible panels lock-free (an
+    /// ungranted panel issues zero network calls), and each
+    /// result lands through a fresh short lock: publish on
+    /// success, immediate revoke+purge on a 403, fenced cache
+    /// fallback on any other failure. The DB mutex is never
+    /// held across an await.
     fn start_corporation_fetch(&mut self) {
         match corp_fetch_gate(
             self.state.demo,
@@ -8652,6 +8660,52 @@ mod tests {
             "{summary}"
         );
         assert!(summary.contains("Pilot Alpha dealt"), "{summary}");
+    }
+
+    // #650 repair (P2-3): a failing campaigns landing
+    // through the REAL shell drain keeps the prior
+    // snapshot, records the error + staleness, and
+    // leaves wallet/skills byte-untouched.
+    #[test]
+    fn campaigns_failed_landing_keeps_snapshot_and_other_sections() {
+        let mut app = MimirApp::new(false, Arc::new(Mutex::new(Vec::new())), None, None);
+        app.state.daemon_logs_enabled = false; // test isolation: never watch real EVE logs
+        let seeded = crate::campaigns::demo_snapshot(1000);
+        app.state.campaigns.on_success(seeded.clone());
+        app.campaigns_fetch_in_flight = true;
+        let wallet_before = format!("{:?}", app.state.wallet);
+        let skills_before = format!("{:?}", app.state.skills);
+        app.tx.send(BackendMsg::CampaignsFetched {
+            result: Err("ESI 503".to_string()),
+        });
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(shell_test_input(Vec::new()), |ui| {
+            app.show_shell_for_kittest(ui);
+        });
+        output.textures_delta.clear();
+        assert!(!app.campaigns_fetch_in_flight, "landing clears the flag");
+        assert_eq!(
+            app.state.campaigns.snapshot.as_ref(),
+            Some(&seeded),
+            "prior snapshot wins on failure"
+        );
+        assert_eq!(app.state.campaigns.last_error.as_deref(), Some("ESI 503"));
+        assert!(app.state.campaigns.failed_at_unix.is_some());
+        let label = crate::campaigns::staleness_label(
+            1000 + crate::campaigns::STALE_THRESHOLD_SECS + 60,
+            1000,
+        );
+        assert!(label.starts_with("stale"), "staleness badge data: {label}");
+        assert_eq!(
+            format!("{:?}", app.state.wallet),
+            wallet_before,
+            "wallet state untouched by campaigns failure"
+        );
+        assert_eq!(
+            format!("{:?}", app.state.skills),
+            skills_before,
+            "skills state untouched by campaigns failure"
+        );
     }
 
     // #641 repair (P2-8): log scan / view open fires
