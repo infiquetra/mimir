@@ -274,3 +274,14 @@ CREATE TABLE IF NOT EXISTS aar_candidates (
 );
 CREATE INDEX IF NOT EXISTS idx_aar_reports_character
     ON aar_reports (character_id);
+-- AI Pantry advisor report cache (#644, ADR-012). Additive only:
+-- one validated report per deterministic solver-snapshot
+-- fingerprint. `payload_json` holds names, counts, and ISK
+-- figures that already passed the hallucination guard; no
+-- token, API-key, or account material is ever stored here.
+CREATE TABLE IF NOT EXISTS ai_pantry_reports (
+    snapshot_sha256 TEXT PRIMARY KEY,
+    model_id TEXT,
+    created_at INTEGER,
+    payload_json TEXT
+);

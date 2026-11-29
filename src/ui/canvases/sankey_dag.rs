@@ -759,6 +759,10 @@ struct SankeyViewer<'a> {
     display: &'a HashMap<i64, NodeDisplay>,
     ribbons: &'a [RibbonMesh],
     bottleneck_targets: HashSet<i64>,
+    /// Advisor-highlighted node types (#644): a clicked
+    /// validated recommendation marks its bottleneck nodes
+    /// with the brass selection frame.
+    highlighted_type_ids: &'a HashSet<i64>,
     toggles: Vec<i64>,
     /// Fit-to-viewport override for this frame only (first frame
     /// / layout revision change); `None` leaves pan/zoom to the
@@ -874,16 +878,25 @@ impl SnarlViewer<SankeyNode> for SankeyViewer<'_> {
         let mut frame = default;
         frame.fill = TOKENS.bg_card;
         frame.stroke = egui::Stroke::new(TOKENS.sankey_node_stroke, TOKENS.stroke_hairline);
-        if let Some(shown) = snarl
-            .get_node(node)
-            .and_then(|n| self.display.get(&n.type_id))
-        {
-            if shown.bottleneck {
-                // Red bottleneck glow: deficit nodes get the
-                // negative frame so the constraint is visible
-                // before any number is read.
-                frame.fill = TOKENS.negative_bg;
-                frame.stroke = egui::Stroke::new(TOKENS.sankey_bottleneck_stroke, TOKENS.negative);
+        if let Some(payload) = snarl.get_node(node) {
+            if let Some(shown) = self.display.get(&payload.type_id) {
+                if shown.bottleneck {
+                    // Red bottleneck glow: deficit nodes get the
+                    // negative frame so the constraint is visible
+                    // before any number is read.
+                    frame.fill = TOKENS.negative_bg;
+                    frame.stroke =
+                        egui::Stroke::new(TOKENS.sankey_bottleneck_stroke, TOKENS.negative);
+                }
+            }
+            if self.highlighted_type_ids.contains(&payload.type_id) {
+                // Advisor highlight (#644) wins over the
+                // bottleneck frame: the click must visibly
+                // change the node (its targets usually ARE
+                // deficits, already red before the click).
+                frame.fill = TOKENS.bg_card_elevated;
+                frame.stroke =
+                    egui::Stroke::new(TOKENS.sankey_bottleneck_stroke, TOKENS.brass_sight);
             }
         }
         frame
@@ -1180,6 +1193,7 @@ pub fn show(
     display: &HashMap<i64, NodeDisplay>,
     name_for: &dyn Fn(i64) -> String,
     root_type_id: Option<i64>,
+    highlighted_type_ids: &HashSet<i64>,
     id_salt: &'static str,
 ) -> Vec<i64> {
     if canvas.scope_to_root(root_type_id) {
@@ -1280,6 +1294,7 @@ pub fn show(
         display,
         ribbons: &canvas.ribbon_cache.meshes,
         bottleneck_targets,
+        highlighted_type_ids,
         toggles: Vec::new(),
         fit,
         graph_ui_id: None,
@@ -1322,6 +1337,62 @@ pub fn show(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // #644 repair (P2-5): the advisor highlight frame is
+    // proven at the viewer seam — a highlighted type gets
+    // the brass selection frame (winning over the red
+    // bottleneck frame), others keep the hairline.
+    #[test]
+    fn highlighted_node_gets_brass_frame_others_keep_hairline() {
+        use egui_snarl::ui::SnarlViewer as _;
+        let mut snarl = Snarl::<SankeyNode>::new();
+        let node = snarl.insert_node(
+            egui::pos2(0.0, 0.0),
+            SankeyNode {
+                type_id: 34,
+                type_name: "Tritanium".to_string(),
+                has_inputs: false,
+                has_outputs: true,
+            },
+        );
+        let mut display = HashMap::new();
+        display.insert(
+            34,
+            NodeDisplay {
+                type_id: 34,
+                type_name: "Tritanium".to_string(),
+                quantity_required: 100,
+                quantity_supplied: 0,
+                tier_label: "Raw",
+                mode: NodeMode::Input,
+                toggleable: false,
+                show_ring: true,
+                coverage: Some(0.1),
+                bottleneck: true,
+                quote_label: "1.00 ISK".to_string(),
+            },
+        );
+        let highlighted: HashSet<i64> = [34].into_iter().collect();
+        let mut viewer = SankeyViewer {
+            display: &display,
+            ribbons: &[],
+            bottleneck_targets: HashSet::new(),
+            highlighted_type_ids: &highlighted,
+            toggles: Vec::new(),
+            fit: None,
+            graph_ui_id: None,
+            node_union: None,
+        };
+        let frame = viewer.node_frame(egui::Frame::default(), node, &[], &[], &snarl);
+        assert_eq!(frame.stroke.color, TOKENS.brass_sight);
+        assert_eq!(frame.stroke.width, TOKENS.sankey_bottleneck_stroke);
+        assert_eq!(frame.fill, TOKENS.bg_card_elevated);
+
+        let empty: HashSet<i64> = HashSet::new();
+        viewer.highlighted_type_ids = &empty;
+        let plain = viewer.node_frame(egui::Frame::default(), node, &[], &[], &snarl);
+        assert_ne!(plain.stroke.color, TOKENS.brass_sight);
+    }
     use crate::industry_dag::layout::compute_layout;
     use crate::industry_dag::make_vs_buy::{BatchQuote, BookLevel};
     use crate::industry_dag::{graph_from_chain, DagNodeKind, EdgeFlow, NodePayload, Tier};
@@ -1704,6 +1775,7 @@ mod tests {
                         &hosted.display,
                         &name_for,
                         Some(300),
+                        &HashSet::new(),
                         "structural_sankey",
                     );
                 },

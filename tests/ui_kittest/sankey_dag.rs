@@ -135,6 +135,7 @@ impl SankeyRig {
             &display,
             &fixture_name,
             Some(300),
+            &std::collections::HashSet::new(),
             "kittest_sankey",
         );
         for line in sankey_dag::sankey_summary_lines(

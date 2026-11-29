@@ -7,6 +7,7 @@
 //! with short locks (never across `.await`) and demo mode never
 //! touches the live `character_assets` table at all.
 
+pub mod ai_advisor;
 pub mod indexer;
 pub mod readiness;
 

@@ -1937,6 +1937,79 @@ pub fn list_aar_candidates(
     Ok(rows)
 }
 
+// ---------------------------------------------------------------------------
+// AI Pantry advisor reports (#644): validated-report cache by snapshot hash
+// ---------------------------------------------------------------------------
+
+/// One cached advisor report row. `payload_json` is the
+/// serialized validated `AdvisorReport`; readers re-run the
+/// hallucination guard against the current snapshot before
+/// displaying, so a stale or tampered row can never render.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AiPantryReportRow {
+    pub snapshot_sha256: String,
+    pub model_id: Option<String>,
+    pub created_at: Option<i64>,
+    pub payload_json: Option<String>,
+}
+
+/// Insert or replace the cached report for one snapshot
+/// fingerprint. Callers persist only guard-validated live
+/// reports; demo mode never reaches here.
+pub fn save_ai_pantry_report(
+    conn: &rusqlite::Connection,
+    snapshot_sha256: &str,
+    model_id: &str,
+    created_at: i64,
+    payload_json: &str,
+) -> AppResult<()> {
+    tracing::debug!("[AI] save_ai_pantry_report snapshot_cached=true");
+    conn.execute(
+        "INSERT INTO ai_pantry_reports \
+         (snapshot_sha256, model_id, created_at, payload_json) \
+         VALUES (?1, ?2, ?3, ?4) \
+         ON CONFLICT(snapshot_sha256) \
+         DO UPDATE SET model_id = excluded.model_id, \
+                       created_at = excluded.created_at, \
+                       payload_json = excluded.payload_json",
+        params![snapshot_sha256, model_id, created_at, payload_json],
+    )?;
+    // Bound the cache (#644 repair): market refreshes
+    // churn snapshot keys quickly, so keep only the
+    // latest 50 reports by creation time.
+    conn.execute(
+        "DELETE FROM ai_pantry_reports WHERE snapshot_sha256 NOT IN \
+         (SELECT snapshot_sha256 FROM ai_pantry_reports \
+          ORDER BY created_at DESC, snapshot_sha256 ASC LIMIT 50)",
+        [],
+    )?;
+    Ok(())
+}
+
+/// Load the cached report for one snapshot fingerprint.
+pub fn get_ai_pantry_report(
+    conn: &rusqlite::Connection,
+    snapshot_sha256: &str,
+) -> AppResult<Option<AiPantryReportRow>> {
+    tracing::debug!("[AI] get_ai_pantry_report cache_lookup=true");
+    let row = conn
+        .query_row(
+            "SELECT snapshot_sha256, model_id, created_at, payload_json \
+             FROM ai_pantry_reports WHERE snapshot_sha256 = ?1",
+            params![snapshot_sha256],
+            |row| {
+                Ok(AiPantryReportRow {
+                    snapshot_sha256: row.get(0)?,
+                    model_id: row.get(1)?,
+                    created_at: row.get(2)?,
+                    payload_json: row.get(3)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2540,5 +2613,44 @@ mod tests {
         .expect("t2");
         assert!(list_transactions(&conn, 1).expect("read t1")[0].is_buy);
         assert!(!list_transactions(&conn, 2).expect("read t2")[0].is_buy);
+    }
+
+    #[test]
+    fn ai_pantry_report_cache_round_trips_and_replaces_by_snapshot_hash() {
+        let conn = db::open_in_memory().expect("db opens");
+        assert_eq!(get_ai_pantry_report(&conn, "missing").expect("miss"), None);
+        save_ai_pantry_report(&conn, "hash-a", "model-1", 100, "{\"v\":1}").expect("save");
+        let row = get_ai_pantry_report(&conn, "hash-a")
+            .expect("read")
+            .expect("row present");
+        assert_eq!(row.model_id.as_deref(), Some("model-1"));
+        assert_eq!(row.created_at, Some(100));
+        assert_eq!(row.payload_json.as_deref(), Some("{\"v\":1}"));
+        save_ai_pantry_report(&conn, "hash-a", "model-2", 200, "{\"v\":2}").expect("replace");
+        let row = get_ai_pantry_report(&conn, "hash-a")
+            .expect("read replaced")
+            .expect("row present");
+        assert_eq!(row.model_id.as_deref(), Some("model-2"));
+        assert_eq!(row.payload_json.as_deref(), Some("{\"v\":2}"));
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM ai_pantry_reports", [], |r| r.get(0))
+            .expect("count");
+        assert_eq!(count, 1, "one row per snapshot fingerprint");
+        // Pruning (#644 repair): 55 more snapshots keep
+        // only the latest 50 by created_at.
+        for i in 0..55 {
+            save_ai_pantry_report(&conn, &format!("hash-{i:02}"), "model-1", 1_000 + i, "{}")
+                .expect("save many");
+        }
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM ai_pantry_reports", [], |r| r.get(0))
+            .expect("count after prune");
+        assert_eq!(count, 50);
+        assert!(get_ai_pantry_report(&conn, "hash-54")
+            .expect("newest kept")
+            .is_some());
+        assert!(get_ai_pantry_report(&conn, "hash-a")
+            .expect("oldest pruned")
+            .is_none());
     }
 }
