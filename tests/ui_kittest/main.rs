@@ -12,6 +12,7 @@ mod combat_aar;
 mod corporation;
 mod depth_validation;
 mod exploration;
+mod intel_overlay;
 mod mining_hud;
 mod pantry;
 mod radial_fit;

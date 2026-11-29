@@ -91,9 +91,7 @@ impl Workspace {
             | View::StarMap
             | View::CombatAar
             | View::Intel
-            | View::Settings => {
-                Workspace::ExplorationOps
-            }
+            | View::Settings => Workspace::ExplorationOps,
         }
     }
 
