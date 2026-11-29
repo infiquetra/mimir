@@ -7,6 +7,7 @@
 
 mod harness;
 
+mod campaigns;
 mod card_653;
 mod combat_aar;
 mod corporation;

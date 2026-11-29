@@ -5453,9 +5453,22 @@ impl MimirApp {
     /// fallback on any other failure. The DB mutex is never
     /// held across an await.
     fn maybe_spawn_campaigns_fetch(&mut self) {
+        // First load, or refresh once stale — always
+        // under the failure backoff, so a persistent
+        // 5xx/420 can never turn this drain into a retry
+        // loop; the prior snapshot keeps rendering.
+        let now = self.state.now_utc().timestamp();
         if self.state.demo
             || self.campaigns_fetch_in_flight
-            || self.state.campaigns.snapshot.is_some()
+            || !crate::campaigns::campaigns_fetch_due(
+                self.state
+                    .campaigns
+                    .snapshot
+                    .as_ref()
+                    .map(|snapshot| snapshot.fetched_at_unix),
+                self.state.campaigns.failed_at_unix,
+                now,
+            )
         {
             return;
         }

@@ -29,7 +29,8 @@ pub fn show_compact(ui: &mut egui::Ui, state: &AppState, resolver: &NameResolver
                     ui.horizontal(|ui| {
                         ui.label(resolver.location_name(sys.solar_system_id));
                         ui.add(
-                            egui::ProgressBar::new(sys.victory_ratio() as f32).desired_width(160.0),
+                            egui::ProgressBar::new(sys.victory_ratio() as f32)
+                                .desired_width(TOKENS.campaigns_bar_width),
                         );
                         ui.label(format!("{:.0}%", sys.victory_ratio() * 100.0));
                     });

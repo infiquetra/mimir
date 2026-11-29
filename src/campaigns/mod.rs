@@ -4,6 +4,27 @@ use std::collections::HashMap;
 
 pub const TELEMETRY_ONLY_BADGE: &str = "In-Client Telemetry Only";
 pub const STALE_THRESHOLD_SECS: i64 = 900;
+/// Minimum spacing after a failed fetch before retry:
+/// transient 5xx/420 keeps the prior snapshot and must
+/// never turn the per-frame drain into a retry loop.
+pub const RETRY_BACKOFF_SECS: i64 = 60;
+
+/// Whether a campaigns fetch may spawn: first load,
+/// or refresh once the snapshot is stale — always
+/// honoring the failure backoff.
+pub fn campaigns_fetch_due(
+    snapshot_fetched_at: Option<i64>,
+    failed_at: Option<i64>,
+    now_unix: i64,
+) -> bool {
+    if failed_at.is_some_and(|failed| now_unix - failed < RETRY_BACKOFF_SECS) {
+        return false;
+    }
+    match snapshot_fetched_at {
+        None => true,
+        Some(fetched) => is_stale(now_unix, fetched),
+    }
+}
 
 pub fn clamp_ratio(v: f64) -> f64 {
     if v.is_nan() {
@@ -62,23 +83,35 @@ pub struct FwFactionStats {
     #[serde(default)]
     pub kills: Option<FwPeriod>,
 }
+/// Strictly the published `/sovereignty/campaigns/`
+/// participant shape: `alliance_id` + `score`
+/// (freeport events only). An earlier draft modeled a
+/// `faction_id` here — no such key exists, and as a
+/// required field it would have failed every real
+/// response (#650 rebase fix).
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct SovCampaignParticipant {
-    pub faction_id: i64,
+    pub alliance_id: i64,
     #[serde(default)]
     pub score: Option<f64>,
 }
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct SovCampaign {
     pub campaign_id: i64,
+    /// Defense events only; already a 0..1 fraction.
+    #[serde(default)]
+    pub attackers_score: Option<f64>,
     #[serde(default)]
     pub constellation_id: Option<i64>,
+    /// Defense events only.
+    #[serde(default)]
+    pub defender_id: Option<i64>,
+    #[serde(default)]
+    pub defender_score: Option<f64>,
     #[serde(default)]
     pub event_type: Option<String>,
     #[serde(default)]
     pub solar_system_id: Option<i64>,
-    #[serde(default)]
-    pub source_faction_id: Option<i64>,
     #[serde(default)]
     pub start_time: Option<String>,
     #[serde(default)]
@@ -87,7 +120,14 @@ pub struct SovCampaign {
     pub participants: Vec<SovCampaignParticipant>,
 }
 impl SovCampaign {
+    /// Attacker progress in `0.0..=1.0`: the published
+    /// `attackers_score` on defense events; on freeport
+    /// events the leading participant's share of the
+    /// total score. No score data reads as 0.
     pub fn attacker_score_ratio(&self) -> f64 {
+        if let Some(score) = self.attackers_score {
+            return clamp_ratio(score);
+        }
         let total: f64 = self.participants.iter().filter_map(|p| p.score).sum();
         if total <= 0.0 {
             return 0.0;
@@ -166,6 +206,14 @@ impl CampaignTracker {
         self.last_error = Some(msg);
         self.failed_at_unix = Some(now_unix);
     }
+    /// Drop the snapshot wholesale (character/mode
+    /// switch): public data refetches on the next drain,
+    /// and demo inventions never bleed into live.
+    pub fn clear(&mut self) {
+        self.snapshot = None;
+        self.last_error = None;
+        tracing::debug!("[CAMPAIGNS] tracker cleared");
+    }
 }
 
 pub fn demo_snapshot(now_unix: i64) -> CampaignSnapshot {
@@ -204,8 +252,14 @@ mod tests {
     }
     #[test]
     fn campaigns_parse_sov_and_missing_fields_honest() {
-        let v: Vec<SovCampaign> = serde_json::from_str(r#"[{"campaign_id":1,"solar_system_id":30000142,"participants":[{"faction_id":500001,"score":0.75},{"faction_id":500002,"score":0.25}]}]"#).unwrap();
+        // Real published shapes: freeport participants
+        // carry alliance_id; defense events carry the
+        // score pair and no participants.
+        let v: Vec<SovCampaign> = serde_json::from_str(r#"[{"campaign_id":1,"solar_system_id":30000142,"event_type":"station_freeport","participants":[{"alliance_id":99000001,"score":0.75},{"alliance_id":99000002,"score":0.25}]}]"#).unwrap();
         assert_eq!(v[0].attacker_score_ratio(), 0.75);
+        let defense: Vec<SovCampaign> = serde_json::from_str(r#"[{"attackers_score":0.4,"campaign_id":32833,"constellation_id":20000125,"defender_id":1695357456,"defender_score":0.6,"event_type":"station_defense","solar_system_id":30000856,"start_time":"2016-10-29T14:34:40Z","structure_id":61001096}]"#).unwrap();
+        assert_eq!(defense[0].attacker_score_ratio(), 0.4);
+        assert!(defense[0].participants.is_empty());
         let s: FwSystem = serde_json::from_str(r#"{"solar_system_id":1}"#).unwrap();
         assert_eq!(s.victory_ratio(), 0.0);
         assert!(!s.is_contested());
@@ -224,6 +278,32 @@ mod tests {
             victory_points_threshold: Some(3000),
         };
         assert_eq!(s.victory_ratio(), 1.0);
+    }
+    #[test]
+    fn campaigns_fetch_due_honors_backoff_and_staleness() {
+        assert!(campaigns_fetch_due(None, None, 1000), "first load runs");
+        assert!(
+            !campaigns_fetch_due(None, Some(1000), 1030),
+            "failure backoff blocks the frame loop"
+        );
+        assert!(campaigns_fetch_due(
+            None,
+            Some(1000),
+            1000 + RETRY_BACKOFF_SECS
+        ));
+        assert!(
+            !campaigns_fetch_due(Some(1000), None, 1000 + STALE_THRESHOLD_SECS),
+            "fresh snapshot does not refetch"
+        );
+        assert!(campaigns_fetch_due(
+            Some(1000),
+            None,
+            1000 + STALE_THRESHOLD_SECS + 1
+        ));
+        assert!(
+            !campaigns_fetch_due(Some(1000), Some(2000), 2030),
+            "recent failure still backs off a stale snapshot"
+        );
     }
     #[test]
     fn campaigns_weights_and_staleness() {
