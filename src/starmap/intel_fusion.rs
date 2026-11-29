@@ -36,21 +36,79 @@ pub const THREAT_WINDOW_SECS: i64 = 30 * 60;
 pub const KILLS_MIN_INTERVAL_SECS: i64 = 60;
 /// Session cap on derived intel records (oldest dropped).
 pub const INTEL_REPORT_CAP: usize = 200;
-/// A public kills snapshot only becomes a feed record
-/// at this many ship kills in the last hour (or when the
-/// system is already tracked from chat), so enrichment
+/// A public kills snapshot only enters kills state at
+/// this many ship kills in the last hour (tracked
+/// systems have a lower floor,
+/// [`KILLS_TRACKED_MIN_SHIP_KILLS`]), so enrichment
 /// corroborates intel instead of flooding the feed with
-/// every system that lost a shuttle.
+/// every system that lost a shuttle. Zero-ship-kill
+/// ratting rows are never admitted (#647 repair).
 pub const KILLS_FEED_THRESHOLD: i64 = 10;
+/// Minimum ship kills for a system already tracked from
+/// chat to enter kills state.
+pub const KILLS_TRACKED_MIN_SHIP_KILLS: i64 = 3;
+/// Hard timeout on the public kills request (#647
+/// repair): a hung endpoint must never wedge the
+/// single-flight flag for the session.
+pub const KILLS_REQUEST_TIMEOUT_SECS: u64 = 15;
 
-/// System names that double as ordinary chat words (the
-/// issue's ambiguous class: `Poitot`, `kino`, `scaling`
-/// and friends). A mention of one of these only counts
-/// as intel when it is capitalized AND the line carries
-/// gate/ship/hostile co-occurrence context, so ordinary
-/// conversation never raises a false gatecamp pulse.
-/// Compared against the normalized (lowercase) name.
-const AMBIGUOUS_SYSTEM_WORDS: &[&str] = &["kino", "poitot", "scaling", "perimeter"];
+/// System-name mentions in this class only count as
+/// intel when capitalized AND carrying gate/ship/
+/// hostile context, so ordinary conversation never
+/// raises a false gatecamp pulse. A single-token name
+/// is in the class when ANY of these hold (#647
+/// repair): it is four letters or fewer (Exit, Pain,
+/// Half, Van — every short English trap in the bundled
+/// universe), it is a common English word
+/// ([`ENGLISH_WORD_SYSTEMS`], derived from the bundled
+/// universe and test-pinned against it), it also names
+/// a bundled hull (derived at parser construction), or
+/// it is a known trivia trap ([`TRAP_SYSTEM_WORDS`]).
+/// Hull-colliding names additionally never resolve as
+/// the system on the same token span as the hull
+/// ("Naga on gate" is a ship report, not system Naga).
+const ENGLISH_WORD_SYSTEMS: &[&str] = &[
+    "abstention",
+    "access",
+    "adroit",
+    "arena",
+    "celerity",
+    "chivalric",
+    "couth",
+    "decorum",
+    "equity",
+    "erudite",
+    "fortitude",
+    "gallant",
+    "gateway",
+    "lustre",
+    "manifest",
+    "mettle",
+    "parts",
+    "perimeter",
+    "prism",
+    "ratiocinate",
+    "reset",
+    "repute",
+    "rigor",
+    "sagacity",
+    "slays",
+    "solemn",
+    "steadfast",
+    "tenacity",
+    "triumph",
+    "utopia",
+    "valiance",
+    "venerate",
+];
+
+/// Non-English trivia traps: real systems whose names
+/// appear in ordinary sentences often enough to need
+/// the same guard (Poitot). `scaling` was listed here
+/// until the #647 repair — no such system exists in
+/// the bundled universe; the integrity test now fails
+/// on any entry that names no real system.
+const TRAP_SYSTEM_WORDS: &[&str] = &["poitot"];
 
 /// Interdictor hulls whose mere mention implies a bubble
 /// camp even without the word "dictor".
@@ -117,9 +175,7 @@ impl IntelReport {
         }
         let mut severity = match self.source {
             IntelSource::Chat => 0.45,
-            IntelSource::SystemKills => {
-                0.30 + f64::from(self.hostile_count.unwrap_or(0).min(20)) * 0.02
-            }
+            IntelSource::SystemKills => kills_severity(i64::from(self.hostile_count.unwrap_or(0))),
         };
         severity += 0.10 * f64::from(self.ships.len().min(2) as u32);
         if let Some(count) = self
@@ -139,6 +195,15 @@ impl IntelReport {
         }
         severity.clamp(0.0, 1.0)
     }
+}
+
+/// Severity of one kills-snapshot entry before decay:
+/// a floor for any admitted snapshot plus a capped
+/// per-kill ramp. Pure function of the count so the
+/// replaceable snapshot can never stack with itself
+/// across polls (#647 repair).
+pub fn kills_severity(ship_kills: i64) -> f64 {
+    (0.30 + f64::from(ship_kills.clamp(0, 20) as i32) * 0.02).clamp(0.0, 1.0)
 }
 
 /// Recency weight for one report age: exponential decay
@@ -167,20 +232,34 @@ pub fn threat_band(score: f32) -> &'static str {
     }
 }
 
+/// One admitted row of the latest public kills
+/// snapshot, name-resolved at admission (#647 repair).
+#[derive(Debug, Clone, PartialEq)]
+pub struct KillsEntry {
+    pub system_id: i64,
+    pub system_name: String,
+    pub ship_kills: i64,
+}
+
 /// Session-only derived intel: capped reports, decayed
 /// per-system scores, and the route-avoidance toggle.
 /// Memory only — never persisted, cleared wholesale on
-/// demo/mode switches by the state reset.
+/// demo/mode switches by the state reset. Kills
+/// enrichment is replaceable per-system state (one
+/// snapshot, overwritten on each landing), never events
+/// in the chat ring: re-polling identical hourly data
+/// can neither stack scores nor evict chat reports.
 #[derive(Debug, Clone, Default)]
 pub struct IntelState {
     reports: Vec<IntelReport>,
+    /// Latest kills snapshot `(landed_unix, by_system)`.
+    kills_snapshot: Option<(i64, HashMap<i64, KillsEntry>)>,
     /// Bumped on every ingest so the Star Map instance
     /// cache can key threat layers without hashing.
     pub generation: u64,
     /// `Avoid Threatened Systems` router opt-in (issue:
     /// documented, default off).
     pub avoid_threatened: bool,
-    pub last_kills_fetch_unix: Option<i64>,
     pub kills_status: String,
 }
 
@@ -205,18 +284,32 @@ impl IntelState {
         self.generation = self.generation.wrapping_add(1);
     }
 
+    /// Number of systems in the current kills snapshot.
+    pub fn kills_snapshot_len(&self) -> usize {
+        self.kills_snapshot
+            .as_ref()
+            .map(|(_, map)| map.len())
+            .unwrap_or(0)
+    }
+
     /// Drop everything (mode switch / demo entry-exit).
+    /// Fetch-clock state is NOT here (#647 repair): the
+    /// rate limit lives in the shell and survives this.
     pub fn clear(&mut self) {
         self.reports.clear();
+        self.kills_snapshot = None;
         self.generation = self.generation.wrapping_add(1);
-        self.last_kills_fetch_unix = None;
         self.kills_status.clear();
     }
 
     /// Decayed threat for one system at `now_unix`:
-    /// noisy-OR over hostile reports after the system's
-    /// most recent clear, so independent sightings stack
-    /// toward 1.0 without ever exceeding it.
+    /// noisy-OR over hostile chat reports after the
+    /// system's most recent clear, combined with the
+    /// current kills snapshot as ONE corroborating term
+    /// (suppressed when a later chat clear post-dates
+    /// the snapshot), so independent sightings stack
+    /// toward 1.0 without ever exceeding it and
+    /// re-polling identical hourly data changes nothing.
     pub fn score(&self, system_id: i64, now_unix: i64) -> f32 {
         let last_clear = self
             .reports
@@ -238,6 +331,17 @@ impl IntelState {
             }
             clear_of_threat *= 1.0 - report.severity() * weight;
         }
+        if let Some((landed_at, entries)) = &self.kills_snapshot {
+            let after_clear = last_clear.is_none_or(|cleared_at| *landed_at > cleared_at);
+            if after_clear {
+                if let Some(entry) = entries.get(&system_id) {
+                    let weight = decay_weight(now_unix - landed_at);
+                    if weight > 0.0 {
+                        clear_of_threat *= 1.0 - kills_severity(entry.ship_kills) * weight;
+                    }
+                }
+            }
+        }
         (1.0 - clear_of_threat).clamp(0.0, 1.0) as f32
     }
 
@@ -247,6 +351,9 @@ impl IntelState {
         let mut systems: HashSet<i64> = HashSet::new();
         for report in &self.reports {
             systems.insert(report.system_id);
+        }
+        if let Some((_, entries)) = &self.kills_snapshot {
+            systems.extend(entries.keys().copied());
         }
         let mut map = HashMap::new();
         for system_id in systems {
@@ -258,10 +365,14 @@ impl IntelState {
         map
     }
 
-    /// Feed rows: the newest report per system with its
-    /// current decayed score, hottest first. Systems whose
-    /// newest record is an in-window clear still list (as
-    /// a Clear row); fully decayed hostile systems drop.
+    /// Feed rows: one row per tracked system with its
+    /// current combined decayed score, hottest first.
+    /// The newest chat report fronts the row while it is
+    /// inside the window; kills-only (or kills-fresher)
+    /// systems front a synthesized kills record. Systems
+    /// whose newest chat record is an in-window clear
+    /// still list (as a Clear row); fully decayed systems
+    /// drop.
     pub fn feed(&self, now_unix: i64) -> Vec<FeedEntry> {
         let mut latest: HashMap<i64, &IntelReport> = HashMap::new();
         for report in &self.reports {
@@ -270,21 +381,33 @@ impl IntelState {
                 *entry = report;
             }
         }
-        let mut entries: Vec<FeedEntry> = latest
-            .into_values()
-            .filter_map(|report| {
-                let score = self.score(report.system_id, now_unix);
-                let in_window = (0..=THREAT_WINDOW_SECS).contains(&(now_unix - report.at_unix));
-                if score > 0.01 || (report.clear && in_window) {
-                    Some(FeedEntry {
-                        report: report.clone(),
-                        score,
-                    })
-                } else {
-                    None
-                }
-            })
-            .collect();
+        let mut systems: HashSet<i64> = latest.keys().copied().collect();
+        if let Some((_, entries)) = &self.kills_snapshot {
+            systems.extend(entries.keys().copied());
+        }
+        let mut entries: Vec<FeedEntry> = Vec::new();
+        for system_id in systems {
+            let score = self.score(system_id, now_unix);
+            let chat = latest.get(&system_id).copied();
+            let chat_in_window = chat.is_some_and(|report| {
+                (0..=THREAT_WINDOW_SECS).contains(&(now_unix - report.at_unix))
+            });
+            let clear_row = chat_in_window && chat.is_some_and(|report| report.clear);
+            if score <= 0.01 && !clear_row {
+                continue;
+            }
+            let report = match (chat, chat_in_window) {
+                (Some(report), true) => report.clone(),
+                _ => match &self.kills_snapshot {
+                    Some((landed_at, by_system)) => match by_system.get(&system_id) {
+                        Some(entry) => kills_feed_report(entry, *landed_at),
+                        None => continue,
+                    },
+                    None => continue,
+                },
+            };
+            entries.push(FeedEntry { report, score });
+        }
         entries.sort_by(|a, b| {
             b.score
                 .total_cmp(&a.score)
@@ -309,14 +432,23 @@ impl IntelState {
         channels
     }
 
-    /// Fold one public kills snapshot into derived
-    /// records. Names resolve against the universe graph
-    /// (unknown ids skipped, never rendered raw).
+    /// Replace kills state with one public snapshot
+    /// (#647 repair). Names resolve against the universe
+    /// graph (unknown ids skipped, never rendered raw).
+    /// Admission: `ship_kills >= KILLS_FEED_THRESHOLD`,
+    /// or `>= KILLS_TRACKED_MIN_SHIP_KILLS` for systems
+    /// already tracked from chat; zero-kill ratting rows
+    /// never enter. The previous snapshot is discarded
+    /// whole — identical hourly data re-landing changes
+    /// no score and touches no chat record.
     pub fn apply_kills(&mut self, kills: &[SystemKills], graph: &UniverseGraph, at_unix: i64) {
         let tracked: HashSet<i64> = self.reports.iter().map(|report| report.system_id).collect();
-        let mut ingested = 0usize;
+        let mut by_system: HashMap<i64, KillsEntry> = HashMap::new();
         for kill in kills {
-            if kill.ship_kills < KILLS_FEED_THRESHOLD && !tracked.contains(&kill.system_id) {
+            let admitted = kill.ship_kills >= KILLS_FEED_THRESHOLD
+                || (tracked.contains(&kill.system_id)
+                    && kill.ship_kills >= KILLS_TRACKED_MIN_SHIP_KILLS);
+            if !admitted {
                 continue;
             }
             let Some(node) = graph
@@ -325,26 +457,22 @@ impl IntelState {
             else {
                 continue;
             };
-            self.ingest(IntelReport {
-                system_id: kill.system_id,
-                system_name: node.name.clone(),
-                gate_system_name: None,
-                ships: Vec::new(),
-                hostile_count: Some(kill.ship_kills.clamp(0, u32::MAX as i64) as u32),
-                clear: false,
-                gatecamp: false,
-                smartbomb: false,
-                dictor: false,
-                source: IntelSource::SystemKills,
-                channel: None,
-                at_unix,
-            });
-            ingested += 1;
+            by_system.insert(
+                kill.system_id,
+                KillsEntry {
+                    system_id: kill.system_id,
+                    system_name: node.name.clone(),
+                    ship_kills: kill.ship_kills,
+                },
+            );
         }
+        let admitted = by_system.len();
+        self.kills_snapshot = Some((at_unix, by_system));
+        self.generation = self.generation.wrapping_add(1);
         tracing::info!(
-            "[INTEL] system kills applied snapshots={} records={}",
+            "[INTEL] system kills applied snapshots={} admitted={}",
             kills.len(),
-            ingested
+            admitted
         );
     }
 
@@ -412,6 +540,27 @@ pub struct FeedEntry {
     pub score: f32,
 }
 
+/// Synthesize the feed record for a kills-only system:
+/// same derived-only shape as a chat record, with the
+/// ship-kill count in `hostile_count` (the view labels
+/// it "ship kills" for this source).
+fn kills_feed_report(entry: &KillsEntry, at_unix: i64) -> IntelReport {
+    IntelReport {
+        system_id: entry.system_id,
+        system_name: entry.system_name.clone(),
+        gate_system_name: None,
+        ships: Vec::new(),
+        hostile_count: Some(entry.ship_kills.clamp(0, i64::from(u32::MAX)) as u32),
+        clear: false,
+        gatecamp: false,
+        smartbomb: false,
+        dictor: false,
+        source: IntelSource::SystemKills,
+        channel: None,
+        at_unix,
+    }
+}
+
 // ---------------------------------------------------------------------
 // Chat-line parser.
 // ---------------------------------------------------------------------
@@ -419,11 +568,17 @@ pub struct FeedEntry {
 struct Token {
     raw: String,
     lower: String,
+    /// The original word ended in `?` (captured BEFORE
+    /// punctuation trimming, #647 repair): a questioned
+    /// word asserts nothing — "Ahbazon clear?" asks, it
+    /// does not clear.
+    questioned: bool,
 }
 
 fn tokenize(body: &str) -> Vec<Token> {
     body.split_whitespace()
         .map(|word| {
+            let questioned = word.trim_end_matches([',', '.', '!', ';']).ends_with('?');
             let trimmed = word.trim_matches(|ch: char| {
                 matches!(
                     ch,
@@ -445,6 +600,7 @@ fn tokenize(body: &str) -> Vec<Token> {
             Token {
                 raw: trimmed.to_string(),
                 lower: trimmed.to_ascii_lowercase(),
+                questioned,
             }
         })
         .filter(|token| !token.raw.is_empty())
@@ -507,6 +663,15 @@ pub struct IntelParser {
     /// never read as ships on grid).
     ships: HashMap<String, String>,
     max_ship_words: usize,
+    /// Normalized single-token system names needing
+    /// capitalization + context (see the class rule at
+    /// [`ENGLISH_WORD_SYSTEMS`]), derived from the real
+    /// indexes at construction.
+    ambiguous: HashSet<String>,
+    /// Normalized names that are BOTH a system and a
+    /// hull (Naga): never resolved as the system on a
+    /// span already read as the hull.
+    hull_collisions: HashSet<String>,
 }
 
 impl IntelParser {
@@ -527,16 +692,36 @@ impl IntelParser {
             max_ship_words = max_ship_words.max(key.split_whitespace().count());
             ships.entry(key).or_insert_with(|| row.name.clone());
         }
+        let hull_collisions: HashSet<String> = systems
+            .keys()
+            .filter(|key| ships.contains_key(key.as_str()))
+            .cloned()
+            .collect();
+        let ambiguous: HashSet<String> = systems
+            .keys()
+            .filter(|key| {
+                !key.contains(' ')
+                    && (key.chars().count() <= 4
+                        || ENGLISH_WORD_SYSTEMS.contains(&key.as_str())
+                        || TRAP_SYSTEM_WORDS.contains(&key.as_str())
+                        || hull_collisions.contains(key.as_str()))
+            })
+            .cloned()
+            .collect();
         tracing::info!(
-            "[INTEL] parser index ready systems={} hulls={}",
+            "[INTEL] parser index ready systems={} hulls={} ambiguous={} hull_collisions={}",
             systems.len(),
-            ships.len()
+            ships.len(),
+            ambiguous.len(),
+            hull_collisions.len()
         );
         Self {
             systems,
             max_system_words,
             ships,
             max_ship_words,
+            ambiguous,
+            hull_collisions,
         }
     }
 
@@ -555,7 +740,6 @@ impl IntelParser {
             return None;
         }
         let has_token = |word: &str| tokens.iter().any(|token| token.lower == word);
-        let clear = has_token("clr") || has_token("clear") || has_token("cleared");
         let ship_matches = scan_ngrams(&tokens, &self.ships, self.max_ship_words);
         let mut ships: Vec<String> = Vec::new();
         for (_, _, name) in &ship_matches {
@@ -564,6 +748,50 @@ impl IntelParser {
             }
         }
         let hostile_count = parse_hostile_count(&tokens);
+        // Clear semantics (#647 repair): a reset must be
+        // an unnegated, unquestioned assertion with no
+        // hostile signal in the same line. Danger is the
+        // safe failure direction for a threat detector —
+        // "Ahbazon not clear, 5 reds" warns, "Ahbazon
+        // clear?" asks; neither may wipe a live threat.
+        let camp_word = has_token("camp") || has_token("camping") || has_token("gatecamp");
+        let smartbomb_word = has_token("smartbomb") || has_token("smartbombs");
+        let dictor_word = has_token("dictor")
+            || has_token("interdictor")
+            || has_token("bubbled")
+            || has_token("bubble");
+        let hostile_words = !ships.is_empty()
+            || hostile_count.is_some()
+            || camp_word
+            || smartbomb_word
+            || dictor_word;
+        let line_is_question = body.trim_end().ends_with('?');
+        let mut has_clear = false;
+        let mut clear_negated = false;
+        let mut clear_questioned = false;
+        for (index, token) in tokens.iter().enumerate() {
+            if !matches!(token.lower.as_str(), "clr" | "clear" | "cleared") {
+                continue;
+            }
+            has_clear = true;
+            if token.questioned || line_is_question {
+                clear_questioned = true;
+            }
+            let prev1 = index
+                .checked_sub(1)
+                .map(|prior| tokens[prior].lower.as_str());
+            let prev2 = index
+                .checked_sub(2)
+                .map(|prior| tokens[prior].lower.as_str());
+            if matches!(
+                prev1,
+                Some("not" | "no" | "never" | "isn't" | "isnt" | "ain't" | "aint")
+            ) || matches!(prev2, Some("not" | "never" | "isn't" | "isnt"))
+            {
+                clear_negated = true;
+            }
+        }
+        let clear = has_clear && !clear_negated && !clear_questioned && !hostile_words;
         let context = !ships.is_empty()
             || hostile_count.is_some()
             || clear
@@ -581,13 +809,33 @@ impl IntelParser {
             || has_token("dictor")
             || has_token("bubbled");
 
+        let phrase_at = |start: usize, len: usize| {
+            tokens[start..start + len]
+                .iter()
+                .map(|token| token.lower.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let spans_overlap = |a_start: usize, a_len: usize, b_start: usize, b_len: usize| {
+            a_start < b_start + b_len && b_start < a_start + a_len
+        };
         let system_matches: Vec<(usize, usize, (i64, String))> =
             scan_ngrams(&tokens, &self.systems, self.max_system_words)
                 .into_iter()
-                .filter(|(start, _, (_, canonical))| {
-                    let ambiguous =
-                        AMBIGUOUS_SYSTEM_WORDS.contains(&canonical.to_ascii_lowercase().as_str());
-                    !ambiguous || (tokens.get(*start).is_some_and(is_capitalized) && context)
+                .filter(|(start, len, _)| {
+                    let phrase = phrase_at(*start, *len);
+                    // A hull-colliding name already read
+                    // as the ship on this span is the
+                    // ship, never also the system.
+                    if self.hull_collisions.contains(&phrase)
+                        && ship_matches.iter().any(|(ship_start, ship_len, _)| {
+                            spans_overlap(*start, *len, *ship_start, *ship_len)
+                        })
+                    {
+                        return false;
+                    }
+                    !self.ambiguous.contains(&phrase)
+                        || (tokens.get(*start).is_some_and(is_capitalized) && context)
                 })
                 .collect();
         let (primary_start, _, (system_id, system_name)) = system_matches.first()?.clone();
@@ -603,24 +851,22 @@ impl IntelParser {
                     .then(|| name.clone())
             });
 
-        let smartbomb = has_token("smartbomb") || has_token("smartbombs");
-        let dictor = has_token("dictor")
-            || has_token("interdictor")
-            || has_token("bubbled")
-            || has_token("bubble")
+        let smartbomb = smartbomb_word;
+        let dictor = dictor_word
             || ships
                 .iter()
                 .any(|ship| DICTOR_HULLS.contains(&ship.to_ascii_lowercase().as_str()));
-        let gatecamp = has_token("camp")
-            || has_token("camping")
-            || has_token("gatecamp")
+        let gatecamp = camp_word
             || ((has_token("gate") || has_token("gates"))
                 && (!ships.is_empty() || hostile_count.is_some()));
+        // A negated clear ("Rancer is not clear") is
+        // itself a hostile statement.
         let hostile_signal = !ships.is_empty()
             || hostile_count.is_some()
             || gatecamp
             || smartbomb
             || dictor
+            || clear_negated
             || has_token("reds")
             || has_token("hostile")
             || has_token("hostiles");
@@ -653,9 +899,14 @@ impl IntelParser {
     }
 
     /// Parse one daemon event. Only ChatLog chat lines
-    /// are intel; gamelog/combat lines never enter fusion.
+    /// from fused channels are intel; gamelog/combat
+    /// lines never enter fusion.
     pub fn parse_event(&self, event: &LogEvent, received_unix: i64) -> Option<IntelReport> {
         if event.source != LogSource::ChatLog || event.kind != LogEventKind::Chat {
+            return None;
+        }
+        if !channel_fuses_intel(event.channel.as_deref()) {
+            tracing::debug!("[INTEL] chat line skipped: channel not fused");
             return None;
         }
         let at_unix = event
@@ -665,6 +916,23 @@ impl IntelParser {
             .unwrap_or(received_unix);
         self.parse_line(&event.body, event.channel.as_deref(), at_unix)
     }
+}
+
+/// Whether a chat channel feeds threat fusion at all
+/// (#647 repair). Local, Rookie Help, and trade-named
+/// channels are excluded by default: hull names are
+/// hostile signals to the parser, so market chatter
+/// ("WTS Machariel in Jita") must never raise a pulse.
+/// Unnamed events fuse (fixtures, direct parses).
+/// Matching is on the channel label only — content is
+/// never inspected for this decision beyond the parse
+/// the caller already runs.
+pub fn channel_fuses_intel(channel: Option<&str>) -> bool {
+    let Some(raw) = channel else {
+        return true;
+    };
+    let name = raw.trim().to_ascii_lowercase();
+    !(name == "local" || name == "rookie help" || name.contains("trade"))
 }
 
 /// `+5` and `3 reds` style hostile counts.
@@ -738,25 +1006,108 @@ pub fn system_kills_url() -> String {
     )
 }
 
+/// One kills HTTP response as the fetch path consumes
+/// it: body text plus the parsed `Expires` instant
+/// (ESI caches this endpoint hourly; honoring it is
+/// the polite-client contract on top of the 60 s
+/// floor).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KillsResponse {
+    pub body: String,
+    pub expires_unix: Option<i64>,
+}
+
 /// Transport seam so tests count HTTP calls without a
-/// network. Implementations must send `user_agent` (the
-/// shell passes [`EveConfig::USER_AGENT`]).
-pub trait KillsTransport {
-    fn get(&self, url: &str, user_agent: &str) -> Result<String, String>;
+/// network AND production runs through the same code
+/// (#647 repair: the old sync seam was test-only while
+/// the shell hand-built its own client). Implementations
+/// must send `user_agent` (the fetch passes
+/// [`EveConfig::USER_AGENT`]).
+pub trait KillsTransport: Send + Sync {
+    fn get(
+        &self,
+        url: &str,
+        user_agent: &str,
+    ) -> impl std::future::Future<Output = Result<KillsResponse, String>> + Send;
+}
+
+/// Production reqwest transport (rustls): builds its
+/// client per call with a hard
+/// [`KILLS_REQUEST_TIMEOUT_SECS`] timeout, sends the
+/// ESI compatibility-date header, and surfaces the
+/// response `Expires` as unix seconds.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReqwestKillsTransport;
+
+impl KillsTransport for ReqwestKillsTransport {
+    async fn get(&self, url: &str, user_agent: &str) -> Result<KillsResponse, String> {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(KILLS_REQUEST_TIMEOUT_SECS))
+            .user_agent(user_agent)
+            .build()
+            .map_err(|error| error.to_string())?;
+        let response = client
+            .get(url)
+            .header("X-Compatibility-Date", EveConfig::esi_compatibility_date())
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        let status = response.status();
+        let expires_unix = response
+            .headers()
+            .get(reqwest::header::EXPIRES)
+            .and_then(|value| value.to_str().ok())
+            .and_then(parse_http_expires);
+        let body = response.text().await.map_err(|error| error.to_string())?;
+        if !status.is_success() {
+            return Err(format!("kills lookup HTTP {status}"));
+        }
+        Ok(KillsResponse { body, expires_unix })
+    }
+}
+
+/// Parse an HTTP `Expires` date (RFC 2822, GMT) to unix
+/// seconds; anything malformed is `None` and the 60 s
+/// floor alone governs.
+pub fn parse_http_expires(value: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc2822(value.trim())
+        .ok()
+        .map(|parsed| parsed.timestamp())
+}
+
+/// Fetch + parse one kills snapshot through the shared
+/// transport seam: the production spawn and the tests
+/// run this exact function. The request carries no
+/// system id and no chat content.
+pub async fn fetch_system_kills<T: KillsTransport>(
+    transport: &T,
+) -> Result<(Vec<SystemKills>, Option<i64>), String> {
+    tracing::info!("[INTEL] system kills lookup started");
+    let response = transport
+        .get(&system_kills_url(), EveConfig::USER_AGENT)
+        .await?;
+    Ok((parse_system_kills(&response.body)?, response.expires_unix))
 }
 
 /// Whether a kills lookup may spawn at all: live mode
 /// only (demo makes zero network calls), one in flight
-/// at most, and at least [`KILLS_MIN_INTERVAL_SECS`]
-/// since the last fetch started.
+/// at most, at least [`KILLS_MIN_INTERVAL_SECS`] since
+/// the last fetch started, and never before the last
+/// response's `Expires` instant when one was reported.
 pub fn may_fetch_kills(
     demo: bool,
     in_flight: bool,
     last_fetch_unix: Option<i64>,
+    expires_unix: Option<i64>,
     now_unix: i64,
 ) -> bool {
     if demo || in_flight {
         return false;
+    }
+    if let Some(expires) = expires_unix {
+        if now_unix < expires {
+            return false;
+        }
     }
     match last_fetch_unix {
         None => true,
@@ -764,42 +1115,42 @@ pub fn may_fetch_kills(
     }
 }
 
-/// Rate-limited kills client over an injected transport.
-/// A call inside the minimum interval returns `None`
-/// having made zero HTTP requests.
-pub struct KillsClient {
-    last_fetch_unix: Option<i64>,
+/// Shell-owned kills fetch clock (#647 repair): lives
+/// OUTSIDE per-character intel state so character and
+/// mode switches can never reset the rate limit or
+/// orphan the single-flight flag. `begin_fetch` stamps
+/// the clock and returns the landing generation; a
+/// landing whose generation is no longer current must
+/// be dropped whole.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct KillsRateLimit {
+    pub last_fetch_unix: Option<i64>,
+    pub expires_unix: Option<i64>,
+    pub generation: u64,
 }
 
-impl Default for KillsClient {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl KillsClient {
-    pub fn new() -> Self {
-        Self {
-            last_fetch_unix: None,
-        }
-    }
-
-    pub fn fetch_if_due<T: KillsTransport>(
-        &mut self,
-        transport: &T,
-        now_unix: i64,
-    ) -> Option<Result<Vec<SystemKills>, String>> {
-        if !may_fetch_kills(false, false, self.last_fetch_unix, now_unix) {
-            tracing::debug!("[INTEL] kills lookup skipped: inside 60s interval");
-            return None;
-        }
-        self.last_fetch_unix = Some(now_unix);
-        tracing::info!("[INTEL] system kills lookup started");
-        Some(
-            transport
-                .get(&system_kills_url(), EveConfig::USER_AGENT)
-                .and_then(|body| parse_system_kills(&body)),
+impl KillsRateLimit {
+    pub fn may_fetch(&self, demo: bool, in_flight: bool, now_unix: i64) -> bool {
+        may_fetch_kills(
+            demo,
+            in_flight,
+            self.last_fetch_unix,
+            self.expires_unix,
+            now_unix,
         )
+    }
+
+    /// Stamp a fetch start and return its landing
+    /// generation.
+    pub fn begin_fetch(&mut self, now_unix: i64) -> u64 {
+        self.last_fetch_unix = Some(now_unix);
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+
+    /// Whether `generation` is still the live fetch.
+    pub fn is_current(&self, generation: u64) -> bool {
+        generation == self.generation
     }
 }
 
@@ -834,21 +1185,18 @@ pub(crate) mod tests {
         )
     }
 
-    fn fixture_types() -> FittingTypes {
-        FittingTypes::from_json(
-            r#"{"types":[
-                {"typeId":17738,"typeName":"Machariel","categoryId":6,"slotEffects":[]},
-                {"typeId":11978,"typeName":"Lachesis","categoryId":6,"slotEffects":[]},
-                {"typeId":22456,"typeName":"Sabre","categoryId":6,"slotEffects":[]},
-                {"typeId":587,"typeName":"Rifter","categoryId":6,"slotEffects":[]},
-                {"typeId":11184,"typeName":"Imperial Navy Slicer","categoryId":6,"slotEffects":[]},
-                {"typeId":2048,"typeName":"Damage Control II","categoryId":7,"slotEffects":[11]}]}"#,
-        )
-        .expect("fixture catalogue")
-    }
-
-    pub(crate) fn parser() -> IntelParser {
-        IntelParser::new(&fixture_graph(), &fixture_types())
+    /// The real bundled parser (#647 repair): fixture
+    /// expectations are only meaningful against the
+    /// actual 8,490-system universe and 404-hull
+    /// catalogue, where the English-word and
+    /// hull-collision traps actually exist.
+    pub(crate) fn parser() -> &'static IntelParser {
+        static SHARED: std::sync::OnceLock<IntelParser> = std::sync::OnceLock::new();
+        SHARED.get_or_init(|| {
+            let graph = UniverseGraph::shared_bundled().expect("bundled universe");
+            let types = FittingTypes::shared_bundled().expect("bundled catalogue");
+            IntelParser::new(&graph, &types)
+        })
     }
 
     fn parse(body: &str) -> Option<IntelReport> {
@@ -928,15 +1276,122 @@ pub(crate) mod tests {
         // 19: hostile count alone (no hulls named).
         let reds = parse("Rancer 6 hostiles").expect("count only");
         assert_eq!(reds.hostile_count, Some(6));
-        // 20: clear beats stale camp words in the same line.
-        let cleared = parse("Ahbazon camp clr now").expect("clr wins");
-        assert!(cleared.clear && !cleared.gatecamp);
+        // 20: hostile words alongside clr never clear
+        // (#647 repair): failing toward danger is the
+        // safe direction for a threat detector.
+        let contested = parse("Ahbazon camp clr now").expect("camp word blocks reset");
+        assert!(!contested.clear && contested.gatecamp);
         // 21: no system at all.
         assert!(parse("reds incoming somewhere, heads up").is_none());
         // 22: punctuation around names still resolves.
         let punct = parse("Ahbazon: Machariel, Lachesis (hykkota gate)").expect("punctuation");
         assert_eq!(punct.ships.len(), 2);
         assert_eq!(punct.gate_system_name.as_deref(), Some("Hykkota"));
+    }
+
+    #[test]
+    fn negated_or_questioned_clear_never_resets() {
+        // P1-1 regression set: "not clear" WARNS, and a
+        // question asserts nothing.
+        let negated = parse("Rancer is not clear").expect("negated clear is hostile");
+        assert!(!negated.clear);
+        assert_eq!(negated.system_name, "Rancer");
+        let negated_counts = parse("Ahbazon not clear, 5 reds on gate").expect("negated counts");
+        assert!(!negated_counts.clear);
+        assert_eq!(negated_counts.hostile_count, Some(5));
+        assert_eq!(negated_counts.system_name, "Ahbazon");
+        let negated_isnt = parse("Rancer isn't clear").expect("isn't clear is hostile");
+        assert!(!negated_isnt.clear);
+        assert!(parse("Ahbazon clear?").is_none(), "question is not a reset");
+        assert!(
+            parse("is Ahbazon clear?").is_none(),
+            "question is not a reset"
+        );
+        // State level: a negated line after a hostile
+        // report leaves the threat intact (no wipe).
+        let mut state = IntelState::default();
+        state.ingest(parse("Ahbazon Machariel gatecamp").expect("hostile seeds threat"));
+        let before = state.score(30_005_196, NOW);
+        assert!(before > 0.0);
+        state.ingest(negated_counts);
+        assert!(
+            state.score(30_005_196, NOW) >= before,
+            "negation must not wipe"
+        );
+        // And ships riding alongside clr block the reset.
+        let with_ships = parse("Ahbazon clr, Machariel still here").expect("ships block reset");
+        assert!(!with_ships.clear);
+    }
+
+    #[test]
+    fn real_universe_english_and_hull_collisions_do_not_pulse() {
+        // P1-2 probe lines against the REAL bundled
+        // universe (review probes): ordinary English and
+        // hull mentions must never raise a system threat.
+        for line in [
+            "exit gate camped by a Sabre",
+            "pain train incoming, 5 reds on gate",
+            "half the gang is in Catalysts, 5 reds",
+            "the van has 3 reds behind it",
+            "Naga on gate",
+        ] {
+            assert!(
+                parse(line).is_none(),
+                "must not fuse anything from {line:?}"
+            );
+        }
+        // Capitalized + context still works for the real
+        // systems those words also name.
+        let exit_report = parse("Exit gatecamp, 2 reds").expect("Exit system resolves when meant");
+        assert_eq!(exit_report.system_name, "Exit");
+        assert!(exit_report.gatecamp);
+        // Hull collision resolves when a real system is named too.
+        let naga_ship = parse("Ahbazon Naga on gate").expect("Naga hull in a named system");
+        assert_eq!(naga_ship.system_name, "Ahbazon");
+        assert_eq!(naga_ship.ships, ["Naga"]);
+    }
+
+    #[test]
+    fn ambiguous_word_lists_name_only_real_systems() {
+        // Dead entries (the old "scaling") must fail here.
+        let p = parser();
+        for word in ENGLISH_WORD_SYSTEMS.iter().chain(TRAP_SYSTEM_WORDS.iter()) {
+            assert!(
+                p.systems.contains_key(*word),
+                "{word:?} is not a system in the bundled universe"
+            );
+        }
+        assert!(!p.systems.contains_key("scaling"));
+        assert!(p.ambiguous.contains("exit"), "short English trap in class");
+        assert!(p.ambiguous.contains("poitot"), "traps stay in class");
+        assert!(p.hull_collisions.contains("naga"), "Naga collides");
+    }
+
+    #[test]
+    fn local_and_trade_channels_never_fuse() {
+        // P2-3: market chatter in Local carries hull and
+        // system names but must never raise a pulse.
+        assert!(!channel_fuses_intel(Some("Local")));
+        assert!(!channel_fuses_intel(Some("Rookie Help")));
+        assert!(!channel_fuses_intel(Some("Jita Trade")));
+        assert!(channel_fuses_intel(Some("Delve Intel")));
+        assert!(channel_fuses_intel(None));
+        let p = parser();
+        let mut event = LogEvent {
+            source: LogSource::ChatLog,
+            kind: LogEventKind::Chat,
+            timestamp: None,
+            listener: None,
+            channel: Some("Local".to_string()),
+            speaker: Some("Trader".to_string()),
+            body: "WTS Machariel in Ahbazon, cheap".to_string(),
+        };
+        assert!(
+            p.parse_event(&event, NOW).is_none(),
+            "Local market chatter must not fuse"
+        );
+        event.channel = Some("Delve Intel".to_string());
+        assert!(p.parse_event(&event, NOW).is_some(), "intel channels fuse");
     }
 
     #[test]

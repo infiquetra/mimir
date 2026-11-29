@@ -106,8 +106,9 @@ fn star_fs(in: StarVsOut) -> @location(0) vec4<f32> {
     if (in.threat > 0.01) {
         // Expanding intel pulse ring (#647): radius cycles
         // outward and fades, strength scaled by the decayed
-        // threat score. Ring color is the instance color
-        // (CPU-tinted toward the danger token).
+        // threat score. The pulse luminance is added
+        // equally to every channel, so it reads as a
+        // brightening wash over the CPU-tinted base.
         let cycle = fract(uniforms.time_secs * 0.45);
         let ring_r = 0.25 + cycle * 0.70;
         let pulse = smoothstep(0.09, 0.01, abs(d - ring_r)) * (1.0 - cycle) * in.threat;

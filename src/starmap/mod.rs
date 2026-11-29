@@ -431,11 +431,61 @@ mod threat_decay {
         let _ = fixture_graph();
         assert!(state.threat_map(NOW)[&30_002_813] > 0.0);
     }
+
+    #[test]
+    fn fading_threat_never_buys_a_long_detour_and_hot_threat_is_bounded() {
+        use crate::exploration::router::{
+            find_route_with_threats, threat_penalty, RouteMode, RouterEdge, SystemNode,
+        };
+        // Band quantization (#647 repair): Fading is free.
+        assert_eq!(threat_penalty(0.02), 0);
+        assert_eq!(threat_penalty(0.24), 0);
+        assert_eq!(threat_penalty(0.25), 2);
+        assert_eq!(threat_penalty(0.60), 5);
+        assert_eq!(threat_penalty(0.90), 10);
+        // Asymmetric arms: 1 -> 2 (threatened) -> 5 is two
+        // jumps; the clean arm 1 -> 3 -> 4 -> 5 is three.
+        let nodes: Vec<SystemNode> = (1..=5)
+            .map(|id| SystemNode {
+                system_id: id,
+                name: format!("Sys{id}"),
+                security: Some(0.9),
+                wormhole_class: None,
+            })
+            .collect();
+        let edges = vec![
+            RouterEdge::stargate(1, 2),
+            RouterEdge::stargate(2, 5),
+            RouterEdge::stargate(1, 3),
+            RouterEdge::stargate(3, 4),
+            RouterEdge::stargate(4, 5),
+        ];
+        let route = |score: f32| {
+            let threats: HashMap<i64, f32> = [(2, score)].into_iter().collect();
+            find_route_with_threats(
+                &nodes,
+                &edges,
+                1,
+                5,
+                RouteMode::Shortest,
+                None,
+                NOW,
+                &threats,
+                true,
+            )
+            .unwrap()
+            .system_ids
+        };
+        // 2% Fading: ignored entirely, short arm stands.
+        assert_eq!(route(0.02), vec![1, 2, 5]);
+        // Watch band (2 jump-equivalents) makes the clean
+        // 3-jump arm cheaper than 2 + 2 effective.
+        assert_eq!(route(0.30), vec![1, 3, 4, 5]);
+    }
 }
 
 #[cfg(test)]
 mod intel_privacy {
-    use std::cell::Cell;
 
     use super::intel_fusion::tests::{fixture_graph, parser, NOW};
     use super::intel_fusion::*;
@@ -476,65 +526,90 @@ mod intel_privacy {
     }
 
     struct CountingTransport {
-        calls: Cell<usize>,
-        seen_urls: std::cell::RefCell<Vec<String>>,
-        seen_agents: std::cell::RefCell<Vec<String>>,
+        calls: std::sync::atomic::AtomicUsize,
+        seen_urls: std::sync::Mutex<Vec<String>>,
+        seen_agents: std::sync::Mutex<Vec<String>>,
     }
 
     impl KillsTransport for CountingTransport {
-        fn get(&self, url: &str, user_agent: &str) -> Result<String, String> {
-            self.calls.set(self.calls.get() + 1);
-            self.seen_urls.borrow_mut().push(url.to_string());
-            self.seen_agents.borrow_mut().push(user_agent.to_string());
-            Ok(
-                r#"[{"system_id":30005196,"ship_kills":14,"npc_kills":2,"pod_kills":3},
+        async fn get(&self, url: &str, user_agent: &str) -> Result<KillsResponse, String> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.seen_urls.lock().unwrap().push(url.to_string());
+            self.seen_agents
+                .lock()
+                .unwrap()
+                .push(user_agent.to_string());
+            Ok(KillsResponse {
+                body: r#"[{"system_id":30005196,"ship_kills":14,"npc_kills":2,"pod_kills":3},
                     {"system_id":30000142,"ship_kills":1,"npc_kills":0,"pod_kills":0}]"#
                     .to_string(),
-            )
+                expires_unix: Some(1_800_003_600),
+            })
         }
+    }
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(future)
     }
 
     #[test]
     fn kills_lookup_is_rate_limited_and_carries_no_chat() {
+        // The production spawn and this test run the
+        // same fetch_system_kills + KillsRateLimit
+        // (#647 repair).
         let transport = CountingTransport {
-            calls: Cell::new(0),
+            calls: std::sync::atomic::AtomicUsize::new(0),
             seen_urls: Default::default(),
             seen_agents: Default::default(),
         };
-        let mut client = KillsClient::new();
-        let first = client
-            .fetch_if_due(&transport, NOW)
-            .expect("first fetch runs")
-            .expect("fixture body parses");
-        assert_eq!(first.len(), 2);
-        assert_eq!(transport.calls.get(), 1);
-        let second = client.fetch_if_due(&transport, NOW + 30);
-        assert!(second.is_none(), "inside 60s: no fetch");
-        assert_eq!(
-            transport.calls.get(),
-            1,
-            "rate-limited lookup made zero HTTP calls"
-        );
-        let third = client.fetch_if_due(&transport, NOW + 60);
-        assert!(third.is_some(), "at 60s the lookup runs again");
-        assert_eq!(transport.calls.get(), 2);
-        for url in transport.seen_urls.borrow().iter() {
+        let mut limit = KillsRateLimit::default();
+        assert!(limit.may_fetch(false, false, NOW));
+        let generation = limit.begin_fetch(NOW);
+        let (kills, expires) = block_on(fetch_system_kills(&transport)).expect("first fetch");
+        assert_eq!(kills.len(), 2);
+        assert_eq!(expires, Some(1_800_003_600));
+        assert!(limit.is_current(generation));
+        limit.expires_unix = expires;
+        // Inside the 60s floor: no fetch.
+        assert!(!limit.may_fetch(false, false, NOW + 30));
+        // Past 60s but before Expires: still no fetch.
+        assert!(!limit.may_fetch(false, false, NOW + 120));
+        // At Expires the lookup runs again.
+        assert!(limit.may_fetch(false, false, 1_800_003_600));
+        let second_generation = limit.begin_fetch(1_800_003_600);
+        assert!(!limit.is_current(generation), "stale landing must drop");
+        assert!(limit.is_current(second_generation));
+        block_on(fetch_system_kills(&transport)).expect("second fetch");
+        assert_eq!(transport.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        for url in transport.seen_urls.lock().unwrap().iter() {
             assert!(url.contains("/universe/system_kills/"), "url: {url}");
             assert!(
                 !url.contains("30005196"),
                 "no system id, let alone chat text: {url}"
             );
         }
-        for agent in transport.seen_agents.borrow().iter() {
+        for agent in transport.seen_agents.lock().unwrap().iter() {
             assert_eq!(agent, EveConfig::USER_AGENT);
             assert!(agent.starts_with("Alidade/"));
         }
         assert!(
-            !may_fetch_kills(true, false, None, NOW),
+            !may_fetch_kills(true, false, None, None, NOW),
             "demo never fetches"
         );
-        assert!(!may_fetch_kills(false, true, None, NOW), "single flight");
-        assert!(may_fetch_kills(false, false, None, NOW));
+        assert!(
+            !may_fetch_kills(false, true, None, None, NOW),
+            "single flight"
+        );
+        assert!(may_fetch_kills(false, false, None, None, NOW));
+        assert_eq!(
+            parse_http_expires("Sun, 29 Nov 2026 02:41:28 GMT"),
+            Some(1_795_920_088)
+        );
+        assert_eq!(parse_http_expires("not a date"), None);
         assert!(parse_system_kills("not json").is_err());
         assert!(parse_system_kills("[]").expect("empty ok").is_empty());
     }
@@ -550,14 +625,38 @@ mod intel_privacy {
         )
         .expect("kills fixture");
         state.apply_kills(&kills, &graph, NOW);
-        // Ahbazon (14 >= threshold) lands; Jita (1, untracked)
-        // and the unknown id do not.
-        assert_eq!(state.reports().len(), 1);
-        let report = &state.reports()[0];
-        assert_eq!(report.system_name, "Ahbazon");
-        assert_eq!(report.source, IntelSource::SystemKills);
-        assert_eq!(report.hostile_count, Some(14));
-        assert!(state.score(30_005_196, NOW) > 0.0);
+        // Replaceable snapshot (#647 repair): the chat
+        // ring stays EMPTY, the snapshot holds Ahbazon
+        // only (Jita 1 kill untracked, unknown id out),
+        // and re-applying the identical hourly snapshot
+        // changes nothing — no stack, no eviction.
+        assert!(state.reports().is_empty());
+        assert_eq!(state.kills_snapshot_len(), 1);
+        let once = state.score(30_005_196, NOW);
+        assert!(once > 0.0);
+        for _ in 0..4 {
+            state.apply_kills(&kills, &graph, NOW);
+        }
+        assert_eq!(
+            state.score(30_005_196, NOW),
+            once,
+            "identical polls must not stack"
+        );
+        assert!(state.reports().is_empty());
+        assert_eq!(state.kills_snapshot_len(), 1);
+        let feed = state.feed(NOW);
+        assert_eq!(feed.len(), 1);
+        assert_eq!(feed[0].report.system_name, "Ahbazon");
+        assert_eq!(feed[0].report.source, IntelSource::SystemKills);
+        assert_eq!(feed[0].report.hostile_count, Some(14));
+        // Zero-ship-kill rows never re-raise, even tracked.
+        let zero = parse_system_kills(
+            r#"[{"system_id":30005196,"ship_kills":0,"npc_kills":40,"pod_kills":0}]"#,
+        )
+        .expect("zero kills fixture");
+        state.apply_kills(&zero, &graph, NOW + 60);
+        assert_eq!(state.kills_snapshot_len(), 0);
+        assert_eq!(state.score(30_005_196, NOW + 60), 0.0);
         state.seed_demo(NOW);
         assert!(state.feed(NOW).len() >= 3, "demo seed feeds");
         assert!(state.channels().contains(&"Demo Intel".to_string()));

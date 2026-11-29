@@ -11,7 +11,7 @@
 use super::tokens::TOKENS;
 use super::widgets;
 use crate::app::state::AppState;
-use crate::starmap::intel_fusion::{threat_band, FeedEntry};
+use crate::starmap::intel_fusion::{threat_band, FeedEntry, IntelSource};
 
 /// Band colors from the token palette (legend + feed).
 fn band_color(score: f32) -> egui::Color32 {
@@ -119,6 +119,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
                 }
             }
         });
+        ui.label(
+            egui::RichText::new(
+                "Filter narrows this feed only; Star Map pulses and routing use every fused channel.",
+            )
+            .font(TOKENS.typography.small_font())
+            .color(TOKENS.text_muted),
+        );
     }
 
     // --- Live feed (derived records only) ---
@@ -166,7 +173,12 @@ fn feed_row(ui: &mut egui::Ui, entry: &FeedEntry, now_unix: i64) {
             band_color(entry.score),
         );
         for badge in report.badges() {
-            widgets::badge(ui, badge, TOKENS.warning_bg, TOKENS.warning);
+            let (background, foreground) = if badge == "Clear" {
+                (TOKENS.positive_bg, TOKENS.positive)
+            } else {
+                (TOKENS.warning_bg, TOKENS.warning)
+            };
+            widgets::badge(ui, badge, background, foreground);
         }
         ui.label(
             egui::RichText::new(age_label(now_unix, report.at_unix))
@@ -182,7 +194,11 @@ fn feed_row(ui: &mut egui::Ui, entry: &FeedEntry, now_unix: i64) {
         detail.push(format!("{gate} gate"));
     }
     if let Some(count) = report.hostile_count {
-        detail.push(format!("{count} reported"));
+        detail.push(if report.source == IntelSource::SystemKills {
+            format!("{count} ship kills")
+        } else {
+            format!("{count} reported")
+        });
     }
     if let Some(channel) = &report.channel {
         detail.push(format!("via {channel}"));

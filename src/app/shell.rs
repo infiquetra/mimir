@@ -275,9 +275,12 @@ enum BackendMsg {
     LogEvent(LogEvent),
     /// Public ESI system-kills snapshot for intel fusion
     /// (#647): universe kill counts only — the lookup
-    /// never carries chat content.
+    /// never carries chat content. `generation` fences
+    /// the landing; the `Expires` instant travels with
+    /// the counts (#647 repair).
     IntelKillsFetched {
-        result: Result<Vec<crate::starmap::intel_fusion::SystemKills>, String>,
+        generation: u64,
+        result: Result<(Vec<crate::starmap::intel_fusion::SystemKills>, Option<i64>), String>,
     },
     /// Human-readable daemon status label from the log-worker thread.
     DaemonStatus(String),
@@ -723,6 +726,10 @@ pub struct MimirApp {
     /// fitting-types catalogue. Parsing is in-memory only;
     /// the parser index holds names, never chat text.
     intel_parser: Option<crate::starmap::intel_fusion::IntelParser>,
+    /// Kills fetch clock (#647 repair): shell-owned so
+    /// character/mode switches can never reset the 60 s
+    /// rate limit or orphan the single-flight flag.
+    intel_kills_limit: crate::starmap::intel_fusion::KillsRateLimit,
 }
 
 #[derive(Default)]
@@ -1832,6 +1839,7 @@ impl MimirApp {
             starmap_picker: None,
             starmap_load_failed: false,
             intel_parser: None,
+            intel_kills_limit: crate::starmap::intel_fusion::KillsRateLimit::default(),
         };
         // The explicit startup view (saved preference or
         // --view applied later) decides the first workspace;
@@ -3404,13 +3412,24 @@ impl MimirApp {
                     self.ingest_intel_event(&event);
                     self.state.push_log_event(event);
                 }
-                BackendMsg::IntelKillsFetched { result } => {
+                BackendMsg::IntelKillsFetched { generation, result } => {
+                    // Only the live fetch may clear the
+                    // single-flight flag (#647 repair): a
+                    // stale landing must not un-wedge a
+                    // newer request.
+                    if !self.intel_kills_limit.is_current(generation) {
+                        tracing::debug!("[INTEL] dropping stale kills landing");
+                        continue;
+                    }
+                    if let Ok((_, expires_unix)) = &result {
+                        self.intel_kills_limit.expires_unix = *expires_unix;
+                    }
                     self.state.intel_kills_in_flight = false;
                     if self.state.demo {
                         continue;
                     }
                     match result {
-                        Ok(kills) => {
+                        Ok((kills, _expires)) => {
                             let landed_at = self.state.now_utc().timestamp();
                             match self
                                 .starmap_universe
@@ -4524,44 +4543,27 @@ impl MimirApp {
     /// no system id and no chat content. Failures land in
     /// `kills_status` and never disturb chat intel.
     fn try_spawn_intel_kills(&mut self) {
-        use crate::starmap::intel_fusion::{may_fetch_kills, parse_system_kills, system_kills_url};
+        use crate::starmap::intel_fusion::{fetch_system_kills, ReqwestKillsTransport};
         let now = self.state.now_utc().timestamp();
-        if !may_fetch_kills(
-            self.state.demo,
-            self.state.intel_kills_in_flight,
-            self.state.intel.last_kills_fetch_unix,
-            now,
-        ) {
+        // Shell-owned clock (#647 repair): character and
+        // mode switches never touch it, so the 60 s floor
+        // and the Expires gate hold across switches.
+        if !self
+            .intel_kills_limit
+            .may_fetch(self.state.demo, self.state.intel_kills_in_flight, now)
+        {
             return;
         }
         let Some(runtime) = self.runtime.as_ref() else {
             return;
         };
         self.state.intel_kills_in_flight = true;
-        self.state.intel.last_kills_fetch_unix = Some(now);
+        let generation = self.intel_kills_limit.begin_fetch(now);
         let tx = self.tx.clone();
         tracing::info!("[INTEL] system kills lookup spawned");
         runtime.spawn(async move {
-            let result = async {
-                let client = reqwest::Client::builder()
-                    .user_agent(EveConfig::USER_AGENT)
-                    .build()
-                    .map_err(|error| error.to_string())?;
-                let response = client
-                    .get(system_kills_url())
-                    .header("X-Compatibility-Date", EveConfig::esi_compatibility_date())
-                    .send()
-                    .await
-                    .map_err(|error| error.to_string())?;
-                let status = response.status();
-                let body = response.text().await.map_err(|error| error.to_string())?;
-                if !status.is_success() {
-                    return Err(format!("kills lookup HTTP {status}"));
-                }
-                parse_system_kills(&body)
-            }
-            .await;
-            tx.send(BackendMsg::IntelKillsFetched { result });
+            let result = fetch_system_kills(&ReqwestKillsTransport).await;
+            tx.send(BackendMsg::IntelKillsFetched { generation, result });
         });
     }
 

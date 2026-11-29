@@ -225,25 +225,62 @@ pub fn edge_traversable(edge: &RouterEdge, ship: Option<ShipClass>, now: i64) ->
     true
 }
 
-/// Integer threat weight for *entering* a system under
-/// Avoid Threatened Systems (#647): the decayed intel
-/// score (`0.0..=1.0`) scaled by 100. Sits second in the
-/// cost tuple so an opted-in route detours around a hot
-/// system even at equal security, while security-mode
-/// ordering stays dominant.
+/// Jump-equivalent penalty for *entering* a threatened system under
+/// Avoid Threatened Systems (#647 repair): scores below the Intel
+/// Watch floor are ignored, and each band costs a bounded number of
+/// extra jumps instead of outweighing every possible detour.
 pub fn threat_penalty(score: f32) -> u32 {
-    (score.clamp(0.0, 1.0) * 100.0) as u32
+    threat_jump_equivalent(score)
 }
 
-/// Lexicographic route cost; `path` is the deterministic
-/// system-id tiebreak (full entered-system sequence).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+fn threat_jump_equivalent(score: f32) -> u32 {
+    let score = score.clamp(0.0, 1.0);
+    if score < 0.25 {
+        0
+    } else if score < 0.45 {
+        2
+    } else if score < 0.75 {
+        5
+    } else {
+        10
+    }
+}
+
+/// Route cost. The ordering is security first, then actual jumps plus
+/// bounded threat jump-equivalents, then the component tiebreaks; `path`
+/// keeps equally costly routes deterministic.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteCost {
     pub security_penalty: u32,
     pub threat_penalty: u32,
     pub jumps: u32,
     pub wormhole_uncertainty: u32,
     pub path: Vec<i64>,
+}
+
+impl Ord for RouteCost {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.ord_key().cmp(&other.ord_key())
+    }
+}
+
+impl PartialOrd for RouteCost {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl RouteCost {
+    fn ord_key(&self) -> (u32, u32, u32, u32, u32, &Vec<i64>) {
+        (
+            self.security_penalty,
+            self.jumps.saturating_add(self.threat_penalty),
+            self.jumps,
+            self.threat_penalty,
+            self.wormhole_uncertainty,
+            &self.path,
+        )
+    }
 }
 
 /// How one route step was entered (R25 step detail).

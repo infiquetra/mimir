@@ -99,7 +99,6 @@ fn intel_view_structural_at_both_viewports() {
             !harness.state().state.intel_kills_in_flight,
             "demo opening must never mark a kills lookup in flight"
         );
-        assert_eq!(harness.state().state.intel.last_kills_fetch_unix, None);
         let now = harness.state().state.now_utc().timestamp();
         let threats = harness.state().state.intel.threat_map(now);
         assert!(threats.contains_key(&30_005_196), "missing Ahbazon threat");

@@ -1927,7 +1927,6 @@ impl AppState {
                 );
                 self.intel.clear();
                 self.intel_channel_filter = None;
-                self.intel_kills_in_flight = false;
             }
         }
         self.selected_queue_row = 0;
@@ -2178,7 +2177,6 @@ impl AppState {
             tracing::debug!("[INTEL] clearing intel of removed active character");
             self.intel.clear();
             self.intel_channel_filter = None;
-            self.intel_kills_in_flight = false;
             self.assets_needs_reauthorize = false;
             self.structures_needs_reauthorize = false;
             if let Some(first) = self.characters.first().map(|c| c.character_id) {
@@ -2433,10 +2431,12 @@ impl AppState {
         self.clear_combat_aar_state();
         // Derived intel is session truth for one mode only:
         // live threats must not pulse in demo (or demo seeds
-        // in live) across the switch (#647).
+        // in live) across the switch (#647). The kills
+        // single-flight flag deliberately survives: only
+        // its generation-matched landing may clear it
+        // (#647 repair).
         self.intel.clear();
         self.intel_channel_filter = None;
-        self.intel_kills_in_flight = false;
         self.focus_search = false;
         self.reset_exploration_domain();
     }
@@ -3305,11 +3305,14 @@ mod tests {
         assert!(!state.intel.threat_map(now + 60).is_empty());
         assert!(state.intel_channel_filter.is_some());
 
-        // Switch: intel cleared for the new pilot.
+        // Switch: intel cleared for the new pilot. The
+        // single-flight flag is NOT state hygiene: only
+        // its generation-matched landing clears it
+        // (#647 repair).
         state.set_active_character(2);
         assert!(state.intel.threat_map(now + 60).is_empty());
         assert!(state.intel_channel_filter.is_none());
-        assert!(!state.intel_kills_in_flight);
+        assert!(state.intel_kills_in_flight);
 
         // Active removal: promoted pilot starts clean.
         state.intel.seed_demo(now);
