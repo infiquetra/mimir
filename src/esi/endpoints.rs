@@ -1210,6 +1210,21 @@ pub fn classify_write_error(
     }
 }
 
+pub async fn get_fw_systems(client: &EsiClient) -> AppResult<Vec<crate::campaigns::FwSystem>> {
+    tracing::debug!("[CAMPAIGNS] GET /fw/systems/");
+    client.public_get("/fw/systems/").await
+}
+pub async fn get_fw_stats(client: &EsiClient) -> AppResult<Vec<crate::campaigns::FwFactionStats>> {
+    tracing::debug!("[CAMPAIGNS] GET /fw/stats/");
+    client.public_get("/fw/stats/").await
+}
+pub async fn get_sov_campaigns(
+    client: &EsiClient,
+) -> AppResult<Vec<crate::campaigns::SovCampaign>> {
+    tracing::debug!("[CAMPAIGNS] GET /sovereignty/campaigns/");
+    client.public_get("/sovereignty/campaigns/").await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2473,5 +2488,65 @@ mod tests {
         assert_eq!(journal.len(), UNBOUNDED_PAGE_CAP as usize);
         let assets = get_assets(&client, 7).await.expect("assets stop at cap");
         assert_eq!(assets.len(), UNBOUNDED_PAGE_CAP as usize);
+    }
+
+    // #650 repair (P2-3): the campaign getters go
+    // through the shared conditional-GET cache — a
+    // 304 replays the cached 200 body and parses
+    // identically, and no request carries auth.
+    #[tokio::test]
+    async fn fw_systems_replays_cached_body_on_304() {
+        use std::sync::Mutex as StdMutex;
+        let captured: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        let captured_task = captured.clone();
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind etag mock");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let store = captured_task.clone();
+                tokio::spawn(async move {
+                    let mut buffer = vec![0u8; 16384];
+                    let count = socket.read(&mut buffer).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buffer[..count]).into_owned();
+                    let is_conditional = request.to_lowercase().contains("if-none-match:");
+                    store.lock().expect("captured lock").push(request);
+                    let payload = if is_conditional {
+                        "HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    } else {
+                        let body = r#"[{"solar_system_id":30002813,"occupier_faction_id":500004,"owner_faction_id":500001,"contested":"contested","victory_points":2400,"victory_points_threshold":3000}]"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"fw-v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    };
+                    let _ = socket.write_all(payload.as_bytes()).await;
+                    let _ = socket.flush().await;
+                });
+            }
+        });
+        let client = EsiClient::with_http(reqwest::Client::new(), format!("http://{addr}"));
+        let first = get_fw_systems(&client).await.expect("first get");
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].solar_system_id, 30002813);
+        assert_eq!(first[0].victory_ratio(), 0.8);
+        let second = get_fw_systems(&client)
+            .await
+            .expect("304 replayed from cache");
+        assert_eq!(second, first);
+        let requests = captured.lock().expect("captured lock").clone();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[1]
+                .to_lowercase()
+                .contains("if-none-match: \"fw-v1\""),
+            "second request must be conditional: {}",
+            requests[1]
+        );
     }
 }

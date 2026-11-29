@@ -435,6 +435,10 @@ pub struct StarMapCacheKey {
     /// threat instance layer rebuilds on new intel and
     /// as scores decay, never per frame.
     pub intel_stamp: u64,
+    /// Campaigns snapshot fetch stamp (#650): the
+    /// contested-frontlines layer rebuilds when a fresh
+    /// public snapshot lands, never per frame.
+    pub campaigns_stamp: i64,
 }
 
 impl Default for StarMapUiState {
@@ -1167,6 +1171,7 @@ pub struct AppState {
     pub pantry_cache: crate::pantry::indexer::PantryCache,
     pub pantry_search: String,
     pub mining: LoadState<MiningData>,
+    pub campaigns: crate::campaigns::CampaignTracker,
     /// Corporation workspace (card #649): ten grant-fenced
     /// panels for the ACTIVE character. Ownership is stamped
     /// inside `CorpWorkspaceData`; the shell drops a landing
@@ -1608,6 +1613,9 @@ impl AppState {
                  (embedded baseline only)."
                     .to_string()
             },
+            // Demo seeding lives in `seed_demo_state`
+            // (after its mode reset), like intel.
+            campaigns: crate::campaigns::CampaignTracker::default(),
             daemon_logs_enabled: true,
             clipboard_opt_in: false,
             eve_logs_dir: crate::daemon::default_eve_logs_dir()
@@ -1916,6 +1924,11 @@ impl AppState {
                     character_id
                 );
                 self.clear_combat_aar_state();
+                // Campaign snapshots refetch per pilot
+                // session (#650): public data, but the
+                // previous session's (or demo's invented)
+                // frontline never renders as fresh here.
+                self.campaigns.clear();
                 // Derived intel came from the previous
                 // pilot's chat channels (#647): clear beside
                 // the AAR state so one pilot's threats never
@@ -2177,6 +2190,7 @@ impl AppState {
             tracing::debug!("[INTEL] clearing intel of removed active character");
             self.intel.clear();
             self.intel_channel_filter = None;
+            self.campaigns.clear();
             self.assets_needs_reauthorize = false;
             self.structures_needs_reauthorize = false;
             if let Some(first) = self.characters.first().map(|c| c.character_id) {
@@ -2429,6 +2443,7 @@ impl AppState {
         self.recent_log_events.clear();
         self.daemon_event_count = 0;
         self.clear_combat_aar_state();
+        self.campaigns.clear();
         // Derived intel is session truth for one mode only:
         // live threats must not pulse in demo (or demo seeds
         // in live) across the switch (#647). The kills
@@ -3259,6 +3274,38 @@ mod tests {
     // clears Combat AAR state for the promoted pilot;
     // removing a non-active character leaves the active
     // pilot's review untouched.
+    // #650 hygiene: campaign snapshots refetch per pilot
+    // session — a switch, active removal, or mode reset
+    // drops the snapshot so demo inventions or another
+    // session's stale frontline never render as fresh.
+    #[test]
+    fn character_switch_removal_and_mode_reset_clear_campaigns() {
+        let mut state = AppState::new(false);
+        state.characters = vec![row(1, "Aria Voss"), row(2, "Marcus Hale"), row(3, "Third")];
+        state.set_active_character(1);
+        state
+            .campaigns
+            .on_success(crate::campaigns::demo_snapshot(1000));
+        assert!(state.campaigns.snapshot.is_some());
+        state.remove_character(3);
+        assert!(
+            state.campaigns.snapshot.is_some(),
+            "non-active removal keeps public snapshot"
+        );
+        state.set_active_character(2);
+        assert!(state.campaigns.snapshot.is_none(), "switch clears");
+        state
+            .campaigns
+            .on_success(crate::campaigns::demo_snapshot(1000));
+        state.remove_character(2);
+        assert!(state.campaigns.snapshot.is_none(), "active removal clears");
+        state
+            .campaigns
+            .on_success(crate::campaigns::demo_snapshot(1000));
+        state.reset_for_mode_switch();
+        assert!(state.campaigns.snapshot.is_none(), "mode reset clears");
+    }
+
     #[test]
     fn removing_active_character_clears_combat_aar_state() {
         let mut state = AppState::new(false);

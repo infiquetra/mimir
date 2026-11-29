@@ -363,6 +363,7 @@ pub fn show(
 ) {
     ui.heading("Dashboard");
     widgets::mode_notice(ui, state.demo, state.offline);
+    crate::ui::campaigns::show_compact(ui, state, resolver);
     // Portraits for every visible character: freed textures for
     // removed characters go first, then one fetch is queued per
     // character that has no portrait in flight or failed yet. In

@@ -79,14 +79,16 @@ pub enum HeatmapMode {
     Activity,
     Sovereignty,
     CostIndex,
+    Contested,
 }
 
 impl HeatmapMode {
-    pub const ALL: [HeatmapMode; 4] = [
+    pub const ALL: [HeatmapMode; 5] = [
         HeatmapMode::Security,
         HeatmapMode::Activity,
         HeatmapMode::Sovereignty,
         HeatmapMode::CostIndex,
+        HeatmapMode::Contested,
     ];
 
     pub fn label(&self) -> &'static str {
@@ -95,12 +97,13 @@ impl HeatmapMode {
             HeatmapMode::Activity => "Jumps / Kills",
             HeatmapMode::Sovereignty => "Sov / Power",
             HeatmapMode::CostIndex => "Cost Index",
+            HeatmapMode::Contested => "Contested Frontlines",
         }
     }
 
     /// Whether this layer has real data behind it today.
     pub fn data_available(&self) -> bool {
-        matches!(self, HeatmapMode::Security)
+        matches!(self, HeatmapMode::Security | HeatmapMode::Contested)
     }
 }
 
@@ -723,5 +726,6 @@ mod tests {
         assert!(!HeatmapMode::Activity.data_available());
         assert!(!HeatmapMode::Sovereignty.data_available());
         assert!(!HeatmapMode::CostIndex.data_available());
+        assert!(HeatmapMode::Contested.data_available());
     }
 }

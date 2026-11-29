@@ -247,6 +247,9 @@ pub struct DesignTokens {
     pub starmap_threat_stroke: f32,
     pub starmap_threat_ring_pad: f32,
     pub starmap_threat_size_boost: f32,
+    // Campaigns geometry (#650): Command Deck progress
+    // bar width resolves through this field.
+    pub campaigns_bar_width: f32,
 }
 
 impl DesignTokens {
@@ -391,6 +394,7 @@ impl DesignTokens {
             starmap_threat_stroke: 1.5,
             starmap_threat_ring_pad: 3.0,
             starmap_threat_size_boost: 0.8,
+            campaigns_bar_width: 160.0,
             typography: Typography {
                 heading: 18.0,
                 body: 13.5,

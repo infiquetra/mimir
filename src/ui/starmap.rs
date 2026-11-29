@@ -212,6 +212,12 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, data: Option<StarMapData<'_
         route_legs: route_legs.clone(),
         show_range_sphere: state.starmap.show_range_sphere,
         intel_stamp,
+        campaigns_stamp: state
+            .campaigns
+            .snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.fetched_at_unix)
+            .unwrap_or(0),
     };
     if state.starmap.cache_key.as_ref() != Some(&key) {
         let selected = node_index(graph, state.starmap.selected_system_id);
@@ -224,7 +230,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, data: Option<StarMapData<'_
             nodes.dedup();
             nodes
         };
-        state.starmap.cached_stars = Arc::new(star_map_wgpu::build_star_instances(
+        let contested_weights = state
+            .campaigns
+            .snapshot
+            .as_ref()
+            .map(|s| s.contested_weights());
+        let contested_weights_ref = contested_weights.as_ref();
+        state.starmap.cached_stars = Arc::new(star_map_wgpu::build_star_instances_weighted(
             graph,
             state.starmap.heatmap,
             selected,
@@ -238,6 +250,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, data: Option<StarMapData<'_
             } else {
                 Some(&threats)
             },
+            contested_weights_ref,
         ));
         state.starmap.cached_gates = Arc::new(star_map_wgpu::build_gate_instances(graph));
         state.starmap.cached_route =
@@ -349,7 +362,10 @@ fn toolbar(
                 state.starmap.heatmap = mode;
             }
         }
-        if !state.starmap.heatmap.data_available() {
+        let awaiting = (state.starmap.heatmap == HeatmapMode::Contested
+            && state.campaigns.snapshot.is_none())
+            || !state.starmap.heatmap.data_available();
+        if awaiting {
             widgets::badge(ui, "Awaiting data", TOKENS.warning_bg, TOKENS.warning);
         }
         ui.separator();
@@ -366,7 +382,14 @@ fn toolbar(
                 state.starmap.camera.set_flatten_goal(1.0);
             }
         }
-        ui.separator();
+    });
+    // Dedicated second row (#650 repair): with five
+    // heatmap layers the wrapped row above can leave the
+    // location pill and intel badge a sliver of width at
+    // 1280x800 (the badge wrapped to one letter per line
+    // and pushed the canvas below the fold). Their own
+    // row can never squeeze.
+    ui.horizontal(|ui| {
         location_pill(ui, state, graph, location_link);
         // Intel pulse legend (#647): the coral rings on the
         // canvas are decayed threats from the Intel feed.

@@ -147,6 +147,32 @@ fn security_color(node: &crate::starmap::graph::SystemNode) -> egui::Color32 {
     }
 }
 
+/// Continuous Contested Frontlines ramp (#650 repair):
+/// uncontested paints muted, then interpolates muted ->
+/// warning -> negative by weight in linear space, so
+/// distinct weights read as distinct colors and the
+/// security palette keeps its own meaning.
+pub fn contested_color(weight: f32) -> [f32; 4] {
+    let w = weight.clamp(0.0, 1.0);
+    let muted = linear_rgba(TOKENS.text_muted, 0.9);
+    if w <= 0.0 {
+        return muted;
+    }
+    let warning = linear_rgba(TOKENS.warning, 1.0);
+    let negative = linear_rgba(TOKENS.negative, 1.0);
+    let (from, to, t) = if w < 0.5 {
+        (muted, warning, w * 2.0)
+    } else {
+        (warning, negative, (w - 0.5) * 2.0)
+    };
+    [
+        from[0] + (to[0] - from[0]) * t,
+        from[1] + (to[1] - from[1]) * t,
+        from[2] + (to[2] - from[2]) * t,
+        1.0,
+    ]
+}
+
 /// Build star billboard instances. Modes without real
 /// data render neutral muted points — never a fabricated
 /// heat ramp (the view badges "Awaiting data"). `threats`
@@ -159,6 +185,23 @@ pub fn build_star_instances(
     selected: Option<u32>,
     highlighted: Option<&[u32]>,
     threats: Option<&std::collections::HashMap<i64, f32>>,
+) -> Vec<StarInstance> {
+    build_star_instances_weighted(graph, mode, selected, highlighted, threats, None)
+}
+
+/// Weighted variant carrying BOTH live layers: intel
+/// `threats` (#647 pulse attribute/tint/growth, drawn
+/// in every heatmap mode) and campaign
+/// `contested_weights` (#650, the base fill when the
+/// Contested Frontlines heatmap is selected). Either
+/// may be absent independently.
+pub fn build_star_instances_weighted(
+    graph: &UniverseGraph,
+    mode: HeatmapMode,
+    selected: Option<u32>,
+    highlighted: Option<&[u32]>,
+    threats: Option<&std::collections::HashMap<i64, f32>>,
+    contested_weights: Option<&std::collections::HashMap<i64, f32>>,
 ) -> Vec<StarInstance> {
     // Palette resolved once (the sRGB power curve is the
     // hot cost per star otherwise).
@@ -184,6 +227,13 @@ pub fn build_star_instances(
                 .clamp(0.0, 1.0);
             let base_color = if is_highlighted {
                 brass
+            } else if mode == HeatmapMode::Contested {
+                contested_color(
+                    contested_weights
+                        .and_then(|weights| weights.get(&node.system_id))
+                        .copied()
+                        .unwrap_or(0.0),
+                )
             } else if mode == HeatmapMode::Security {
                 if node.is_wormhole_space() {
                     sec_wh
@@ -1122,6 +1172,21 @@ fn push_line_quad(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contested_ramp_is_continuous_and_zero_is_muted() {
+        // #650 repair (P2-1): distinct weights must read
+        // as distinct colors, and weight zero is muted.
+        assert_eq!(contested_color(0.0), linear_rgba(TOKENS.text_muted, 0.9));
+        let quarter = contested_color(0.25);
+        let half = contested_color(0.5);
+        let hot = contested_color(0.9);
+        assert_ne!(quarter, half);
+        assert_ne!(half, hot);
+        assert_ne!(quarter, contested_color(0.0));
+        assert_eq!(contested_color(1.0), linear_rgba(TOKENS.negative, 1.0));
+        assert_eq!(contested_color(0.5), linear_rgba(TOKENS.warning, 1.0));
+    }
 
     #[test]
     fn live_depth_bits_map_to_depth_format() {

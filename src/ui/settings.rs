@@ -4,7 +4,7 @@
 use crate::app::state::{AppState, AuthState, View};
 
 /// Bracketed feature tags the log filter can select (design section 1).
-pub const LOG_TAGS: [&str; 26] = [
+pub const LOG_TAGS: [&str; 27] = [
     "[AUTH]",
     "[ESI]",
     "[ASSETS]",
@@ -31,6 +31,7 @@ pub const LOG_TAGS: [&str; 26] = [
     "[AAR]",
     "[AI]",
     "[INTEL]",
+    "[CAMPAIGNS]",
 ];
 
 /// Pure log filter: substring (case-insensitive) plus optional tag.
@@ -375,6 +376,7 @@ mod tests {
         assert!(LOG_TAGS.contains(&"[AAR]"));
         assert!(LOG_TAGS.contains(&"[AI]"));
         assert!(LOG_TAGS.contains(&"[INTEL]"));
-        assert_eq!(LOG_TAGS.len(), 26);
+        assert!(LOG_TAGS.contains(&"[CAMPAIGNS]"));
+        assert_eq!(LOG_TAGS.len(), 27);
     }
 }

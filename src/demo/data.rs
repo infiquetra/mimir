@@ -1434,6 +1434,12 @@ pub fn seed_demo_state(state: &mut AppState) {
     // offline; zero fetch, consistent with demo isolation.
     let anchor = state.now_utc().timestamp();
     state.intel.seed_demo(anchor);
+    // Demo campaigns (#650): invented public snapshot
+    // against the demo clock so the Command Deck bars
+    // and contested weights render offline.
+    state
+        .campaigns
+        .on_success(crate::campaigns::demo_snapshot(anchor));
     match load_demo_bundle() {
         Ok(bundle) => {
             state.characters = bundle

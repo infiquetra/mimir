@@ -263,6 +263,12 @@ enum BackendMsg {
         character_id: i64,
         result: SectionResult<Vec<crate::esi::models::CharacterMiningEntry>>,
     },
+    /// One public campaigns snapshot round (#650):
+    /// applies on success, records the error on failure
+    /// (prior snapshot wins).
+    CampaignsFetched {
+        result: Result<crate::campaigns::CampaignSnapshot, String>,
+    },
     /// One corporation workspace round (card #649). Identity is
     /// the stamped character plus `corporation_generation`; any
     /// mismatch drops the whole message, never a partial merge.
@@ -706,6 +712,7 @@ pub struct MimirApp {
     /// spawn and cleared when the `CorpFetched` landing drains
     /// (applied or dropped), like the SDE sync flag.
     corp_fetch_in_flight: bool,
+    campaigns_fetch_in_flight: bool,
     /// Uploaded portrait textures, one per character with a Ready
     /// portrait. A `TextureHandle` must outlive the frame that
     /// created it, so this cache lives on the app (the view layer)
@@ -1834,6 +1841,7 @@ impl MimirApp {
             last_clipboard_poll: None,
             auth_task: None,
             corp_fetch_in_flight: false,
+            campaigns_fetch_in_flight: false,
             portrait_textures: ui::portraits::PortraitImageCache::new(),
             starmap_universe: None,
             starmap_picker: None,
@@ -2766,6 +2774,20 @@ impl MimirApp {
                     // drops the flag without spawning.
                     if self.state.corporation_fetch_requested {
                         self.start_corporation_fetch();
+                    }
+                }
+                BackendMsg::CampaignsFetched { result } => {
+                    self.campaigns_fetch_in_flight = false;
+                    if self.state.demo {
+                        tracing::warn!("[CAMPAIGNS] dropping live result in demo");
+                    } else {
+                        match result {
+                            Ok(snap) => self.state.campaigns.on_success(snap),
+                            Err(e) => self
+                                .state
+                                .campaigns
+                                .on_error(e, self.state.now_utc().timestamp()),
+                        }
                     }
                 }
                 BackendMsg::NamesResolved { names, rejected } => {
@@ -3784,6 +3806,7 @@ impl MimirApp {
         if self.state.corporation_fetch_requested {
             self.start_corporation_fetch();
         }
+        self.maybe_spawn_campaigns_fetch();
         self.sync_daemon_state();
     }
 
@@ -5424,6 +5447,61 @@ impl MimirApp {
         });
     }
 
+    /// Spawn the public campaigns fetch (#650) when
+    /// due: live mode only, single flight, first load or
+    /// stale refresh under the failure backoff. The
+    /// three public GETs carry no character data; any
+    /// failure keeps the prior snapshot rendering.
+    fn maybe_spawn_campaigns_fetch(&mut self) {
+        // First load, or refresh once stale — always
+        // under the failure backoff, so a persistent
+        // 5xx/420 can never turn this drain into a retry
+        // loop; the prior snapshot keeps rendering.
+        let now = self.state.now_utc().timestamp();
+        if self.state.demo
+            || self.campaigns_fetch_in_flight
+            || !crate::campaigns::campaigns_fetch_due(
+                self.state
+                    .campaigns
+                    .snapshot
+                    .as_ref()
+                    .map(|snapshot| snapshot.fetched_at_unix),
+                self.state.campaigns.failed_at_unix,
+                now,
+            )
+        {
+            return;
+        }
+        let (Some(backends), Some(runtime)) = (self.backends.as_ref(), self.runtime.as_ref())
+        else {
+            return;
+        };
+        let esi = backends.esi.clone();
+        let tx = self.tx.clone();
+        self.campaigns_fetch_in_flight = true;
+        tracing::info!("[CAMPAIGNS] fetch started");
+        runtime.spawn(async move {
+            let result = async {
+                let fw_systems = crate::esi::endpoints::get_fw_systems(&esi)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let fw_stats = crate::esi::endpoints::get_fw_stats(&esi)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let sov_campaigns = crate::esi::endpoints::get_sov_campaigns(&esi)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(crate::campaigns::CampaignSnapshot {
+                    fw_systems,
+                    fw_stats,
+                    sov_campaigns,
+                    fetched_at_unix: chrono::Utc::now().timestamp(),
+                })
+            }
+            .await;
+            tx.send(BackendMsg::CampaignsFetched { result });
+        });
+    }
     /// Spawn one corporation workspace round (card #649).
     /// Step A snapshots the authority fence under a short lock,
     /// Step B fetches ONLY fetch-eligible panels lock-free (an
@@ -8582,6 +8660,52 @@ mod tests {
             "{summary}"
         );
         assert!(summary.contains("Pilot Alpha dealt"), "{summary}");
+    }
+
+    // #650 repair (P2-3): a failing campaigns landing
+    // through the REAL shell drain keeps the prior
+    // snapshot, records the error + staleness, and
+    // leaves wallet/skills byte-untouched.
+    #[test]
+    fn campaigns_failed_landing_keeps_snapshot_and_other_sections() {
+        let mut app = MimirApp::new(false, Arc::new(Mutex::new(Vec::new())), None, None);
+        app.state.daemon_logs_enabled = false; // test isolation: never watch real EVE logs
+        let seeded = crate::campaigns::demo_snapshot(1000);
+        app.state.campaigns.on_success(seeded.clone());
+        app.campaigns_fetch_in_flight = true;
+        let wallet_before = format!("{:?}", app.state.wallet);
+        let skills_before = format!("{:?}", app.state.skills);
+        app.tx.send(BackendMsg::CampaignsFetched {
+            result: Err("ESI 503".to_string()),
+        });
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(shell_test_input(Vec::new()), |ui| {
+            app.show_shell_for_kittest(ui);
+        });
+        output.textures_delta.clear();
+        assert!(!app.campaigns_fetch_in_flight, "landing clears the flag");
+        assert_eq!(
+            app.state.campaigns.snapshot.as_ref(),
+            Some(&seeded),
+            "prior snapshot wins on failure"
+        );
+        assert_eq!(app.state.campaigns.last_error.as_deref(), Some("ESI 503"));
+        assert!(app.state.campaigns.failed_at_unix.is_some());
+        let label = crate::campaigns::staleness_label(
+            1000 + crate::campaigns::STALE_THRESHOLD_SECS + 60,
+            1000,
+        );
+        assert!(label.starts_with("stale"), "staleness badge data: {label}");
+        assert_eq!(
+            format!("{:?}", app.state.wallet),
+            wallet_before,
+            "wallet state untouched by campaigns failure"
+        );
+        assert_eq!(
+            format!("{:?}", app.state.skills),
+            skills_before,
+            "skills state untouched by campaigns failure"
+        );
     }
 
     // #641 repair (P2-8): log scan / view open fires

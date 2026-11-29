@@ -70,6 +70,12 @@ jobs:
         # carry scaled trip-wires, so gate them here.
         run: "cargo test --release --locked --lib starmap::"
 
+      - name: Polar envelope release timing budget (#650)
+        # The 0.5ms grid capability budget only asserts
+        # strictly in optimized builds; debug runs carry
+        # a 5ms regression trip-wire, so gate it here.
+        run: "cargo test --release --locked --lib fitting::polar_envelope::"
+
       - name: QA shell scripts
         run: |
           sudo apt-get install -y shellcheck
