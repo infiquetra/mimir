@@ -61,7 +61,9 @@ jobs:
         run: cargo test --locked --lib --bins --test demo_seed --test dogma_pyfa_oracles --test esi_models --test storage_roundtrip
 
       - name: UI kittest snapshots (Tier 1)
-        run: cargo test --test ui_kittest --locked
+        # Single-threaded: Mesa Lavapipe on ubuntu-latest
+        # SIGSEGVs when test threads concurrently create/drop wgpu devices.
+        run: cargo test --test ui_kittest --locked -- --test-threads=1
 
       - name: Star Map release timing budgets (#645)
         # The issue budgets (1.5 ms instance prep, 20 ms
