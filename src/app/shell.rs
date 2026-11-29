@@ -726,6 +726,14 @@ pub struct MimirApp {
     /// plans from the destination mode's source (design section
     /// 11.1 call point 3) even when the active id did not change.
     last_demo_mode: bool,
+    /// Authoritative demo flag for eframe callbacks
+    /// (#656 repair P1-3): NEVER parked into the
+    /// pop-out bridge, unlike `state.demo`. Synced
+    /// from `state.demo` on every mode switch (and at
+    /// frame/park boundaries) so
+    /// `persist_egui_memory` and the parked placeholder
+    /// stay truthful while the real state is parked.
+    demo_mode: bool,
     demo_in_memory_backends: bool,
     refresh_generation: HashMap<i64, u64>,
     tx: BackendSender,
@@ -793,6 +801,48 @@ pub struct MimirApp {
     /// character/mode switches can never reset the 60 s
     /// rate limit or orphan the single-flight flag.
     intel_kills_limit: crate::starmap::intel_fusion::KillsRateLimit,
+    /// Deferred pop-out bridge (#656): the shared state
+    /// parked for the `show_viewport_deferred` callbacks
+    /// between root frames. One `AppState`, one portrait
+    /// cache, one resolver - pop-outs never grow their
+    /// own backends.
+    popout_bridge: Arc<Mutex<PopoutBridge>>,
+    persisted_viewport_popouts: Option<String>,
+    viewport_persist_pending_since: Option<Instant>,
+    /// macOS menu-bar tray (#656); a headless-safe
+    /// no-op on every other run (see `app::tray`).
+    tray: crate::app::tray::TrayHandle,
+}
+
+/// State parked for the deferred pop-out callbacks
+/// (#656). `show_viewport_deferred` callbacks are
+/// `Fn + Send + Sync + 'static`, so they cannot borrow
+/// `MimirApp`; instead the shell moves the one shared
+/// `AppState` (plus the portrait cache, resolver, and
+/// SDE the four views read) into this bridge at the end
+/// of each root frame and reclaims it at the start of
+/// the next. There is still exactly one of each - the
+/// bridge is a parking spot, not a copy.
+#[derive(Default)]
+struct PopoutBridge {
+    parked: Option<ParkedPopout>,
+}
+
+struct ParkedPopout {
+    state: AppState,
+    portraits: ui::portraits::PortraitImageCache,
+    resolver: NameResolver,
+    sde: Sde,
+    fitting_types: Option<Arc<FittingTypes>>,
+    dogma: Option<Arc<crate::fitting::dogma_catalogue::DogmaCatalogue>>,
+    dogma_load_failed: bool,
+    gpu_formats: Option<crate::ui::canvases::GpuFormats>,
+    starmap: Option<(
+        Arc<crate::starmap::UniverseGraph>,
+        Arc<crate::starmap::StarPicker>,
+    )>,
+    starmap_load_failed: bool,
+    location_link: crate::starmap::waypoint_guard::LocationLink,
 }
 
 #[derive(Default)]
@@ -1669,6 +1719,7 @@ impl MimirApp {
         let mut persisted_sde_base_url: Option<String> = None;
         let mut persisted_eve_logs_dir: Option<String> = None;
         let mut persisted_daemon_logs_enabled: Option<String> = None;
+        let mut persisted_viewport_popouts: Option<String> = None;
         if let Some(b) = &backends {
             if let Ok(conn) = b.db.lock() {
                 // Demo data stays in memory from the bundled fixtures; it is
@@ -1806,6 +1857,25 @@ impl MimirApp {
                             }
                         }
                     }
+                    if let Ok(Some(saved)) =
+                        repositories::get_setting(&conn, crate::app::viewports::SETTINGS_KEY)
+                    {
+                        match crate::app::viewports::ViewportState::from_persisted_json(&saved) {
+                            Some(restored) => {
+                                tracing::info!(
+                                    "[UI] restored saved pop-out windows detached={}",
+                                    restored.detached_views().len()
+                                );
+                                state.viewports = restored;
+                                persisted_viewport_popouts = Some(saved);
+                            }
+                            None => {
+                                tracing::warn!(
+                                    "[UI] saved pop-out state unreadable; starting docked"
+                                );
+                            }
+                        }
+                    }
                 }
             }
             if !demo {
@@ -1875,6 +1945,7 @@ impl MimirApp {
             last_active_id,
             last_active_generation,
             last_demo_mode: demo,
+            demo_mode: demo,
             demo_in_memory_backends,
             refresh_generation: HashMap::new(),
             tx,
@@ -1904,6 +1975,10 @@ impl MimirApp {
             starmap_load_failed: false,
             intel_parser: None,
             intel_kills_limit: crate::starmap::intel_fusion::KillsRateLimit::default(),
+            popout_bridge: Arc::new(Mutex::new(PopoutBridge::default())),
+            persisted_viewport_popouts,
+            viewport_persist_pending_since: None,
+            tray: crate::app::tray::TrayHandle::new(),
         };
         // The explicit startup view (saved preference or
         // --view applied later) decides the first workspace;
@@ -2078,6 +2153,223 @@ impl MimirApp {
                     self.tiles_persist_pending_since = None;
                 }
             }
+        }
+    }
+
+    /// Persist pop-out detach flags + geometry when
+    /// they changed (live mode only, debounced like the
+    /// tiles layout: a pop-out drag reports a new outer
+    /// rect every frame, so the write settles for a
+    /// second before touching SQLite).
+    fn persist_viewport_popouts_if_changed(&mut self) {
+        let Some(json) = self.state.viewports.persisted_json_for(self.state.demo) else {
+            self.viewport_persist_pending_since = None;
+            return;
+        };
+        if self.last_demo_mode {
+            self.viewport_persist_pending_since = None;
+            return;
+        }
+        if self.persisted_viewport_popouts.as_deref() == Some(json.as_str()) {
+            self.viewport_persist_pending_since = None;
+            return;
+        }
+        let pending_age = self
+            .viewport_persist_pending_since
+            .get_or_insert_with(Instant::now)
+            .elapsed();
+        if !ui::tiles::layout_write_due(false, false, Some(pending_age)) {
+            return;
+        }
+        if let Some(backends) = self.backends.as_ref() {
+            if let Ok(conn) = backends.db.lock() {
+                if repositories::set_setting(&conn, crate::app::viewports::SETTINGS_KEY, &json)
+                    .is_ok()
+                {
+                    tracing::debug!("[UI] persisted pop-out windows");
+                    self.persisted_viewport_popouts = Some(json);
+                    self.viewport_persist_pending_since = None;
+                }
+            }
+        }
+    }
+
+    /// Drain a landed background Dogma catalogue before
+    /// parking, so a pop-out-only Fittings/Combat AAR
+    /// frame never waits on a dock pane that is showing
+    /// the popped-out placeholder.
+    fn poll_dogma_for_popouts(&mut self) {
+        if self.dogma_catalogue.is_none() {
+            if let Some(receiver) = &self.dogma_receiver {
+                if let Ok(landed) = receiver.try_recv() {
+                    tracing::debug!(
+                        "[FITTING] shared dogma catalogue landed for pop-out ready={}",
+                        landed.is_some()
+                    );
+                    self.dogma_load_failed = landed.is_none();
+                    self.dogma_catalogue = landed;
+                }
+            }
+        }
+    }
+
+    /// Move the shared state back out of the bridge
+    /// after the deferred pop-out passes. First thing
+    /// every root frame, before anything reads state.
+    fn reclaim_popout_state(&mut self) {
+        let parked = {
+            let mut bridge = self
+                .popout_bridge
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            bridge.parked.take()
+        };
+        if let Some(parked) = parked {
+            tracing::debug!("[UI] pop-out shared state reclaimed by root frame");
+            self.state = parked.state;
+            self.portrait_textures = parked.portraits;
+            self.resolver = parked.resolver;
+            self.sde = parked.sde;
+        }
+    }
+
+    /// Show every detached workspace in its own deferred
+    /// viewport (#656), inside the root frame. Polls
+    /// each pop-out's close request (close-to-redock,
+    /// backup to the child-pass check in
+    /// [`render_popout`]) and live rects (outer
+    /// position + inner size, recorded for persistence
+    /// only - builders stay frozen at creation), then
+    /// parks the one shared state for the callbacks.
+    /// Rendering calls the existing per-view `show`
+    /// functions through [`render_popout`]; nothing here
+    /// opens a second DB connection or ESI client.
+    fn show_popout_viewports(&mut self, ctx: &egui::Context) {
+        if self.state.viewports.detached_views().is_empty() {
+            return;
+        }
+        // Close-to-redock + geometry capture from each
+        // pop-out viewport's own input (per-window).
+        let detached: Vec<View> = self.state.viewports.detached_views().to_vec();
+        for view in detached {
+            let id = crate::app::viewports::viewport_id(view);
+            let (close_requested, outer_rect, inner_rect) = ctx.input_for(id, |input| {
+                (
+                    input.viewport().close_requested(),
+                    input.viewport().outer_rect,
+                    input.viewport().inner_rect,
+                )
+            });
+            // Persistence source only: outer POSITION +
+            // inner SIZE (never the outer size, whose
+            // title-bar height must not feed back into
+            // `with_inner_size`).
+            if let Some(live) =
+                crate::app::viewports::ViewportGeometry::from_live_rects(outer_rect, inner_rect)
+            {
+                self.state.viewports.record_geometry(view, live);
+            }
+            if close_requested && self.state.viewports.redock(view) {
+                tracing::info!("[UI] pop-out window closed to redock view={}", view.label());
+                ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Close);
+            }
+        }
+        if self.state.viewports.detached_views().is_empty() {
+            return;
+        }
+        // Prepare shared inputs the parked render needs.
+        self.poll_dogma_for_popouts();
+        if self.state.viewports.is_detached(View::StarMap) && !self.starmap_load_failed {
+            self.ensure_starmap_universe();
+        }
+        let location_link = match self.state.active_character_id {
+            Some(character_id) => crate::starmap::waypoint_guard::location_link(
+                &self.active_token_scopes(character_id),
+                self.state.demo,
+            ),
+            None => crate::starmap::waypoint_guard::location_link(&[], self.state.demo),
+        };
+        let monitor = crate::app::viewports::MonitorBounds::from_monitor_size(
+            ctx.input(|input| input.viewport().monitor_size),
+        );
+        // Stable builders: the first call per detach
+        // freezes clamped creation geometry; later
+        // frames rebuild the identical builder, so
+        // patch() stays silent and the OS owns the
+        // live window (second monitors included).
+        let detached_now: Vec<View> = self.state.viewports.detached_views().to_vec();
+        let mut builders: Vec<(View, egui::ViewportBuilder)> =
+            Vec::with_capacity(detached_now.len());
+        for view in detached_now {
+            let builder = self.state.viewports.builder_for(view, monitor);
+            builders.push((view, builder));
+        }
+        let embedded = ctx.embed_viewports();
+        // Park the one shared state for the callbacks.
+        // Placeholders left behind are reclaimed before
+        // anything else reads them (end of this call
+        // when embedded, start of next frame deferred) -
+        // EXCEPT eframe callbacks (`persist_egui_memory`
+        // via autosave/exit), which run while parked.
+        // Sync the never-parked `demo_mode` first and
+        // build the placeholder in the same mode, so a
+        // demo session can never look live to eframe
+        // (#656 repair P1-3).
+        self.demo_mode = self.state.demo;
+        let parked = ParkedPopout {
+            state: std::mem::replace(&mut self.state, AppState::new(self.demo_mode)),
+            portraits: std::mem::replace(
+                &mut self.portrait_textures,
+                ui::portraits::PortraitImageCache::new(),
+            ),
+            resolver: std::mem::replace(&mut self.resolver, NameResolver::new()),
+            sde: std::mem::take(&mut self.sde),
+            fitting_types: self.fitting_types.clone(),
+            dogma: self.dogma_catalogue.clone(),
+            dogma_load_failed: self.dogma_load_failed,
+            gpu_formats: self.wgpu_formats,
+            starmap: match (&self.starmap_universe, &self.starmap_picker) {
+                (Some(graph), Some(picker)) => Some((graph.clone(), picker.clone())),
+                _ => None,
+            },
+            starmap_load_failed: self.starmap_load_failed,
+            location_link,
+        };
+        {
+            let mut bridge = self
+                .popout_bridge
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            bridge.parked = Some(parked);
+        }
+        for (view, builder) in builders {
+            let bridge = self.popout_bridge.clone();
+            ctx.show_viewport_deferred(
+                crate::app::viewports::viewport_id(view),
+                builder,
+                move |ui, _class| {
+                    let mut bridge = bridge
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    match bridge.parked.as_mut() {
+                        Some(parked) => render_popout(ui, view, parked),
+                        None => {
+                            ui.label("Pop-out is waiting for the main window frame.");
+                        }
+                    }
+                },
+            );
+        }
+        if embedded {
+            // The callbacks already ran inside
+            // `show_viewport_deferred`; take state back
+            // before the rest of this frame reads it.
+            self.reclaim_popout_state();
+        } else {
+            // Keep root frames coming so close requests
+            // redock promptly even while the main
+            // window sits idle behind the pop-outs.
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
     }
 
@@ -2528,9 +2820,17 @@ impl MimirApp {
         }
     }
 
-    fn drain_requests(&mut self) {
+    /// Drain queued backend landings and view-raised
+    /// requests. Returns whether any background
+    /// message landed this drain, so the shell can
+    /// wake deferred pop-out windows that would
+    /// otherwise keep showing pre-landing state
+    /// (#656 repair P2-4).
+    fn drain_requests(&mut self) -> bool {
         self.ensure_demo_bundle();
+        let mut background_landed = false;
         while let Ok(msg) = self.rx.try_recv() {
+            background_landed = true;
             match msg {
                 BackendMsg::Refreshed {
                     generation,
@@ -3728,6 +4028,7 @@ impl MimirApp {
             }
             let exiting_demo = self.last_demo_mode && !self.state.demo;
             self.last_demo_mode = self.state.demo;
+            self.demo_mode = self.state.demo;
             if exiting_demo {
                 self.state.clear_for_demo_exit();
                 if self.demo_in_memory_backends {
@@ -3799,6 +4100,33 @@ impl MimirApp {
                             }
                         }
                         self.tiles_persist_pending_since = None;
+                        // Same wholesale restore for pop-outs
+                        // (#656): demo-time detach/geometry
+                        // churn never bleeds into live state.
+                        match repositories::get_setting(&conn, crate::app::viewports::SETTINGS_KEY)
+                        {
+                            Ok(Some(saved)) => {
+                                match crate::app::viewports::ViewportState::from_persisted_json(
+                                    &saved,
+                                ) {
+                                    Some(restored) => {
+                                        self.state.viewports = restored;
+                                        self.persisted_viewport_popouts = Some(saved);
+                                    }
+                                    None => {
+                                        self.state.viewports =
+                                            crate::app::viewports::ViewportState::default();
+                                        self.persisted_viewport_popouts = None;
+                                    }
+                                }
+                            }
+                            _ => {
+                                self.state.viewports =
+                                    crate::app::viewports::ViewportState::default();
+                                self.persisted_viewport_popouts = None;
+                            }
+                        }
+                        self.viewport_persist_pending_since = None;
                         self.active_workspace = ui::tiles::Workspace::for_view(self.state.view);
                         if let Ok(build) = local_build_number(&conn) {
                             self.state.sde_build_number = build;
@@ -3931,6 +4259,11 @@ impl MimirApp {
         }
         self.maybe_spawn_campaigns_fetch();
         self.sync_daemon_state();
+        // Keep the never-parked eframe flag current
+        // even for transitions settled inside this
+        // drain (#656 repair P1-3).
+        self.demo_mode = self.state.demo;
+        background_landed
     }
 
     /// Drain Combat AAR AI requests (#641): keyring writes on
@@ -7459,7 +7792,30 @@ impl MimirApp {
     fn show_shell(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.tx.attach_ctx_if_unset(&ctx);
-        self.drain_requests();
+        // Deferred pop-outs (#656) rendered against the
+        // parked shared state after the last root frame;
+        // reclaim it before anything reads state.
+        self.reclaim_popout_state();
+        self.demo_mode = self.state.demo;
+        let background_landed = self.drain_requests();
+        self.demo_mode = self.state.demo;
+        // Deferred pop-outs repaint only on their own
+        // events: wake each detached window explicitly
+        // when a background landing just updated the
+        // shared state (#656 repair P2-4).
+        let repaint_ids = crate::app::viewports::repaint_viewport_ids(
+            self.state.viewports.detached_views(),
+            background_landed,
+        );
+        if !repaint_ids.is_empty() {
+            tracing::debug!(
+                "[UI] waking pop-outs after background landing count={}",
+                repaint_ids.len()
+            );
+            for id in repaint_ids {
+                ctx.request_repaint_of(id);
+            }
+        }
         // Persist startup-view choice only when it actually changed since
         // the last write (settings view edits it); no per-frame DB reads.
         self.persist_startup_view_if_changed();
@@ -7774,16 +8130,140 @@ impl MimirApp {
         // after the top-of-frame drain_requests() pass.
         self.persist_startup_view_if_changed();
         self.persist_tiles_layout_if_changed(ctx.input(|i| i.pointer.any_down()));
+        self.persist_viewport_popouts_if_changed();
         self.persist_sde_base_url_if_changed();
         self.persist_eve_logs_dir_if_changed();
         self.persist_daemon_logs_enabled_if_changed();
-        if self.tiles_persist_pending_since.is_some() {
+        if self.tiles_persist_pending_since.is_some()
+            || self.viewport_persist_pending_since.is_some()
+        {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
-        if self.has_pending_work() {
+        // Tray status + Quit (#656): formatting is pure
+        // and the handle is a no-op without a live
+        // macOS icon, so this is safe headlessly. Read
+        // pending work before the pop-out pass parks
+        // the shared state for its callbacks.
+        self.tray.update(&self.state);
+        let tray_quit = self.tray.poll_quit_requested();
+        let pending_work = self.has_pending_work();
+        // Deferred pop-out windows last: showing them
+        // parks `state` into the bridge (reclaimed at
+        // the top of the next root frame).
+        self.show_popout_viewports(&ctx);
+        // Final sync for eframe callbacks that run
+        // after `ui()` returns: captures a demo toggle
+        // made inside a view this frame (with pop-outs
+        // parked this reads the same-mode placeholder,
+        // which is the same truth).
+        self.demo_mode = self.state.demo;
+        if tray_quit {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if pending_work {
             ctx.request_repaint();
         }
     }
+}
+
+/// Render one detached workspace inside its deferred
+/// pop-out window (#656): a small header with Redock,
+/// then the EXISTING per-view `show` function on the
+/// parked shared state (no ghost UI, no second
+/// backends). Single-key shell navigation deliberately
+/// does not run here - it belongs to the root window,
+/// whose `collect_keys` reads root-viewport input only,
+/// so keyboard focus stays per-window. This viewport's
+/// own close button redocks HERE, in the child pass
+/// (egui's documented pattern); the root poll in
+/// `show_popout_viewports` is only a backup, because
+/// eframe clears a viewport's events at the end of
+/// that viewport's own pass and a child-first pass
+/// could otherwise eat the Close before the root
+/// ever sees it (#656 repair P2-1).
+fn render_popout(ui: &mut egui::Ui, view: View, parked: &mut ParkedPopout) {
+    if ui.ctx().input(|i| i.viewport().close_requested()) && parked.state.viewports.redock(view) {
+        tracing::info!(
+            "[UI] pop-out close requested in child pass; redocking view={}",
+            view.label()
+        );
+    }
+    egui::Panel::top(format!("popout_bar_{}", view.label())).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(view.label())
+                    .size(ui::tokens::TOKENS.typography.small)
+                    .color(ui::theme::TEXT_SECONDARY),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .button("Redock")
+                    .on_hover_text("Close this window and return the pane to the main window")
+                    .clicked()
+                {
+                    // No explicit Close command: the
+                    // redock flag makes the shell stop
+                    // showing this viewport next frame,
+                    // which closes it (and is correct in
+                    // embedded mode too, where this Ui is
+                    // the root viewport).
+                    tracing::info!("[UI] pop-out Redock clicked view={}", view.label());
+                    parked.state.viewports.redock(view);
+                }
+            });
+        });
+    });
+    egui::CentralPanel::default().show(ui, |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt(("popout", view.label()))
+            .show(ui, |ui| match view {
+                View::Fittings => ui::fittings::show(
+                    ui,
+                    &mut parked.state,
+                    &parked.resolver,
+                    parked.fitting_types.as_deref(),
+                    &parked.sde,
+                    &mut parked.portraits,
+                    parked.dogma.as_deref(),
+                    parked.dogma_load_failed,
+                    parked.gpu_formats,
+                ),
+                View::CombatAar => ui::combat_aar::show(
+                    ui,
+                    &mut parked.state,
+                    &parked.resolver,
+                    parked.fitting_types.as_deref(),
+                    parked.dogma.as_deref(),
+                    parked.gpu_formats,
+                ),
+                View::StarMap => {
+                    if parked.starmap_load_failed {
+                        ui.heading("Star Map");
+                        ui.label(
+                            "The bundled universe data failed to load, so the map is \
+                             unavailable in this session. Restart Alidade to try again.",
+                        );
+                    } else {
+                        let data = parked.starmap.as_ref().map(|(graph, picker)| {
+                            ui::starmap::StarMapData {
+                                graph,
+                                picker,
+                                gpu_formats: parked.gpu_formats,
+                                location_link: parked.location_link,
+                            }
+                        });
+                        ui::starmap::show(ui, &mut parked.state, data);
+                    }
+                }
+                View::Intel => ui::intel::show(ui, &mut parked.state),
+                // detach() admits only the four views
+                // above; anything else stays docked and
+                // can never reach this window.
+                _ => {
+                    ui.label("This view stays in the main window.");
+                }
+            });
+    });
 }
 
 /// `egui_tiles` behavior rendering each `View` pane with
@@ -7806,6 +8286,23 @@ impl egui_tiles::Behavior<View> for ViewBehavior<'_> {
         let view = *pane;
         if ui.ui_contains_pointer() && ui.ctx().input(|i| i.pointer.any_pressed()) {
             self.focused_view = Some(view);
+        }
+        // A popped-out workspace renders only in its own
+        // window (#656): the dock pane keeps its tiles
+        // slot (layout persists untouched) and offers
+        // the way back. Redocking restores this pane to
+        // the real view on the next frame.
+        if self.app.state.viewports.is_detached(view) {
+            ui.heading(view.label());
+            ui.label("This workspace is open in its own window.");
+            if ui
+                .button("Redock here")
+                .on_hover_text("Close the pop-out window and show the pane here again")
+                .clicked()
+            {
+                self.app.state.viewports.redock(view);
+            }
+            return egui_tiles::UiResponse::None;
         }
         egui::ScrollArea::vertical()
             .id_salt(("pane", view.label()))
@@ -8193,11 +8690,22 @@ impl eframe::App for MimirApp {
                     color: state.target_format,
                     depth: eframe::egui_wgpu::depth_format_from_bits(32, 0),
                 });
+        // Tray OS registration only ever starts here -
+        // the real eframe frame on the main thread with
+        // the event loop running (#656). Headless
+        // harnesses drive `show_shell` directly and keep
+        // the no-op backend.
+        self.tray.ensure_started();
         self.show_shell(ui);
     }
 
     fn persist_egui_memory(&self) -> bool {
-        !self.state.demo
+        // Read the never-parked flag, NOT `state.demo`:
+        // eframe calls this from autosave/exit AFTER
+        // `ui()` returns, when a pop-out frame has
+        // parked the real state and `self.state` is
+        // only the placeholder (#656 repair P1-3).
+        !self.demo_mode
     }
 }
 
@@ -11246,6 +11754,239 @@ mod tests {
                 view.label()
             );
         }
+    }
+
+    #[test]
+    fn popout_frame_registers_deferred_viewport_and_round_trips_state() {
+        // #656: detaching registers a deferred viewport
+        // for the real view, the shared state parks for
+        // the callback and reclaims whole (demo roster
+        // intact), and redocking stops registering it.
+        // Live OS window creation itself cannot run on
+        // this headless Linux host; this pins everything
+        // up to the window-manager boundary.
+        let mut app = MimirApp::new(true, Arc::new(Mutex::new(Vec::new())), None, None);
+        let ctx = egui::Context::default();
+        // Headless contexts embed viewports by default;
+        // eframe's multi-viewport backend turns that
+        // off, which is the configuration under test.
+        ctx.set_embed_viewports(false);
+        let roster = app.state.characters.len();
+        assert!(roster > 0, "demo roster seeded");
+        assert!(app.state.viewports.detach(View::Intel));
+        app.activate_view(View::Intel);
+        // First frame registers the deferred viewport;
+        // its output lands once egui runs that pass.
+        let mut first = ctx.run_ui(shell_test_input(Vec::new()), |ui| {
+            app.show_shell(ui);
+        });
+        first.textures_delta.clear();
+        let mut output = ctx.run_ui(shell_test_input(Vec::new()), |ui| {
+            app.show_shell(ui);
+        });
+        output.textures_delta.clear();
+        let popout_id = crate::app::viewports::viewport_id(View::Intel);
+        assert!(
+            output.viewport_output.contains_key(&popout_id),
+            "deferred pop-out viewport registered from the root frame; keys={:?}",
+            output.viewport_output.keys().collect::<Vec<_>>()
+        );
+        app.reclaim_popout_state();
+        assert_eq!(
+            app.state.characters.len(),
+            roster,
+            "the one shared AppState round-tripped, not a copy"
+        );
+        assert!(app.state.viewports.is_detached(View::Intel));
+        // Simulate the operator closing the pop-out OS
+        // window: the backend reports a Close event plus
+        // the final outer rect for that viewport, and
+        // the shell must redock + record the geometry.
+        let mut close_input = shell_test_input(Vec::new());
+        close_input.viewports.insert(
+            popout_id,
+            egui::ViewportInfo {
+                events: vec![egui::ViewportEvent::Close],
+                outer_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(300.0, 200.0),
+                    egui::vec2(900.0, 650.0),
+                )),
+                ..Default::default()
+            },
+        );
+        let mut output = ctx.run_ui(close_input, |ui| {
+            app.show_shell(ui);
+        });
+        output.textures_delta.clear();
+        assert!(
+            !app.state.viewports.is_detached(View::Intel),
+            "OS window close redocks the workspace"
+        );
+        // Headless egui reports a synthesized outer
+        // rect here (no real window manager), so pin
+        // only that restore-safe geometry is on file;
+        // exact live-rect recording is covered by the
+        // ViewportState record/restore unit tests.
+        let recorded = app.state.viewports.geometry(View::Intel);
+        assert!(
+            recorded.width >= crate::app::viewports::MIN_WIDTH
+                && recorded.height >= crate::app::viewports::MIN_HEIGHT,
+            "restore-safe geometry on file: {recorded:?}"
+        );
+    }
+
+    #[test]
+    fn demo_popout_parked_placeholder_never_persists_egui_memory() {
+        // P1-3 regression: eframe reads
+        // persist_egui_memory() AFTER ui() returns,
+        // while the real state is parked. The
+        // never-parked demo_mode flag (and the
+        // same-mode placeholder) must keep demo at
+        // zero disk writes with a pop-out open.
+        use eframe::App as _;
+        let live = MimirApp::new(false, Arc::new(Mutex::new(Vec::new())), None, None);
+        assert!(!live.demo_mode);
+        assert!(live.persist_egui_memory(), "live mode persists memory");
+        let mut app = MimirApp::new(true, Arc::new(Mutex::new(Vec::new())), None, None);
+        assert!(app.demo_mode);
+        assert!(!app.persist_egui_memory());
+        assert!(
+            !app.drain_requests(),
+            "empty drain reports no background landing"
+        );
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(false);
+        assert!(app.state.viewports.detach(View::Intel));
+        app.activate_view(View::Intel);
+        let mut output = ctx.run_ui(shell_test_input(Vec::new()), |ui| {
+            app.show_shell(ui);
+        });
+        output.textures_delta.clear();
+        // State is now parked; self.state is the
+        // placeholder eframe callbacks would observe.
+        assert!(app.demo_mode, "never-parked flag stays demo");
+        assert!(
+            app.state.demo,
+            "placeholder built with AppState::new(demo_mode)"
+        );
+        assert!(
+            !app.persist_egui_memory(),
+            "demo must never persist egui memory while parked"
+        );
+        app.reclaim_popout_state();
+        assert!(app.state.demo);
+        assert!(!app.persist_egui_memory());
+    }
+
+    #[test]
+    fn popout_child_pass_close_requested_redocks() {
+        // P2-1 regression: the Close event consumed in
+        // the CHILD pass (render_popout itself) must
+        // redock, without waiting for the root poll.
+        fn parked_intel() -> ParkedPopout {
+            let mut state = AppState::new(true);
+            assert!(state.viewports.detach(View::Intel));
+            ParkedPopout {
+                state,
+                portraits: ui::portraits::PortraitImageCache::new(),
+                resolver: NameResolver::new(),
+                sde: Sde::default(),
+                fitting_types: None,
+                dogma: None,
+                dogma_load_failed: false,
+                gpu_formats: None,
+                starmap: None,
+                starmap_load_failed: false,
+                location_link: crate::starmap::waypoint_guard::LocationLink::Demo,
+            }
+        }
+        let ctx = egui::Context::default();
+        // No Close: stays detached.
+        let mut parked = parked_intel();
+        let mut output = ctx.run_ui(shell_test_input(Vec::new()), |ui| {
+            render_popout(ui, View::Intel, &mut parked);
+        });
+        output.textures_delta.clear();
+        assert!(parked.state.viewports.is_detached(View::Intel));
+        // Close in this viewport's own input: redocks.
+        let mut parked = parked_intel();
+        let mut close_input = shell_test_input(Vec::new());
+        close_input.viewports.insert(
+            egui::ViewportId::ROOT,
+            egui::ViewportInfo {
+                events: vec![egui::ViewportEvent::Close],
+                ..Default::default()
+            },
+        );
+        let mut output = ctx.run_ui(close_input, |ui| {
+            render_popout(ui, View::Intel, &mut parked);
+        });
+        output.textures_delta.clear();
+        assert!(
+            !parked.state.viewports.is_detached(View::Intel),
+            "child-pass close_requested redocks immediately"
+        );
+    }
+
+    #[test]
+    fn popout_frames_open_no_second_backends() {
+        // Acceptance invariant (#656): pop-outs share
+        // the ONE AppState/backends - no second
+        // rusqlite connection or EsiClient is opened
+        // across detach + deferred frames + reclaim.
+        let conn = db::open_in_memory().expect("in-memory db");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backends = Backends {
+            esi: Arc::new(EsiClient::default()),
+            token_store: Arc::new(TokenStore::file_only(dir.path().join("tokens.json"))),
+            db: Arc::new(Mutex::new(conn)),
+            jwt_verifier: None,
+            portraits: Arc::new(PortraitService::new(dir.path().to_path_buf())),
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let mut app = MimirApp::new(
+            false,
+            Arc::new(Mutex::new(Vec::new())),
+            Some(rt),
+            Some(backends),
+        );
+        app.state.daemon_logs_enabled = false; // test isolation
+        app.state.status_message = "shared-state marker".to_string();
+        let (db_before, esi_before) = {
+            let backends = app.backends.as_ref().expect("backends wired");
+            (backends.db.clone(), backends.esi.clone())
+        };
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(false);
+        assert!(app.state.viewports.detach(View::Intel));
+        app.activate_view(View::Intel);
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(shell_test_input(Vec::new()), |ui| {
+                app.show_shell(ui);
+            });
+            output.textures_delta.clear();
+        }
+        app.reclaim_popout_state();
+        assert_eq!(
+            app.state.status_message, "shared-state marker",
+            "the same AppState round-tripped through the bridge"
+        );
+        let backends = app.backends.as_ref().expect("backends still wired");
+        assert!(
+            Arc::ptr_eq(&db_before, &backends.db),
+            "same rusqlite connection Arc, no second connection"
+        );
+        assert!(
+            Arc::ptr_eq(&esi_before, &backends.esi),
+            "same EsiClient Arc, no second client"
+        );
+        // Identity, not refcount: background workers
+        // legitimately clone these Arcs, but every
+        // clone still points at the one connection /
+        // one client proven above.
     }
 
     #[test]
