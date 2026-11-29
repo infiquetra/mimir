@@ -6,8 +6,13 @@
 //! 0.27.0 sits strictly under
 //! `[target.'cfg(target_os = "macos")'.dependencies]`,
 //! so Linux builds never pull GTK or libappindicator)
-//! and is gated behind a runtime headless check so
+//! and is gated behind an explicit opt-out check
+//! (`ALIDADE_DISABLE_TRAY`, plus `cfg!(test)`) so
 //! `cargo test` never needs a WindowServer session.
+//! That check is an env/test opt-out, NOT a
+//! WindowServer probe: registration only ever starts
+//! from a real eframe frame, which is itself proof a
+//! window server session exists.
 //!
 //! The app is never hidden into the tray: the main
 //! window and Dock icon always stay reachable, and if
@@ -139,21 +144,27 @@ pub fn backend_for(target_is_macos: bool, headless: bool) -> TrayBackend {
     }
 }
 
-/// Pure headless read from environment values: CI, or
-/// an explicit operator/test opt-out.
-pub fn headless_from_env(ci: Option<&str>, opt_out: Option<&str>) -> bool {
-    let set = |value: Option<&str>| value.is_some_and(|v| !v.trim().is_empty());
-    set(ci) || set(opt_out)
+/// Pure headless read: an explicit operator opt-out,
+/// or a test binary. Deliberately NOT keyed on the
+/// `CI` environment variable - an operator shell that
+/// happens to export `CI=true` must not silently lose
+/// the tray (#656 repair P3). Automation that runs
+/// the real binary headlessly sets
+/// `ALIDADE_DISABLE_TRAY=1` instead.
+pub fn headless_from_env(opt_out: Option<&str>, is_test: bool) -> bool {
+    is_test || opt_out.is_some_and(|v| !v.trim().is_empty())
 }
 
-/// Runtime headless check used before any OS tray
-/// registration. Test and CI runs (`CI` set) and
-/// explicit `ALIDADE_DISABLE_TRAY=1` sessions never
-/// touch WindowServer.
+/// Runtime opt-out check used before any OS tray
+/// registration. This is an env/test opt-out, not a
+/// WindowServer probe: test binaries (`cfg!(test)`)
+/// and explicit `ALIDADE_DISABLE_TRAY=1` sessions
+/// never touch the OS, and every other caller only
+/// reaches registration from a real eframe frame.
 pub fn runtime_headless() -> bool {
     headless_from_env(
-        std::env::var("CI").ok().as_deref(),
         std::env::var("ALIDADE_DISABLE_TRAY").ok().as_deref(),
+        cfg!(test),
     )
 }
 
@@ -442,11 +453,19 @@ mod tests {
     }
 
     #[test]
-    fn headless_env_reads_ci_and_opt_out() {
-        assert!(headless_from_env(Some("true"), None));
-        assert!(headless_from_env(None, Some("1")));
-        assert!(!headless_from_env(None, None));
-        assert!(!headless_from_env(Some(""), Some("  ")));
+    fn headless_env_reads_only_opt_out_and_test() {
+        // Explicit opt-out or a test binary disables;
+        // nothing else does. In particular there is no
+        // CI-env arm: a stray CI=true in an operator
+        // shell keeps the tray.
+        assert!(headless_from_env(Some("1"), false));
+        assert!(headless_from_env(None, true));
+        assert!(!headless_from_env(None, false));
+        assert!(!headless_from_env(Some(""), false));
+        assert!(!headless_from_env(Some("  "), false));
+        // The runtime wrapper is headless under cargo
+        // test by construction (cfg!(test)).
+        assert!(runtime_headless());
     }
 
     #[test]

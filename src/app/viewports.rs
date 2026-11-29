@@ -10,10 +10,21 @@
 //! This module owns the pure, headless-testable half:
 //! which views may pop out, the detach -> pop-out ->
 //! close-to-redock state machine, the `[x, y, width,
-//! height]` geometry records, monitor bounds clamping
-//! (an `x = -3200` saved on an unplugged external
-//! display lands back on the primary screen), and the
-//! versioned JSON persistence shape. Geometry persists
+//! height]` geometry records (`x`/`y` are the outer
+//! window position, `width`/`height` the inner content
+//! size - never the outer size, which includes the
+//! title bar), monitor bounds clamping (an `x = -3200`
+//! saved on an unplugged external display lands back
+//! on the primary screen), and the versioned JSON
+//! persistence shape. Clamping happens ONCE, when a
+//! pop-out window is created; afterwards the shell
+//! passes a stable builder built from that frozen
+//! creation geometry so `ViewportBuilder::patch`
+//! emits no size/position commands and the OS owns
+//! live placement (including second monitors). Live
+//! rectangles are still recorded every frame, but
+//! only as the persistence source for saved JSON.
+//! Geometry persists
 //! through `app_settings` in live mode only; demo mode
 //! neither reads nor writes it (AGENTS.md invariant 5),
 //! mirroring `ui::tiles` layout persistence (#652).
@@ -44,6 +55,11 @@ pub const MIN_HEIGHT: f32 = 480.0;
 pub const DEFAULT_WIDTH: f32 = 1024.0;
 /// First-open pop-out size when nothing was saved.
 pub const DEFAULT_HEIGHT: f32 = 720.0;
+/// Top safe margin (points) kept below the macOS menu
+/// bar when deriving clamp bounds from a reported
+/// monitor size, so a clamped restore never lands
+/// with its title bar hidden at `y = 0`.
+pub const MENU_BAR_INSET: f32 = 28.0;
 
 /// `app_settings` key for the versioned JSON document,
 /// following the `tiles_layout` / `startup_view`
@@ -71,6 +87,13 @@ pub fn window_title(view: View) -> String {
 
 /// One pop-out window rectangle, persisted as
 /// `[x, y, width, height]` in screen points.
+/// `x`/`y` are the OUTER window position (what
+/// `with_position` consumes); `width`/`height` are
+/// the INNER content size (what `with_inner_size`
+/// consumes). Mixing the two frames up is the #656
+/// repair bug: feeding an outer height back as an
+/// inner size grows the window by one title-bar
+/// height on every frame.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ViewportGeometry {
     pub x: f32,
@@ -97,11 +120,36 @@ impl ViewportGeometry {
         Self::new(rect[0], rect[1], rect[2], rect[3])
     }
 
-    /// From an egui outer rect reported for a live
-    /// pop-out window (recorded verbatim; clamping
-    /// happens at restore, never while recording).
+    /// From a single egui rect (position and size in
+    /// one frame). Live recording must prefer
+    /// [`Self::from_live_rects`], which keeps the two
+    /// frames separate; this stays for synthesized
+    /// rects where no inner/outer distinction exists.
     pub fn from_rect(rect: egui::Rect) -> Self {
         Self::new(rect.min.x, rect.min.y, rect.width(), rect.height())
+    }
+
+    /// From the two rects egui reports for a live
+    /// pop-out window: outer position from
+    /// `outer_rect`, inner size from `inner_rect`.
+    /// Falls back to whichever rect is present (some
+    /// backends report only one; headless may report
+    /// neither, which records nothing). The outer
+    /// SIZE is never used when an inner rect exists,
+    /// so decoration height can never feed back into
+    /// `with_inner_size`.
+    pub fn from_live_rects(
+        outer_rect: Option<egui::Rect>,
+        inner_rect: Option<egui::Rect>,
+    ) -> Option<Self> {
+        let position = outer_rect.or(inner_rect)?;
+        let size = inner_rect.or(outer_rect)?;
+        Some(Self::new(
+            position.min.x,
+            position.min.y,
+            size.width(),
+            size.height(),
+        ))
     }
 
     /// First-open placement: each workspace cascades a
@@ -141,9 +189,17 @@ impl ViewportGeometry {
     }
 }
 
-/// Visible bounds of the primary monitor in screen
-/// points. The shell derives this from the root
-/// viewport's `monitor_size` when egui reports one.
+/// Clamp bounds derived from the root window's
+/// monitor in screen points. Honest scope: egui
+/// reports the ROOT viewport's `monitor_size` (the
+/// monitor the main window sits on, full size,
+/// assumed at the origin) - it does not report
+/// per-monitor OS work areas, so this is not a true
+/// "visible primary monitor" rectangle. A
+/// [`MENU_BAR_INSET`] top margin keeps clamped
+/// restores out from under the macOS menu bar; these
+/// bounds are applied ONCE at window creation and
+/// never re-imposed on a live window.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MonitorBounds {
     pub x: f32,
@@ -168,11 +224,16 @@ impl MonitorBounds {
             Some(size)
                 if size.x.is_finite() && size.y.is_finite() && size.x > 0.0 && size.y > 0.0 =>
             {
+                // Reserve the menu-bar strip at the top
+                // so an initial clamped restore never
+                // lands at y = 0 under the macOS menu
+                // bar. Tiny monitors keep at least 1pt
+                // of clamp height.
                 Self {
                     x: 0.0,
-                    y: 0.0,
+                    y: MENU_BAR_INSET,
                     width: size.x,
-                    height: size.y,
+                    height: (size.y - MENU_BAR_INSET).max(1.0),
                 }
             }
             _ => Self::FALLBACK_PRIMARY,
@@ -351,6 +412,16 @@ pub use bounds_clamping::clamp_geometry;
 pub struct ViewportState {
     detached: Vec<View>,
     saved: Vec<(View, ViewportGeometry)>,
+    /// Frozen clamped geometry captured ONCE when a
+    /// pop-out window is created (first
+    /// [`Self::builder_for`] after detach or after a
+    /// persisted-JSON restore). Runtime-only: never
+    /// persisted, cleared on redock. Builders are
+    /// always built from this snapshot, so live
+    /// `saved` updates can never feed back into
+    /// `ViewportBuilder::patch` as size/position
+    /// commands (#656 repair P1-1/P1-2).
+    creation: Vec<(View, ViewportGeometry)>,
 }
 
 impl ViewportState {
@@ -378,6 +449,10 @@ impl ViewportState {
             return false;
         }
         tracing::info!("[UI] pop-out detached view={}", view.label());
+        // A fresh detach must re-freeze its creation
+        // geometry from the then-current saved rect;
+        // drop any stale snapshot from a prior pop-out.
+        self.creation.retain(|(saved_view, _)| *saved_view != view);
         self.detached.push(view);
         true
     }
@@ -391,6 +466,7 @@ impl ViewportState {
         };
         tracing::info!("[UI] pop-out redocked view={}", view.label());
         self.detached.remove(index);
+        self.creation.retain(|(saved_view, _)| *saved_view != view);
         true
     }
 
@@ -410,6 +486,7 @@ impl ViewportState {
         if count > 0 {
             tracing::info!("[UI] all pop-outs redocked count={count}");
             self.detached.clear();
+            self.creation.clear();
         }
         count
     }
@@ -425,16 +502,35 @@ impl ViewportState {
             .unwrap_or_else(|| ViewportGeometry::default_for(view))
     }
 
-    /// Geometry to actually place the window with:
-    /// saved rectangle clamped inside `monitor`.
+    /// Creation-time placement: saved rectangle
+    /// clamped inside `monitor`. Used ONLY to freeze
+    /// the creation geometry on first
+    /// [`Self::builder_for`]; live windows are never
+    /// re-clamped through this path.
     pub fn restored_geometry(&self, view: View, monitor: MonitorBounds) -> ViewportGeometry {
         clamp_geometry(self.geometry(view), monitor)
     }
 
-    /// Record a live window rectangle verbatim (the
-    /// shell feeds this from each pop-out's outer rect;
-    /// restore-time clamping keeps stale multi-monitor
-    /// rectangles safe). Docked-only views are ignored.
+    /// Frozen creation geometry for `view`, once its
+    /// pop-out window has been built. `None` before
+    /// the first [`Self::builder_for`] and after
+    /// redock.
+    pub fn creation_geometry(&self, view: View) -> Option<ViewportGeometry> {
+        self.creation
+            .iter()
+            .find(|(created_view, _)| *created_view == view)
+            .map(|(_, geometry)| *geometry)
+    }
+
+    /// Record a live window rectangle for
+    /// PERSISTENCE ONLY (the shell feeds this from
+    /// each pop-out's outer position + inner size via
+    /// [`ViewportGeometry::from_live_rects`]). This
+    /// deliberately never touches the frozen creation
+    /// geometry: builders stay stable at steady state
+    /// and the OS owns live placement, while the next
+    /// detach/restore re-clamps from this saved rect
+    /// once. Docked-only views are ignored.
     pub fn record_geometry(&mut self, view: View, geometry: ViewportGeometry) {
         if !is_popout_view(view) {
             return;
@@ -451,10 +547,31 @@ impl ViewportState {
         }
     }
 
-    /// Deferred window builder for one pop-out, already
-    /// clamped inside `monitor` with the 640x480 floor.
-    pub fn builder_for(&self, view: View, monitor: MonitorBounds) -> egui::ViewportBuilder {
-        let rect = self.restored_geometry(view, monitor);
+    /// Deferred window builder for one pop-out,
+    /// STABLE across root frames. The first call after
+    /// detach (or after a persisted restore) freezes
+    /// the clamped creation geometry; every later call
+    /// rebuilds the identical builder from that frozen
+    /// rect, so eframe's `ViewportBuilder::patch`
+    /// emits ZERO `InnerSize`/`OuterPosition` commands
+    /// at steady state. Live drags/resizes update only
+    /// the persisted `saved` rect (see
+    /// [`Self::record_geometry`]) and are owned by the
+    /// OS, including across second monitors.
+    pub fn builder_for(&mut self, view: View, monitor: MonitorBounds) -> egui::ViewportBuilder {
+        let rect = match self.creation_geometry(view) {
+            Some(frozen) => frozen,
+            None => {
+                let frozen = self.restored_geometry(view, monitor);
+                tracing::info!(
+                    "[UI] pop-out creation geometry frozen view={} rect={:?}",
+                    view.label(),
+                    frozen.to_array()
+                );
+                self.creation.push((view, frozen));
+                frozen
+            }
+        };
         tracing::debug!(
             "[UI] pop-out builder view={} rect={:?}",
             view.label(),
@@ -521,6 +638,19 @@ impl ViewportState {
 /// layout (AGENTS.md invariant 5).
 pub fn should_persist(demo: bool) -> bool {
     !demo
+}
+
+/// Deferred pop-out viewports repaint only on their
+/// own events, so a background landing drained in the
+/// root frame must explicitly wake each detached
+/// pop-out (#656 repair P2-4). Pure mapping so the
+/// shell's repaint fan-out is unit-testable: no
+/// landing, no wakeups.
+pub fn repaint_viewport_ids(detached: &[View], background_landed: bool) -> Vec<egui::ViewportId> {
+    if !background_landed {
+        return Vec::new();
+    }
+    detached.iter().map(|view| viewport_id(*view)).collect()
 }
 
 /// Versioned persistence document: detached set plus
@@ -694,6 +824,177 @@ mod tests {
             assert!(!ids.contains(&id), "unique per workspace");
             ids.push(id);
         }
+    }
+
+    fn assert_no_size_or_position(commands: &[egui::ViewportCommand]) {
+        for command in commands {
+            assert!(
+                !matches!(
+                    command,
+                    egui::ViewportCommand::InnerSize(_) | egui::ViewportCommand::OuterPosition(_)
+                ),
+                "stable builder must emit no size/position command, got {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn live_rects_take_outer_position_and_inner_size_only() {
+        // 28pt title bar: outer size is inner + 28 tall.
+        let outer = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(900.0, 678.0));
+        let inner = egui::Rect::from_min_size(egui::pos2(100.0, 128.0), egui::vec2(900.0, 650.0));
+        let recorded = ViewportGeometry::from_live_rects(Some(outer), Some(inner))
+            .expect("both rects present");
+        assert_eq!(recorded.to_array(), [100.0, 100.0, 900.0, 650.0]);
+        // Single-rect fallbacks keep recording working;
+        // neither rect records nothing.
+        assert_eq!(
+            ViewportGeometry::from_live_rects(Some(outer), None)
+                .expect("outer only")
+                .to_array(),
+            [100.0, 100.0, 900.0, 678.0]
+        );
+        assert_eq!(
+            ViewportGeometry::from_live_rects(None, Some(inner))
+                .expect("inner only")
+                .to_array(),
+            [100.0, 128.0, 900.0, 650.0]
+        );
+        assert!(ViewportGeometry::from_live_rects(None, None).is_none());
+    }
+
+    #[test]
+    fn monitor_size_bounds_reserve_menu_bar_inset() {
+        let bounds = MonitorBounds::from_monitor_size(Some(egui::vec2(1920.0, 1080.0)));
+        assert_eq!(bounds.y, MENU_BAR_INSET);
+        assert_eq!(bounds.height, 1080.0 - MENU_BAR_INSET);
+        let clamped = clamp_geometry(ViewportGeometry::new(10.0, 0.0, 900.0, 600.0), bounds);
+        assert_eq!(clamped.y, MENU_BAR_INSET, "never under the menu bar");
+        assert_eq!(
+            MonitorBounds::from_monitor_size(None),
+            MonitorBounds::FALLBACK_PRIMARY
+        );
+    }
+
+    #[test]
+    fn stable_builder_patch_emits_nothing_with_28pt_title_bar() {
+        // P1-1 regression: record -> builder -> patch
+        // over many frames. Recording the outer height
+        // as the inner size grew the window +28/frame;
+        // the frozen creation builder must stay silent.
+        const PRIMARY: MonitorBounds = MonitorBounds::FALLBACK_PRIMARY;
+        let mut state = ViewportState::default();
+        state.record_geometry(
+            View::Fittings,
+            ViewportGeometry::new(100.0, 100.0, 900.0, 650.0),
+        );
+        assert!(state.detach(View::Fittings));
+        let mut current = state.builder_for(View::Fittings, PRIMARY);
+        let frozen = state
+            .creation_geometry(View::Fittings)
+            .expect("first builder freezes creation geometry");
+        assert_eq!(frozen.to_array(), [100.0, 100.0, 900.0, 650.0]);
+        for _ in 0..12 {
+            let outer =
+                egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(900.0, 678.0));
+            let inner =
+                egui::Rect::from_min_size(egui::pos2(100.0, 128.0), egui::vec2(900.0, 650.0));
+            let live =
+                ViewportGeometry::from_live_rects(Some(outer), Some(inner)).expect("live rects");
+            state.record_geometry(View::Fittings, live);
+            let next = state.builder_for(View::Fittings, PRIMARY);
+            let (commands, recreate) = current.patch(next);
+            assert_no_size_or_position(&commands);
+            assert!(commands.is_empty(), "steady state is fully silent");
+            assert!(!recreate);
+        }
+        assert_eq!(state.creation_geometry(View::Fittings), Some(frozen));
+        assert_eq!(
+            state.geometry(View::Fittings).height,
+            650.0,
+            "persisted size stays the inner size, never outer + title bar"
+        );
+    }
+
+    #[test]
+    fn stable_builder_never_snaps_back_from_second_monitor() {
+        // P1-2 regression: dragging to a monitor on the
+        // right (x=2300) or left (x=-1500) updates only
+        // the persisted rect; patch emits no move back.
+        const PRIMARY: MonitorBounds = MonitorBounds::FALLBACK_PRIMARY;
+        let mut state = ViewportState::default();
+        state.record_geometry(
+            View::StarMap,
+            ViewportGeometry::new(100.0, 100.0, 900.0, 650.0),
+        );
+        assert!(state.detach(View::StarMap));
+        let mut current = state.builder_for(View::StarMap, PRIMARY);
+        for drag_x in [2300.0, -1500.0] {
+            let outer =
+                egui::Rect::from_min_size(egui::pos2(drag_x, 100.0), egui::vec2(900.0, 678.0));
+            let inner =
+                egui::Rect::from_min_size(egui::pos2(drag_x, 128.0), egui::vec2(900.0, 650.0));
+            let live =
+                ViewportGeometry::from_live_rects(Some(outer), Some(inner)).expect("live rects");
+            state.record_geometry(View::StarMap, live);
+            assert_eq!(
+                state.geometry(View::StarMap).x,
+                drag_x,
+                "persistence source follows the OS-owned window"
+            );
+            let next = state.builder_for(View::StarMap, PRIMARY);
+            assert_eq!(next.position, Some(egui::pos2(100.0, 100.0)));
+            let (commands, recreate) = current.patch(next);
+            assert_no_size_or_position(&commands);
+            assert!(commands.is_empty(), "no snap-back at x={drag_x}");
+            assert!(!recreate);
+        }
+    }
+
+    #[test]
+    fn clamp_applies_once_at_creation_and_refreezes_after_redock() {
+        const PRIMARY: MonitorBounds = MonitorBounds::FALLBACK_PRIMARY;
+        let mut state = ViewportState::default();
+        state.record_geometry(
+            View::Intel,
+            ViewportGeometry::new(-3200.0, 100.0, 900.0, 650.0),
+        );
+        assert!(state.detach(View::Intel));
+        let first = state.builder_for(View::Intel, PRIMARY);
+        assert_eq!(
+            first.position,
+            Some(egui::pos2(PRIMARY.x, 100.0)),
+            "saved off-screen rect clamps once at creation"
+        );
+        state.record_geometry(
+            View::Intel,
+            ViewportGeometry::new(2300.0, 100.0, 900.0, 650.0),
+        );
+        assert_eq!(
+            state.builder_for(View::Intel, PRIMARY).position,
+            first.position,
+            "live saved updates never move the stable builder"
+        );
+        assert!(state.redock(View::Intel));
+        assert_eq!(state.creation_geometry(View::Intel), None);
+        assert!(state.detach(View::Intel));
+        let refrozen = state.builder_for(View::Intel, PRIMARY);
+        assert_eq!(
+            refrozen.position,
+            Some(egui::pos2(PRIMARY.width - 900.0, 100.0)),
+            "next detach re-clamps the then-saved rect once"
+        );
+    }
+
+    #[test]
+    fn repaint_ids_only_on_background_landing() {
+        let detached = [View::Fittings, View::Intel];
+        assert!(repaint_viewport_ids(&detached, false).is_empty());
+        assert_eq!(
+            repaint_viewport_ids(&detached, true),
+            vec![viewport_id(View::Fittings), viewport_id(View::Intel)]
+        );
+        assert!(repaint_viewport_ids(&[], true).is_empty());
     }
 
     #[test]
