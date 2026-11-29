@@ -320,7 +320,16 @@ enum BackendMsg {
         generation: u64,
         character_id: Option<i64>,
         snapshot_sha256: String,
-        pantry_fingerprint: u64,
+        /// Live-input fingerprint captured at spawn
+        /// (`AdvisorInputs::fingerprint`); the landing is
+        /// fenced against the LIVE inputs, so changing
+        /// product/quantity/stock/books mid-flight drops it.
+        input_fingerprint: String,
+        /// Pantry content fingerprint as an `Option` end
+        /// to end: `None` (not loaded) must match `None`,
+        /// never a `0` sentinel.
+        pantry_fingerprint: Option<u64>,
+        from_cache: bool,
         outcome: Result<crate::pantry::ai_advisor::AdvisorReport, String>,
     },
 }
@@ -377,13 +386,17 @@ fn aar_landing_disposition(
 }
 
 /// Whether one landed AI Pantry advisor result may display
-/// and persist (#644). Pure fencing decision over the
-/// identity captured at request time: demo, generation
-/// mismatch (character switch, removal, mode switch, newer
-/// request), character mismatch, snapshot-hash mismatch, or
-/// a Pantry fingerprint change (holdings moved while the
-/// model answered) drops the landing untouched — including
-/// `in_flight`, which a newer request may own.
+/// and persist (#644). Pure fencing decision: demo,
+/// generation mismatch (character switch, removal, mode
+/// switch, newer request), character mismatch,
+/// snapshot-hash mismatch, a LIVE input-fingerprint
+/// change (product, quantity, Pantry holdings, or market
+/// books moved while the model answered), or a Pantry
+/// fingerprint change drops the landing untouched —
+/// including `in_flight`, which a newer request may own.
+/// Pantry fingerprints compare as options end to end, so
+/// an Industry request sent before Pantry loaded lands
+/// cleanly instead of comparing `None` to a `0` sentinel.
 #[allow(clippy::too_many_arguments)]
 fn advisor_landing_accepted(
     demo: bool,
@@ -393,14 +406,17 @@ fn advisor_landing_accepted(
     active_character_id: Option<i64>,
     landing_snapshot_sha256: &str,
     current_snapshot_sha256: Option<&str>,
-    landing_pantry_fingerprint: u64,
+    landing_input_fingerprint: &str,
+    live_input_fingerprint: &str,
+    landing_pantry_fingerprint: Option<u64>,
     current_pantry_fingerprint: Option<u64>,
 ) -> bool {
     !demo
         && landing_generation == current_generation
         && landing_character_id == active_character_id
         && current_snapshot_sha256 == Some(landing_snapshot_sha256)
-        && current_pantry_fingerprint == Some(landing_pantry_fingerprint)
+        && landing_input_fingerprint == live_input_fingerprint
+        && current_pantry_fingerprint == landing_pantry_fingerprint
 }
 
 /// Deterministic evidence summary for one coaching
@@ -3600,9 +3616,12 @@ impl MimirApp {
                     generation,
                     character_id,
                     snapshot_sha256,
+                    input_fingerprint,
                     pantry_fingerprint,
+                    from_cache,
                     outcome,
                 } => {
+                    let live_inputs = self.state.advisor_inputs();
                     let accepted = advisor_landing_accepted(
                         self.state.demo,
                         generation,
@@ -3611,11 +3630,10 @@ impl MimirApp {
                         self.state.active_character_id,
                         &snapshot_sha256,
                         self.state.pantry_advisor.snapshot_sha256.as_deref(),
+                        &input_fingerprint,
+                        &live_inputs.fingerprint(),
                         pantry_fingerprint,
-                        self.state
-                            .pantry
-                            .as_ready()
-                            .map(|snapshot| snapshot.fingerprint),
+                        live_inputs.pantry_fingerprint,
                     );
                     if !accepted {
                         tracing::debug!("[AI] dropping stale advisor landing");
@@ -3640,10 +3658,17 @@ impl MimirApp {
                     self.state.pantry_advisor.in_flight = false;
                     match outcome {
                         Ok(report) => {
-                            tracing::info!("[AI] advisor landed actions={}", report.actions.len());
-                            self.persist_advisor_report(&report);
+                            tracing::info!(
+                                "[AI] advisor landed actions={} from_cache={}",
+                                report.actions.len(),
+                                from_cache
+                            );
+                            if !from_cache {
+                                self.persist_advisor_report(&report);
+                            }
                             self.state.pantry_advisor.report = Some(report);
-                            self.state.pantry_advisor.from_cache = false;
+                            self.state.pantry_advisor.input_fingerprint = Some(input_fingerprint);
+                            self.state.pantry_advisor.from_cache = from_cache;
                             self.state.pantry_advisor.error = None;
                             self.state.pantry_advisor.highlighted_type_ids.clear();
                         }
@@ -4209,10 +4234,13 @@ impl MimirApp {
     /// Drain the explicit AI Pantry advisor Generate action
     /// (#644). Demo answers in memory from the deterministic
     /// snapshot (zero network, zero DB). Live checks the
-    /// SQLite snapshot cache first (short lock, never across
-    /// `.await`; a hit is re-validated through the
-    /// hallucination guard before display), and only a cache
-    /// miss spawns `generate_advice` on the async runtime.
+    /// SQLite snapshot cache first — the read and its
+    /// revalidation run on the blocking pool inside the
+    /// spawned task (never a UI-thread lock) — and only a
+    /// cache miss (or Regenerate) reaches `generate_advice`.
+    /// The spawn stamps the LIVE input fingerprint so a
+    /// product/quantity/stock/books change mid-flight
+    /// drops the landing as stale.
     fn drain_pantry_advisor_requests(&mut self) {
         use crate::pantry::ai_advisor as advisor;
         if self.state.pantry_advisor.configure_requested {
@@ -4220,60 +4248,36 @@ impl MimirApp {
             tracing::info!("[AI] advisor configure drained; activating Settings view");
             self.activate_view(View::Settings);
         }
-        if !self.state.pantry_advisor.generate_requested {
+        if self.state.pantry_advisor.show_industry_requested {
+            self.state.pantry_advisor.show_industry_requested = false;
+            tracing::info!("[AI] advisor highlight drained; activating Industry view");
+            self.activate_view(View::Industry);
+        }
+        let regenerate = std::mem::take(&mut self.state.pantry_advisor.regenerate_requested);
+        let generate = std::mem::take(&mut self.state.pantry_advisor.generate_requested);
+        if !generate && !regenerate {
             return;
         }
-        self.state.pantry_advisor.generate_requested = false;
         if self.state.pantry_advisor.in_flight {
             tracing::debug!("[AI] advisor already in flight; extra request dropped");
             return;
         }
         let snapshot = self.build_advisor_snapshot();
-        let snapshot_sha256 = snapshot.sha256_hex();
+        let inputs = self.state.advisor_inputs();
+        let input_fingerprint = inputs.fingerprint();
         if self.state.demo {
             let report = advisor::demo_report(&snapshot);
             tracing::info!(
                 "[AI] demo advisor answered offline actions={}",
                 report.actions.len()
             );
-            self.state.pantry_advisor.snapshot_sha256 = Some(snapshot_sha256);
+            self.state.pantry_advisor.snapshot_sha256 = Some(report.snapshot_sha256.clone());
+            self.state.pantry_advisor.input_fingerprint = Some(input_fingerprint);
             self.state.pantry_advisor.report = Some(report);
             self.state.pantry_advisor.from_cache = false;
             self.state.pantry_advisor.error = None;
             self.state.pantry_advisor.highlighted_type_ids.clear();
             return;
-        }
-        // Cache first: an identical solver snapshot replays
-        // its validated report with zero model calls.
-        if let Some(backends) = self.backends.as_ref() {
-            let cached = {
-                let locked = backends.db.lock();
-                match locked {
-                    Ok(conn) => {
-                        crate::storage::repositories::get_ai_pantry_report(&conn, &snapshot_sha256)
-                            .ok()
-                            .flatten()
-                    }
-                    Err(_) => {
-                        tracing::warn!("[AI] advisor cache read skipped: db lock poisoned");
-                        None
-                    }
-                }
-            };
-            if let Some(row) = cached {
-                if let Some(payload) = row.payload_json.as_deref() {
-                    if let Some(report) = Self::revalidate_cached_advisor(payload, &snapshot) {
-                        tracing::info!("[AI] advisor cache hit actions={}", report.actions.len());
-                        self.state.pantry_advisor.snapshot_sha256 = Some(snapshot_sha256);
-                        self.state.pantry_advisor.report = Some(report);
-                        self.state.pantry_advisor.from_cache = true;
-                        self.state.pantry_advisor.error = None;
-                        self.state.pantry_advisor.highlighted_type_ids.clear();
-                        return;
-                    }
-                    tracing::warn!("[AI] advisor cache row failed revalidation; regenerating");
-                }
-            }
         }
         let Some(runtime) = self.runtime.as_ref() else {
             self.state.pantry_advisor.error =
@@ -4284,22 +4288,57 @@ impl MimirApp {
             mode: self.state.combat_aar.ai_mode,
             base_url: self.state.combat_aar.ai_base_url.trim().to_string(),
             model: self.state.combat_aar.ai_model.trim().to_string(),
-            timeout_seconds: 60,
+            timeout_seconds: crate::ai::AiConfig::default().timeout_seconds,
         };
+        let snapshot_sha256 = snapshot.cache_key(&config.model);
         let character_id = self.state.active_character_id;
-        let pantry_fingerprint = self
-            .state
-            .pantry
-            .as_ready()
-            .map(|snapshot| snapshot.fingerprint)
-            .unwrap_or(0);
+        let pantry_fingerprint = inputs.pantry_fingerprint;
+        let db = self.backends.as_ref().map(|backends| backends.db.clone());
         self.state.pantry_advisor.in_flight = true;
         self.state.pantry_advisor.snapshot_sha256 = Some(snapshot_sha256.clone());
         self.state.pantry_advisor.generation = self.state.pantry_advisor.generation.wrapping_add(1);
         let generation = self.state.pantry_advisor.generation;
         let tx = self.tx.clone();
-        tracing::info!("[AI] advisor spawned from explicit action");
+        tracing::info!(
+            "[AI] advisor spawned from explicit action regenerate={}",
+            regenerate
+        );
         runtime.spawn(async move {
+            // Cache first (unless Regenerate): the read and
+            // the guard revalidation run on the blocking
+            // pool; a hit lands through the same fenced
+            // message as a fresh answer.
+            if !regenerate {
+                if let Some(db) = db.clone() {
+                    let cache_snapshot = snapshot.clone();
+                    let cache_key = snapshot_sha256.clone();
+                    let hit = tokio::task::spawn_blocking(move || {
+                        let conn = db.lock().ok()?;
+                        let row =
+                            crate::storage::repositories::get_ai_pantry_report(&conn, &cache_key)
+                                .ok()
+                                .flatten()?;
+                        let payload = row.payload_json.as_deref()?;
+                        Self::revalidate_cached_advisor(payload, &cache_snapshot)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    if let Some(report) = hit {
+                        tracing::info!("[AI] advisor cache hit actions={}", report.actions.len());
+                        tx.send(BackendMsg::PantryAdvisorFinished {
+                            generation,
+                            character_id,
+                            snapshot_sha256,
+                            input_fingerprint,
+                            pantry_fingerprint,
+                            from_cache: true,
+                            outcome: Ok(report),
+                        });
+                        return;
+                    }
+                }
+            }
             let transport = crate::ai::ReqwestTransport;
             let secrets = crate::ai::KeyringSecretStore;
             let outcome = advisor::generate_advice(&config, &transport, &secrets, &snapshot)
@@ -4309,7 +4348,9 @@ impl MimirApp {
                 generation,
                 character_id,
                 snapshot_sha256,
+                input_fingerprint,
                 pantry_fingerprint,
+                from_cache: false,
                 outcome,
             });
         });
@@ -4324,7 +4365,7 @@ impl MimirApp {
     ) -> Option<crate::pantry::ai_advisor::AdvisorReport> {
         use crate::pantry::ai_advisor as advisor;
         let cached: advisor::AdvisorReport = serde_json::from_str(payload_json).ok()?;
-        if cached.snapshot_sha256 != snapshot.sha256_hex() {
+        if cached.snapshot_sha256 != snapshot.cache_key(&cached.model_id) {
             return None;
         }
         let raw = advisor::RawAdvisorReport {
@@ -9108,7 +9149,33 @@ mod tests {
     #[test]
     fn advisor_landing_fences_generation_character_and_fingerprints() {
         let sha = "abc123";
-        assert!(advisor_landing_accepted(
+        let fp = "inputs-v1";
+        let accepted = |demo: bool,
+                        landing_gen: u64,
+                        current_gen: u64,
+                        landing_char: Option<i64>,
+                        active_char: Option<i64>,
+                        landing_sha: &str,
+                        current_sha: Option<&str>,
+                        landing_fp: &str,
+                        live_fp: &str,
+                        landing_pantry: Option<u64>,
+                        current_pantry: Option<u64>| {
+            advisor_landing_accepted(
+                demo,
+                landing_gen,
+                current_gen,
+                landing_char,
+                active_char,
+                landing_sha,
+                current_sha,
+                landing_fp,
+                live_fp,
+                landing_pantry,
+                current_pantry,
+            )
+        };
+        assert!(accepted(
             false,
             7,
             7,
@@ -9116,11 +9183,28 @@ mod tests {
             Some(42),
             sha,
             Some(sha),
-            99,
+            fp,
+            fp,
+            Some(99),
             Some(99)
         ));
+        // Industry request sent before Pantry loaded: None
+        // matches None end to end (no 0 sentinel).
+        assert!(accepted(
+            false,
+            7,
+            7,
+            Some(42),
+            Some(42),
+            sha,
+            Some(sha),
+            fp,
+            fp,
+            None,
+            None
+        ));
         // Demo, stale generation, wrong character.
-        assert!(!advisor_landing_accepted(
+        assert!(!accepted(
             true,
             7,
             7,
@@ -9128,10 +9212,12 @@ mod tests {
             Some(42),
             sha,
             Some(sha),
-            99,
+            fp,
+            fp,
+            Some(99),
             Some(99)
         ));
-        assert!(!advisor_landing_accepted(
+        assert!(!accepted(
             false,
             6,
             7,
@@ -9139,10 +9225,12 @@ mod tests {
             Some(42),
             sha,
             Some(sha),
-            99,
+            fp,
+            fp,
+            Some(99),
             Some(99)
         ));
-        assert!(!advisor_landing_accepted(
+        assert!(!accepted(
             false,
             7,
             7,
@@ -9150,11 +9238,13 @@ mod tests {
             Some(43),
             sha,
             Some(sha),
-            99,
+            fp,
+            fp,
+            Some(99),
             Some(99)
         ));
-        // Snapshot hash or Pantry fingerprint moved.
-        assert!(!advisor_landing_accepted(
+        // Snapshot hash, live inputs, or Pantry moved.
+        assert!(!accepted(
             false,
             7,
             7,
@@ -9162,10 +9252,12 @@ mod tests {
             Some(42),
             sha,
             Some("other"),
-            99,
+            fp,
+            fp,
+            Some(99),
             Some(99)
         ));
-        assert!(!advisor_landing_accepted(
+        assert!(!accepted(
             false,
             7,
             7,
@@ -9173,10 +9265,25 @@ mod tests {
             Some(42),
             sha,
             Some(sha),
-            99,
+            fp,
+            "inputs-v2",
+            Some(99),
+            Some(99)
+        ));
+        assert!(!accepted(
+            false,
+            7,
+            7,
+            Some(42),
+            Some(42),
+            sha,
+            Some(sha),
+            fp,
+            fp,
+            Some(99),
             Some(100)
         ));
-        assert!(!advisor_landing_accepted(
+        assert!(!accepted(
             false,
             7,
             7,
@@ -9184,7 +9291,9 @@ mod tests {
             Some(42),
             sha,
             Some(sha),
-            99,
+            fp,
+            fp,
+            Some(99),
             None
         ));
     }
@@ -9193,6 +9302,129 @@ mod tests {
     // requests (drain inert without the flag), and the demo
     // Generate path answers offline from the real seeded
     // snapshot with no runtime and no database.
+    // #644 repair (P2-3): the shell cache cycle — a
+    // seeded row lands from_cache with zero model calls,
+    // a tampered row fails revalidation and never
+    // displays, and persist writes the landed report.
+    #[test]
+    fn advisor_cache_hit_tamper_rejection_and_persist_cycle() {
+        let conn = db::open_in_memory().expect("in-memory db");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_handle = Arc::new(Mutex::new(conn));
+        let backends = Backends {
+            esi: Arc::new(EsiClient::default()),
+            token_store: Arc::new(TokenStore::file_only(dir.path().join("tokens.json"))),
+            db: db_handle.clone(),
+            jwt_verifier: None,
+            portraits: Arc::new(PortraitService::new(dir.path().to_path_buf())),
+        };
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let mut app = MimirApp::new(
+            false,
+            Arc::new(Mutex::new(Vec::new())),
+            Some(runtime),
+            Some(backends),
+        );
+        app.state.daemon_logs_enabled = false;
+        app.state.combat_aar.ai_model = crate::pantry::ai_advisor::DEMO_MODEL_ID.to_string();
+        let snapshot = app.build_advisor_snapshot();
+        let report = crate::pantry::ai_advisor::demo_report(&snapshot);
+        let key = report.snapshot_sha256.clone();
+        let payload = serde_json::to_string(&report).expect("payload");
+        {
+            let conn = db_handle.lock().expect("db lock");
+            crate::storage::repositories::save_ai_pantry_report(
+                &conn,
+                &key,
+                crate::pantry::ai_advisor::DEMO_MODEL_ID,
+                100,
+                &payload,
+            )
+            .expect("seed cache row");
+        }
+        let ctx = egui::Context::default();
+        let drive_until = |app: &mut MimirApp, done: &dyn Fn(&MimirApp) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done(app) && Instant::now() < deadline {
+                let mut output = ctx.run_ui(shell_test_input(Vec::new()), |ui| {
+                    app.show_shell_for_kittest(ui);
+                });
+                output.textures_delta.clear();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        // Cache hit: revalidated row displays, flagged.
+        app.state.pantry_advisor.generate_requested = true;
+        drive_until(&mut app, &|app: &MimirApp| {
+            app.state.pantry_advisor.report.is_some()
+        });
+        assert!(app.state.pantry_advisor.from_cache, "seeded row must hit");
+        assert!(!app.state.pantry_advisor.in_flight);
+        // Tamper: digits in the summary fail the guard on
+        // revalidation, so the drain falls through to a
+        // (refused, loopback) live call and the tampered
+        // text never displays.
+        let mut tampered = report.clone();
+        tampered.summary = "Buy 50,000 units for 12.4B ISK profit.".to_string();
+        {
+            let conn = db_handle.lock().expect("db lock");
+            crate::storage::repositories::save_ai_pantry_report(
+                &conn,
+                &key,
+                crate::pantry::ai_advisor::DEMO_MODEL_ID,
+                200,
+                &serde_json::to_string(&tampered).expect("tamper payload"),
+            )
+            .expect("tamper row");
+        }
+        app.state.pantry_advisor.generate_requested = true;
+        drive_until(&mut app, &|app: &MimirApp| {
+            app.state.pantry_advisor.error.is_some() && !app.state.pantry_advisor.in_flight
+        });
+        let shown = app
+            .state
+            .pantry_advisor
+            .report
+            .as_ref()
+            .map(|report| report.summary.clone());
+        assert_ne!(
+            shown.as_deref(),
+            Some("Buy 50,000 units for 12.4B ISK profit."),
+            "tampered prose must never display"
+        );
+        assert!(
+            app.state.pantry_advisor.error.is_some(),
+            "tampered row must fall through to a live attempt, not display"
+        );
+        // Persist: a landed report writes its row.
+        {
+            let conn = db_handle.lock().expect("db lock");
+            conn.execute("DELETE FROM ai_pantry_reports", [])
+                .expect("clear rows");
+        }
+        app.persist_advisor_report(&report);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut persisted = false;
+        while Instant::now() < deadline {
+            let found = {
+                let conn = db_handle.lock().expect("db lock");
+                crate::storage::repositories::get_ai_pantry_report(&conn, &key)
+                    .expect("read back")
+                    .is_some()
+            };
+            if found {
+                persisted = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(persisted, "landed report must persist off-thread");
+    }
+
     #[test]
     fn advisor_open_never_spawns_and_demo_generate_answers_offline() {
         let mut app = MimirApp::new(false, Arc::new(Mutex::new(Vec::new())), None, None);
@@ -9229,7 +9461,10 @@ mod tests {
         // Every demo action is grounded in the snapshot the
         // shell just built (names resolve, no invented rows).
         let snapshot = demo_app.build_advisor_snapshot();
-        assert_eq!(report.snapshot_sha256, snapshot.sha256_hex());
+        assert_eq!(
+            report.snapshot_sha256,
+            snapshot.cache_key(crate::pantry::ai_advisor::DEMO_MODEL_ID)
+        );
         for action in &report.actions {
             assert!(snapshot.entry(action.type_id).is_some());
         }

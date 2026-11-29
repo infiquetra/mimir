@@ -1974,6 +1974,15 @@ pub fn save_ai_pantry_report(
                        payload_json = excluded.payload_json",
         params![snapshot_sha256, model_id, created_at, payload_json],
     )?;
+    // Bound the cache (#644 repair): market refreshes
+    // churn snapshot keys quickly, so keep only the
+    // latest 50 reports by creation time.
+    conn.execute(
+        "DELETE FROM ai_pantry_reports WHERE snapshot_sha256 NOT IN \
+         (SELECT snapshot_sha256 FROM ai_pantry_reports \
+          ORDER BY created_at DESC, snapshot_sha256 ASC LIMIT 50)",
+        [],
+    )?;
     Ok(())
 }
 
@@ -2627,5 +2636,21 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM ai_pantry_reports", [], |r| r.get(0))
             .expect("count");
         assert_eq!(count, 1, "one row per snapshot fingerprint");
+        // Pruning (#644 repair): 55 more snapshots keep
+        // only the latest 50 by created_at.
+        for i in 0..55 {
+            save_ai_pantry_report(&conn, &format!("hash-{i:02}"), "model-1", 1_000 + i, "{}")
+                .expect("save many");
+        }
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM ai_pantry_reports", [], |r| r.get(0))
+            .expect("count after prune");
+        assert_eq!(count, 50);
+        assert!(get_ai_pantry_report(&conn, "hash-54")
+            .expect("newest kept")
+            .is_some());
+        assert!(get_ai_pantry_report(&conn, "hash-a")
+            .expect("oldest pruned")
+            .is_none());
     }
 }

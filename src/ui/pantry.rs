@@ -429,17 +429,31 @@ pub(crate) fn advisor_panel(ui: &mut egui::Ui, state: &mut AppState) {
             return;
         }
         let can_generate = !state.pantry_advisor.in_flight;
-        if ui
-            .add_enabled(can_generate, egui::Button::new("Generate advisor recommendations"))
-            .on_hover_text(
-                "Sends the deterministic snapshot (item names and counts only) to the configured endpoint. Nothing is sent until you press this.",
-            )
-            .clicked()
-        {
-            tracing::info!("[AI] advisor generation requested by explicit action");
-            state.pantry_advisor.generate_requested = true;
-            state.pantry_advisor.error = None;
-        }
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(can_generate, egui::Button::new("Generate advisor recommendations"))
+                .on_hover_text(
+                    "Sends the deterministic snapshot (item names and counts only) to the configured endpoint. Nothing is sent until you press this.",
+                )
+                .clicked()
+            {
+                tracing::info!("[AI] advisor generation requested by explicit action");
+                state.pantry_advisor.generate_requested = true;
+                state.pantry_advisor.error = None;
+            }
+            if state.pantry_advisor.report.is_some()
+                && ui
+                    .add_enabled(can_generate, egui::Button::new("Regenerate"))
+                    .on_hover_text(
+                        "Ask the configured model again, bypassing the cached snapshot report. Nothing is sent until you press this.",
+                    )
+                    .clicked()
+            {
+                tracing::info!("[AI] advisor regeneration requested by explicit action");
+                state.pantry_advisor.regenerate_requested = true;
+                state.pantry_advisor.error = None;
+            }
+        });
         if state.pantry_advisor.in_flight {
             ui.label("Generating advisor recommendations...");
         }
@@ -471,6 +485,21 @@ pub(crate) fn advisor_panel(ui: &mut egui::Ui, state: &mut AppState) {
                         .font(TOKENS.typography.small_font()),
                 );
             }
+            // Staleness (#644 repair): the displayed
+            // report was built from other inputs than the
+            // ones live now (product, quantity, stock, or
+            // market books moved) — say so instead of
+            // presenting it as current advice.
+            let stale = state.pantry_advisor.input_fingerprint.as_deref()
+                != Some(state.advisor_inputs().fingerprint().as_str());
+            if stale {
+                widgets::badge(
+                    ui,
+                    "Inputs changed — advice may be stale; generate again",
+                    TOKENS.warning_bg,
+                    TOKENS.warning,
+                );
+            }
             for action in &report.actions {
                 ui.horizontal_wrapped(|ui| {
                     let label = format!(
@@ -491,6 +520,12 @@ pub(crate) fn advisor_panel(ui: &mut egui::Ui, state: &mut AppState) {
                         );
                         state.pantry_advisor.highlighted_type_ids =
                             action.bottleneck_type_ids.iter().copied().collect();
+                        // From the Pantry view there is no
+                        // canvas to see: jump to Industry so
+                        // the highlight is immediately visible.
+                        if state.view != View::Industry {
+                            state.pantry_advisor.show_industry_requested = true;
+                        }
                     }
                     if let Some(isk) = action.isk_value {
                         ui.label(

@@ -644,6 +644,15 @@ pub struct CombatAarUiState {
 #[derive(Debug, Clone, Default)]
 pub struct PantryAdvisorUiState {
     pub generate_requested: bool,
+    /// Regenerate click: like `generate_requested` but
+    /// the drain bypasses the SQLite snapshot cache so
+    /// the configured model is always re-asked.
+    pub regenerate_requested: bool,
+    /// A Pantry-side recommendation click asked to see
+    /// its Sankey highlight: the shell drains this into
+    /// `activate_view(View::Industry)` (same dock-focus
+    /// reason as `configure_requested`).
+    pub show_industry_requested: bool,
     /// The unconfigured CTA was clicked: the shell drains
     /// this into `activate_view(View::Settings)` so the
     /// workspace/dock focus actually moves (a bare
@@ -659,6 +668,12 @@ pub struct PantryAdvisorUiState {
     /// from; landings must match it (plus generation,
     /// character, and the live Pantry fingerprint).
     pub snapshot_sha256: Option<String>,
+    /// `AdvisorInputs::fingerprint()` of the displayed
+    /// report (product, quantity, Pantry fingerprint,
+    /// market generation). The panel compares it against
+    /// the LIVE inputs and shows a regenerate hint when
+    /// they diverge.
+    pub input_fingerprint: Option<String>,
     pub error: Option<String>,
     /// Type ids highlighted on the Sankey canvas by the last
     /// clicked validated recommendation. Display-only: names
@@ -2549,6 +2564,27 @@ impl AppState {
             ..CombatAarUiState::default()
         };
         tracing::debug!("[AAR] combat aar state cleared generation={}", generation);
+    }
+
+    /// Live advisor input identity (#644 repair): the
+    /// selected Industry product and normalized quantity
+    /// (the same parse the snapshot build applies), the
+    /// Pantry content fingerprint as an `Option` end to
+    /// end, and the market-books generation. Cheap —
+    /// a few field reads, never a snapshot build.
+    pub fn advisor_inputs(&self) -> crate::pantry::ai_advisor::AdvisorInputs {
+        crate::pantry::ai_advisor::AdvisorInputs {
+            product_type_id: self.industry_chain_selected_type_id,
+            quantity: self
+                .industry_chain_quantity
+                .trim()
+                .parse::<i64>()
+                .ok()
+                .filter(|value| *value >= 1)
+                .unwrap_or(1),
+            pantry_fingerprint: self.pantry.as_ready().map(|snapshot| snapshot.fingerprint),
+            market_generation: self.market_generation,
+        }
     }
 
     /// Clear AI Pantry advisor state (#644) so one pilot's or

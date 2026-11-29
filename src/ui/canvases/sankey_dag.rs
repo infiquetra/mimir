@@ -1337,6 +1337,62 @@ pub fn show(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // #644 repair (P2-5): the advisor highlight frame is
+    // proven at the viewer seam — a highlighted type gets
+    // the brass selection frame (winning over the red
+    // bottleneck frame), others keep the hairline.
+    #[test]
+    fn highlighted_node_gets_brass_frame_others_keep_hairline() {
+        use egui_snarl::ui::SnarlViewer as _;
+        let mut snarl = Snarl::<SankeyNode>::new();
+        let node = snarl.insert_node(
+            egui::pos2(0.0, 0.0),
+            SankeyNode {
+                type_id: 34,
+                type_name: "Tritanium".to_string(),
+                has_inputs: false,
+                has_outputs: true,
+            },
+        );
+        let mut display = HashMap::new();
+        display.insert(
+            34,
+            NodeDisplay {
+                type_id: 34,
+                type_name: "Tritanium".to_string(),
+                quantity_required: 100,
+                quantity_supplied: 0,
+                tier_label: "Raw",
+                mode: NodeMode::Input,
+                toggleable: false,
+                show_ring: true,
+                coverage: Some(0.1),
+                bottleneck: true,
+                quote_label: "1.00 ISK".to_string(),
+            },
+        );
+        let highlighted: HashSet<i64> = [34].into_iter().collect();
+        let mut viewer = SankeyViewer {
+            display: &display,
+            ribbons: &[],
+            bottleneck_targets: HashSet::new(),
+            highlighted_type_ids: &highlighted,
+            toggles: Vec::new(),
+            fit: None,
+            graph_ui_id: None,
+            node_union: None,
+        };
+        let frame = viewer.node_frame(egui::Frame::default(), node, &[], &[], &snarl);
+        assert_eq!(frame.stroke.color, TOKENS.brass_sight);
+        assert_eq!(frame.stroke.width, TOKENS.sankey_bottleneck_stroke);
+        assert_eq!(frame.fill, TOKENS.bg_card_elevated);
+
+        let empty: HashSet<i64> = HashSet::new();
+        viewer.highlighted_type_ids = &empty;
+        let plain = viewer.node_frame(egui::Frame::default(), node, &[], &[], &snarl);
+        assert_ne!(plain.stroke.color, TOKENS.brass_sight);
+    }
     use crate::industry_dag::layout::compute_layout;
     use crate::industry_dag::make_vs_buy::{BatchQuote, BookLevel};
     use crate::industry_dag::{graph_from_chain, DagNodeKind, EdgeFlow, NodePayload, Tier};

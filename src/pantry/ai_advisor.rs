@@ -40,6 +40,16 @@ use crate::pantry::indexer::{aggregate_available_by_type, PantryItem};
 pub const MAX_ADVISOR_ACTIONS: usize = 8;
 /// Model id stamped on the deterministic offline demo report.
 pub const DEMO_MODEL_ID: &str = "demo-offline";
+/// Prompt/guard contract version, folded into the cache
+/// key so a prompt change can never replay stale-shaped
+/// reports (v2: per-kind ISK figures + digit-free prose).
+pub const PROMPT_VERSION: &str = "advisor-prompt-v2";
+/// Pantry-only projection bound: the largest stacks the
+/// advisor may see when no production target is selected.
+/// Keeps multi-thousand-type hangars inside the request
+/// size cap and sends a cloud model only what the
+/// liquidation surface needs.
+pub const PANTRY_ONLY_MAX_ITEMS: usize = 200;
 
 /// One deterministic snapshot row: a resolved item name plus
 /// every quantity/ISK figure an advisor action may cite for
@@ -56,10 +66,30 @@ pub struct SnapshotEntry {
     /// `max(required - on_hand, 0)`, computed at build time so
     /// a Buy quantity is itself a snapshot figure.
     pub quantity_missing: i64,
-    /// Whole-ISK cost of buying the full required batch from
-    /// the loaded asks (`quote_batch`, complete fills only);
-    /// `None` is the honest "no quote" state, never zero.
-    pub batch_value_isk: Option<i64>,
+    /// Per-kind solver figures (whole ISK, `quote_batch`
+    /// complete fills only; `None` is the honest "no
+    /// quote" state, never zero). Each is THE figure an
+    /// action of that kind must cite — the guard compares
+    /// kind-to-kind so a Buy never shows a batch price or
+    /// a Liquidate a purchase cost.
+    /// Cost to buy exactly `quantity_missing` from asks.
+    pub buy_cost_isk: Option<i64>,
+    /// Bid-side value of selling `quantity_on_hand`.
+    pub liquidate_value_isk: Option<i64>,
+    /// Buy-the-output minus buy-its-direct-inputs delta
+    /// (both ask-priced); `None` unless every side quotes.
+    pub build_savings_isk: Option<i64>,
+}
+
+impl SnapshotEntry {
+    /// The one figure an action of `kind` may cite.
+    pub fn isk_for(&self, kind: AdvisorActionKind) -> Option<i64> {
+        match kind {
+            AdvisorActionKind::Buy => self.buy_cost_isk,
+            AdvisorActionKind::Liquidate => self.liquidate_value_isk,
+            AdvisorActionKind::Build => self.build_savings_isk,
+        }
+    }
 }
 
 /// One deterministic material-flow edge (material -> product).
@@ -86,17 +116,33 @@ impl PantryDagSnapshot {
     /// honest advisor surface is liquidation/coverage only.
     pub fn from_pantry_items(items: &[PantryItem], name_for: &dyn Fn(i64) -> String) -> Self {
         let totals = aggregate_available_by_type(items);
-        let entries = totals
+        // Bound the projection to the largest stacks:
+        // an unbounded hangar dump both breaches the
+        // request size cap for real accounts and sends a
+        // cloud model far more inventory than liquidation
+        // advice needs. Unresolved names are excluded
+        // outright — "Unknown Item" can never be cited
+        // unambiguously.
+        let mut ranked: Vec<(i64, i64, String)> = totals
             .into_iter()
-            .map(|(type_id, on_hand)| SnapshotEntry {
+            .map(|(type_id, on_hand)| (type_id, on_hand, name_for(type_id)))
+            .filter(|(_, _, name)| name != "Unknown Item")
+            .collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.truncate(PANTRY_ONLY_MAX_ITEMS);
+        let entries = ranked
+            .into_iter()
+            .map(|(type_id, on_hand, item_name)| SnapshotEntry {
                 type_id,
-                item_name: name_for(type_id),
+                item_name,
                 tier: "Pantry".to_string(),
                 quantity_required: 0,
                 quantity_supplied: 0,
                 quantity_on_hand: on_hand,
                 quantity_missing: 0,
-                batch_value_isk: None,
+                buy_cost_isk: None,
+                liquidate_value_isk: None,
+                build_savings_isk: None,
             })
             .collect();
         let snapshot = Self {
@@ -124,28 +170,75 @@ impl PantryDagSnapshot {
         product_name: Option<String>,
     ) -> Self {
         use petgraph::visit::{EdgeRef, IntoEdgeReferences};
+        // Complete-fill whole-ISK quote helper; partial
+        // depth is the honest "no quote" state.
+        let quote_isk =
+            |levels: &[crate::industry_dag::make_vs_buy::BookLevel], volume: i64| -> Option<i64> {
+                quote_batch(levels, volume)
+                    .total_cost()
+                    .filter(|cost| cost.is_finite() && *cost >= 0.0)
+                    .map(|cost| cost.round() as i64)
+            };
         let entries = graph
-            .node_weights()
-            .map(|node| {
+            .node_indices()
+            .filter_map(|index| {
+                let node = &graph[index];
+                // Unresolved names never enter the snapshot:
+                // "Unknown Item" cannot be cited unambiguously.
+                let item_name = name_for(node.type_id);
+                if item_name == "Unknown Item" {
+                    return None;
+                }
                 let on_hand = pantry_totals
                     .and_then(|totals| totals.get(&node.type_id).copied())
                     .unwrap_or(0);
-                let batch_value_isk = books.and_then(|books| {
-                    quote_batch(books.asks_for(node.type_id), node.quantity_required)
-                        .total_cost()
-                        .filter(|cost| cost.is_finite() && *cost >= 0.0)
-                        .map(|cost| cost.round() as i64)
-                });
-                SnapshotEntry {
+                let missing = (node.quantity_required - on_hand).max(0);
+                let (buy_cost_isk, liquidate_value_isk, build_savings_isk) = match books {
+                    None => (None, None, None),
+                    Some(books) => {
+                        let buy = quote_isk(books.asks_for(node.type_id), missing);
+                        let liquidate = quote_isk(books.bids_for(node.type_id), on_hand);
+                        // Build delta: buying the required
+                        // output batch vs buying its direct
+                        // inputs (both ask-priced). Only when
+                        // every side quotes completely.
+                        let output_cost =
+                            quote_isk(books.asks_for(node.type_id), node.quantity_required);
+                        let mut inputs_cost: i64 = 0;
+                        let mut inputs_complete = output_cost.is_some();
+                        for edge in graph.edges_directed(index, petgraph::Direction::Incoming) {
+                            let input = &graph[edge.source()];
+                            match quote_isk(books.asks_for(input.type_id), edge.weight().quantity) {
+                                Some(cost) => inputs_cost += cost,
+                                None => inputs_complete = false,
+                            }
+                        }
+                        if graph
+                            .edges_directed(index, petgraph::Direction::Incoming)
+                            .next()
+                            .is_none()
+                        {
+                            inputs_complete = false;
+                        }
+                        let savings = match (output_cost, inputs_complete) {
+                            (Some(output), true) => Some(output - inputs_cost),
+                            _ => None,
+                        };
+                        (buy, liquidate, savings)
+                    }
+                };
+                Some(SnapshotEntry {
                     type_id: node.type_id,
-                    item_name: name_for(node.type_id),
+                    item_name,
                     tier: node.tier.label().to_string(),
                     quantity_required: node.quantity_required,
                     quantity_supplied: node.quantity_supplied,
                     quantity_on_hand: on_hand,
-                    quantity_missing: (node.quantity_required - on_hand).max(0),
-                    batch_value_isk,
-                }
+                    quantity_missing: missing,
+                    buy_cost_isk,
+                    liquidate_value_isk,
+                    build_savings_isk,
+                })
             })
             .collect();
         let edges = graph
@@ -202,6 +295,26 @@ impl PantryDagSnapshot {
         digest.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
+    /// SQLite cache key: content hash plus prompt
+    /// contract version and model id, so switching models
+    /// or shipping a prompt change can never replay a
+    /// stale-shaped report. Stored in the same
+    /// `snapshot_sha256` column (table shape unchanged)
+    /// and stamped onto validated reports.
+    pub fn cache_key(&self, model_id: &str) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(self.canonical_json().as_bytes());
+        hasher.update(b"\n");
+        hasher.update(PROMPT_VERSION.as_bytes());
+        hasher.update(b"\n");
+        hasher.update(model_id.as_bytes());
+        hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
     pub fn entry(&self, type_id: i64) -> Option<&SnapshotEntry> {
         self.entries.iter().find(|entry| entry.type_id == type_id)
     }
@@ -234,7 +347,9 @@ impl PantryDagSnapshot {
                 "supplied": entry.quantity_supplied,
                 "on_hand": entry.quantity_on_hand,
                 "missing": entry.quantity_missing,
-                "batch_value_isk": entry.batch_value_isk,
+                "buy_cost_isk": entry.buy_cost_isk,
+                "liquidate_value_isk": entry.liquidate_value_isk,
+                "build_savings_isk": entry.build_savings_isk,
             })).collect::<Vec<_>>(),
             "flows": normalized.edges.iter().map(|edge| serde_json::json!({
                 "from": name_of(edge.from_type_id),
@@ -269,9 +384,12 @@ Schema: {\"summary\": string, \"actions\": [{\"action\": \"buy\"|\"build\"|\"liq
 \"item_name\": string, \"quantity\": integer, \"isk_value\": integer or null, \
 \"rationale\": string, \"bottleneck_names\": [string]}]}. \
 Use ONLY item names, quantities, and ISK figures that appear verbatim in the snapshot: \
-buy quantity must equal that item's missing count, build quantity its required count, \
-liquidate quantity its on-hand count, and isk_value its batch_value_isk (or null). \
-Never invent items, quantities, or prices. Rank the most valuable actions first.";
+buy quantity must equal that item's missing count and isk_value its buy_cost_isk, \
+build quantity its required count and isk_value its build_savings_isk, \
+liquidate quantity its on-hand count and isk_value its liquidate_value_isk (or null). \
+Never invent items, quantities, or prices. IMPORTANT: summary and rationale must \
+contain NO digits at all — numbers render separately from the solver figures, and \
+any digit in prose rejects the whole report. Rank the most valuable actions first.";
     let user = format!(
         "Deterministic Pantry/industry snapshot (solver output, names and counts only):\n{}\n\
 Recommend at most {MAX_ADVISOR_ACTIONS} ranked production or liquidation actions.",
@@ -351,6 +469,32 @@ pub struct AdvisorReport {
     pub actions: Vec<AdvisorAction>,
     pub snapshot_sha256: String,
     pub model_id: String,
+}
+
+/// Cheap live-input identity for staleness fencing
+/// (#644 repair): selected Industry product,
+/// run quantity, Pantry content fingerprint (an
+/// `Option` end to end — `None` means Pantry not
+/// loaded, never a `0` sentinel), and the market-books
+/// generation. Landings compare against the LIVE value
+/// and the panel shows a stale hint whenever the
+/// displayed report's fingerprint differs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct AdvisorInputs {
+    pub product_type_id: Option<i64>,
+    pub quantity: i64,
+    pub pantry_fingerprint: Option<u64>,
+    pub market_generation: u64,
+}
+
+impl AdvisorInputs {
+    pub fn fingerprint(&self) -> String {
+        let canonical = serde_json::to_string(self).unwrap_or_default();
+        Sha256::digest(canonical.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
 }
 
 /// One unvalidated action exactly as the model sent it. The
@@ -440,23 +584,66 @@ pub mod hallucination_guard {
     /// Validate `raw` against `snapshot`. On failure returns
     /// the itemized rejection reasons (names only, safe to
     /// log/display) and no partial report ever escapes.
+    /// Model echo in rejection text is length-bounded:
+    /// a hostile or broken model must not be able to
+    /// flood the error panel or logs.
+    fn short(text: &str) -> String {
+        let mut out: String = text.chars().take(48).collect();
+        if text.chars().count() > 48 {
+            out.push('…');
+        }
+        out
+    }
+
+    fn has_ascii_digits(text: &str) -> bool {
+        text.chars().any(|ch| ch.is_ascii_digit())
+    }
+
     pub fn validate_report(
         raw: &RawAdvisorReport,
         snapshot: &PantryDagSnapshot,
         model_id: &str,
     ) -> Result<AdvisorReport, Vec<String>> {
         let mut reasons: Vec<String> = Vec::new();
+        // Free text renders, so it is graded like a
+        // figure: ANY digit in prose is an unverified
+        // number (counts, prices and margins all render
+        // from the solver fields instead).
+        if has_ascii_digits(&raw.summary) {
+            reasons.push(
+                "summary carries digits; prose must not state numbers (figures render from the \
+                 solver snapshot)"
+                    .to_string(),
+            );
+        }
         let mut actions: Vec<AdvisorAction> = Vec::new();
         for raw_action in &raw.actions {
             let label = if raw_action.item_name.trim().is_empty() {
                 "(unnamed item)".to_string()
             } else {
-                raw_action.item_name.trim().to_string()
+                short(raw_action.item_name.trim())
             };
+            if has_ascii_digits(&raw_action.rationale) {
+                reasons.push(format!(
+                    "{label}: rationale carries digits; prose must not state numbers"
+                ));
+                continue;
+            }
             let Some(kind) = AdvisorActionKind::parse(&raw_action.action) else {
                 reasons.push(format!("{label}: unknown action {:?}", raw_action.action));
                 continue;
             };
+            let name_matches = snapshot
+                .entries
+                .iter()
+                .filter(|entry| entry.item_name == *label)
+                .count();
+            if name_matches > 1 {
+                reasons.push(format!(
+                    "{label}: name is ambiguous across {name_matches} snapshot entries"
+                ));
+                continue;
+            }
             let Some(entry) = snapshot.entry_by_name(label.as_str()) else {
                 reasons.push(format!("{label}: item is not in the solver snapshot"));
                 continue;
@@ -483,9 +670,10 @@ pub mod hallucination_guard {
                 ));
                 continue;
             }
-            if raw_action.isk_value != entry.batch_value_isk {
+            if raw_action.isk_value != entry.isk_for(kind) {
                 reasons.push(format!(
-                    "{label}: ISK figure does not match the snapshot batch value"
+                    "{label}: ISK figure does not match the snapshot {} figure",
+                    kind.label().to_ascii_lowercase()
                 ));
                 continue;
             }
@@ -500,7 +688,8 @@ pub mod hallucination_guard {
                     }
                     None => {
                         reasons.push(format!(
-                            "{label}: bottleneck {name:?} is not in the solver snapshot"
+                            "{label}: bottleneck {:?} is not in the solver snapshot",
+                            short(name.trim())
                         ));
                         bottlenecks_ok = false;
                     }
@@ -536,7 +725,7 @@ pub mod hallucination_guard {
         Ok(AdvisorReport {
             summary: raw.summary.trim().to_string(),
             actions,
-            snapshot_sha256: snapshot.sha256_hex(),
+            snapshot_sha256: snapshot.cache_key(model_id),
             model_id: model_id.to_string(),
         })
     }
@@ -563,7 +752,42 @@ pub mod hallucination_guard {
             assert_eq!(validated.actions[0].kind, AdvisorActionKind::Buy);
             assert_eq!(validated.actions[0].type_id, 34);
             assert_eq!(validated.actions[0].bottleneck_type_ids, vec![34]);
-            assert_eq!(validated.snapshot_sha256, snap.sha256_hex());
+            assert_eq!(validated.snapshot_sha256, snap.cache_key("test-model"));
+        }
+
+        #[test]
+        fn digits_in_summary_or_rationale_reject_whole_report() {
+            // Review probe (P1-1): structured fields are
+            // perfect but the prose invents numbers.
+            let snap = snapshot();
+            let mut raw = report(vec![raw_action("buy", "Tritanium", 990, Some(4_950))]);
+            raw.summary = "Buy 50,000 Tritanium now; it will net you 12.4B ISK profit.".into();
+            let reasons = validate_report(&raw, &snap, "m").expect_err("digit summary rejects");
+            assert!(reasons.iter().any(|r| r.contains("summary carries digits")));
+            let mut raw2 = report(vec![raw_action("buy", "Tritanium", 990, Some(4_950))]);
+            raw2.actions[0].rationale = "Jita sells it at 0.01 ISK, margin 900%".into();
+            let reasons = validate_report(&raw2, &snap, "m").expect_err("digit rationale rejects");
+            assert!(reasons
+                .iter()
+                .any(|r| r.contains("rationale carries digits")));
+        }
+
+        #[test]
+        fn isk_figure_must_match_the_action_kind() {
+            let snap = snapshot();
+            // Buy citing the liquidate figure (or any
+            // other kind's figure) rejects.
+            let wrong_kind = report(vec![raw_action("buy", "Tritanium", 990, Some(40))]);
+            assert!(validate_report(&wrong_kind, &snap, "m").is_err());
+            // Liquidate validates at its own bid-side figure.
+            let liquidate = report(vec![raw_action("liquidate", "Tritanium", 10, Some(40))]);
+            let validated = validate_report(&liquidate, &snap, "m").expect("liquidate validates");
+            assert_eq!(validated.actions[0].isk_value, Some(40));
+            // Build with an unquoted margin must cite null.
+            let build_none = report(vec![raw_action("build", "Tritanium", 1_000, None)]);
+            assert!(validate_report(&build_none, &snap, "m").is_ok());
+            let build_some = report(vec![raw_action("build", "Tritanium", 1_000, Some(4_950))]);
+            assert!(validate_report(&build_some, &snap, "m").is_err());
         }
 
         #[test]
@@ -682,11 +906,10 @@ pub fn demo_report(snapshot: &PantryDagSnapshot) -> AdvisorReport {
             item_name: entry.item_name.clone(),
             type_id: None,
             quantity: entry.quantity_missing,
-            isk_value: entry.batch_value_isk,
-            rationale: format!(
-                "Demo solver: {} on hand against {} required.",
-                entry.quantity_on_hand, entry.quantity_required
-            ),
+            isk_value: entry.buy_cost_isk,
+            // Digit-free like live prose: counts render
+            // from the validated fields beside the action.
+            rationale: "Demo solver deficit against the required batch.".to_string(),
             bottleneck_names: vec![entry.item_name.clone()],
         })
         .collect();
@@ -700,10 +923,8 @@ pub fn demo_report(snapshot: &PantryDagSnapshot) -> AdvisorReport {
                 .to_string(),
         }
     } else {
-        format!(
-            "Demo advisor: {} bottleneck input(s) ranked from the deterministic snapshot (offline, no model contacted).",
-            actions.len()
-        )
+        "Demo advisor: bottleneck inputs ranked from the deterministic snapshot (offline, no model contacted)."
+            .to_string()
     };
     let raw = RawAdvisorReport { summary, actions };
     match hallucination_guard::validate_report(&raw, snapshot, DEMO_MODEL_ID) {
@@ -746,7 +967,9 @@ mod tests {
                     quantity_supplied: 0,
                     quantity_on_hand: 500,
                     quantity_missing: 0,
-                    batch_value_isk: None,
+                    buy_cost_isk: None,
+                    liquidate_value_isk: None,
+                    build_savings_isk: None,
                 },
                 SnapshotEntry {
                     type_id: 34,
@@ -756,7 +979,11 @@ mod tests {
                     quantity_supplied: 0,
                     quantity_on_hand: 10,
                     quantity_missing: 990,
-                    batch_value_isk: Some(4_950),
+                    // 990 missing at 5.0 ISK (NOT the
+                    // 1,000-unit batch), 10 on hand bid at 4.0.
+                    buy_cost_isk: Some(4_950),
+                    liquidate_value_isk: Some(40),
+                    build_savings_isk: None,
                 },
             ],
             edges: vec![SnapshotEdge {
@@ -813,7 +1040,7 @@ mod tests {
                 "item_name": "Tritanium",
                 "quantity": 990,
                 "isk_value": 4_950,
-                "rationale": "Only 10 on hand.",
+                "rationale": "Stock is almost empty.",
                 "bottleneck_names": ["Tritanium"]
             }]
         })
@@ -864,7 +1091,9 @@ mod tests {
                 quantity_supplied: 0,
                 quantity_on_hand: 3,
                 quantity_missing: 4,
-                batch_value_isk: Some(11),
+                buy_cost_isk: Some(11),
+                liquidate_value_isk: None,
+                build_savings_isk: None,
             }],
             edges: Vec::new(),
         };
@@ -917,7 +1146,7 @@ mod tests {
         assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
         assert_eq!(report.actions.len(), 1);
         assert_eq!(report.actions[0].type_id, 34);
-        assert_eq!(report.snapshot_sha256, snap.sha256_hex());
+        assert_eq!(report.snapshot_sha256, snap.cache_key("test-model"));
         assert_eq!(report.model_id, "test-model");
     }
 
@@ -956,7 +1185,50 @@ mod tests {
         assert_eq!(report.actions.len(), 1);
         assert_eq!(report.actions[0].item_name, "Tritanium");
         assert_eq!(report.actions[0].quantity, 990);
-        assert_eq!(report.snapshot_sha256, snap.sha256_hex());
+        assert_eq!(report.snapshot_sha256, snap.cache_key(DEMO_MODEL_ID));
+    }
+
+    #[test]
+    fn cache_key_varies_with_model_and_stays_stable_per_model() {
+        let snap = snapshot();
+        assert_eq!(snap.cache_key("model-a"), snap.cache_key("model-a"));
+        assert_ne!(snap.cache_key("model-a"), snap.cache_key("model-b"));
+        assert_ne!(snap.cache_key("model-a"), snap.sha256_hex());
+    }
+
+    #[test]
+    fn pantry_only_projection_is_bounded_and_fits_request_cap() {
+        // P2-3 boundary: 2,000 distinct stacks with
+        // realistic ~40-char names must stay far inside
+        // the 256 KiB request cap after truncation.
+        let items: Vec<PantryItem> = (0..2_000i64)
+            .map(|i| PantryItem {
+                character_id: 7,
+                item_id: i + 1,
+                type_id: 10_000 + i,
+                location_id: 60003760,
+                location_flag: "Hangar".to_string(),
+                location_type: "station".to_string(),
+                quantity: 2_000 - i,
+                is_singleton: false,
+                is_blueprint_copy: false,
+                is_blueprint: false,
+            })
+            .collect();
+        let snap = PantryDagSnapshot::from_pantry_items(&items, &|type_id| {
+            format!("Very Long Named Industrial Component {type_id}")
+        });
+        assert_eq!(snap.entries.len(), PANTRY_ONLY_MAX_ITEMS);
+        // Largest stacks win the bound.
+        assert!(snap.entry(10_000).is_some());
+        assert!(snap.entry(10_199).is_some());
+        assert!(snap.entry(11_999).is_none());
+        let body = build_advisor_request_body(&config(), &snap).expect("body builds");
+        assert!(
+            body.len() < MAX_REQUEST_BYTES / 2,
+            "bounded prompt must sit well under the cap: {}",
+            body.len()
+        );
     }
 
     #[test]
