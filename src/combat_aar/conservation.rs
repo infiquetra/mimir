@@ -95,6 +95,19 @@ fn parses_canonical_markup_and_prose_lines() {
         parse_combat_body("Your 200mm AutoCannon hits Target for 100", None).expect("prose");
     assert_eq!(prose.direction, DamageDirection::Outgoing);
 
+    // Two-part NPC shape: `<amount> from <npc> - Hits`
+    // carries no weapon field — the quality word is
+    // never stored as a weapon name (#641 repair).
+    let npc = parse_combat_body("500 from Guristas Destroyer - Hits", None).expect("npc two-part");
+    assert_eq!(npc.actor_name, "Guristas Destroyer");
+    assert_eq!(npc.weapon_name, "");
+    assert_eq!(npc.hit_quality, "Hits");
+    // Two-part with a real weapon and no quality keeps it.
+    let bare = parse_combat_body("500 from Guristas Destroyer - Inferno Light Missile", None)
+        .expect("weapon two-part");
+    assert_eq!(bare.weapon_name, "Inferno Light Missile");
+    assert_eq!(bare.hit_quality, "");
+
     // Misses and zero lines never enter accounting.
     assert!(parse_combat_body("Your weapon misses Target completely", None).is_none());
     assert!(parse_combat_body("0 from Artem S3 - Scourge - Glances", None).is_none());

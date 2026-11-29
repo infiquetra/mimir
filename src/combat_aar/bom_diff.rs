@@ -255,3 +255,155 @@ fn candidate_edits_never_mutate_frozen_evidence_json() {
         )]
     );
 }
+
+#[test]
+fn quantity_only_change_has_no_config_change() {
+    // #641 repair (P3-1): adding a second identical copy
+    // cancels matching occurrences first — a quantity
+    // line, never a spurious "configuration differs".
+    let baseline = fit(
+        587,
+        "Rifter",
+        vec![item(2048, "Damage Control II", InventoryGroup::Low, 1)],
+    );
+    let target = fit(
+        587,
+        "Rifter",
+        vec![
+            item(2048, "Damage Control II", InventoryGroup::Low, 1),
+            item(2048, "Damage Control II", InventoryGroup::Low, 1),
+        ],
+    );
+    let diff = bom_diff(&baseline, &target, BomMode::Changes, &HashMap::new());
+    assert_eq!(required_map(&diff).get("Damage Control II"), Some(&(1, 1)));
+    assert!(
+        diff.config_changes.is_empty(),
+        "quantity-only change reported config changes: {:?}",
+        diff.config_changes
+    );
+    // Removal side is symmetric.
+    let reverse = bom_diff(&target, &baseline, BomMode::Changes, &HashMap::new());
+    assert!(reverse.config_changes.is_empty());
+    assert_eq!(reverse.removals, vec![("Damage Control II".to_string(), 1)]);
+}
+
+#[test]
+fn inventory_to_eft_round_trips_through_real_parser() {
+    // #641 repair (P2-5): the AI baseline EFT is real
+    // EFT, proven by the shipped parser against the
+    // bundled catalogue.
+    let inventory = fit(
+        587,
+        "Rifter",
+        vec![
+            item(2048, "Damage Control II", InventoryGroup::Low, 1),
+            item(12076, "1MN Afterburner II", InventoryGroup::Medium, 1),
+            item(2929, "200mm AutoCannon II", InventoryGroup::High, 1),
+        ],
+    );
+    let eft = inventory.to_eft();
+    assert!(eft.starts_with("[Rifter, Test Fit]\n"), "{eft}");
+    let types = crate::names::fitting_types::FittingTypes::load_bundled().expect("catalogue");
+    match crate::fitting::dna::parse_import(&eft, &types) {
+        crate::fitting::eft::EftImportOutcome::Imported(parsed) => {
+            assert_eq!(parsed.ship_name, "Rifter");
+            assert!(
+                parsed.report.issues.is_empty(),
+                "{:?}",
+                parsed.report.issues
+            );
+            let names: Vec<&str> = parsed.items.iter().map(|item| item.name.as_str()).collect();
+            assert!(names.contains(&"Damage Control II"), "{names:?}");
+            assert!(names.contains(&"200mm AutoCannon II"), "{names:?}");
+        }
+        other => panic!("round trip must import: {other:?}"),
+    }
+}
+
+#[test]
+fn generation_replace_freezes_matching_pair_and_prunes_candidates() {
+    // #641 repair (P2-4): one generation commits
+    // atomically — evidence and report always describe
+    // the same run, stale candidates are pruned, and a
+    // failed generation rolls back whole.
+    let conn = db::open_in_memory().expect("db opens");
+    let gen1 = repositories::save_aar_report_with_candidates(
+        &conn,
+        90000001,
+        "fight|3|100|20|9",
+        "{\"evidenceSummary\":\"run one\"}",
+        "{\"summary\":\"first\"}",
+        &[
+            ("candidate-0".to_string(), "{\"name\":\"A\"}".to_string()),
+            ("candidate-1".to_string(), "{\"name\":\"B\"}".to_string()),
+        ],
+        100,
+    )
+    .expect("generation one saved");
+    // A comparison edit after generation cannot reach
+    // the frozen evidence.
+    repositories::save_aar_candidate(&conn, gen1, "candidate-0", "{\"name\":\"A edited\"}", 101)
+        .expect("candidate edited");
+    let stored = repositories::get_aar_report(&conn, 90000001, "fight|3|100|20|9")
+        .expect("load")
+        .expect("exists");
+    assert_eq!(
+        stored.evidence_at_generation,
+        "{\"evidenceSummary\":\"run one\"}"
+    );
+    assert_eq!(stored.report_json, "{\"summary\":\"first\"}");
+
+    // Second generation: evidence + report replace
+    // TOGETHER, stale candidate-1 is pruned.
+    let gen2 = repositories::save_aar_report_with_candidates(
+        &conn,
+        90000001,
+        "fight|3|100|20|9",
+        "{\"evidenceSummary\":\"run two\"}",
+        "{\"summary\":\"second\"}",
+        &[("candidate-0".to_string(), "{\"name\":\"C\"}".to_string())],
+        102,
+    )
+    .expect("generation two saved");
+    assert_eq!(gen2, gen1);
+    let stored = repositories::get_aar_report(&conn, 90000001, "fight|3|100|20|9")
+        .expect("load")
+        .expect("exists");
+    assert_eq!(
+        stored.evidence_at_generation,
+        "{\"evidenceSummary\":\"run two\"}"
+    );
+    assert_eq!(stored.report_json, "{\"summary\":\"second\"}");
+    assert_eq!(
+        repositories::list_aar_candidates(&conn, gen1).expect("list"),
+        vec![("candidate-0".to_string(), "{\"name\":\"C\"}".to_string())]
+    );
+
+    // Duplicate candidate keys fail the whole
+    // transaction: prior generation stays byte-identical.
+    let failed = repositories::save_aar_report_with_candidates(
+        &conn,
+        90000001,
+        "fight|3|100|20|9",
+        "{\"evidenceSummary\":\"run three\"}",
+        "{\"summary\":\"third\"}",
+        &[
+            ("candidate-0".to_string(), "{\"name\":\"D\"}".to_string()),
+            ("candidate-0".to_string(), "{\"name\":\"E\"}".to_string()),
+        ],
+        103,
+    );
+    assert!(failed.is_err(), "duplicate keys must roll back: {failed:?}");
+    let stored = repositories::get_aar_report(&conn, 90000001, "fight|3|100|20|9")
+        .expect("load")
+        .expect("exists");
+    assert_eq!(
+        stored.evidence_at_generation,
+        "{\"evidenceSummary\":\"run two\"}"
+    );
+    assert_eq!(stored.report_json, "{\"summary\":\"second\"}");
+    assert_eq!(
+        repositories::list_aar_candidates(&conn, gen1).expect("list"),
+        vec![("candidate-0".to_string(), "{\"name\":\"C\"}".to_string())]
+    );
+}

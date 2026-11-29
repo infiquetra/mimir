@@ -1854,6 +1854,71 @@ pub fn save_aar_candidate(
     Ok(())
 }
 
+/// Persist ONE coaching generation atomically (#641
+/// repair): report row and its complete candidate set
+/// commit or roll back together in a single transaction,
+/// and the exact evidence summary the model was sent is
+/// frozen alongside THAT generation's report text — the
+/// stored pair always describes the same run. Stale
+/// candidate rows from an earlier generation (higher
+/// `candidate-N` keys) are pruned inside the same
+/// transaction. Comparison edits after generation still
+/// go through [`save_aar_candidate`], which structurally
+/// cannot reach `evidence_at_generation`. Generation
+/// writes must use this function, never the report-only
+/// upsert plus loose candidate writes.
+pub fn save_aar_report_with_candidates(
+    conn: &rusqlite::Connection,
+    character_id: i64,
+    encounter_key: &str,
+    evidence_json: &str,
+    report_json: &str,
+    candidates: &[(String, String)],
+    created_at: i64,
+) -> AppResult<i64> {
+    tracing::debug!(
+        "[AAR] save_aar_report_with_candidates character_id={} encounter_key={} candidates={}",
+        character_id,
+        encounter_key,
+        candidates.len()
+    );
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "INSERT INTO aar_reports \
+         (character_id, encounter_key, evidence_at_generation, report_json, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5) \
+         ON CONFLICT(character_id, encounter_key) \
+         DO UPDATE SET evidence_at_generation = excluded.evidence_at_generation, \
+                       report_json = excluded.report_json, \
+                       created_at = excluded.created_at",
+        params![
+            character_id,
+            encounter_key,
+            evidence_json,
+            report_json,
+            created_at
+        ],
+    )?;
+    let report_id: i64 = tx.query_row(
+        "SELECT report_id FROM aar_reports WHERE character_id = ?1 AND encounter_key = ?2",
+        params![character_id, encounter_key],
+        |row| row.get(0),
+    )?;
+    tx.execute(
+        "DELETE FROM aar_candidates WHERE report_id = ?1",
+        params![report_id],
+    )?;
+    for (candidate_key, candidate_json) in candidates {
+        tx.execute(
+            "INSERT INTO aar_candidates (report_id, candidate_key, candidate_json, updated_at) \
+             VALUES (?1, ?2, ?3, ?4)",
+            params![report_id, candidate_key, candidate_json, created_at],
+        )?;
+    }
+    tx.commit()?;
+    Ok(report_id)
+}
+
 /// List candidate keys + payloads for one report, key order.
 pub fn list_aar_candidates(
     conn: &rusqlite::Connection,

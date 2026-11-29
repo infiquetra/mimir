@@ -15,6 +15,11 @@ fn s1_inputs() -> EvidenceInputs {
         has_incoming: true,
         has_outgoing: true,
         killmail_searched: true,
+        // The spec worked example lives in the world where
+        // both in-app actions exist; the shipped app passes
+        // false/false (see the Unavailable test below).
+        killmail_search_available: true,
+        opponent_fit_attachable: true,
         killmail_match_milli: Some(920),
         opponent_named_from_log: true,
         opponent_fit_complete: false,
@@ -152,6 +157,8 @@ fn invariant_i1_missing_iff_actionable_cta_across_dimensions() {
                         has_incoming: true,
                         has_outgoing: true,
                         killmail_searched: killmail >= 1,
+                        killmail_search_available: true,
+                        opponent_fit_attachable: true,
                         killmail_match_milli: match killmail {
                             3 => Some(900),
                             2 => Some(500),
@@ -192,13 +199,10 @@ fn invariant_i1_missing_iff_actionable_cta_across_dimensions() {
         }
     }
     // Every dimension that can be Missing produced one in
-    // the sweep (CombatLog is never Missing by design).
-    for expected in [
-        "Pilot fit",
-        "Opponent identity",
-        "Opponent fit",
-        "Damage profile",
-    ] {
+    // the sweep (CombatLog is never Missing by design,
+    // and DamageProfile is never Missing after the #641
+    // repair: untyped damage has no in-app action).
+    for expected in ["Pilot fit", "Opponent identity", "Opponent fit"] {
         assert!(
             saw_missing_cta.contains(expected),
             "{expected} never produced a Missing+CTA row; saw {saw_missing_cta:?}"
@@ -230,11 +234,96 @@ fn scoring_is_deterministic() {
 }
 
 #[test]
+fn shipped_build_without_actions_marks_d3_d4_d5_unavailable_never_missing() {
+    // #641 repair (P1-3): with the shipped capability
+    // flags (no live killmail fetcher, no opponent-fit
+    // attach), D3/D4/D5 are Unavailable with honest
+    // reasons and carry NO CTA. Flipping the flags to
+    // the spec world restores Missing + CTA for D3/D4;
+    // D5 stays Unavailable either way.
+    let shipped = EvidenceInputs {
+        pilot_fit_present: true,
+        pilot_fit_confirmed: true,
+        pilot_fit_has_unresolved: false,
+        damage_event_count: 25,
+        has_incoming: true,
+        has_outgoing: true,
+        killmail_searched: false,
+        killmail_search_available: false,
+        opponent_fit_attachable: false,
+        killmail_match_milli: None,
+        opponent_named_from_log: true,
+        opponent_fit_complete: false,
+        opponent_fit_derived: false,
+        opponent_hull_known: false,
+        typed_incoming_tenths: 0,
+        total_incoming_tenths: hp_to_tenths(1000),
+        unknown_weapon_count: 3,
+    };
+    let assessment = assess_evidence(&shipped);
+    for dimension in [
+        Dimension::OpponentIdentity,
+        Dimension::OpponentFit,
+        Dimension::DamageProfile,
+    ] {
+        let row = row(&assessment, dimension);
+        assert_eq!(row.status, EvidenceStatus::Unavailable, "{dimension:?}");
+        assert_eq!(row.cta, None, "{dimension:?} must carry no dead CTA");
+    }
+    assert!(row(&assessment, Dimension::OpponentIdentity)
+        .detail
+        .contains("not available in this build"));
+    assert!(assessment.capped);
+
+    // No incoming damage at all: D5 Unavailable too.
+    let no_incoming = EvidenceInputs {
+        total_incoming_tenths: 0,
+        has_incoming: false,
+        ..shipped.clone()
+    };
+    assert_eq!(
+        row(&assess_evidence(&no_incoming), Dimension::DamageProfile).status,
+        EvidenceStatus::Unavailable
+    );
+
+    // Identified opponent (killmail match) with no fit
+    // evidence: D4 Unavailable when unattachable,
+    // Missing + AttachOpponentFit when attachable.
+    let identified = EvidenceInputs {
+        killmail_searched: true,
+        killmail_match_milli: Some(900),
+        typed_incoming_tenths: hp_to_tenths(1000),
+        unknown_weapon_count: 0,
+        ..shipped.clone()
+    };
+    assert_eq!(
+        row(&assess_evidence(&identified), Dimension::OpponentFit).status,
+        EvidenceStatus::Unavailable
+    );
+    let attachable = EvidenceInputs {
+        opponent_fit_attachable: true,
+        ..identified.clone()
+    };
+    let row_d4 = row(&assess_evidence(&attachable), Dimension::OpponentFit).clone();
+    assert_eq!(row_d4.status, EvidenceStatus::Missing);
+    assert_eq!(row_d4.cta, Some(EvidenceCta::AttachOpponentFit));
+
+    // Search available but not run: D3 Missing + CTA.
+    let searchable = EvidenceInputs {
+        killmail_search_available: true,
+        ..shipped
+    };
+    let row_d3 = row(&assess_evidence(&searchable), Dimension::OpponentIdentity).clone();
+    assert_eq!(row_d3.status, EvidenceStatus::Missing);
+    assert_eq!(row_d3.cta, Some(EvidenceCta::SearchKillmails));
+}
+
+#[test]
 fn rows_sort_missing_first_then_by_weight() {
     let assessment = assess_evidence(&EvidenceInputs::default());
-    // Default inputs: PilotFit Missing, DamageProfile
-    // Missing, OpponentIdentity Missing (not searched),
-    // OpponentFit Unavailable, CombatLog Partial.
+    // Default inputs (shipped flags false): PilotFit
+    // Missing, CombatLog Partial, OpponentIdentity /
+    // OpponentFit / DamageProfile Unavailable.
     assert_eq!(assessment.dimensions[0].status, EvidenceStatus::Missing);
     assert_eq!(assessment.dimensions[0].dimension, Dimension::PilotFit);
     let statuses: Vec<EvidenceStatus> =

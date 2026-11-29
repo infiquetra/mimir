@@ -36,6 +36,7 @@ fn turret_input() -> PolarInput {
         }),
         target_sig_radius_m: 40.0,
         max_transversal_ms: 3_000.0,
+        pin_range_km: None,
     }
 }
 

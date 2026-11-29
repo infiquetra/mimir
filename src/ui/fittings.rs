@@ -4138,6 +4138,7 @@ fn render_radial_wheel_and_polar(
             params: chosen.params,
             target_sig_radius_m: target_sig,
             max_transversal_ms: DEFAULT_MAX_TRANSVERSAL_MS,
+            pin_range_km: None,
         },
         gpu_format,
     );

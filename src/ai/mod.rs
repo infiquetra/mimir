@@ -16,8 +16,9 @@
 pub mod provider;
 
 pub use provider::{
-    build_request_body, generate_coaching, parse_coaching_response, validate_candidates, AiConfig,
-    AiError, AiMode, CandidateRejection, ChatRequest, ChatTransport, CoachingOutcome,
-    CoachingRequest, KeyringSecretStore, MemorySecretStore, RawCandidate, ReqwestTransport,
-    SecretStore, ValidatedCandidate, AI_KEYRING_SERVICE, DEFAULT_LOCAL_BASE_URL,
+    build_request_body, generate_coaching, parse_coaching_response, validate_candidates,
+    validate_endpoint_url, AiConfig, AiError, AiMode, CandidateRejection, ChatRequest,
+    ChatTransport, CoachingOutcome, CoachingRequest, KeyringSecretStore, MemorySecretStore,
+    RawCandidate, ReqwestTransport, SecretStore, ValidatedCandidate, AI_KEYRING_SERVICE,
+    DEFAULT_LOCAL_BASE_URL,
 };

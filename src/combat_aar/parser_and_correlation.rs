@@ -197,6 +197,25 @@ fn strip_markup(body: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Client hit-quality words that can occupy the last
+/// segment of a canonical damage line. Exact
+/// case-insensitive match only, so a real weapon named
+/// with these words inside a longer name never matches.
+fn is_hit_quality(word: &str) -> bool {
+    matches!(
+        word.trim().to_ascii_lowercase().as_str(),
+        "hits"
+            | "grazes"
+            | "glances"
+            | "glances off"
+            | "penetrates"
+            | "smashes"
+            | "wrecks"
+            | "misses"
+            | "missed"
+    )
+}
+
 /// Parse a gamelog timestamp (`2026.11.28 10:01:02`, EVE
 /// time is UTC) to Unix seconds for segmentation.
 pub fn parse_timestamp_seconds(timestamp: &str) -> Option<i64> {
@@ -246,10 +265,25 @@ pub fn parse_combat_body(body: &str, timestamp: Option<&str>) -> Option<DamageEv
                     .map(|tail| (DamageDirection::Outgoing, tail))
             };
             if let Some((direction, tail)) = direction {
-                let mut parts = tail.splitn(3, " - ");
-                if let (Some(actor), Some(weapon)) = (parts.next(), parts.next()) {
-                    let quality = parts.next().unwrap_or("");
-                    return make(direction, amount_hp, actor, weapon, quality);
+                // Three segments: actor - weapon - quality.
+                // Two segments with a hit-quality word second
+                // (`<amount> from <npc> - Hits`, common for
+                // NPC lines with no weapon field): the quality
+                // word is NOT a weapon name — storing it as
+                // one would invent an unresolved "Hits"
+                // weapon in the damage profile (#641 repair).
+                let parts: Vec<&str> = tail.splitn(3, " - ").collect();
+                match parts.len() {
+                    3 => {
+                        return make(direction, amount_hp, parts[0], parts[1], parts[2]);
+                    }
+                    2 if is_hit_quality(parts[1]) => {
+                        return make(direction, amount_hp, parts[0], "", parts[1]);
+                    }
+                    2 => {
+                        return make(direction, amount_hp, parts[0], parts[1], "");
+                    }
+                    _ => {}
                 }
             }
         }
@@ -304,6 +338,26 @@ impl Encounter {
             .filter(|e| e.direction == DamageDirection::Outgoing)
             .map(|e| e.amount_tenths)
             .sum()
+    }
+
+    /// Stable content-derived persistence key for this
+    /// encounter (`started|events|incoming|outgoing|
+    /// duration`, display stamp or `untimed`). Captured
+    /// at AI request time and carried with the result so
+    /// persistence and display always target the fight
+    /// the model actually saw, never whichever fight is
+    /// selected when the result lands (#641 repair).
+    /// Contains counts and the log's own timestamp text
+    /// only — no character or type ids.
+    pub fn stable_key(&self) -> String {
+        format!(
+            "{}|{}|{}|{}|{}",
+            self.started_at.as_deref().unwrap_or("untimed"),
+            self.events.len(),
+            self.total_incoming_tenths(),
+            self.total_outgoing_tenths(),
+            self.duration_seconds()
+        )
     }
 
     /// Distinct incoming actors with summed damage, in
@@ -633,6 +687,14 @@ pub struct CorrelationOutcome {
     pub correlated_tenths: Tenths,
     pub unattributed_tenths: Tenths,
     pub npc_tenths: Tenths,
+    /// Whether any NPC name knowledge existed when this
+    /// outcome was computed (seeded names or a killmail
+    /// NPC participant). When false, `npc_tenths` is
+    /// always 0 and NPC damage sits in Unattributed —
+    /// callers must present the player/NPC split as
+    /// unavailable rather than as a measured zero
+    /// (#641 repair). Conservation holds either way.
+    pub npc_classification_available: bool,
     pub total_incoming_tenths: Tenths,
     /// Per unattributed actor display name, why.
     pub reasons: HashMap<String, UncorrelatedReason>,
@@ -857,14 +919,28 @@ pub fn correlate(
         let Some(top) = pairs.first() else { break };
         let (top_actor, top_attacker, top_score, top_name) =
             (top.actor_index, top.attacker_index, top.score, top.has_name);
-        let contested = pairs.iter().skip(1).any(|other| {
-            (other.actor_index == top_actor || other.attacker_index == top_attacker)
-                && top_score - other.score <= AMBIGUITY_MARGIN
-                && !(top_name && !other.has_name)
-        });
-        if contested {
-            ambiguous_actors.insert(top_actor);
-            pairs.retain(|pair| pair.actor_index != top_actor);
+        // R2.5.2 (#641 repair): EVERY pair inside the
+        // margin that shares the top pair's actor OR
+        // attacker is contested, and ALL actors in the
+        // contested set drop to Unattributed(Ambiguous) —
+        // on both sides. Dropping only the top actor (the
+        // old behaviour) left the competing actor's pair
+        // in the pool to win the same attacker next pass,
+        // counting tied damage as correlated.
+        let mut drop_actors: HashSet<usize> = pairs
+            .iter()
+            .skip(1)
+            .filter(|other| {
+                (other.actor_index == top_actor || other.attacker_index == top_attacker)
+                    && top_score - other.score <= AMBIGUITY_MARGIN
+                    && !(top_name && !other.has_name)
+            })
+            .map(|other| other.actor_index)
+            .collect();
+        if !drop_actors.is_empty() {
+            drop_actors.insert(top_actor);
+            ambiguous_actors.extend(drop_actors.iter().copied());
+            pairs.retain(|pair| !drop_actors.contains(&pair.actor_index));
             continue;
         }
         let pair = pairs.remove(0);
@@ -906,6 +982,7 @@ pub fn correlate(
     let mut outcome = CorrelationOutcome {
         correlated,
         correlated_tenths,
+        npc_classification_available: !effective_knowledge.npc_names.is_empty(),
         total_incoming_tenths: total,
         ..CorrelationOutcome::default()
     };

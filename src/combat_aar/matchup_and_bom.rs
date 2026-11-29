@@ -158,6 +158,18 @@ pub struct EvidenceInputs {
     pub has_outgoing: bool,
     /// Killmail search has run for this encounter.
     pub killmail_searched: bool,
+    /// A real in-app killmail search action exists in
+    /// this build. `false` in the shipped app (no live
+    /// killmail fetcher has landed): D3 is then
+    /// `Unavailable`, never `Missing` behind a dead
+    /// "Search killmails" button (Invariant I1).
+    pub killmail_search_available: bool,
+    /// An opponent fit can actually be attached in-app.
+    /// `false` in the shipped app (killmail hulls are
+    /// identity only; saved/AI fits compare as
+    /// candidates, not opponent evidence): unobtainable
+    /// D4 evidence is `Unavailable`, never `Missing`.
+    pub opponent_fit_attachable: bool,
     /// A killmail matched; confidence in thousandths.
     pub killmail_match_milli: Option<i32>,
     /// Opponent named from log actors without a killmail.
@@ -330,9 +342,21 @@ fn opponent_identity_result(inputs: &EvidenceInputs) -> DimensionResult {
             EvidenceStatus::Partial,
             format!("Killmail matched ({}% confidence)", milli / 10),
         ),
-        None if !inputs.killmail_searched => (
+        None if !inputs.killmail_searched && inputs.killmail_search_available => (
             EvidenceStatus::Missing,
             "Killmail search has not run for this encounter".to_string(),
+        ),
+        // No in-app search exists to run: D3 can never be
+        // Missing behind a dead button (Invariant I1).
+        // Log actor names still identify opponents in the
+        // attackers list; that is display, not a search.
+        None if !inputs.killmail_searched => (
+            EvidenceStatus::Unavailable,
+            if inputs.opponent_named_from_log {
+                "Killmail search is not available in this build; opponents are named from combat log actors only".to_string()
+            } else {
+                "Killmail search is not available in this build".to_string()
+            },
         ),
         None if inputs.opponent_named_from_log => (
             EvidenceStatus::Inferred,
@@ -374,10 +398,19 @@ fn opponent_fit_result(inputs: &EvidenceInputs, identity: &DimensionResult) -> D
             EvidenceStatus::Unavailable,
             "Opponent fit waits on opponent identity".to_string(),
         )
-    } else {
+    } else if inputs.opponent_fit_attachable {
         (
             EvidenceStatus::Missing,
             "Opponent identified with no fit evidence".to_string(),
+        )
+    } else {
+        // No in-app action can supply an opponent fit:
+        // killmails expose attacker hulls as identity
+        // only (Invariant I1, spec C7).
+        (
+            EvidenceStatus::Unavailable,
+            "Opponent fit cannot be obtained in this build; killmail hulls are identity only"
+                .to_string(),
         )
     };
     DimensionResult::new(Dimension::OpponentFit, status, detail)
@@ -386,15 +419,19 @@ fn opponent_fit_result(inputs: &EvidenceInputs, identity: &DimensionResult) -> D
 fn damage_profile_result(inputs: &EvidenceInputs) -> DimensionResult {
     let total = inputs.total_incoming_tenths;
     let typed = inputs.typed_incoming_tenths;
+    // Nothing typeable is never Missing: weapon names
+    // are what the log recorded, and resolution against
+    // the bundled catalogue is automatic — no in-app
+    // action can change either (Invariant I1, spec C7).
     let (status, detail) = if total <= 0 {
         (
-            EvidenceStatus::Missing,
+            EvidenceStatus::Unavailable,
             "No incoming damage to profile".to_string(),
         )
     } else if typed <= 0 {
         (
-            EvidenceStatus::Missing,
-            "No incoming weapon resolved to a damage type".to_string(),
+            EvidenceStatus::Unavailable,
+            "No incoming weapon resolved to a damage type in the bundled catalogue".to_string(),
         )
     } else if typed >= total && inputs.unknown_weapon_count == 0 {
         (
@@ -795,6 +832,64 @@ impl FitInventory {
             .map(|item| item.name.clone())
             .unwrap_or_else(|| "Unknown Item".to_string())
     }
+
+    /// Deterministic EFT text for this inventory (AI
+    /// coaching baseline, #641 repair): canonical header,
+    /// fitted groups in Low/Mid/High/Rig/Subsystem order
+    /// with one line per fitted copy (`Module, Charge`
+    /// when a charge is recorded), then bay/cargo stacks
+    /// as `Name xN`. Names only — the same display names
+    /// the inventory already carries — so
+    /// `parse_import` round-trips it against the bundled
+    /// catalogue.
+    pub fn to_eft(&self) -> String {
+        let mut out = format!("[{}, {}]\n", self.hull_name, self.fit_name);
+        let fitted = [
+            InventoryGroup::Low,
+            InventoryGroup::Medium,
+            InventoryGroup::High,
+            InventoryGroup::Rig,
+            InventoryGroup::Subsystem,
+        ];
+        let stacked = [
+            InventoryGroup::Drone,
+            InventoryGroup::Fighter,
+            InventoryGroup::Cargo,
+            InventoryGroup::Other,
+        ];
+        let mut wrote_group = false;
+        for group in fitted.into_iter().chain(stacked) {
+            let rows: Vec<&InventoryItem> = self
+                .items
+                .iter()
+                .filter(|item| item.group == group)
+                .collect();
+            if rows.is_empty() {
+                continue;
+            }
+            if wrote_group {
+                out.push('\n');
+            }
+            wrote_group = true;
+            for item in rows {
+                if fitted.contains(&group) {
+                    for _ in 0..item.quantity.max(1) {
+                        match &item.charge_name {
+                            Some(charge) if !charge.is_empty() => {
+                                out.push_str(&format!("{}, {}\n", item.name, charge));
+                            }
+                            _ => out.push_str(&format!("{}\n", item.name)),
+                        }
+                    }
+                } else if item.quantity > 1 {
+                    out.push_str(&format!("{} x{}\n", item.name, item.quantity));
+                } else {
+                    out.push_str(&format!("{}\n", item.name));
+                }
+            }
+        }
+        out
+    }
 }
 
 /// Which materials question the BOM answers (§6.1).
@@ -934,7 +1029,23 @@ pub fn bom_diff(
     let mut config_changes: Vec<ConfigChange> = Vec::new();
     for (type_id, target_values) in &target_configs {
         if let Some(base_values) = base_configs.get(type_id) {
-            if base_values != target_values {
+            // Cancel exact matching occurrences first
+            // (§4.3): leftovers on ONE side only are a pure
+            // quantity change (already a required/removal
+            // line), never a configuration change. A
+            // ConfigChange needs unmatched occurrences on
+            // BOTH sides — some fitted copy actually
+            // changed charge or state.
+            let mut base_left: Vec<&String> = base_values.iter().collect();
+            let mut target_left: Vec<&String> = Vec::new();
+            for value in target_values {
+                if let Some(pos) = base_left.iter().position(|base| *base == value) {
+                    base_left.remove(pos);
+                } else {
+                    target_left.push(value);
+                }
+            }
+            if !base_left.is_empty() && !target_left.is_empty() {
                 config_changes.push(ConfigChange {
                     name: target.name_for(*type_id),
                     detail: format!(

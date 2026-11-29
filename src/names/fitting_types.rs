@@ -761,6 +761,33 @@ impl FittingTypes {
         Self::from_json(include_str!("../../assets/sde/fitting_types.json"))
     }
 
+    /// Shared bundled catalogue (#641 repair, the #648
+    /// dogma pattern): the immutable 25k-row extract is
+    /// parsed at most once per process, failure cached
+    /// too, so app constructions (and the whole kittest
+    /// suite) never re-parse it per `MimirApp`.
+    pub fn shared_bundled() -> Option<std::sync::Arc<Self>> {
+        use std::sync::OnceLock;
+        static SHARED: OnceLock<Result<std::sync::Arc<FittingTypes>, String>> = OnceLock::new();
+        let result = SHARED.get_or_init(|| match Self::load_bundled() {
+            Ok(catalogue) => {
+                tracing::info!(
+                    "[FITTING] bundled fitting types loaded types={}",
+                    catalogue.type_count()
+                );
+                Ok(std::sync::Arc::new(catalogue))
+            }
+            Err(error) => Err(error.to_string()),
+        });
+        match result {
+            Ok(arc) => Some(std::sync::Arc::clone(arc)),
+            Err(message) => {
+                tracing::warn!("[FITTING] shared fitting types unavailable: {message}");
+                None
+            }
+        }
+    }
+
     pub fn from_json(json: &str) -> AppResult<Self> {
         let file: FittingTypesFile = serde_json::from_str(json)?;
         let mut types = Vec::with_capacity(file.types.len());

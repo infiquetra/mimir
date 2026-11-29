@@ -275,10 +275,18 @@ enum BackendMsg {
     LogEvent(LogEvent),
     /// Human-readable daemon status label from the log-worker thread.
     DaemonStatus(String),
-    /// Explicit-CTA AI coaching finished (#641). Fenced by
-    /// `generation` against mode switches and newer requests.
+    /// Explicit-CTA AI coaching finished (#641). The
+    /// request identity (`character_id`, `encounter_key`,
+    /// `evidence_snapshot`) is captured at spawn time and
+    /// carried back (#641 repair): landings are fenced by
+    /// `generation` AND character, persisted against the
+    /// carried identity, and only displayed when the
+    /// carried encounter is still the selected one.
     AarAiFinished {
         generation: u64,
+        character_id: i64,
+        encounter_key: String,
+        evidence_snapshot: String,
         outcome: Result<crate::ai::CoachingOutcome, String>,
     },
     /// BYOK keyring write finished (#641): presence only,
@@ -301,6 +309,166 @@ struct SdeSyncSummary {
 /// URL, and never while another sync is already in flight.
 fn should_spawn_sde_sync(demo: bool, base_url: &str, in_flight: bool) -> bool {
     !demo && !base_url.trim().is_empty() && !in_flight
+}
+
+/// Disposition of one landed Combat AAR coaching result
+/// (#641 repair). Pure fencing decision over the identity
+/// captured at request time: demo, generation mismatch
+/// (mode switch, character switch clear, newer request),
+/// or character mismatch drops the landing untouched —
+/// including `ai_in_flight`, which a newer request may
+/// own. A result for a different encounter than the one
+/// now selected persists against its own encounter but
+/// never displays under the wrong fight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AarLanding {
+    DropStale,
+    PersistOnly,
+    PersistAndShow,
+}
+
+fn aar_landing_disposition(
+    demo: bool,
+    landing_generation: u64,
+    current_generation: u64,
+    landing_character_id: i64,
+    active_character_id: Option<i64>,
+    landing_encounter_key: &str,
+    selected_encounter_key: Option<&str>,
+) -> AarLanding {
+    if demo || landing_generation != current_generation {
+        return AarLanding::DropStale;
+    }
+    if active_character_id != Some(landing_character_id) {
+        return AarLanding::DropStale;
+    }
+    match selected_encounter_key {
+        Some(selected) if selected == landing_encounter_key => AarLanding::PersistAndShow,
+        _ => AarLanding::PersistOnly,
+    }
+}
+
+/// Deterministic evidence summary for one coaching
+/// request (#641 repair, P2-5): the exact text frozen
+/// with the stored report. Solver facts only — totals,
+/// typed damage split, correlation split, resist holes,
+/// evidence score, per-actor damage — all computed
+/// locally from the encounter and attached state. No
+/// raw ids, no log bodies, no chat content.
+fn aar_evidence_summary(
+    encounter: &crate::combat_aar::Encounter,
+    types: &crate::names::fitting_types::FittingTypes,
+    killmail_attackers: &[crate::combat_aar::KillmailAttackerInput],
+    pilot_defense: Option<&crate::combat_aar::DefenseProfile>,
+    assessment: Option<&crate::combat_aar::EvidenceAssessment>,
+    baseline_fit: Option<&crate::combat_aar::FitInventory>,
+) -> String {
+    use crate::combat_aar::DAMAGE_TYPE_LABELS;
+    let actors: Vec<String> = encounter
+        .incoming_actors()
+        .iter()
+        .map(|actor| {
+            format!(
+                "{} dealt {} incoming damage",
+                actor.display_name,
+                crate::combat_aar::format_tenths(actor.damage_tenths)
+            )
+        })
+        .collect();
+    let total_incoming = encounter.total_incoming_tenths();
+    let (typed, untyped, unknown_weapons) = encounter.incoming_typed_totals(types);
+    let typed_text = if total_incoming > 0 {
+        let shares: Vec<String> = DAMAGE_TYPE_LABELS
+            .iter()
+            .zip(typed)
+            .filter(|(_, amount)| *amount > 0)
+            .map(|(label, amount)| {
+                format!(
+                    "{label} {}%",
+                    (i128::from(amount) * 100) / i128::from(total_incoming)
+                )
+            })
+            .collect();
+        if shares.is_empty() {
+            format!(
+                "Typed incoming damage: none resolved ({} untyped; unresolved weapons: {})",
+                crate::combat_aar::format_tenths(untyped),
+                unknown_weapons.join(", ")
+            )
+        } else {
+            format!(
+                "Typed incoming damage: {}; untyped {}",
+                shares.join(", "),
+                crate::combat_aar::format_tenths(untyped)
+            )
+        }
+    } else {
+        "Typed incoming damage: no incoming damage".to_string()
+    };
+    let knowledge = crate::combat_aar::TypeKnowledge::from_fitting_types(types);
+    let correlation = crate::combat_aar::correlate(encounter, killmail_attackers, &knowledge);
+    let correlation_text = format!(
+        "Correlation: correlated {}, unattributed {}, NPC {} (conserves: {})",
+        crate::combat_aar::format_tenths(correlation.correlated_tenths),
+        crate::combat_aar::format_tenths(correlation.unattributed_tenths),
+        if correlation.npc_classification_available {
+            crate::combat_aar::format_tenths(correlation.npc_tenths)
+        } else {
+            "split unavailable".to_string()
+        },
+        correlation.conserves()
+    );
+    let holes_text = match pilot_defense {
+        Some(defense) => {
+            let layer_hole = |label: &str, layer: &crate::combat_aar::DefenseLayer| {
+                let (index, resist) = layer
+                    .resists_percent
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+                    .map(|(index, value)| (index, *value))
+                    .unwrap_or((0, 0.0));
+                format!("{label} lowest {} {resist:.0}%", DAMAGE_TYPE_LABELS[index])
+            };
+            format!(
+                "Resist holes: {}; {}; {}",
+                layer_hole("shield", &defense.shield),
+                layer_hole("armor", &defense.armor),
+                layer_hole("hull", &defense.hull)
+            )
+        }
+        None => "Resist holes: pilot defense profile not attached".to_string(),
+    };
+    let evidence_text = match assessment {
+        Some(assessment) => format!(
+            "Evidence score: {}% {}",
+            assessment.score_percent,
+            assessment.band.label(assessment.capped)
+        ),
+        None => "Evidence score: not assessed yet".to_string(),
+    };
+    let baseline_text = match baseline_fit {
+        Some(fit) => format!(
+            "Baseline fit attached: {} on {} (full EFT below)",
+            fit.fit_name, fit.hull_name
+        ),
+        None => "Baseline fit: not attached".to_string(),
+    };
+    let mut summary = format!(
+        "Incoming {} / outgoing {} over {}s. {}. {}. {}. {}.",
+        crate::combat_aar::format_tenths(total_incoming),
+        crate::combat_aar::format_tenths(encounter.total_outgoing_tenths()),
+        encounter.duration_seconds(),
+        typed_text,
+        correlation_text,
+        holes_text,
+        evidence_text,
+    );
+    if !actors.is_empty() {
+        summary.push_str(&format!(" {}", actors.join("; ")));
+    }
+    summary.push_str(&format!("\n{baseline_text}"));
+    summary
 }
 
 /// Whether the EVE log watcher may run: never in demo mode
@@ -1184,52 +1352,10 @@ fn fitting_types_load(result: crate::error::AppResult<FittingTypes>) -> Option<A
     }
 }
 
-/// One-time startup load of the bundled industry reaction data
-/// (design section 3): success stores the validated catalogue and
-/// logs its count once; any failure logs a `[INDUSTRY]` warning
-/// and stores `None`, so the reaction block shows its fixed
-/// unavailable sentence instead of treating an empty catalogue as
-/// valid.
-fn industry_load(result: crate::error::AppResult<IndustryRef>) -> Option<Arc<IndustryRef>> {
-    match result {
-        Ok(catalogue) => {
-            tracing::info!(
-                "[INDUSTRY] bundled industry data loaded manufacturing={} reactions={}",
-                catalogue.manufacturing_blueprint_count(),
-                catalogue.reaction_blueprint_count()
-            );
-            Some(Arc::new(catalogue))
-        }
-        Err(e) => {
-            tracing::warn!("[INDUSTRY] bundled industry data failed to load: {}", e);
-            None
-        }
-    }
-}
-
-/// One-time startup load of the bundled planet schematics
-/// (pi-schematics design section 5): success stores the validated
-/// catalogue and logs its count once; any failure logs a `[PI]`
-/// warning and stores `None`, so any colony with factory pins shows
-/// the fixed unavailable sentence instead of treating an empty
-/// catalogue as valid.
-fn planet_schematics_load(
-    result: crate::error::AppResult<PlanetSchematicsRef>,
-) -> Option<Arc<PlanetSchematicsRef>> {
-    match result {
-        Ok(catalogue) => {
-            tracing::info!(
-                "[PI] bundled planet schematics loaded schematics={}",
-                catalogue.schematic_count()
-            );
-            Some(Arc::new(catalogue))
-        }
-        Err(e) => {
-            tracing::warn!("[PI] bundled planet schematics failed to load: {}", e);
-            None
-        }
-    }
-}
+// Industry and planet-schematics startup loading now lives in
+// `IndustryRef::shared_bundled` / `PlanetSchematicsRef::shared_bundled`
+// (#641 repair): same count-once success log and `None`-on-failure
+// contract, parsed at most once per process instead of per app.
 
 /// One-time startup load of the bundled Exploration reference
 /// (design sections 5.2 and 9): success stores the validated
@@ -1425,9 +1551,13 @@ impl MimirApp {
             tracing::warn!("[SKILLS] bundled SDE failed to load: {}", e);
             Sde::default()
         });
-        let fitting_types = fitting_types_load(FittingTypes::load_bundled());
-        let industry_data = industry_load(IndustryRef::load_bundled());
-        let planet_schematics = planet_schematics_load(PlanetSchematicsRef::load_bundled());
+        // Process-shared immutable catalogues (#641
+        // repair): parsed once per process instead of per
+        // app construction. The clipboard lazy retry
+        // below still re-loads fresh when startup failed.
+        let fitting_types = FittingTypes::shared_bundled();
+        let industry_data = IndustryRef::shared_bundled();
+        let planet_schematics = PlanetSchematicsRef::shared_bundled();
         let (raw_tx, rx) = std::sync::mpsc::channel();
         let tx = BackendSender::new(raw_tx);
         let demo_in_memory_backends =
@@ -3267,9 +3397,27 @@ impl MimirApp {
                 }
                 BackendMsg::AarAiFinished {
                     generation,
+                    character_id,
+                    encounter_key,
+                    evidence_snapshot,
                     outcome,
                 } => {
-                    if self.state.demo || generation != self.state.combat_aar.ai_generation {
+                    let selected_key = self
+                        .state
+                        .combat_aar
+                        .encounters
+                        .get(self.state.combat_aar.selected_encounter)
+                        .map(|encounter| encounter.stable_key());
+                    let disposition = aar_landing_disposition(
+                        self.state.demo,
+                        generation,
+                        self.state.combat_aar.ai_generation,
+                        character_id,
+                        self.state.active_character_id,
+                        &encounter_key,
+                        selected_key.as_deref(),
+                    );
+                    if disposition == AarLanding::DropStale {
                         tracing::debug!("[AI] dropping stale coaching landing");
                         continue;
                     }
@@ -3281,15 +3429,33 @@ impl MimirApp {
                                 outcome.candidates.len(),
                                 outcome.rejections.len()
                             );
-                            self.persist_aar_outcome(&outcome);
-                            self.state.combat_aar.ai_summary = Some(outcome.summary);
-                            self.state.combat_aar.ai_candidates = outcome.candidates;
-                            self.state.combat_aar.ai_rejections = outcome.rejections;
-                            self.state.combat_aar.ai_error = None;
+                            self.persist_aar_outcome(
+                                &outcome,
+                                character_id,
+                                &encounter_key,
+                                &evidence_snapshot,
+                            );
+                            if disposition == AarLanding::PersistAndShow {
+                                self.state.combat_aar.ai_encounter_key = Some(encounter_key);
+                                self.state.combat_aar.ai_summary = Some(outcome.summary);
+                                self.state.combat_aar.ai_candidates = outcome.candidates;
+                                self.state.combat_aar.ai_rejections = outcome.rejections;
+                                self.state.combat_aar.ai_error = None;
+                            } else {
+                                self.state.status_message =
+                                    "Coaching finished for a different encounter and was saved to that encounter's report."
+                                        .to_string();
+                            }
                         }
                         Err(message) => {
                             tracing::warn!("[AI] coaching failed: {}", message);
-                            self.state.combat_aar.ai_error = Some(message);
+                            if disposition == AarLanding::PersistAndShow {
+                                self.state.combat_aar.ai_error = Some(message);
+                            } else {
+                                self.state.status_message =
+                                    "Coaching for a different encounter did not complete."
+                                        .to_string();
+                            }
                         }
                     }
                 }
@@ -3629,36 +3795,58 @@ impl MimirApp {
                 Some("Select an encounter before generating coaching.".to_string());
             return;
         };
+        let Some(character_id) = self.state.active_character_id else {
+            self.state.combat_aar.ai_error =
+                Some("Select a character before generating coaching.".to_string());
+            return;
+        };
         let config = crate::ai::AiConfig {
             mode: self.state.combat_aar.ai_mode,
             base_url: self.state.combat_aar.ai_base_url.trim().to_string(),
             model: self.state.combat_aar.ai_model.trim().to_string(),
             timeout_seconds: 60,
         };
-        let actors: Vec<String> = encounter
-            .incoming_actors()
-            .iter()
-            .map(|actor| {
-                format!(
-                    "{} dealt {} incoming damage",
-                    actor.display_name,
-                    crate::combat_aar::format_tenths(actor.damage_tenths)
-                )
+        // Capture the request identity NOW (#641 repair):
+        // character, encounter key, and the exact evidence
+        // summary travel with the result, so a landing can
+        // never persist or display under a later selection.
+        let encounter_key = encounter.stable_key();
+        let assessment = self
+            .state
+            .combat_aar
+            .analysis_cache
+            .as_ref()
+            .filter(|cache| {
+                cache.key.encounters_key == self.state.combat_aar.cache_key
+                    && cache.key.selected_encounter == self.state.combat_aar.selected_encounter
             })
-            .collect();
+            .map(|cache| &cache.assessment);
+        let evidence_snapshot = aar_evidence_summary(
+            &encounter,
+            types.as_ref(),
+            &self.state.combat_aar.killmail_attackers,
+            self.state.combat_aar.pilot_defense.as_ref(),
+            assessment,
+            self.state.combat_aar.baseline_fit.as_ref(),
+        );
+        let baseline_eft = self
+            .state
+            .combat_aar
+            .baseline_fit
+            .as_ref()
+            .map(|fit| fit.to_eft());
+        tracing::debug!(
+            "[AI] coaching evidence built baseline_attached={} evidence_bytes={}",
+            baseline_eft.is_some(),
+            evidence_snapshot.len()
+        );
         let request = crate::ai::CoachingRequest {
             encounter_label: encounter
                 .started_at
                 .clone()
                 .unwrap_or_else(|| "Untimed encounter".to_string()),
-            evidence_summary: format!(
-                "Incoming {} / outgoing {} over {}s. {}",
-                crate::combat_aar::format_tenths(encounter.total_incoming_tenths()),
-                crate::combat_aar::format_tenths(encounter.total_outgoing_tenths()),
-                encounter.duration_seconds(),
-                actors.join("; ")
-            ),
-            baseline_eft: None,
+            evidence_summary: evidence_snapshot.clone(),
+            baseline_eft,
         };
         self.state.combat_aar.ai_in_flight = true;
         self.state.combat_aar.ai_generation = self.state.combat_aar.ai_generation.wrapping_add(1);
@@ -3679,40 +3867,37 @@ impl MimirApp {
             .map_err(|error| error.to_string());
             tx.send(BackendMsg::AarAiFinished {
                 generation,
+                character_id,
+                encounter_key,
+                evidence_snapshot,
                 outcome,
             });
         });
     }
 
-    /// Persist one landed coaching outcome off the UI thread
-    /// (#641): the report row freezes its evidence snapshot
-    /// at first insert; candidates land in their own table.
-    /// Demo never reaches here (landings drop in demo).
-    fn persist_aar_outcome(&self, outcome: &crate::ai::CoachingOutcome) {
-        let (Some(backends), Some(runtime), Some(character_id)) = (
-            self.backends.as_ref(),
-            self.runtime.as_ref(),
-            self.state.active_character_id,
-        ) else {
-            return;
-        };
-        let Some(encounter) = self
-            .state
-            .combat_aar
-            .encounters
-            .get(self.state.combat_aar.selected_encounter)
+    /// Persist one landed coaching generation off the UI
+    /// thread (#641 repair): one transaction freezes the
+    /// EXACT evidence summary the model was sent alongside
+    /// its report text and replaces the candidate set
+    /// (pruning stale rows), keyed by the character and
+    /// encounter captured at REQUEST time — never the
+    /// current UI selection. Demo never reaches here
+    /// (landings drop in demo).
+    fn persist_aar_outcome(
+        &self,
+        outcome: &crate::ai::CoachingOutcome,
+        character_id: i64,
+        encounter_key: &str,
+        evidence_snapshot: &str,
+    ) {
+        let (Some(backends), Some(runtime)) = (self.backends.as_ref(), self.runtime.as_ref())
         else {
             return;
         };
-        let encounter_key = encounter
-            .started_at
-            .clone()
-            .unwrap_or_else(|| "untimed".to_string());
+        let encounter_key = encounter_key.to_string();
         let evidence_json = serde_json::json!({
             "encounter": encounter_key,
-            "incomingTenths": encounter.total_incoming_tenths(),
-            "outgoingTenths": encounter.total_outgoing_tenths(),
-            "eventCount": encounter.events.len(),
+            "evidenceSummary": evidence_snapshot,
             "generatedAtUnix": self.state.now_utc().timestamp(),
         })
         .to_string();
@@ -3741,22 +3926,16 @@ impl MimirApp {
                 tracing::warn!("[AAR] report persist skipped: db lock poisoned");
                 return;
             };
-            match crate::storage::repositories::save_aar_report(
+            match crate::storage::repositories::save_aar_report_with_candidates(
                 &conn,
                 character_id,
                 &encounter_key,
                 &evidence_json,
                 &report_json,
+                &candidates,
                 created_at,
             ) {
-                Ok(report_id) => {
-                    for (key, payload) in &candidates {
-                        if let Err(error) = crate::storage::repositories::save_aar_candidate(
-                            &conn, report_id, key, payload, created_at,
-                        ) {
-                            tracing::warn!("[AAR] candidate persist failed: {}", error);
-                        }
-                    }
+                Ok(_report_id) => {
                     tracing::info!("[AAR] report persisted candidates={}", candidates.len());
                 }
                 Err(error) => {
@@ -8162,6 +8341,147 @@ mod tests {
         assert_ne!(last_hash, 0);
     }
 
+    // #641 repair (P1-1/P2-3): landing fencing is a pure
+    // decision over the identity captured at request
+    // time. Every mismatch drops; a different selected
+    // encounter persists without displaying.
+    #[test]
+    fn aar_landing_disposition_fences_character_encounter_and_generation() {
+        let key = "2026.11.28 10:00:00|3|100|20|9";
+        assert_eq!(
+            aar_landing_disposition(false, 7, 7, 42, Some(42), key, Some(key)),
+            AarLanding::PersistAndShow
+        );
+        // Demo, stale generation, wrong/absent character.
+        assert_eq!(
+            aar_landing_disposition(true, 7, 7, 42, Some(42), key, Some(key)),
+            AarLanding::DropStale
+        );
+        assert_eq!(
+            aar_landing_disposition(false, 6, 7, 42, Some(42), key, Some(key)),
+            AarLanding::DropStale
+        );
+        assert_eq!(
+            aar_landing_disposition(false, 7, 7, 42, Some(43), key, Some(key)),
+            AarLanding::DropStale
+        );
+        assert_eq!(
+            aar_landing_disposition(false, 7, 7, 42, None, key, Some(key)),
+            AarLanding::DropStale
+        );
+        // Same pilot, user moved to another fight (or
+        // none selected): persist to its own report,
+        // never show under the wrong encounter.
+        assert_eq!(
+            aar_landing_disposition(false, 7, 7, 42, Some(42), key, Some("other|1|2|3|4")),
+            AarLanding::PersistOnly
+        );
+        assert_eq!(
+            aar_landing_disposition(false, 7, 7, 42, Some(42), key, None),
+            AarLanding::PersistOnly
+        );
+    }
+
+    // #641 repair (P2-5): the frozen evidence summary
+    // carries typed damage, correlation, resist holes,
+    // the evidence score, and the attached baseline —
+    // never bare totals alone.
+    #[test]
+    fn aar_evidence_summary_carries_typed_correlation_holes_and_baseline() {
+        let types = crate::names::fitting_types::FittingTypes::load_bundled().expect("catalogue");
+        let event = |body: &str| {
+            crate::combat_aar::parse_combat_body(body, Some("2026.11.28 10:00:00"))
+                .expect("fixture parses")
+        };
+        let encounter = crate::combat_aar::Encounter {
+            started_at: Some("2026.11.28 10:00:00".to_string()),
+            events: vec![event("500 from Pilot Alpha - Scourge Light Missile - Hits")],
+        };
+        let defense = crate::combat_aar::DefenseProfile {
+            shield: crate::combat_aar::DefenseLayer {
+                hp: 1000.0,
+                resists_percent: [0.0, 20.0, 40.0, 50.0],
+            },
+            armor: crate::combat_aar::DefenseLayer {
+                hp: 1000.0,
+                resists_percent: [50.0, 35.0, 25.0, 10.0],
+            },
+            hull: crate::combat_aar::DefenseLayer {
+                hp: 1000.0,
+                resists_percent: [33.0, 33.0, 33.0, 33.0],
+            },
+            tank_layer: 1,
+        };
+        let baseline = crate::combat_aar::FitInventory {
+            hull_type_id: 587,
+            hull_name: "Rifter".to_string(),
+            fit_name: "Brawler".to_string(),
+            items: Vec::new(),
+            complete: true,
+        };
+        let summary = aar_evidence_summary(
+            &encounter,
+            &types,
+            &[],
+            Some(&defense),
+            None,
+            Some(&baseline),
+        );
+        assert!(summary.contains("Typed incoming damage:"), "{summary}");
+        assert!(summary.contains("Kinetic 100%"), "{summary}");
+        assert!(summary.contains("Correlation: correlated"), "{summary}");
+        assert!(summary.contains("NPC split unavailable"), "{summary}");
+        assert!(summary.contains("shield lowest EM 0%"), "{summary}");
+        assert!(
+            summary.contains("Evidence score: not assessed yet"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("Baseline fit attached: Brawler on Rifter"),
+            "{summary}"
+        );
+        assert!(summary.contains("Pilot Alpha dealt"), "{summary}");
+    }
+
+    // #641 repair (P2-8): log scan / view open fires
+    // ZERO AI requests. The drain is inert without the
+    // explicit Generate flag, and even with the flag set
+    // demo drops before any spawn (no runtime here, so
+    // any spawn attempt would surface as in-flight).
+    #[test]
+    fn aar_scan_and_open_paths_never_spawn_ai_requests() {
+        let mut app = MimirApp::new(false, Arc::new(Mutex::new(Vec::new())), None, None);
+        app.state.daemon_logs_enabled = false; // test isolation: never watch real EVE logs
+        app.state.combat_aar.encounters = vec![crate::combat_aar::Encounter::default()];
+        let generation = app.state.combat_aar.ai_generation;
+        for _ in 0..3 {
+            app.drain_aar_ai_requests();
+        }
+        assert_eq!(app.state.combat_aar.ai_generation, generation);
+        assert!(!app.state.combat_aar.ai_in_flight);
+        assert!(app.state.combat_aar.ai_error.is_none());
+
+        // Demo backstop: explicit flag drops with the
+        // offline message and spawns nothing.
+        let mut demo_app = MimirApp::new(true, Arc::new(Mutex::new(Vec::new())), None, None);
+        demo_app.state.daemon_logs_enabled = false;
+        let demo_generation = demo_app.state.combat_aar.ai_generation;
+        demo_app.state.combat_aar.ai_generate_requested = true;
+        demo_app.drain_aar_ai_requests();
+        assert_eq!(demo_app.state.combat_aar.ai_generation, demo_generation);
+        assert!(!demo_app.state.combat_aar.ai_in_flight);
+        assert!(
+            demo_app
+                .state
+                .combat_aar
+                .ai_error
+                .as_deref()
+                .is_some_and(|message| message.contains("nothing was sent")),
+            "{:?}",
+            demo_app.state.combat_aar.ai_error
+        );
+    }
+
     #[test]
     fn clipboard_suggestion_dismiss_and_opt_out_clear_it() {
         let mut app = MimirApp::new(false, Arc::new(Mutex::new(Vec::new())), None, None);
@@ -8313,23 +8633,22 @@ mod tests {
 
     #[test]
     fn industry_startup_load_is_catalogue_or_none() {
-        let loaded =
-            industry_load(IndustryRef::load_bundled()).expect("bundled industry data must load");
+        // Startup now takes the process-shared bundle
+        // (#641 repair): same pinned counts, and a corrupt
+        // payload still fails to parse (the shared getter
+        // caches that failure as None).
+        let loaded = IndustryRef::shared_bundled().expect("bundled industry data must load");
         assert_eq!(loaded.manufacturing_blueprint_count(), 4788);
         assert_eq!(loaded.reaction_blueprint_count(), 112);
-        // A failed load stores None so the reaction block shows its
-        // fixed unavailable sentence; never an empty catalogue.
-        assert!(industry_load(IndustryRef::from_json("{not json")).is_none());
+        assert!(IndustryRef::from_json("{not json").is_err());
     }
 
     #[test]
     fn planet_schematics_startup_load_is_catalogue_or_none() {
-        let loaded = planet_schematics_load(PlanetSchematicsRef::load_bundled())
-            .expect("bundled planet schematics must load");
+        let loaded =
+            PlanetSchematicsRef::shared_bundled().expect("bundled planet schematics must load");
         assert_eq!(loaded.schematic_count(), 68);
-        // A failed load stores None so colonies with factory pins show
-        // the fixed unavailable sentence; never an empty catalogue.
-        assert!(planet_schematics_load(PlanetSchematicsRef::from_json("{not json")).is_none());
+        assert!(PlanetSchematicsRef::from_json("{not json").is_err());
     }
 
     #[test]

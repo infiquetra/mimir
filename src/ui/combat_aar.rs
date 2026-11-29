@@ -17,12 +17,12 @@ use egui::RichText;
 use egui_plot::{Line, Plot, VLine};
 
 use crate::ai::AiMode;
-use crate::app::state::{AarTab, AppState, LoadState};
+use crate::app::state::{AarAnalysisCache, AarAnalysisKey, AarTab, AppState, LoadState};
 use crate::combat_aar::{
     assess_evidence, attacker_matchup, bom_diff, correlate, format_tenths, parse_log_event,
-    segment_encounters, BomMode, CorrelationConfidence, DamageDirection, Encounter, EvidenceInputs,
-    EvidenceStatus, FitInventory, InventoryGroup, InventoryItem, Tenths, TypeKnowledge,
-    DAMAGE_TYPE_LABELS,
+    segment_encounters, BomMode, CorrelationConfidence, DamageDirection, Encounter, EvidenceCta,
+    EvidenceInputs, EvidenceStatus, FitInventory, InventoryGroup, InventoryItem, Tenths,
+    TypeKnowledge, DAMAGE_TYPE_LABELS,
 };
 use crate::esi::models::{CharacterFitting, FittingItem};
 use crate::fitting::dogma_catalogue::DogmaCatalogue;
@@ -83,6 +83,9 @@ pub fn show(
                 .changed()
             {
                 state.combat_aar.scrub_seconds = 0.0;
+                // One fight's coaching never renders under
+                // another (#641 repair, P2-3).
+                state.clear_aar_ai_outcome();
                 tracing::debug!("[AAR] encounter selected index={}", index);
             }
         }
@@ -135,10 +138,14 @@ fn encounter_label(encounter: &Encounter, index: usize) -> String {
 /// match when both sides name one), so another pilot's log
 /// file can never bleed into this review.
 fn rebuild_encounters(state: &mut AppState) {
+    // The active character is part of the key (repo
+    // invariant 3): a pilot switch re-segments under the
+    // new listener even when ring lengths are unchanged.
     let key = (
         state.recent_log_events.len(),
         state.daemon_event_count,
         state.combat_aar.demo_stamp,
+        state.active_character_id,
     );
     if state.combat_aar.cache_key == Some(key) {
         return;
@@ -162,14 +169,61 @@ fn rebuild_encounters(state: &mut AppState) {
     state.combat_aar.cache_key = Some(key);
     if state.combat_aar.selected_encounter >= state.combat_aar.encounters.len() {
         state.combat_aar.selected_encounter = 0;
+        state.clear_aar_ai_outcome();
     }
 }
 
+/// Deterministic fingerprint of the killmail inputs the
+/// analysis reads (counts and resolved names hashed,
+/// never logged).
+fn killmail_fingerprint(state: &AppState) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    state.combat_aar.killmail_searched.hash(&mut hasher);
+    for attacker in &state.combat_aar.killmail_attackers {
+        attacker.character_name.hash(&mut hasher);
+        attacker.ship_name.hash(&mut hasher);
+        attacker.weapon_name.hash(&mut hasher);
+        attacker.damage_done_tenths.hash(&mut hasher);
+        attacker.final_blow.hash(&mut hasher);
+        attacker.is_player.hash(&mut hasher);
+        attacker.sort_key.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 fn analyze(
-    state: &AppState,
+    state: &mut AppState,
     encounter: &Encounter,
     fitting_types: Option<&FittingTypes>,
 ) -> Analysis {
+    // Cached on an exact input fingerprint (#641
+    // repair): steady frames reuse the last typed split,
+    // correlation, and assessment instead of rebuilding
+    // catalogue knowledge and re-correlating per frame.
+    let key = AarAnalysisKey {
+        encounters_key: state.combat_aar.cache_key,
+        selected_encounter: state.combat_aar.selected_encounter,
+        killmail_fingerprint: killmail_fingerprint(state),
+        baseline_present: state.combat_aar.baseline_fit.is_some(),
+        baseline_complete: state
+            .combat_aar
+            .baseline_fit
+            .as_ref()
+            .is_some_and(|fit| fit.complete),
+        has_fitting_types: fitting_types.is_some(),
+    };
+    if let Some(cache) = &state.combat_aar.analysis_cache {
+        if cache.key == key {
+            return Analysis {
+                correlation: cache.correlation.clone(),
+                typed: cache.typed,
+                untyped: cache.untyped,
+                unknown_weapons: cache.unknown_weapons.clone(),
+                assessment: cache.assessment.clone(),
+            };
+        }
+    }
     let (typed, untyped, unknown_weapons) = match fitting_types {
         Some(types) => encounter.incoming_typed_totals(types),
         None => ([0; 4], encounter.total_incoming_tenths(), Vec::new()),
@@ -200,6 +254,14 @@ fn analyze(
             .iter()
             .any(|e| e.direction == DamageDirection::Outgoing),
         killmail_searched: state.combat_aar.killmail_searched,
+        // Shipped build (#641 repair, Invariant I1): no
+        // live killmail fetcher exists and no opponent
+        // fit can be attached, so D3/D4 score Unavailable
+        // instead of Missing behind dead buttons. Demo
+        // seeds `killmail_searched = true` with fixture
+        // attackers, so offline correlation still runs.
+        killmail_search_available: false,
+        opponent_fit_attachable: false,
         killmail_match_milli: if state.combat_aar.killmail_attackers.is_empty() {
             None
         } else {
@@ -219,12 +281,60 @@ fn analyze(
         unknown_weapon_count: unknown_weapons.len(),
     };
     let assessment = assess_evidence(&inputs);
+    state.combat_aar.analysis_cache = Some(AarAnalysisCache {
+        key,
+        typed,
+        untyped,
+        unknown_weapons: unknown_weapons.clone(),
+        correlation: correlation.clone(),
+        assessment: assessment.clone(),
+    });
     Analysis {
         correlation,
         typed,
         untyped,
         unknown_weapons,
         assessment,
+    }
+}
+
+/// The real state transition behind an evidence CTA, or
+/// `None` when the CTA has no in-app action in this
+/// build (#641 repair, Invariant I1 product direction:
+/// every rendered Missing CTA must DO something). The
+/// shipped capability flags keep `SearchKillmails` and
+/// `ResolveDamageWeapons` rows `Unavailable`, so their
+/// buttons never render; the unit test sweeps shipped
+/// assessments proving every Missing CTA lands here
+/// with `Some`.
+pub(crate) fn evidence_cta_target_tab(cta: EvidenceCta) -> Option<AarTab> {
+    match cta {
+        EvidenceCta::AttachPilotFit | EvidenceCta::AttachOpponentFit => Some(AarTab::FitComparison),
+        EvidenceCta::SearchKillmails | EvidenceCta::ResolveDamageWeapons => None,
+    }
+}
+
+/// Apply one evidence CTA click. Actionable CTAs move
+/// the view to the fit-comparison tab where the fit can
+/// actually be attached. The `None` arm is defensive
+/// dead code under shipped flags; if ever reached it
+/// says honestly that nothing was fetched or resolved —
+/// never that a later refresh will do it.
+fn apply_evidence_cta(state: &mut AppState, cta: EvidenceCta) {
+    match evidence_cta_target_tab(cta) {
+        Some(tab) => {
+            state.combat_aar.tab = tab;
+        }
+        None => {
+            state.status_message = match cta {
+                EvidenceCta::SearchKillmails => {
+                    "Killmail search is not available in this build; nothing was fetched."
+                        .to_string()
+                }
+                _ => "Weapon damage types resolve automatically from the bundled catalogue; unresolved names stay untyped."
+                    .to_string(),
+            };
+        }
     }
 }
 
@@ -356,23 +466,7 @@ fn show_damage_tab(
                 ui.horizontal(|ui| {
                     ui.label(format!("+{} points", row.points_to_complete()));
                     if ui.button(cta.label()).clicked() {
-                        match cta {
-                            crate::combat_aar::EvidenceCta::AttachPilotFit
-                            | crate::combat_aar::EvidenceCta::AttachOpponentFit => {
-                                state.combat_aar.tab = AarTab::FitComparison;
-                            }
-                            crate::combat_aar::EvidenceCta::SearchKillmails => {
-                                state.status_message = if state.demo {
-                                    "Demo mode: killmail search is offline.".to_string()
-                                } else {
-                                    "Killmail correlation runs on the next online refresh; nothing was fetched.".to_string()
-                                };
-                            }
-                            crate::combat_aar::EvidenceCta::ResolveDamageWeapons => {
-                                state.status_message =
-                                    "Weapon types resolve from the bundled catalogue; unresolved names stay untyped.".to_string();
-                            }
-                        }
+                        apply_evidence_cta(state, cta);
                         tracing::debug!("[AAR] evidence cta clicked label={}", cta.label());
                     }
                 });
@@ -425,6 +519,18 @@ fn show_damage_tab(
                 "Unattributed damage: {}",
                 format_tenths(correlation.unattributed_tenths)
             ));
+        }
+        if !correlation.npc_classification_available {
+            // Honest split disclosure (#641 repair): with
+            // no NPC name knowledge, NPC damage cannot be
+            // separated from player damage and sits in
+            // Unattributed — never a measured "NPC: 0".
+            ui.label(
+                RichText::new(
+                    "NPC split unavailable: the bundled catalogue has no NPC name table, so NPC damage is counted in Unattributed until killmail evidence names it.",
+                )
+                .color(TOKENS.text_muted),
+            );
         }
         if !correlation.uncorrelated_attackers.is_empty() {
             ui.collapsing(
@@ -789,7 +895,7 @@ fn show_timeline_tab(
                 ui.label("Range pin unavailable: range is not recorded in combat logs.");
             }
         }
-        match polar_input(state, fitting_types, dogma) {
+        match polar_input(state, fitting_types, dogma, range_at_scrub) {
             Some(input) => show_polar_envelope(ui, "combat_aar", &input, gpu_formats),
             None => {
                 ui.label(
@@ -806,6 +912,7 @@ fn polar_input(
     state: &AppState,
     fitting_types: Option<&FittingTypes>,
     dogma: Option<&DogmaCatalogue>,
+    pin_range_km: Option<f64>,
 ) -> Option<PolarInput> {
     let baseline = state.combat_aar.baseline_fit.as_ref()?;
     let types = fitting_types?;
@@ -817,6 +924,7 @@ fn polar_input(
         params: first.params,
         target_sig_radius_m: 40.0,
         max_transversal_ms: crate::fitting::polar_envelope::DEFAULT_MAX_TRANSVERSAL_MS,
+        pin_range_km,
     })
 }
 
@@ -1178,5 +1286,89 @@ fn show_coaching_tab(ui: &mut egui::Ui, state: &mut AppState) {
                 ui.label(RichText::new(reason.clone()).color(TOKENS.negative));
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::combat_aar::hp_to_tenths;
+
+    // #641 repair (P1-3): the product direction of
+    // Invariant I1. Under the SHIPPED capability flags
+    // (which `analyze` passes), every Missing row's CTA
+    // must map to a real view transition — a button
+    // that only sets a status message can never render.
+    #[test]
+    fn every_missing_cta_in_shipped_build_maps_to_a_real_transition() {
+        let mut saw_missing = 0usize;
+        for pilot_present in [false, true] {
+            for searched in [false, true] {
+                for match_milli in [None, Some(500), Some(900)] {
+                    for typed_hp in [0i64, 300, 1000] {
+                        let inputs = EvidenceInputs {
+                            pilot_fit_confirmed: pilot_present,
+                            pilot_fit_present: pilot_present,
+                            pilot_fit_has_unresolved: false,
+                            damage_event_count: 25,
+                            has_incoming: true,
+                            has_outgoing: true,
+                            killmail_searched: searched,
+                            killmail_search_available: false,
+                            opponent_fit_attachable: false,
+                            killmail_match_milli: match_milli,
+                            opponent_named_from_log: true,
+                            opponent_fit_complete: false,
+                            opponent_fit_derived: false,
+                            opponent_hull_known: match_milli.is_some(),
+                            typed_incoming_tenths: hp_to_tenths(typed_hp),
+                            total_incoming_tenths: hp_to_tenths(1000),
+                            unknown_weapon_count: if typed_hp >= 1000 { 0 } else { 2 },
+                        };
+                        let assessment = assess_evidence(&inputs);
+                        for row in &assessment.dimensions {
+                            if row.status == EvidenceStatus::Missing {
+                                saw_missing += 1;
+                                let cta = row.cta.expect("Missing carries a CTA (domain I1)");
+                                assert!(
+                                    evidence_cta_target_tab(cta).is_some(),
+                                    "Missing {:?} CTA {:?} has no real transition",
+                                    row.dimension,
+                                    cta
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(saw_missing > 0, "sweep must exercise Missing rows");
+    }
+
+    #[test]
+    fn apply_evidence_cta_moves_to_fit_comparison() {
+        let mut state = AppState::new(false);
+        state.combat_aar.tab = AarTab::Damage;
+        apply_evidence_cta(&mut state, EvidenceCta::AttachPilotFit);
+        assert_eq!(state.combat_aar.tab, AarTab::FitComparison);
+        // The defensive arm never promises a future fetch.
+        apply_evidence_cta(&mut state, EvidenceCta::SearchKillmails);
+        assert!(state.status_message.contains("nothing was fetched"));
+        assert!(!state.status_message.contains("next online refresh"));
+    }
+
+    // #641 repair (P1-1 probe shape): after a pilot
+    // switch the encounter cache key changes with the
+    // character, so rebuild re-segments instead of
+    // serving the previous pilot's fights.
+    #[test]
+    fn encounter_cache_key_includes_active_character() {
+        let mut state = AppState::new(true);
+        state.combat_aar.cache_key = Some((0, 0, 0, Some(90000001)));
+        rebuild_encounters(&mut state);
+        // No active character seeded here: key now stamps
+        // the current (absent) character, proving the
+        // fingerprint moved with identity.
+        assert_eq!(state.combat_aar.cache_key, Some((0, 0, 0, None)));
     }
 }

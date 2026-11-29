@@ -350,6 +350,78 @@ fn equal_sabre_candidates_assign_neither() {
 }
 
 #[test]
+fn two_actors_tied_for_one_attacker_both_drop_ambiguous() {
+    // Spec T3.3 / R2.5.2 (#641 repair): two distinct log
+    // actors score identically (weapon 200 + damage 200 =
+    // 400 milli) against ONE attacker. Neither may win —
+    // the old rule dropped only the sorted-first actor
+    // and correlated the second one's damage.
+    let fight = fight(&[
+        "500 from Pilot Alpha - Nova Rocket - Hits",
+        "500 from Pilot Bravo - Nova Rocket - Hits",
+    ]);
+    let attackers = vec![attacker(
+        Some("Someone Else"),
+        Some("Jackdaw"),
+        Some("Nova Rocket"),
+        500,
+        false,
+        true,
+        1,
+    )];
+    let outcome = correlate(&fight, &attackers, &knowledge());
+    assert!(
+        outcome.correlated.is_empty(),
+        "tied pairs assign neither: {:?}",
+        outcome.correlated
+    );
+    assert_eq!(
+        outcome.reasons.get("Pilot Alpha"),
+        Some(&UncorrelatedReason::Ambiguous)
+    );
+    assert_eq!(
+        outcome.reasons.get("Pilot Bravo"),
+        Some(&UncorrelatedReason::Ambiguous)
+    );
+    assert_eq!(outcome.unattributed_tenths, hp_to_tenths(1000));
+    assert_eq!(outcome.uncorrelated_attackers.len(), 1);
+    assert!(outcome.conserves());
+}
+
+#[test]
+fn npc_split_reports_unavailable_without_npc_knowledge() {
+    // #641 repair (P2-2): the bundled fitting catalogue
+    // carries no NPC name table, so without seeded names
+    // or a killmail NPC participant an NPC-looking actor
+    // is unclassifiable. The split must report
+    // unavailable (damage stays Unattributed, identity
+    // holds) instead of silently claiming Player with a
+    // measured NPC zero. The two-part NPC line also has
+    // no weapon field.
+    static TYPES: std::sync::OnceLock<FittingTypes> = std::sync::OnceLock::new();
+    let types = TYPES.get_or_init(|| FittingTypes::load_bundled().expect("bundled catalogue"));
+    let plain = TypeKnowledge::from_fitting_types(types);
+    let fight = fight(&["500 from Serpentis Watchman - Hits"]);
+    let outcome = correlate(&fight, &[], &plain);
+    assert!(!outcome.npc_classification_available);
+    assert_eq!(outcome.npc_tenths, 0);
+    assert_eq!(outcome.unattributed_tenths, hp_to_tenths(500));
+    assert!(outcome.conserves());
+    assert_eq!(outcome.unattributed_actors.len(), 1);
+    assert!(
+        outcome.unattributed_actors[0].weapon_names.is_empty(),
+        "hit-quality word must not become a weapon: {:?}",
+        outcome.unattributed_actors[0].weapon_names
+    );
+    // Seeded knowledge flips availability and the split.
+    let seeded = knowledge();
+    let outcome = correlate(&fight, &[], &seeded);
+    assert!(outcome.npc_classification_available);
+    assert_eq!(outcome.npc_tenths, hp_to_tenths(500));
+    assert!(outcome.conserves());
+}
+
+#[test]
 fn assignment_is_deterministic_across_100_runs() {
     let fight = fight(&[
         "4200 from Artem S3 - Mystery Gun - Hits",
