@@ -19,6 +19,8 @@ use crate::starmap::jump_planner::{self, JumpPreset, JumpShip};
 use crate::starmap::picking::StarPicker;
 use crate::starmap::waypoint_guard::{self, WaypointAction};
 
+const DEMO_JUMP_ORIGIN: i64 = 30_002_086; // Turnur
+
 /// Data the shell lends the view for one frame: the
 /// shared universe graph + picker (built once), the
 /// frame's wgpu formats (`None` in headless kittest,
@@ -82,23 +84,19 @@ fn select_and_center(state: &mut AppState, graph: &UniverseGraph, index: u32) {
 }
 
 pub fn show(ui: &mut egui::Ui, state: &mut AppState, data: Option<StarMapData<'_>>) {
-    ui.heading("Star Map");
     let Some(data) = data else {
+        ui.heading("Star Map");
         widgets::loading_panel(ui, "Loading universe data...");
         return;
     };
     let graph = data.graph;
-    // A route planned under older inputs must not
-    // reach the canvas either (cleared here, before
-    // route legs/spheres derive from it).
-    state.starmap.invalidate_route_if_stale();
-
+    let pane_height = ui.available_height().min(ui.clip_rect().height());
     // Seed the camera framed on known space once
     // (#645 repair, P1-1: the whole-universe centroid
     // sits in empty space between New Eden and the
     // wormhole cluster, so the map opened blank).
     if !state.starmap.camera_seeded {
-        state.starmap.camera = crate::starmap::picking::default_camera(graph);
+        state.starmap.camera = star_map_wgpu::workspace_camera(graph);
         state.starmap.camera_seeded = true;
         tracing::info!(
             "[STARMAP] camera seeded systems={} gates={}",
@@ -107,57 +105,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, data: Option<StarMapData<'_
         );
     }
 
-    ui.label(
-        egui::RichText::new(format!(
-            "{} systems · {} stargates · bundled SDE extract (SDE sync refreshes it when available)",
-            graph.nodes().len(),
-            graph.gates().len()
-        ))
-        .font(TOKENS.typography.small_font())
-        .color(TOKENS.text_muted),
-    );
-
-    waypoint_reauthorize_panel(ui, state);
-    toolbar(ui, state, graph, data.location_link);
-
-    // --- Search (map find / select) ---
-    ui.horizontal(|ui| {
-        ui.label("Find system:");
-        let grab = state.focus_search && state.view == View::StarMap;
-        if grab {
-            state.focus_search = false;
-        }
-        let focused = widgets::search_box(ui, &mut state.starmap.search, "System name", grab);
-        state.text_input_focused |= focused;
-    });
-    if !state.starmap.search.trim().is_empty() {
-        let hits = graph.search_by_name(&state.starmap.search, 8);
-        // Log once per query change, never per frame
-        // (#645 repair, P3).
-        if state.starmap.last_logged_search != state.starmap.search {
-            tracing::debug!(
-                "[STARMAP] name search query_len={} matches_shown={}",
-                state.starmap.search.trim().len(),
-                hits.len()
-            );
-            state.starmap.last_logged_search = state.starmap.search.clone();
-        }
-        if hits.is_empty() {
-            ui.label("No systems match that name.");
-        } else {
-            ui.horizontal_wrapped(|ui| {
-                for index in hits {
-                    let Some(node) = graph.node(index) else {
-                        continue;
-                    };
-                    if ui.button(node.name.as_str()).clicked() {
-                        select_and_center(state, graph, index);
-                        state.starmap.search.clear();
-                    }
-                }
-            });
-        }
-    }
+    let now_unix = state.now_utc().timestamp();
+    let threats = state.intel.threat_map(now_unix);
+    toolbar(ui, state, graph, data.location_link, threats.len());
+    state.starmap.invalidate_route_if_stale();
 
     // --- Canvas ---
     let ship = current_ship(state);
@@ -174,8 +125,15 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, data: Option<StarMapData<'_
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
+    // Preview a real origin in demo without putting it into the live planner draft.
     let sphere_origin = node_index(graph, state.starmap.origin_system_id)
-        .or_else(|| node_index(graph, state.starmap.selected_system_id));
+        .or_else(|| node_index(graph, state.starmap.selected_system_id))
+        .or_else(|| {
+            state
+                .demo
+                .then(|| graph.index_of(DEMO_JUMP_ORIGIN))
+                .flatten()
+        });
     let mut sphere_nodes: Vec<(u32, f32)> = Vec::new();
     if state.starmap.show_range_sphere {
         if let Some(route) = &state.starmap.route {
@@ -191,8 +149,6 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, data: Option<StarMapData<'_
     // fused chat feed, keyed by intel generation plus a
     // 15-second decay bucket so pulses fade without a
     // per-frame instance rebuild.
-    let now_unix = state.now_utc().timestamp();
-    let threats = state.intel.threat_map(now_unix);
     let intel_stamp =
         state
             .intel
@@ -207,7 +163,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, data: Option<StarMapData<'_
         node_count: graph.nodes().len(),
         heatmap: state.starmap.heatmap,
         selected_system_id: state.starmap.selected_system_id,
-        origin_system_id: state.starmap.origin_system_id,
+        origin_system_id: sphere_origin
+            .and_then(|index| graph.node(index))
+            .map(|node| node.system_id),
         sphere_range_milli_ly: (range_ly * 1000.0) as i64,
         route_legs: route_legs.clone(),
         show_range_sphere: state.starmap.show_range_sphere,
@@ -270,17 +228,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, data: Option<StarMapData<'_
         );
     }
 
-    let available = ui.available_size();
-    let canvas_height = (available.y * TOKENS.starmap_canvas_height_frac).clamp(
-        TOKENS.starmap_canvas_min_height,
-        TOKENS.starmap_canvas_max_height,
-    );
+    // Leave room for the hop cards and jump controls on shorter windows.
+    let canvas_height = (pane_height * 0.70)
+        .min(pane_height - TOKENS.strip_height - 78.0)
+        .max(TOKENS.strip_height);
     let canvas_rect = egui::Rect::from_min_size(
         ui.cursor().min,
-        egui::vec2(
-            available.x.max(TOKENS.starmap_canvas_min_width),
-            canvas_height,
-        ),
+        egui::vec2(ui.available_width(), canvas_height),
     );
     let outcome = star_map_wgpu::show_star_map(
         ui,
@@ -315,32 +269,14 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, data: Option<StarMapData<'_
         select_and_center(state, graph, index);
     }
 
-    // Hover readout + interaction hints.
-    ui.horizontal_wrapped(|ui| {
-        let hover_text = match node_index(graph, state.starmap.hovered_system_id)
-            .and_then(|index| graph.node(index))
-        {
-            Some(node) => format!(
-                "{} · {} · sec {:.3}",
-                node.name,
-                node.security_band(),
-                node.security
-            ),
-            None => "Hover a system · drag to orbit · right-drag to pan · scroll to zoom · double-click to center".to_string(),
-        };
-        ui.label(
-            egui::RichText::new(hover_text)
-                .font(TOKENS.typography.small_font())
-                .color(TOKENS.text_muted),
-        );
+    widgets::card(ui, |ui| wormhole_strip(ui, state));
+    widgets::card(ui, |ui| {
+        planner_card(ui, state, graph, data.picker, sphere_origin)
     });
-
-    egui::ScrollArea::vertical()
-        .id_salt("starmap_lower_scroll")
-        .show(ui, |ui| {
-            selected_card(ui, state, graph);
-            planner_card(ui, state, graph, data.picker, &ship, range_ly);
-        });
+    waypoint_reauthorize_panel(ui, state);
+    if state.starmap.selected_system_id.is_some() {
+        selected_card(ui, state, graph);
+    }
 }
 
 /// Heatmap selector, 2D/3D blend toggle, and the
@@ -350,14 +286,30 @@ fn toolbar(
     state: &mut AppState,
     graph: &UniverseGraph,
     location_link: waypoint_guard::LocationLink,
+    threat_count: usize,
 ) {
+    let compact_pane = ui.available_width() < TOKENS.typography.small * 48.0;
     ui.horizontal_wrapped(|ui| {
-        ui.label("Layer:");
+        ui.spacing_mut().item_spacing.x = TOKENS.typography.small * 0.4;
+        ui.spacing_mut().button_padding.x = TOKENS.typography.small * 0.5;
         for mode in HeatmapMode::ALL {
-            if ui
-                .selectable_label(state.starmap.heatmap == mode, mode.label())
-                .clicked()
-            {
+            let caption = match mode {
+                HeatmapMode::Security => "Security",
+                HeatmapMode::Activity => "Activity",
+                HeatmapMode::Sovereignty => "Sov",
+                HeatmapMode::CostIndex => "Costs",
+                HeatmapMode::Contested => "Frontlines",
+            };
+            let pill = ui
+                .selectable_label(
+                    state.starmap.heatmap == mode,
+                    egui::RichText::new(caption).font(TOKENS.typography.small_font()),
+                )
+                .on_hover_text(mode.label());
+            let _ = ui
+                .ctx()
+                .accesskit_node_builder(pill.id, |builder| builder.set_label(mode.label()));
+            if pill.clicked() {
                 tracing::info!("[STARMAP] heatmap layer {}", mode.label());
                 state.starmap.heatmap = mode;
             }
@@ -365,44 +317,297 @@ fn toolbar(
         let awaiting = (state.starmap.heatmap == HeatmapMode::Contested
             && state.campaigns.snapshot.is_none())
             || !state.starmap.heatmap.data_available();
-        if awaiting {
-            widgets::badge(ui, "Awaiting data", TOKENS.warning_bg, TOKENS.warning);
-        }
         ui.separator();
         let flattened = state.starmap.camera.goal_flatten() > 0.5;
-        if ui.selectable_label(!flattened, "3D orbit").clicked() {
+        if ui
+            .selectable_label(!flattened, "3D")
+            .on_hover_text("3D orbit")
+            .clicked()
+        {
             state.starmap.camera.set_flatten_goal(0.0);
         }
-        if ui.selectable_label(flattened, "2D chart").clicked() {
+        if ui
+            .selectable_label(flattened, "2D")
+            .on_hover_text("2D chart")
+            .clicked()
+        {
             state.starmap.camera.set_flatten_goal(1.0);
         }
-        if ui.button("Reset view").clicked() {
-            state.starmap.camera = crate::starmap::picking::default_camera(graph);
+        if ui.button("Reset").on_hover_text("Reset view").clicked() {
+            tracing::debug!("[STARMAP] camera reset");
+            state.starmap.camera = star_map_wgpu::workspace_camera(graph);
             if flattened {
                 state.starmap.camera.set_flatten_goal(1.0);
             }
         }
+        ui.separator();
+        map_find(ui, state, graph, compact_pane);
+        let location = location_status(state, graph, location_link);
+        let (status, color) = match location {
+            LocationPill::Demo => ("Demo", TOKENS.text_muted),
+            LocationPill::NoCharacter => ("Manual origin", TOKENS.text_primary),
+            LocationPill::Live(_) => ("Live location", TOKENS.positive),
+            LocationPill::LinkedAwaitingDetails => ("Location linked", TOKENS.text_primary),
+            LocationPill::NeedsPermission => ("Link location", TOKENS.warning),
+        };
+        let caption = if awaiting {
+            format!("{status} · No data")
+        } else {
+            status.to_string()
+        };
+        ui.menu_button(
+            egui::RichText::new(caption)
+                .font(TOKENS.typography.small_font())
+                .color(color),
+            |ui| {
+                ui.label(format!(
+                    "{} systems · {} stargates",
+                    graph.nodes().len(),
+                    graph.gates().len()
+                ));
+                location_pill(ui, state, graph, location);
+                if awaiting {
+                    ui.colored_label(TOKENS.warning, "Awaiting data");
+                }
+                if threat_count > 0 {
+                    ui.colored_label(
+                        TOKENS.negative,
+                        format!("Intel pulses · {threat_count} threatened"),
+                    );
+                }
+                ui.label("Drag to orbit · right-drag to pan");
+                ui.label("Scroll to zoom · double-click a star to center");
+            },
+        );
     });
-    // Dedicated second row (#650 repair): with five
-    // heatmap layers the wrapped row above can leave the
-    // location pill and intel badge a sliver of width at
-    // 1280x800 (the badge wrapped to one letter per line
-    // and pushed the canvas below the fold). Their own
-    // row can never squeeze.
-    ui.horizontal(|ui| {
-        location_pill(ui, state, graph, location_link);
-        // Intel pulse legend (#647): the coral rings on the
-        // canvas are decayed threats from the Intel feed.
-        let threat_count = state.intel.threat_map(state.now_utc().timestamp()).len();
-        if threat_count > 0 {
-            widgets::badge(
-                ui,
-                &format!("Intel pulses · {threat_count} threatened"),
-                TOKENS.negative_bg,
-                TOKENS.negative,
-            );
+}
+
+fn map_find(ui: &mut egui::Ui, state: &mut AppState, graph: &UniverseGraph, compact_pane: bool) {
+    let grab = state.focus_search && state.view == View::StarMap;
+    if grab {
+        state.focus_search = false;
+    }
+    if compact_pane {
+        let button = ui.button("Find system").on_hover_text("Find system (/)");
+        let focus = grab || button.clicked();
+        let mut popup = egui::Popup::menu(&button)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        if grab {
+            popup = popup.open_memory(egui::SetOpenCommand::Bool(true));
         }
+        popup.show(|ui| {
+            state.text_input_focused |=
+                widgets::search_box(ui, &mut state.starmap.search, "System name", focus);
+            map_find_matches(ui, state, graph);
+        });
+        return;
+    }
+
+    let field = ui.add(
+        egui::TextEdit::singleline(&mut state.starmap.search)
+            .hint_text("Find system")
+            .font(TOKENS.typography.small_font())
+            .desired_width(TOKENS.typography.small * 8.0),
+    );
+    let _ = ui
+        .ctx()
+        .accesskit_node_builder(field.id, |builder| builder.set_label("Find system"));
+    if grab {
+        field.request_focus();
+    }
+    state.text_input_focused |= field.has_focus();
+    let update_popup = (grab || field.gained_focus() || field.changed())
+        .then(|| egui::SetOpenCommand::Bool(!state.starmap.search.trim().is_empty()));
+    egui::Popup::from_response(&field)
+        .open_memory(update_popup)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| map_find_matches(ui, state, graph));
+}
+
+fn map_find_matches(ui: &mut egui::Ui, state: &mut AppState, graph: &UniverseGraph) {
+    if state.starmap.search.trim().is_empty() {
+        return;
+    }
+    let hits = graph.search_by_name(&state.starmap.search, 8);
+    if state.starmap.last_logged_search != state.starmap.search {
+        tracing::debug!(
+            "[STARMAP] name search query_len={} matches_shown={}",
+            state.starmap.search.trim().len(),
+            hits.len()
+        );
+        state.starmap.last_logged_search = state.starmap.search.clone();
+    }
+    if hits.is_empty() {
+        ui.label("No systems match that name.");
+    }
+    for index in hits {
+        if let Some(node) = graph.node(index) {
+            if ui.button(node.name.as_str()).clicked() {
+                select_and_center(state, graph, index);
+                state.starmap.search.clear();
+                ui.close();
+            }
+        }
+    }
+}
+
+fn wormhole_strip(ui: &mut egui::Ui, state: &AppState) {
+    use super::exploration::SecurityBand;
+
+    let chain = state.exploration.as_ready().map(|data| {
+        let now = state.now_utc().timestamp();
+        let reference = &data.reference;
+        let in_reference = |edge: &&crate::exploration::router::RouterEdge| {
+            edge.verified
+                && reference.system_by_id(edge.from_id).is_some()
+                && reference.system_by_id(edge.to_id).is_some()
+        };
+        // An unresolved endpoint must not make its neighbors look connected.
+        let local: Vec<_> = state
+            .exploration_chain_edges
+            .iter()
+            .filter(in_reference)
+            .cloned()
+            .collect();
+        let public: Vec<_> = state
+            .exploration_snapshot
+            .as_ref()
+            .map(|snapshot| crate::exploration::evescout::snapshot_edges(snapshot, now, false))
+            .unwrap_or_default()
+            .iter()
+            .filter(in_reference)
+            .cloned()
+            .collect();
+        super::exploration::ordered_chain(&local, &public, reference, now)
     });
+    let Some((nodes, connectors)) = chain.filter(|(nodes, _)| !nodes.is_empty()) else {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("Wormhole subway");
+            ui.colored_label(TOKENS.text_muted, "No charted chain");
+        });
+        return;
+    };
+    ui.horizontal(|ui| {
+        widgets::section_title(ui, "Wormhole subway");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                widgets::numeric_text(format!("{} verified hops", connectors.len()))
+                    .color(TOKENS.text_muted),
+            );
+        });
+    });
+    let connector_width = TOKENS.typography.small;
+    let connector_gap = TOKENS.strip_connector_width;
+    let card_margin = egui::Margin::symmetric(6, 6);
+    let card_stroke = egui::Stroke::new(TOKENS.starmap_border_stroke, TOKENS.stroke_hairline);
+    let join_width = connector_width + 2.0 * connector_gap;
+    let labels: Vec<_> = nodes
+        .iter()
+        .map(|node| {
+            let band = match node.band {
+                SecurityBand::High => TOKENS.sec_high,
+                SecurityBand::Low => TOKENS.sec_low,
+                SecurityBand::Null => TOKENS.sec_null,
+                SecurityBand::Wormhole => TOKENS.sec_wh,
+            };
+            let class = if node.class_label == node.system_name {
+                "Hub"
+            } else {
+                &node.class_label
+            };
+            let (detail, detail_color) = if node.eol {
+                ("Under 4h", TOKENS.warning)
+            } else {
+                (node.effect_label.as_str(), TOKENS.text_muted)
+            };
+            [
+                egui::RichText::new(&node.system_name).strong(),
+                egui::RichText::new(class)
+                    .font(TOKENS.typography.small_font())
+                    .color(band),
+                egui::RichText::new(detail)
+                    .font(TOKENS.typography.small_font())
+                    .color(detail_color),
+            ]
+            .map(|text| {
+                egui::WidgetText::from(text).into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Extend),
+                    f32::INFINITY,
+                    egui::FontSelection::Default,
+                )
+            })
+        })
+        .collect();
+    // Keep every text row on one line and let overflow scroll as a single chain.
+    let min_card_width = labels
+        .iter()
+        .flatten()
+        .map(|label| label.size().x)
+        .fold(TOKENS.typography.small * 5.0, f32::max)
+        .ceil();
+    let frame_width = card_margin.sum().x + 2.0 * card_stroke.width;
+    let width_with_connector = ui.available_width() + join_width;
+    let cards_that_fit =
+        (width_with_connector / (min_card_width + frame_width + join_width)) as usize;
+    let visible_cards = nodes.len().min(cards_that_fit.clamp(1, 5));
+    let card_width = (width_with_connector / visible_cards as f32 - join_width - frame_width)
+        .max(min_card_width);
+    egui::ScrollArea::horizontal()
+        .id_salt("starmap_subway")
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = connector_gap;
+                for (index, (node, labels)) in nodes.iter().zip(labels).enumerate() {
+                    if index > 0 {
+                        let expiring = connectors.get(index - 1).is_some_and(|leg| leg.eol);
+                        let (line, response) = ui.allocate_exact_size(
+                            egui::vec2(connector_width, connector_gap),
+                            egui::Sense::hover(),
+                        );
+                        let x = |fraction: f32| {
+                            egui::pos2(line.left() + fraction * line.width(), line.center().y)
+                        };
+                        if expiring {
+                            let stroke =
+                                egui::Stroke::new(TOKENS.strip_connector_width, TOKENS.warning);
+                            ui.painter().line_segment([x(0.0), x(0.35)], stroke);
+                            ui.painter().line_segment([x(0.65), x(1.0)], stroke);
+                            response.on_hover_text("Less than four hours remaining");
+                        } else {
+                            ui.painter().line_segment(
+                                [x(0.0), x(1.0)],
+                                egui::Stroke::new(
+                                    TOKENS.strip_connector_width,
+                                    TOKENS.cyan_telemetry,
+                                ),
+                            );
+                            response.on_hover_text("Verified wormhole connection");
+                        }
+                    }
+                    egui::Frame::new()
+                        .fill(TOKENS.bg_deck)
+                        .stroke(card_stroke)
+                        .corner_radius(TOKENS.radius_control)
+                        .inner_margin(card_margin)
+                        .show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(card_width);
+                                for label in labels {
+                                    ui.label(label);
+                                }
+                            })
+                        })
+                        .response
+                        .on_hover_text(format!(
+                            "{} · {}\nJump mass: {}",
+                            node.class_label,
+                            node.effect_label,
+                            node.mass.label()
+                        ));
+                }
+            });
+        });
 }
 
 /// Which live-location pill renders (#645 repair,
@@ -453,12 +658,11 @@ pub fn location_pill_kind(
 /// it to a live position when loaded. Correct on the
 /// first Star Map open, before Characters is visited.
 /// The map never blocks on it.
-fn location_pill(
-    ui: &mut egui::Ui,
-    state: &mut AppState,
+fn location_status(
+    state: &AppState,
     graph: &UniverseGraph,
     link: waypoint_guard::LocationLink,
-) {
+) -> LocationPill {
     let live_system_id = state
         .character_details
         .as_ready()
@@ -466,12 +670,21 @@ fn location_pill(
         .map(|location| location.solar_system_id)
         .filter(|id| *id > 0)
         .filter(|id| graph.index_of(*id).is_some());
-    match location_pill_kind(
+    location_pill_kind(
         state.demo,
         state.active_character_id.is_some(),
         link,
         live_system_id,
-    ) {
+    )
+}
+
+fn location_pill(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    graph: &UniverseGraph,
+    location: LocationPill,
+) {
+    match location {
         LocationPill::Demo => {
             widgets::badge(
                 ui,
@@ -537,10 +750,7 @@ fn location_pill(
             )
             .clicked()
         {
-            tracing::info!(
-                "[STARMAP] live location step-up requested character_id={}",
-                active_id
-            );
+            tracing::info!("[STARMAP] live location step-up requested");
             state.stepup_requested = Some(StepUpRequest::new(
                 active_id,
                 &[waypoint_guard::LOCATION_SCOPE],
@@ -578,10 +788,7 @@ fn waypoint_reauthorize_panel(ui: &mut egui::Ui, state: &mut AppState) {
             .clicked()
         {
             if let Some(active_id) = active_id {
-                tracing::info!(
-                    "[STARMAP] waypoint step-up re-authorize requested character_id={}",
-                    active_id
-                );
+                tracing::info!("[STARMAP] waypoint step-up re-authorize requested");
                 state.stepup_requested =
                     Some(StepUpRequest::new(active_id, EveConfig::WAYPOINT_SCOPES));
                 state.status_message =
@@ -750,55 +957,49 @@ fn endpoint_search(
     label: &str,
     destination: bool,
 ) {
-    ui.horizontal(|ui| {
-        ui.label(format!("{label}:"));
-        ui.label(
-            egui::RichText::new(system_name(
-                graph,
-                if destination {
-                    state.starmap.destination_system_id
-                } else {
-                    state.starmap.origin_system_id
-                },
-            ))
-            .font(TOKENS.typography.body_font())
-            .color(TOKENS.brass_sight),
-        );
-    });
-    let (hint, focused) = {
-        let search = if destination {
-            &mut state.starmap.destination_search
-        } else {
-            &mut state.starmap.origin_search
-        };
-        let hint = if destination {
-            "Destination name"
-        } else {
-            "Origin name"
-        };
-        let focused = widgets::search_box(ui, search, hint, false);
-        (search.clone(), focused)
+    let current = if destination {
+        state.starmap.destination_system_id
+    } else {
+        state.starmap.origin_system_id
     };
-    state.text_input_focused |= focused;
-    if !hint.trim().is_empty() {
-        ui.horizontal_wrapped(|ui| {
-            for index in graph.search_by_name(&hint, 6) {
-                let Some(node) = graph.node(index) else {
-                    continue;
-                };
-                if ui.button(node.name.as_str()).clicked() {
-                    if destination {
-                        state.starmap.destination_system_id = Some(node.system_id);
-                        state.starmap.destination_search.clear();
-                    } else {
-                        state.starmap.origin_system_id = Some(node.system_id);
-                        state.starmap.origin_search.clear();
+    let caption = current
+        .map(|_| format!("{label} · {}", system_name(graph, current)))
+        .unwrap_or_else(|| format!("Choose {}", label.to_ascii_lowercase()));
+    let button = ui.button(caption);
+    egui::Popup::menu(&button)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            let (system_id, search) = if destination {
+                (
+                    &mut state.starmap.destination_system_id,
+                    &mut state.starmap.destination_search,
+                )
+            } else {
+                (
+                    &mut state.starmap.origin_system_id,
+                    &mut state.starmap.origin_search,
+                )
+            };
+            state.text_input_focused |=
+                widgets::search_box(ui, search, &format!("{label} name"), button.clicked());
+            let hits = graph.search_by_name(search, 6);
+            if hits.is_empty() && !search.trim().is_empty() {
+                ui.label("No systems match that name.");
+            }
+            let preview_origin = (!destination && state.demo && search.trim().is_empty())
+                .then(|| graph.index_of(DEMO_JUMP_ORIGIN))
+                .flatten();
+            for index in hits.into_iter().chain(preview_origin) {
+                if let Some(node) = graph.node(index) {
+                    if ui.button(node.name.as_str()).clicked() {
+                        *system_id = Some(node.system_id);
+                        search.clear();
+                        tracing::debug!("[STARMAP] planner {label} set to {}", node.name);
+                        ui.close();
                     }
-                    tracing::info!("[STARMAP] planner {label} set to {}", node.name);
                 }
             }
         });
-    }
 }
 
 /// Capital jump planner: hull preset, skills, fuel
@@ -809,110 +1010,116 @@ fn planner_card(
     state: &mut AppState,
     graph: &UniverseGraph,
     picker: &StarPicker,
-    ship: &JumpShip,
-    range_ly: f64,
+    sphere_origin: Option<u32>,
 ) {
-    // Stale routes die before anything renders
-    // (#645 repair, P3): legs, spheres, and the table
-    // all derive from `route`, so one check here keeps
-    // every surface honest after an input edit.
-    state.starmap.invalidate_route_if_stale();
-    widgets::card(ui, |ui| {
-        widgets::section_title(ui, "Jump planner");
+    ui.horizontal_wrapped(|ui| {
+        ui.strong("Jump planner");
         endpoint_search(ui, state, graph, "Origin", false);
         endpoint_search(ui, state, graph, "Destination", true);
+        let settings = ui.button("Jump settings");
+        egui::Popup::from_toggle_button_response(&settings)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| planner_settings(ui, state));
 
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Hull:");
-            for (preset_index, preset) in JumpPreset::ALL.iter().enumerate() {
-                if ui
-                    .selectable_label(state.starmap.preset_index == preset_index, preset.label)
-                    .clicked()
-                {
-                    state.starmap.preset_index = preset_index;
-                }
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            let jdc_label = ui.label("Jump Drive Calibration");
-            let mut jdc = i32::from(state.starmap.jdc_level);
-            let jdc_response = ui
-                .add(egui::Slider::new(&mut jdc, 0..=5))
-                .labelled_by(jdc_label.id);
-            state.text_input_focused |= jdc_response.has_focus();
-            if jdc_response.changed() {
-                state.starmap.jdc_level = jdc.clamp(0, 5) as u8;
-            }
-            let jfc_label = ui.label("Jump Fuel Conservation");
-            let mut jfc = i32::from(state.starmap.jfc_level);
-            let jfc_response = ui
-                .add(egui::Slider::new(&mut jfc, 0..=5))
-                .labelled_by(jfc_label.id);
-            state.text_input_focused |= jfc_response.has_focus();
-            if jfc_response.changed() {
-                state.starmap.jfc_level = jfc.clamp(0, 5) as u8;
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            let fuel_label = ui.label("Isotopes per ly (base)");
-            let fuel_response = ui
-                .add(
-                    egui::DragValue::new(&mut state.starmap.fuel_per_ly)
-                        .speed(10.0)
-                        .range(0.0..=100_000.0),
-                )
-                .labelled_by(fuel_label.id);
-            state.text_input_focused |= fuel_response.has_focus();
-            let bonus_label = ui.label("Ship fuel bonus %");
-            let bonus_response = ui
-                .add(
-                    egui::DragValue::new(&mut state.starmap.fuel_bonus_percent)
-                        .speed(0.5)
-                        .range(0.0..=99.0),
-                )
-                .labelled_by(bonus_label.id);
-            state.text_input_focused |= bonus_response.has_focus();
-            ui.checkbox(&mut state.starmap.show_range_sphere, "Show range spheres");
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Route goal:");
-            for objective in jump_planner::PlanObjective::ALL {
-                if ui
-                    .selectable_label(state.starmap.objective == objective, objective.label())
-                    .clicked()
-                {
-                    tracing::info!("[STARMAP] planner objective {}", objective.label());
-                    state.starmap.objective = objective;
-                }
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Max jump range");
-            ui.label(widgets::numeric_text(format!("{range_ly:.2} ly")));
-            let can_plan = state.starmap.origin_system_id.is_some()
-                && state.starmap.destination_system_id.is_some();
-            if ui
-                .add_enabled(can_plan, egui::Button::new("Plan route"))
-                .clicked()
-            {
-                run_plan(state, graph, picker, ship);
-            }
-            if !can_plan {
-                ui.label(
-                    egui::RichText::new("Choose an origin and a destination to plan.")
-                        .font(TOKENS.typography.small_font())
-                        .color(TOKENS.text_muted),
-                );
-            }
-        });
-
-        if let Some(message) = &state.starmap.route_message {
-            ui.colored_label(TOKENS.warning, message.as_str());
-        }
-        if let Some(route) = &state.starmap.route {
-            route_table(ui, state, graph, route);
+        let ship = current_ship(state);
+        let range_ly = ship.max_range_ly();
+        let range_label = if state.starmap.show_range_sphere {
+            sphere_origin
+                .and_then(|index| graph.node(index))
+                .map(|node| format!("{} · {range_ly:.2} ly", node.name))
+                .unwrap_or_else(|| format!("{range_ly:.2} ly"))
+        } else {
+            format!("{range_ly:.2} ly")
+        };
+        ui.label(widgets::numeric_text(range_label))
+            .on_hover_text("Maximum jump range in light-years");
+        let can_plan = state.starmap.origin_system_id.is_some()
+            && state.starmap.destination_system_id.is_some();
+        state.starmap.invalidate_route_if_stale();
+        if ui
+            .add_enabled(can_plan, egui::Button::new("Plan route"))
+            .on_disabled_hover_text("Choose an origin and a destination to plan.")
+            .clicked()
+        {
+            run_plan(state, graph, picker, &ship);
         }
     });
+    if let Some(message) = &state.starmap.route_message {
+        ui.colored_label(TOKENS.warning, message.as_str());
+    }
+    if let Some(route) = &state.starmap.route {
+        route_table(ui, state, graph, route);
+    }
+}
+
+fn planner_settings(ui: &mut egui::Ui, state: &mut AppState) {
+    egui::ScrollArea::vertical()
+        .max_height(TOKENS.starmap_canvas_min_height)
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Hull");
+                for (index, preset) in JumpPreset::ALL.iter().enumerate() {
+                    ui.selectable_value(&mut state.starmap.preset_index, index, preset.label);
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                let jdc_label = ui.label("Jump Drive Calibration");
+                let mut jdc = i32::from(state.starmap.jdc_level);
+                let jdc_response = ui
+                    .add(egui::Slider::new(&mut jdc, 0..=5))
+                    .labelled_by(jdc_label.id);
+                state.text_input_focused |= jdc_response.has_focus();
+                if jdc_response.changed() {
+                    state.starmap.jdc_level = jdc.clamp(0, 5) as u8;
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                let jfc_label = ui.label("Jump Fuel Conservation");
+                let mut jfc = i32::from(state.starmap.jfc_level);
+                let jfc_response = ui
+                    .add(egui::Slider::new(&mut jfc, 0..=5))
+                    .labelled_by(jfc_label.id);
+                state.text_input_focused |= jfc_response.has_focus();
+                if jfc_response.changed() {
+                    state.starmap.jfc_level = jfc.clamp(0, 5) as u8;
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                let fuel_label = ui.label("Isotopes per ly (base)");
+                let fuel_response = ui
+                    .add(
+                        egui::DragValue::new(&mut state.starmap.fuel_per_ly)
+                            .speed(10.0)
+                            .range(0.0..=100_000.0),
+                    )
+                    .labelled_by(fuel_label.id);
+                state.text_input_focused |= fuel_response.has_focus();
+            });
+            ui.horizontal_wrapped(|ui| {
+                let bonus_label = ui.label("Ship fuel bonus %");
+                let bonus_response = ui
+                    .add(
+                        egui::DragValue::new(&mut state.starmap.fuel_bonus_percent)
+                            .speed(0.5)
+                            .range(0.0..=99.0),
+                    )
+                    .labelled_by(bonus_label.id);
+                state.text_input_focused |= bonus_response.has_focus();
+            });
+            ui.checkbox(&mut state.starmap.show_range_sphere, "Show range spheres");
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Route goal:");
+                for objective in jump_planner::PlanObjective::ALL {
+                    if ui
+                        .selectable_label(state.starmap.objective == objective, objective.label())
+                        .clicked()
+                    {
+                        tracing::info!("[STARMAP] planner objective {}", objective.label());
+                        state.starmap.objective = objective;
+                    }
+                }
+            });
+        });
 }
 
 fn run_plan(state: &mut AppState, graph: &UniverseGraph, picker: &StarPicker, ship: &JumpShip) {

@@ -6,13 +6,16 @@
 
 use std::sync::Arc;
 
+use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::Harness;
 use glam::Vec3;
 use mimir::app::state::View;
 use mimir::starmap::graph::{SystemNode, UniverseGraph};
-use mimir::starmap::picking::{default_camera, project_to_screen};
+use mimir::starmap::picking::project_to_screen;
 use mimir::starmap::{Camera3d, HeatmapMode};
-use mimir::ui::canvases::star_map_wgpu::{build_star_instances, show_star_map, StarMapFrame};
+use mimir::ui::canvases::star_map_wgpu::{
+    build_star_instances, show_star_map, workspace_camera, StarMapFrame,
+};
 use mimir::ui::canvases::GpuFormats;
 use mimir::ui::tokens::TOKENS;
 
@@ -20,10 +23,162 @@ use crate::harness;
 
 #[test]
 fn starmap_view_structural_contract_at_both_viewports() {
+    let graph = UniverseGraph::bundled().expect("bundled universe");
+    let origin = graph
+        .node(graph.index_of(30_002_086).expect("Turnur"))
+        .unwrap();
     for size in harness::VIEWPORTS {
         let mut harness = harness::shell_harness(harness::demo_app(), size);
         harness::show_view(&mut harness, View::StarMap);
         harness::assert_structural(&harness, View::StarMap, size);
+
+        let bounds = |label| {
+            let bounds = harness
+                .get_by_label(label)
+                .accesskit_node()
+                .bounding_box()
+                .unwrap_or_else(|| panic!("missing bounds for {label}"));
+            egui::Rect::from_min_max(
+                egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
+                egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
+            )
+        };
+        let canvas = bounds("Star Map canvas");
+        let pane = harness
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(panel)
+                    if panel.fill == TOKENS.bg_panel && panel.rect.contains_rect(canvas) =>
+                {
+                    Some(panel.rect)
+                }
+                _ => None,
+            })
+            .min_by(|a, b| a.area().total_cmp(&b.area()))
+            .expect("Star Map pane background");
+        let find = bounds("Find system");
+        let layer = bounds("Security");
+        let planner = bounds("Jump settings");
+        let height_fraction = canvas.height() / pane.height();
+        assert!(
+            (0.65..=0.72).contains(&height_fraction),
+            "canvas height fraction at {size:?}: {height_fraction}"
+        );
+        assert!(
+            (find.center().y - layer.center().y).abs() <= 5.0,
+            "toolbar wraps at {size:?}"
+        );
+        assert!(
+            planner.top() >= canvas.bottom() && pane.contains_rect(planner),
+            "jump planner is off screen at {size:?}"
+        );
+        assert_eq!(
+            harness.get_by_label("Find system").accesskit_node().role(),
+            egui::Role::TextInput
+        );
+
+        let labels = harness::painter_texts(&harness.output().shapes);
+        for name in ["Turnur", "Jita", "Wormhole subway", "6 verified hops"] {
+            assert!(
+                labels.iter().any(|label| label == name),
+                "{name} missing at {size:?}"
+            );
+        }
+        let mut callouts = Vec::new();
+        for name in ["Amarr", "Ahbazon", "Tama", "Vard", "Turnur"] {
+            let bounds = harness
+                .output()
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text)
+                        if text.galley.text() == name && canvas.contains(text.pos) =>
+                    {
+                        Some(text.galley.rect.translate(text.pos.to_vec2()))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing map callout for {name} at {size:?}"));
+            assert!(
+                callouts
+                    .iter()
+                    .all(|prior| !bounds.expand(TOKENS.spacing_item_x).intersects(*prior)),
+                "crowded map callout for {name} at {size:?}"
+            );
+            callouts.push(bounds);
+        }
+        assert!(
+            harness
+                .output()
+                .shapes
+                .iter()
+                .any(|clipped| matches!(&clipped.shape,
+            egui::Shape::Path(path) if path.closed && path.points.len() >= 32
+                && path.stroke.color == egui::epaint::ColorMode::Solid(TOKENS.cyan_telemetry)
+                && canvas.contains_rect(egui::Rect::from_points(&path.points)))),
+            "missing visible jump range rim at {size:?}"
+        );
+        let starmap = &harness.state().state.starmap;
+        assert!(starmap.origin_system_id.is_none());
+        assert_eq!(starmap.cached_spheres.len(), 1);
+        let sphere = starmap.cached_spheres[0].center_radius;
+        assert_eq!(&sphere[..3], &origin.position_ly().to_array());
+        assert!(sphere[3] > 0.0);
+
+        let cards: Vec<_> = harness
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(card)
+                    if card.fill == TOKENS.bg_deck
+                        && card.stroke.width == TOKENS.starmap_border_stroke
+                        && card.rect.top() > canvas.bottom()
+                        && clipped.clip_rect.expand(0.5).contains_rect(card.rect) =>
+                {
+                    Some(card.rect)
+                }
+                _ => None,
+            })
+            .collect();
+        let expected_cards = if size.0 == 1440.0 { 5 } else { 4 };
+        assert_eq!(cards.len(), expected_cards, "visible hop cards at {size:?}");
+        let first = cards[0];
+        for card in &cards[1..] {
+            assert_eq!(card.y_range(), first.y_range(), "hop card alignment");
+            assert!((card.width() - first.width()).abs() <= 0.5);
+        }
+        let effect = harness
+            .output()
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Cataclysmic Variable 3" => {
+                    assert!(!text.galley.elided);
+                    Some(text.galley.rect.translate(text.pos.to_vec2()))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing J001348 effect at {size:?}"));
+        assert!(cards.iter().any(|card| card.contains_rect(effect)));
+
+        harness.event(egui::Event::PointerMoved(first.center()));
+        harness.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(-size.0, 0.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run_steps(3);
+        assert!(
+            harness::painter_texts(&harness.output().shapes)
+                .iter()
+                .any(|label| label == "Thera"),
+            "last hop card is unreachable at {size:?}"
+        );
     }
 }
 
@@ -131,18 +286,11 @@ fn star_gpu_pixels_match_cpu_fallback_on_unorm_target() {
     }
 }
 
-/// P1-1 regression (#645 repair): the shipped default
-/// camera (the one the view seeds and Reset view
-/// restores) must project the K-space galaxy onto the
-/// real canvas sizes. The pre-repair whole-universe
-/// centroid projected zero stars and the blank canvas
-/// was committed as the golden. Counted through the
-/// same projection helper the CPU fallback paints
-/// with — no screenshot reading.
+/// Opening and reset preserve the known-space field at common canvas sizes.
 #[test]
-fn default_camera_frames_over_a_thousand_kspace_stars() {
+fn workspace_camera_keeps_most_known_space_stars_on_canvas() {
     let graph = UniverseGraph::bundled().expect("bundled universe");
-    let camera = default_camera(&graph);
+    let camera = workspace_camera(&graph);
     for size in [glam::Vec2::new(590.0, 360.0), glam::Vec2::new(510.0, 360.0)] {
         let view_projection = camera.view_projection(size.x / size.y);
         let on_canvas = graph
@@ -160,8 +308,8 @@ fn default_camera_frames_over_a_thousand_kspace_stars() {
             })
             .count();
         assert!(
-            on_canvas > 1_000,
-            "default camera projects only {on_canvas} K-space stars at {size:?}"
+            on_canvas > 5_000,
+            "workspace camera projects only {on_canvas} known-space stars at {size:?}"
         );
     }
 }

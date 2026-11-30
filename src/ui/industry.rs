@@ -32,6 +32,7 @@ use crate::reaction_calculator::{
     parse_facility_bonus_percent, parse_runs, reaction_calculator_result,
 };
 use crate::ui::canvases::sankey_dag;
+use crate::ui::tokens::TOKENS;
 use std::collections::{BTreeMap, HashSet};
 
 /// Invention Calculator block wording (industry calculators design
@@ -72,8 +73,7 @@ pub const REACTION_CALCULATOR_NO_RESULT_GUIDANCE: &str =
 pub const REACTION_CALCULATOR_DISCLOSURE: &str = "Estimate for the reaction you chose, using the per-run materials and products in Mimir's bundled industry data and only the runs and facility material bonus percent you entered. The starting values (1 run, 0.0% facility material bonus) are starting values to replace with your own: Mimir does not read the facility bonus from any structure you use, and it does not check that you own the reaction formula, have the materials, or can run the reaction. The facility choices in the retired app were No Bonus 0%, Athanor 2%, Athanor T1 Rig 2.4%, Athanor T2 Rig 2.8%, Tatara 4%, Tatara T1 Rig 4.8%, and Tatara T2 Rig 5.6%; type the percent for the facility you mean. The facility bonus applies to the total input amount for all runs, each input is rounded to a whole number with a minimum of 1, and outputs are the per-run amount times runs with no bonus. A reaction formula with no name in Mimir's bundled item data cannot be chosen. These numbers can differ from EVE.";
 
 pub const PRODUCTION_CHAIN_HEADING: &str = "Production Chain Calculator";
-pub const PRODUCTION_CHAIN_INPUT_LABELS: [&str; 2] =
-    ["Item (chosen by you)", "Quantity (entered by you)"];
+pub const PRODUCTION_CHAIN_INPUT_LABELS: [&str; 2] = ["Product", "Quantity"];
 pub const PRODUCTION_CHAIN_CHOICE_RENDER_MAX: usize = 100;
 pub const PRODUCTION_CHAIN_NO_INDUSTRY_DATA: &str =
     "Production chain calculator unavailable: Mimir's bundled industry data failed to load.";
@@ -87,9 +87,12 @@ pub const PRODUCTION_CHAIN_INPUT_GUIDANCE: &str =
 pub const PRODUCTION_CHAIN_NO_RESULT_GUIDANCE: &str =
     "No result: the entered values are too large to calculate with.";
 pub const SANKEY_CHOOSE_GUIDANCE: &str = "Choose an item above to see its production flow.";
-pub const SANKEY_SCI_INPUT_LABEL: &str = "System Cost Index Percent (entered by you)";
-pub const SANKEY_DISCLOSURE: &str = "Flow estimate for the item and quantity you chose: quantities come from the production chain above, buy prices walk the loaded Market view order book for the full batch size, and items without a loaded or deep enough book show Market Quote Needed instead of a price. The product is priced as an instant sell into buy orders, which pays sales tax only (the 7.5% base rate at Accounting level 0) and no broker fee. Purchase quantities apply blueprint material efficiency from blueprints the active character owns where one is loaded (unresearched otherwise) and no structure rig bonus. Job fees use the System Cost Index percent you entered (empty means not configured, so job fees and net profit stay System Cost Index required instead of being estimated as zero); slot hours use the per-run job times in Mimir's bundled industry data with owned-blueprint time efficiency. Pantry rings appear only on items the plan buys and compare demanded quantities with loaded cross-character stock. These numbers can differ from EVE.";
+pub const SANKEY_SCI_INPUT_LABEL: &str = "Cost index (%)";
+pub const SANKEY_DISCLOSURE: &str = "Flow estimate for the selected product and quantity. Buy prices use the loaded Market view order book for the full batch. Items without a deep enough order book show Market Quote Needed. Revenue assumes an instant sell into buy orders, with sales tax at the 7.5% base rate for Accounting level 0 and no broker fee. Purchase quantities apply material efficiency from loaded blueprints owned by the active character, default to unresearched blueprints, and exclude structure rig bonuses. Job fees require a System Cost Index. Slot hours use bundled job times and apply time efficiency from owned blueprints. Pantry rings compare demand for purchased items with loaded stock across characters. These numbers can differ from EVE.";
 pub const PRODUCTION_CHAIN_DISCLOSURE: &str = "Estimate for the item and quantity you chose, using the per-run materials and products in Mimir's bundled industry data. Each item the bundled data can make is expanded into the materials for the whole runs needed to make at least the quantity shown, so a run that makes more than the chain needs can leave items over, and leftovers are not subtracted from other lines. Quantities are the bundled per-run amounts with no efficiency adjustment: Mimir does not apply blueprint material efficiency, facility bonuses, or skills, and it does not check that you own the blueprints or materials or can run the jobs. The starting quantity (1) is a starting value to replace with your own. An item with no name in Mimir's bundled item data, or made by more than one bundled blueprint, cannot be chosen, and where such an item appears inside a chain it is shown without expansion. An item that appears inside its own chain is shown once without being expanded again. These numbers can differ from EVE.";
+
+// Small Blaster Battery has raw inputs and a component the user can build or buy.
+const DEMO_PRODUCTION_PRODUCT: i64 = 17404;
 
 pub fn activity_label(activity_id: i64) -> &'static str {
     match activity_id {
@@ -217,7 +220,7 @@ pub fn blueprint_quantity_label(quantity: i64) -> String {
         -1 => "Original".to_string(),
         -2 => "Copy".to_string(),
         q if q < 0 => "Unknown quantity".to_string(),
-        q => q.to_string(),
+        q => widgets::format_count(q),
     }
 }
 
@@ -225,12 +228,12 @@ pub fn blueprint_runs_label(runs: i64) -> String {
     match runs {
         -1 => "Infinite runs (original)".to_string(),
         r if r < 0 => "Unknown runs".to_string(),
-        r => format!("{r} runs"),
+        r => format!("{} runs", widgets::format_count(r)),
     }
 }
 
 pub fn efficiency_label(kind: &str, value: i64) -> String {
-    format!("{} {}", kind, value.max(0))
+    format!("{} {}", kind, widgets::format_count(value.max(0)))
 }
 
 pub const BLUEPRINT_RENDER_MAX: usize = 100;
@@ -376,8 +379,7 @@ fn industry_reauthorize_panel(ui: &mut egui::Ui, state: &mut AppState) {
     {
         if let Some(active_id) = active_id {
             tracing::info!(
-                "[AUTH] step-up re-authorize requested from Industry view character_id={} scopes={}",
-                active_id,
+                "[AUTH] step-up re-authorize requested from Industry view scopes={}",
                 EveConfig::INDUSTRY_SCOPES.join(" ")
             );
             state.stepup_requested =
@@ -395,59 +397,84 @@ fn show_jobs_section(
     panel_shown: bool,
     now: chrono::DateTime<chrono::Utc>,
 ) {
-    ui.heading("Industry jobs");
     match jobs {
-        Err(error) => section_error_label(ui, "industry jobs", error, panel_shown),
+        Err(error) => {
+            ui.heading("Industry jobs");
+            section_error_label(ui, "industry jobs", error, panel_shown);
+        }
         Ok(data) => {
             let rows = industry_job_rows(&data.jobs, resolver);
             if rows.is_empty() {
+                ui.heading("Industry jobs");
                 ui.label("No industry jobs for this character.");
                 return;
             }
             let counts = job_counts(&rows);
-            ui.label(format!(
+            let summary = format!(
                 "{} jobs loaded, {} in progress.",
-                counts.total, counts.in_progress
-            ));
+                widgets::format_count(counts.total as i64),
+                widgets::format_count(counts.in_progress as i64)
+            );
+            let jobs = ui.menu_button("Industry jobs", |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(320.0)
+                    .show(ui, |ui| show_job_rows(ui, &rows, data.truncated, now));
+            });
+            if jobs.response.clicked() && jobs.inner.is_some() {
+                tracing::debug!("[INDUSTRY] opened job details");
+            }
+            ui.label(summary);
             if data.truncated {
-                ui.label("Showing the first pages of jobs only; counts cover the jobs loaded.");
+                ui.label(egui::RichText::new("Partial list").color(TOKENS.warning))
+                    .on_hover_text("Counts cover the pages of jobs loaded so far.");
             }
-            for row in &rows {
-                ui.separator();
-                ui.label(format!("{} \u{2014} {}", row.type_name, row.activity_label));
-                ui.label(format!("Status: {}", row.status_label));
-                match row.successful_runs {
-                    Some(successful) => {
-                        ui.label(format!("Runs: {} ({successful} successful)", row.runs))
-                    }
-                    None => ui.label(format!("Runs: {}", row.runs)),
-                };
-                ui.label(format!("Facility: {}", row.facility_name));
-                if row.in_progress {
-                    if !row.end_date.is_empty() {
-                        ui.label(format!(
-                            "Ends: {} ({})",
-                            widgets::format_date_short(&row.end_date),
-                            widgets::countdown_label(Some(&row.end_date), now)
-                        ));
-                        let span_known = widgets::parse_esi_date(&row.start_date).is_some()
-                            && widgets::parse_esi_date(&row.end_date).is_some();
-                        if span_known {
-                            let fraction = widgets::progress_fraction(
-                                Some(&row.start_date),
-                                Some(&row.end_date),
-                                now,
-                            );
-                            ui.add(egui::ProgressBar::new(fraction));
-                        }
-                    }
-                } else if !row.end_date.is_empty() {
-                    ui.label(format!(
-                        "Ended: {}",
-                        widgets::format_date_short(&row.end_date)
-                    ));
-                }
+        }
+    }
+}
+
+fn show_job_rows(
+    ui: &mut egui::Ui,
+    rows: &[IndustryJobRow],
+    truncated: bool,
+    now: chrono::DateTime<chrono::Utc>,
+) {
+    if truncated {
+        ui.label("Showing the first pages of jobs only; counts cover the jobs loaded.");
+    }
+    for row in rows {
+        ui.separator();
+        ui.label(format!("{} — {}", row.type_name, row.activity_label));
+        ui.label(format!("Status: {}", row.status_label));
+        match row.successful_runs {
+            Some(successful) => ui.label(format!(
+                "Runs: {} ({} successful)",
+                widgets::format_count(row.runs),
+                widgets::format_count(successful)
+            )),
+            None => ui.label(format!("Runs: {}", widgets::format_count(row.runs))),
+        };
+        ui.label(format!("Facility: {}", row.facility_name));
+        if row.end_date.is_empty() {
+            continue;
+        }
+        if row.in_progress {
+            ui.label(format!(
+                "Ends: {} ({})",
+                widgets::format_date_short(&row.end_date),
+                widgets::countdown_label(Some(&row.end_date), now)
+            ));
+            let span_known = widgets::parse_esi_date(&row.start_date).is_some()
+                && widgets::parse_esi_date(&row.end_date).is_some();
+            if span_known {
+                let fraction =
+                    widgets::progress_fraction(Some(&row.start_date), Some(&row.end_date), now);
+                ui.add(egui::ProgressBar::new(fraction));
             }
+        } else {
+            ui.label(format!(
+                "Ended: {}",
+                widgets::format_date_short(&row.end_date)
+            ));
         }
     }
 }
@@ -459,7 +486,38 @@ fn show_blueprints_section(
     resolver: &NameResolver,
     panel_shown: bool,
 ) {
-    ui.heading("Blueprints");
+    let caption = match blueprints {
+        Ok(data) => format!(
+            "Blueprints · {}{}",
+            widgets::format_count(data.blueprints.len() as i64),
+            if data.truncated { "+" } else { "" }
+        ),
+        Err(_) => "Blueprints · unavailable".into(),
+    };
+    let button = ui.button(caption);
+    let mut popup =
+        egui::Popup::menu(&button).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    if state.focus_search
+        && state.view == View::Industry
+        && blueprints
+            .as_ref()
+            .is_ok_and(|data| !data.blueprints.is_empty())
+    {
+        popup = popup.open_memory(egui::SetOpenCommand::Bool(true));
+    }
+    popup.show(|ui| {
+        ui.set_width(360.0);
+        show_blueprint_details(ui, state, blueprints, resolver, panel_shown);
+    });
+}
+
+fn show_blueprint_details(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    blueprints: &crate::app::state::SectionResult<BlueprintsData>,
+    resolver: &NameResolver,
+    panel_shown: bool,
+) {
     match blueprints {
         Err(error) => section_error_label(ui, "blueprints", error, panel_shown),
         Ok(data) => {
@@ -492,7 +550,9 @@ fn show_blueprints_section(
             let counts = blueprint_counts(&rows);
             ui.label(format!(
                 "{} blueprints loaded ({} originals, {} copies).",
-                counts.total, counts.originals, counts.copies
+                widgets::format_count(counts.total as i64),
+                widgets::format_count(counts.originals as i64),
+                widgets::format_count(counts.copies as i64)
             ));
             if data.truncated {
                 ui.label(
@@ -507,7 +567,10 @@ fn show_blueprints_section(
                 return;
             }
             let shown = filtered.len().min(BLUEPRINT_RENDER_MAX);
-            ui.label(format!("Showing {shown} of {} blueprints.", filtered.len()));
+            ui.label(format!(
+                "Showing {shown} of {} blueprints.",
+                widgets::format_count(filtered.len() as i64)
+            ));
             egui::ScrollArea::vertical()
                 .id_salt("industry_blueprints_scroll")
                 .max_height(300.0)
@@ -749,7 +812,7 @@ fn production_chain_node_lines(
     let name = reaction_item_name(node.type_id, fitting_types, resolver);
     out.push(format!(
         "{indent}{name}: {} ({})",
-        node.quantity_required,
+        widgets::format_count(node.quantity_required),
         production_chain_kind_word(node)
     ));
     for child in &node.dependencies {
@@ -903,12 +966,12 @@ fn reaction_calculator_lines(
             lines.push("Input Materials".to_string());
             for (type_id, qty) in &result.inputs {
                 let name = reaction_item_name(*type_id, fitting_types, resolver);
-                lines.push(format!("{name}: {qty}"));
+                lines.push(format!("{name}: {}", widgets::format_count(*qty)));
             }
             lines.push("Output Products".to_string());
             for (type_id, qty) in &result.outputs {
                 let name = reaction_item_name(*type_id, fitting_types, resolver);
-                lines.push(format!("{name}: {qty}"));
+                lines.push(format!("{name}: {}", widgets::format_count(*qty)));
             }
             lines.push(REACTION_CALCULATOR_DISCLOSURE.to_string());
             lines
@@ -950,7 +1013,10 @@ fn show_reaction_calculator(
     } else {
         let shown = rows.len().min(REACTION_CHOICE_RENDER_MAX);
         if rows.len() > REACTION_CHOICE_RENDER_MAX {
-            ui.label(format!("Showing {shown} of {} reactions.", rows.len()));
+            ui.label(format!(
+                "Showing {shown} of {} reactions.",
+                widgets::format_count(rows.len() as i64)
+            ));
         }
         egui::ScrollArea::vertical()
             .id_salt("industry_reaction_picker")
@@ -1209,7 +1275,6 @@ fn buy_set_fingerprint(buy_type_ids: &HashSet<i64>) -> u64 {
 /// come from `production_chain` (never re-derived here), prices
 /// from `industry_dag::make_vs_buy` over the loaded Market
 /// books, coverage from the loaded Pantry snapshot.
-#[allow(clippy::too_many_arguments)]
 fn show_sankey_flow(
     ui: &mut egui::Ui,
     state: &AppState,
@@ -1217,7 +1282,6 @@ fn show_sankey_flow(
     industry_data: &IndustryRef,
     fitting_types: &FittingTypes,
 ) {
-    widgets::section_title(ui, sankey_dag::SANKEY_HEADING);
     let Some(selected) = state.industry_chain_selected_type_id else {
         ui.label(SANKEY_CHOOSE_GUIDANCE);
         return;
@@ -1232,6 +1296,9 @@ fn show_sankey_flow(
     let cache_id = egui::Id::unique("industry_sankey_flow_cache");
     let mut canvas = sankey_dag::take_canvas_state(ui.ctx(), canvas_id);
     let mut cache = take_flow_cache(ui.ctx(), cache_id);
+    if canvas.scope_to_root(Some(selected)) {
+        tracing::debug!("[INDUSTRY] production product changed, Build/Buy choices cleared");
+    }
 
     // Memoized inputs (P2-3): each rebuilds only on its own
     // input revision and logs only then (the builders' own
@@ -1318,7 +1385,9 @@ fn show_sankey_flow(
             Some(tree.type_id),
             &name_for,
         );
-        sankey_dag::show(
+        let pane_height = ui.clip_rect().height();
+        let height = (pane_height * 0.66 + 80.0).min(pane_height * 0.77);
+        sankey_dag::show_with_height(
             ui,
             &mut canvas,
             graph,
@@ -1327,6 +1396,7 @@ fn show_sankey_flow(
             Some(tree.type_id),
             &state.pantry_advisor.highlighted_type_ids,
             "industry_sankey",
+            Some(height),
         )
     };
     if !toggles.is_empty() {
@@ -1340,47 +1410,95 @@ fn show_sankey_flow(
         ui.label(PRODUCTION_CHAIN_NO_RESULT_GUIDANCE);
         return;
     };
-    for line in sankey_dag::sankey_summary_lines(
-        &valued.valuation,
-        &valued.plan,
-        valued.slot_hours,
-        sci_fraction.is_some(),
-        stock_loaded,
-        valued.coverage.as_ref(),
-    ) {
-        ui.label(line);
-    }
-    if let Some(coverage) = &valued.coverage {
-        if coverage.unresolved_missing_count > 0 {
-            ui.label(
-                egui::RichText::new(format!(
-                    "{} missing item(s) could not be named and are not in the Multibuy block.",
-                    coverage.unresolved_missing_count
-                ))
-                .color(super::tokens::TOKENS.warning)
-                .font(super::tokens::TOKENS.typography.small_font()),
-            );
-        }
-        if !coverage.multibuy_block.is_empty() {
-            ui.label(
-                egui::RichText::new(sankey_dag::SANKEY_MULTIBUY_HEADING)
-                    .color(super::tokens::TOKENS.text_muted)
-                    .font(super::tokens::TOKENS.typography.small_font()),
-            );
-            ui.label(
-                egui::RichText::new(&coverage.multibuy_block)
-                    .color(super::tokens::TOKENS.text_primary)
-                    .font(super::tokens::TOKENS.typography.mono_font()),
-            );
-            if ui.button("Copy Multibuy block").clicked() {
-                tracing::info!("[INDUSTRY] copied Sankey Multibuy block");
-                ui.ctx().copy_text(coverage.multibuy_block.clone());
-            }
-        }
-    }
-    ui.label(SANKEY_DISCLOSURE);
+    // Keep cost readouts on the same instrument surface as their flow graph.
+    egui::Frame::new()
+        .fill(TOKENS.bg_abyss)
+        .corner_radius(TOKENS.radius_control)
+        .inner_margin(egui::Margin::symmetric(8, 3))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                let net = match valued.valuation.net_profit_isk {
+                    Some(net) => widgets::format_isk_signed(net),
+                    None if sci_fraction.is_none() => "Cost index needed".into(),
+                    None => "Quote needed".into(),
+                };
+                let (buy_label, buy_cost) = valued.valuation.buy_cost_isk.map_or_else(
+                    || ("Priced subtotal", valued.valuation.priced_buy_subtotal_isk),
+                    |cost| ("Buy cost", cost),
+                );
+                let stock = valued.coverage.as_ref().map_or_else(
+                    || "Stock unavailable".into(),
+                    |coverage| format!("{}%", sankey_dag::coverage_percent_display(coverage.ratio)),
+                );
+                let slots = valued.slot_hours.map_or_else(
+                    || "Job time needed".into(),
+                    |hours| format!("{} h", sankey_dag::format_slot_hours(hours)),
+                );
+                for (label, value) in [
+                    ("Net profit", net),
+                    (buy_label, widgets::format_isk(buy_cost)),
+                    ("Pantry", stock),
+                    ("Slots", slots),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(label)
+                                .color(TOKENS.text_muted)
+                                .font(TOKENS.typography.small_font()),
+                        );
+                        ui.label(widgets::numeric_text(value));
+                        ui.add_space(TOKENS.spacing_item_x);
+                    });
+                }
+                ui.menu_button("Cost details", |ui| {
+                    for line in sankey_dag::sankey_summary_lines(
+                        &valued.valuation,
+                        &valued.plan,
+                        valued.slot_hours,
+                        sci_fraction.is_some(),
+                        stock_loaded,
+                        valued.coverage.as_ref(),
+                    ) {
+                        ui.label(egui::RichText::new(line).font(TOKENS.typography.small_font()));
+                    }
+                    if let Some(coverage) = &valued.coverage {
+                        if coverage.unresolved_missing_count > 0
+                            || !coverage.multibuy_block.is_empty()
+                        {
+                            widgets::section_title(ui, sankey_dag::SANKEY_MULTIBUY_HEADING);
+                            show_multibuy(ui, coverage);
+                        }
+                    }
+                });
+            });
+        });
     put_flow_cache(ui.ctx(), cache_id, cache);
     sankey_dag::put_canvas_state(ui.ctx(), canvas_id, canvas);
+}
+
+fn show_multibuy(ui: &mut egui::Ui, coverage: &sankey_dag::PlanCoverage) {
+    if coverage.unresolved_missing_count > 0 {
+        ui.label(
+            egui::RichText::new(format!(
+                "{} missing item(s) could not be named and are not in the Multibuy block.",
+                widgets::format_count(coverage.unresolved_missing_count as i64)
+            ))
+            .color(TOKENS.warning)
+            .font(TOKENS.typography.small_font()),
+        );
+    }
+    if !coverage.multibuy_block.is_empty() {
+        ui.label(
+            egui::RichText::new(&coverage.multibuy_block)
+                .color(TOKENS.text_primary)
+                .font(TOKENS.typography.mono_font()),
+        );
+        if ui.button("Copy Multibuy block").clicked() {
+            tracing::info!("[INDUSTRY] copied Sankey Multibuy block");
+            ui.ctx().copy_text(coverage.multibuy_block.clone());
+        }
+    }
 }
 
 fn show_production_chain_calculator(
@@ -1401,82 +1519,134 @@ fn show_production_chain_calculator(
         }
         (Some(a), Some(b)) => (a, b),
     };
-    let mut changed = false;
-    let label = ui.label(PRODUCTION_CHAIN_INPUT_LABELS[0]);
-    let response = ui
-        .text_edit_singleline(&mut state.industry_chain_search)
-        .labelled_by(label.id);
-    state.text_input_focused |= response.has_focus();
-    changed |= response.changed();
-    let query = state.industry_chain_search.clone();
-    let rows = chain_choice_rows(industry_data, fitting_types, &query);
-    if rows.is_empty() {
-        ui.label(PRODUCTION_CHAIN_NO_MATCH);
-    } else {
-        // Compact dropdown (was an always-open 180px list
-        // that pushed the Sankey canvas below the fold):
-        // one ComboBox row; the popup scrolls internally.
-        let selected_name = state
-            .industry_chain_selected_type_id
-            .and_then(|id| rows.iter().find(|r| r.type_id == id))
-            .map(|r| r.name.clone())
-            .unwrap_or_else(|| format!("Choose item ({} matches)", rows.len()));
-        let combo_label = ui.label("Item:");
-        let mut combo = egui::ComboBox::from_id_salt("industry_chain_picker")
-            .selected_text(selected_name)
-            .width(ui.available_width());
-        if rows.len() > PRODUCTION_CHAIN_CHOICE_RENDER_MAX {
-            combo = combo.height(220.0);
-        }
-        let combo_response = combo.show_ui(ui, |ui| {
-            for row in rows.iter().take(PRODUCTION_CHAIN_CHOICE_RENDER_MAX) {
-                let response = ui.selectable_value(
-                    &mut state.industry_chain_selected_type_id,
-                    Some(row.type_id),
-                    &row.name,
+    if state.demo && state.industry_chain_selected_type_id.is_none() {
+        state.industry_chain_selected_type_id = Some(DEMO_PRODUCTION_PRODUCT);
+        tracing::debug!("[INDUSTRY] selected the bundled demo production product");
+    }
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), 0.0),
+        egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+        |ui| {
+            widgets::section_title(ui, sankey_dag::SANKEY_HEADING);
+            ui.add_space(TOKENS.spacing_item_x);
+            for (label, color) in [
+                ("Stocked", TOKENS.positive),
+                ("Deficit", TOKENS.danger),
+                ("Output", TOKENS.brass_sight),
+            ] {
+                ui.label(
+                    egui::RichText::new(label)
+                        .font(TOKENS.typography.small_font())
+                        .color(color),
                 );
-                if response.clicked() {
-                    tracing::debug!("[INDUSTRY] production chain calculator item chosen");
+            }
+        },
+    );
+    ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| show_product_picker(ui, state, industry_data, fitting_types));
+        for (label, draft, width) in [
+            (
+                PRODUCTION_CHAIN_INPUT_LABELS[1],
+                &mut state.industry_chain_quantity,
+                60.0,
+            ),
+            (
+                SANKEY_SCI_INPUT_LABEL,
+                &mut state.industry_sci_percent,
+                54.0,
+            ),
+        ] {
+            ui.horizontal(|ui| {
+                let label = ui.label(label);
+                let response = ui
+                    .add(
+                        egui::TextEdit::singleline(draft)
+                            .desired_width(width)
+                            .font(TOKENS.typography.mono_font()),
+                    )
+                    .labelled_by(label.id);
+                state.text_input_focused |= response.has_focus();
+                if response.changed() {
+                    tracing::debug!("[INDUSTRY] production chain calculator input changed");
+                }
+            });
+        }
+        let methodology = ui.button("Methodology");
+        egui::Popup::menu(&methodology)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_max_width(460.0);
+                    ui.label(SANKEY_DISCLOSURE);
+                    egui::CollapsingHeader::new(PRODUCTION_CHAIN_HEADING).show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(320.0)
+                            .show(ui, |ui| {
+                                for line in production_chain_calculator_lines(
+                                    state,
+                                    Some(industry_data),
+                                    Some(fitting_types),
+                                    resolver,
+                                ) {
+                                    ui.label(line);
+                                }
+                            });
+                    });
+                });
+            });
+    });
+    show_sankey_flow(ui, state, resolver, industry_data, fitting_types);
+}
+
+fn show_product_picker(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    industry_data: &IndustryRef,
+    fitting_types: &FittingTypes,
+) {
+    let label = ui.label(PRODUCTION_CHAIN_INPUT_LABELS[0]);
+    let selected = state.industry_chain_selected_type_id;
+    let selected_name = selected
+        .and_then(|id| fitting_types.lookup_by_id(id))
+        .map(|row| row.name.trim())
+        .filter(|name| !name.is_empty() && name.parse::<i64>().is_err())
+        .unwrap_or("Choose product");
+    let combo = egui::ComboBox::from_id_salt("industry_chain_picker")
+        .selected_text(selected_name)
+        .wrap_mode(egui::TextWrapMode::Truncate)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .width(192.0_f32.min(ui.available_width()))
+        .height(264.0)
+        .show_ui(ui, |ui| {
+            let label = ui.label("Search products");
+            let search = ui
+                .text_edit_singleline(&mut state.industry_chain_search)
+                .labelled_by(label.id);
+            state.text_input_focused |= search.has_focus();
+            let rows =
+                chain_choice_rows(industry_data, fitting_types, &state.industry_chain_search);
+            if rows.is_empty() {
+                ui.label(PRODUCTION_CHAIN_NO_MATCH);
+            }
+            if rows.len() > PRODUCTION_CHAIN_CHOICE_RENDER_MAX {
+                ui.label(format!(
+                    "Showing {} of {} products. Refine the search.",
+                    PRODUCTION_CHAIN_CHOICE_RENDER_MAX,
+                    widgets::format_count(rows.len() as i64),
+                ));
+            }
+            for row in rows.iter().take(PRODUCTION_CHAIN_CHOICE_RENDER_MAX) {
+                if ui
+                    .selectable_label(selected == Some(row.type_id), &row.name)
+                    .clicked()
+                {
+                    state.industry_chain_selected_type_id = Some(row.type_id);
+                    ui.close();
+                    tracing::debug!("[INDUSTRY] production chain calculator product chosen");
                 }
             }
         });
-        combo_response.response.labelled_by(combo_label.id);
-        if rows.len() > PRODUCTION_CHAIN_CHOICE_RENDER_MAX {
-            ui.label(format!(
-                "Showing {} of {} items; refine the search.",
-                PRODUCTION_CHAIN_CHOICE_RENDER_MAX,
-                rows.len()
-            ));
-        }
-    }
-    ui.horizontal(|ui| {
-        let label = ui.label(PRODUCTION_CHAIN_INPUT_LABELS[1]);
-        let response = ui
-            .text_edit_singleline(&mut state.industry_chain_quantity)
-            .labelled_by(label.id);
-        state.text_input_focused |= response.has_focus();
-        changed |= response.changed();
-    });
-    ui.horizontal(|ui| {
-        let label = ui.label(SANKEY_SCI_INPUT_LABEL);
-        let response = ui
-            .text_edit_singleline(&mut state.industry_sci_percent)
-            .labelled_by(label.id);
-        state.text_input_focused |= response.has_focus();
-        changed |= response.changed();
-    });
-    if changed {
-        tracing::debug!("[INDUSTRY] production chain calculator input changed");
-    }
-    // Flow before the chain text (P1-1): the canvas is the
-    // instrument and must land inside the initial viewport;
-    // the indented text tree and its disclosure follow it.
-    show_sankey_flow(ui, state, resolver, industry_data, fitting_types);
-    for line in
-        production_chain_calculator_lines(state, Some(industry_data), Some(fitting_types), resolver)
-    {
-        ui.label(line);
-    }
+    combo.response.labelled_by(label.id);
 }
 
 pub fn show(
@@ -1486,27 +1656,32 @@ pub fn show(
     industry_data: Option<&IndustryRef>,
     fitting_types: Option<&FittingTypes>,
 ) {
-    ui.heading("Industry");
     widgets::mode_notice(ui, state.demo, state.offline);
+    show_production_chain_calculator(ui, state, resolver, industry_data, fitting_types);
 
-    // --- Production flow first (#643 repair P1-1): the Sankey
-    // canvas is the view's instrument, open by default directly
-    // under the heading at full pane width; jobs and blueprints
-    // stay reachable below. It is an offline calculator, so it
-    // renders with or without an active character.
-    widgets::card(ui, |ui| {
-        egui::CollapsingHeader::new(PRODUCTION_CHAIN_HEADING)
-            .default_open(true)
-            .show(ui, |ui| {
-                show_production_chain_calculator(ui, state, resolver, industry_data, fitting_types);
+    let calculators = |ui: &mut egui::Ui, state: &mut AppState| {
+        let button = ui.button("Calculators");
+        egui::Popup::menu(&button)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.set_width(460.0);
+                egui::ScrollArea::vertical()
+                    .max_height(360.0)
+                    .show(ui, |ui| {
+                        egui::CollapsingHeader::new(INVENTION_CALCULATOR_HEADING)
+                            .show(ui, |ui| show_invention_calculator(ui, state));
+                        egui::CollapsingHeader::new(REACTION_CALCULATOR_HEADING).show(ui, |ui| {
+                            show_reaction_calculator(
+                                ui,
+                                state,
+                                resolver,
+                                industry_data,
+                                fitting_types,
+                            );
+                        });
+                    });
             });
-    });
-
-    // AI Pantry Advisor (#644): the same explicit-CTA surface
-    // as the Pantry view; clicking a validated recommendation
-    // highlights its bottleneck nodes on the flow canvas
-    // above. Deterministic Sankey cards render regardless.
-    super::pantry::advisor_panel(ui, state);
+    };
 
     // --- Active character Jobs & Blueprints below the flow ---
     if state.active_character().is_none() {
@@ -1539,32 +1714,24 @@ pub fn show(
                     });
                 }
                 widgets::card(ui, |ui| {
-                    show_jobs_section(ui, &bundle.jobs, resolver, panel_shown, state.now_utc());
+                    ui.horizontal_wrapped(|ui| {
+                        show_jobs_section(ui, &bundle.jobs, resolver, panel_shown, state.now_utc());
+                        show_blueprints_section(
+                            ui,
+                            state,
+                            &bundle.blueprints,
+                            resolver,
+                            panel_shown,
+                        );
+                        calculators(ui, state);
+                    });
                 });
-                widgets::card(ui, |ui| {
-                    show_blueprints_section(ui, state, &bundle.blueprints, resolver, panel_shown);
-                });
+                return;
             }
         }
     }
 
-    // --- Offline Calculators below ---
-    ui.add_space(4.0);
-    widgets::section_title(ui, "Industry Calculators");
-    widgets::card(ui, |ui| {
-        egui::CollapsingHeader::new(INVENTION_CALCULATOR_HEADING)
-            .default_open(false)
-            .show(ui, |ui| {
-                show_invention_calculator(ui, state);
-            });
-    });
-    widgets::card(ui, |ui| {
-        egui::CollapsingHeader::new(REACTION_CALCULATOR_HEADING)
-            .default_open(false)
-            .show(ui, |ui| {
-                show_reaction_calculator(ui, state, resolver, industry_data, fitting_types);
-            });
-    });
+    calculators(ui, state);
 }
 
 #[cfg(test)]
@@ -2217,7 +2384,7 @@ mod tests {
                 "Hydrocarbons: 952",
                 "Evaporite Deposits: 952",
                 "Output Products",
-                "Carbon Fiber: 2000",
+                "Carbon Fiber: 2,000",
                 REACTION_CALCULATOR_DISCLOSURE,
             ]
         );
@@ -2251,7 +2418,7 @@ mod tests {
                 "Hydrogen Fuel Block: 24",
                 "Fullerite-C70: 486",
                 "Fullerite-C72: 486",
-                "Isogen: 1458",
+                "Isogen: 1,458",
                 "Output Products",
                 "Methanofullerene: 800",
                 REACTION_CALCULATOR_DISCLOSURE,
@@ -2440,10 +2607,7 @@ mod tests {
     #[test]
     fn production_chain_calculator_wording_is_verbatim() {
         assert_eq!(PRODUCTION_CHAIN_HEADING, "Production Chain Calculator");
-        assert_eq!(
-            PRODUCTION_CHAIN_INPUT_LABELS,
-            ["Item (chosen by you)", "Quantity (entered by you)",]
-        );
+        assert_eq!(PRODUCTION_CHAIN_INPUT_LABELS, ["Product", "Quantity"]);
         assert_eq!(PRODUCTION_CHAIN_CHOICE_RENDER_MAX, 100);
         assert_eq!(
             PRODUCTION_CHAIN_NO_INDUSTRY_DATA,
@@ -2549,7 +2713,7 @@ mod tests {
                 "Small Blaster Battery: 1 (Manufacturing)",
                 "  Self-Harmonizing Power Core: 1 (Raw Material)",
                 "  Light Neutron Blaster I: 1 (Manufacturing)",
-                "    Tritanium: 1596 (Raw Material)",
+                "    Tritanium: 1,596 (Raw Material)",
                 "    Pyerite: 690 (Raw Material)",
                 "    Mexallon: 144 (Raw Material)",
                 PRODUCTION_CHAIN_DISCLOSURE,
@@ -2563,8 +2727,8 @@ mod tests {
                 "Small Blaster Battery: 3 (Manufacturing)",
                 "  Self-Harmonizing Power Core: 3 (Raw Material)",
                 "  Light Neutron Blaster I: 3 (Manufacturing)",
-                "    Tritanium: 4788 (Raw Material)",
-                "    Pyerite: 2070 (Raw Material)",
+                "    Tritanium: 4,788 (Raw Material)",
+                "    Pyerite: 2,070 (Raw Material)",
                 "    Mexallon: 432 (Raw Material)",
                 PRODUCTION_CHAIN_DISCLOSURE,
             ]
@@ -2800,7 +2964,7 @@ mod tests {
                 "Small Blaster Battery: 1 (Manufacturing)",
                 "  Self-Harmonizing Power Core: 1 (Raw Material)",
                 "  Light Neutron Blaster I: 1 (Manufacturing)",
-                "    Tritanium: 1596 (Raw Material)",
+                "    Tritanium: 1,596 (Raw Material)",
                 "    Pyerite: 690 (Raw Material)",
                 "    Mexallon: 144 (Raw Material)",
                 PRODUCTION_CHAIN_DISCLOSURE,

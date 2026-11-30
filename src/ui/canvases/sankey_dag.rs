@@ -21,7 +21,9 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use egui_snarl::ui::{BackgroundPattern, PinInfo, SnarlStyle, SnarlViewer, SnarlWidget};
+use egui_snarl::ui::{
+    BackgroundPattern, PinInfo, PinPlacement, SnarlStyle, SnarlViewer, SnarlWidget,
+};
 use egui_snarl::{InPin, InPinId, NodeId, OutPin, OutPinId, Snarl};
 use petgraph::stable_graph::NodeIndex;
 use petgraph::visit::{EdgeRef, IntoEdgeReferences};
@@ -56,6 +58,7 @@ pub const SANKEY_MULTIBUY_HEADING: &str = "Multibuy (missing after Pantry stock)
 pub struct RibbonMesh {
     pub vertices: Vec<(f32, f32)>,
     pub indices: Vec<u32>,
+    pub source_type_id: i64,
     pub target_type_id: i64,
     pub feedback_credit: bool,
 }
@@ -68,6 +71,7 @@ pub struct RibbonStyle {
     pub max_width: f32,
     pub scale: f32,
     pub segments: usize,
+    pub route_skipped_ranks: bool,
 }
 
 impl RibbonStyle {
@@ -77,6 +81,7 @@ impl RibbonStyle {
             max_width: TOKENS.sankey_ribbon_max_width,
             scale: TOKENS.sankey_ribbon_scale,
             segments: TOKENS.sankey_ribbon_segments,
+            route_skipped_ranks: false,
         }
     }
 }
@@ -84,13 +89,24 @@ impl RibbonStyle {
 /// The ribbon centerline: samples of the cubic Bézier whose
 /// control handles extend half the horizontal travel from each
 /// anchor, so flow leaves and arrives horizontally.
-fn ribbon_centerline(from: (f32, f32), to: (f32, f32), segments: usize) -> Vec<(f32, f32)> {
+fn ribbon_centerline(
+    from: (f32, f32),
+    to: (f32, f32),
+    segments: usize,
+    skip_rank: bool,
+) -> Vec<(f32, f32)> {
     use kurbo::ParamCurve;
     let dx = (to.0 - from.0) as f64;
+    // Let links across more than one rank clear the intervening cards first.
+    let (outgoing, incoming) = if skip_rank {
+        (0.80, 0.05)
+    } else {
+        (0.50, 0.50)
+    };
     let bez = kurbo::CubicBez::new(
         kurbo::Point::new(from.0 as f64, from.1 as f64),
-        kurbo::Point::new(from.0 as f64 + dx * 0.5, from.1 as f64),
-        kurbo::Point::new(to.0 as f64 - dx * 0.5, to.1 as f64),
+        kurbo::Point::new(from.0 as f64 + dx * outgoing, from.1 as f64),
+        kurbo::Point::new(to.0 as f64 - dx * incoming, to.1 as f64),
         kurbo::Point::new(to.0 as f64, to.1 as f64),
     );
     let steps = segments.max(2);
@@ -134,7 +150,9 @@ pub fn tessellate_ribbons(
         };
         let flow = edge_ref.weight();
         let width = flow_width(flow.quantity, style.min_width, style.max_width, style.scale);
-        let centerline = ribbon_centerline(from, to, style.segments);
+        let skip_rank = style.route_skipped_ranks
+            && to.0 - from.0 > layout.spacing.rank_gap + layout.spacing.node_width;
+        let centerline = ribbon_centerline(from, to, style.segments, skip_rank);
         // Feed path events directly: building a `lyon::Path` per
         // ribbon was measurable allocation churn across hundreds
         // of edges for zero geometry gain.
@@ -182,6 +200,7 @@ pub fn tessellate_ribbons(
         meshes.push(RibbonMesh {
             vertices: buffers.vertices,
             indices: buffers.indices,
+            source_type_id: graph[edge_ref.source()].type_id,
             target_type_id: graph[edge_ref.target()].type_id,
             feedback_credit: flow.feedback_credit || layout.is_feedback(edge_ref.id()),
         });
@@ -261,10 +280,19 @@ pub fn build_ribbon_meshes(
     color_for_role: &dyn Fn(RibbonRole) -> egui::Color32,
     bottleneck_targets: &HashSet<i64>,
 ) -> Vec<egui::Mesh> {
+    build_colored_ribbon_meshes(ribbons, |ribbon| {
+        color_for_role(ribbon_role(ribbon, bottleneck_targets))
+    })
+}
+
+fn build_colored_ribbon_meshes(
+    ribbons: &[RibbonMesh],
+    color_for: impl Fn(&RibbonMesh) -> egui::Color32,
+) -> Vec<egui::Mesh> {
     ribbons
         .iter()
         .map(|ribbon| {
-            let color = color_for_role(ribbon_role(ribbon, bottleneck_targets));
+            let color = color_for(ribbon);
             let mut mesh = egui::Mesh::default();
             mesh.indices.clone_from(&ribbon.indices);
             mesh.vertices = ribbon
@@ -403,6 +431,8 @@ pub struct NodeDisplay {
     pub bottleneck: bool,
     /// Unit buy VWAP label or `Market Quote Needed`.
     pub quote_label: String,
+    /// Pantry or bill-of-materials readout when the Industry card has no unit price.
+    pub material_detail: String,
 }
 
 /// Build the per-node display map. `pantry_available` is `None`
@@ -437,16 +467,10 @@ pub fn build_node_display(
             }
             None => payload.kind == DagNodeKind::RawMaterial,
         };
-        let coverage = if show_ring {
-            pantry_available.and_then(|available| {
-                coverage_fraction(
-                    available.get(&payload.type_id).copied().unwrap_or(0),
-                    payload.quantity_required,
-                )
-            })
-        } else {
-            None
-        };
+        let stock = pantry_available
+            .filter(|_| show_ring)
+            .map(|available| available.get(&payload.type_id).copied().unwrap_or(0).max(0));
+        let coverage = stock.and_then(|have| coverage_fraction(have, payload.quantity_required));
         let mode = if Some(payload.type_id) == root_type_id {
             NodeMode::Output
         } else {
@@ -469,6 +493,22 @@ pub fn build_node_display(
             Some(unit) => format!("{}/unit", widgets::format_isk(unit)),
             None => MARKET_QUOTE_NEEDED_LABEL.to_string(),
         };
+        let material_detail = if let Some(have) = stock {
+            let missing = payload.quantity_required.saturating_sub(have);
+            if missing > 0 {
+                format!("Deficit · {} needed", widgets::format_count(missing))
+            } else {
+                "In Pantry".into()
+            }
+        } else if show_ring {
+            "Stock unavailable".into()
+        } else {
+            match graph.edges_directed(node, Direction::Incoming).count() {
+                0 => "Recipe input".into(),
+                1 => "1 direct input".into(),
+                inputs => format!("{} direct inputs", widgets::format_count(inputs as i64)),
+            }
+        };
         display.insert(
             payload.type_id,
             NodeDisplay {
@@ -484,6 +524,7 @@ pub fn build_node_display(
                 coverage,
                 bottleneck: show_ring && is_bottleneck(coverage),
                 quote_label,
+                material_detail,
             },
         );
     }
@@ -540,6 +581,24 @@ pub fn plan_coverage(
     }
 }
 
+/// Group nonnegative solver hours after rounding to two decimals.
+pub(crate) fn format_slot_hours(hours: f64) -> String {
+    let decimal = format!("{hours:.2}");
+    let Some((whole, fraction)) = decimal.split_once('.') else {
+        return decimal;
+    };
+    let mut result = String::new();
+    for (offset, digit) in whole.char_indices() {
+        if offset > 0 && (whole.len() - offset).is_multiple_of(3) {
+            result.push(',');
+        }
+        result.push(digit);
+    }
+    result.push('.');
+    result.push_str(fraction);
+    result
+}
+
 /// The summary block under the canvas, pure over the valuation
 /// so host-view tests assert the wording without a frame.
 /// Unknowns render their honest labels, never `0 ISK`.
@@ -567,7 +626,7 @@ pub fn sankey_summary_lines(
             "Buy cost (priced subtotal): {} + {} ({} items)",
             widgets::format_isk(valuation.priced_buy_subtotal_isk),
             MARKET_QUOTE_NEEDED_LABEL,
-            valuation.unquoted_type_ids.len()
+            widgets::format_count(valuation.unquoted_type_ids.len() as i64)
         )),
     }
     match valuation.job_fees_isk {
@@ -586,9 +645,12 @@ pub fn sankey_summary_lines(
         )),
         None => lines.push(format!("Sell revenue: {MARKET_QUOTE_NEEDED_LABEL}")),
     }
-    lines.push(format!("Job runs: {}", plan.total_runs));
+    lines.push(format!(
+        "Job runs: {}",
+        widgets::format_count(plan.total_runs)
+    ));
     match slot_hours {
-        Some(hours) => lines.push(format!("Slot hours: {hours:.2}")),
+        Some(hours) => lines.push(format!("Slot hours: {}", format_slot_hours(hours))),
         None => lines.push(SANKEY_SLOT_HOURS_UNAVAILABLE.to_string()),
     }
     match (stock_loaded, coverage) {
@@ -757,6 +819,7 @@ fn build_snarl(
 /// toggles, and the ribbon background pass.
 struct SankeyViewer<'a> {
     display: &'a HashMap<i64, NodeDisplay>,
+    industry: bool,
     ribbons: &'a [RibbonMesh],
     bottleneck_targets: HashSet<i64>,
     /// Advisor-highlighted node types (#644): a clicked
@@ -776,6 +839,98 @@ struct SankeyViewer<'a> {
 }
 
 impl SankeyViewer<'_> {
+    fn connection_pin(&self) -> PinInfo {
+        // Industry ribbons meet the card boundary at the graph's flow anchor.
+        // Snarl's default pin marks a different point on the card's content row.
+        let pin = PinInfo::circle().with_wire_color(egui::Color32::TRANSPARENT);
+        if self.industry {
+            pin.with_fill(egui::Color32::TRANSPARENT)
+                .with_stroke(egui::Stroke::NONE)
+        } else {
+            pin.with_fill(TOKENS.cyan_telemetry)
+        }
+    }
+
+    fn industry_ribbon_color(&self, ribbon: &RibbonMesh) -> egui::Color32 {
+        let source = self.display.get(&ribbon.source_type_id);
+        let target = self.display.get(&ribbon.target_type_id);
+        if ribbon.feedback_credit {
+            TOKENS.brass_sight
+        } else if source.is_some_and(|node| node.bottleneck) {
+            TOKENS.danger
+        } else if source
+            .and_then(|node| node.coverage)
+            .is_some_and(|coverage| coverage >= 1.0)
+        {
+            TOKENS.positive
+        } else if target.is_some_and(|node| node.mode == NodeMode::Output) {
+            TOKENS.brass_sight
+        } else {
+            TOKENS.cyan_telemetry
+        }
+    }
+
+    fn show_toggle(&mut self, ui: &mut egui::Ui, shown: &NodeDisplay) {
+        let action = match shown.mode {
+            NodeMode::Buy => "Build",
+            _ => "Buy",
+        };
+        let response = ui.button(action);
+        let full_action = format!("{action} {}", shown.type_name);
+        response.widget_info(move || {
+            egui::WidgetInfo::labeled(egui::Role::Button, true, full_action.clone())
+        });
+        if response.clicked() {
+            self.toggles.push(shown.type_id);
+        }
+    }
+
+    fn show_industry_node(&mut self, ui: &mut egui::Ui, shown: &NodeDisplay) {
+        let body_width = TOKENS.sankey_node_width - 2.0 * TOKENS.spacing_item_x;
+        ui.set_min_width(body_width);
+        ui.set_max_width(body_width);
+        ui.vertical(|ui| {
+            let quantity = if shown.quantity_required > 0 {
+                shown.quantity_required
+            } else {
+                shown.quantity_supplied
+            };
+            ui.horizontal(|ui| {
+                ui.label(widgets::numeric_text(format!(
+                    "x {}",
+                    widgets::format_count(quantity)
+                )));
+                if shown.show_ring {
+                    self.paint_coverage_ring(ui, shown);
+                    if let Some(fraction) = shown.coverage {
+                        ui.label(widgets::numeric_text(format!(
+                            "{}%",
+                            coverage_percent_display(fraction)
+                        )))
+                        .on_hover_text("Pantry stock coverage");
+                    }
+                }
+            });
+            let detail = if shown.quote_label == MARKET_QUOTE_NEEDED_LABEL {
+                &shown.material_detail
+            } else {
+                shown.quote_label.trim_end_matches("/unit")
+            };
+            ui.label(widgets::numeric_text(detail).color(TOKENS.text_muted))
+                .on_hover_text(&shown.quote_label);
+            if shown.toggleable {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(shown.mode.label())
+                            .font(TOKENS.typography.small_font())
+                            .color(TOKENS.text_muted),
+                    );
+                    self.show_toggle(ui, shown);
+                });
+            }
+        });
+    }
+
     fn paint_coverage_ring(&self, ui: &mut egui::Ui, shown: &NodeDisplay) {
         let size = TOKENS.sankey_ring_size;
         let (rect, _response) =
@@ -844,13 +999,20 @@ impl SnarlViewer<SankeyNode> for SankeyViewer<'_> {
         ui: &mut egui::Ui,
         snarl: &mut Snarl<SankeyNode>,
     ) {
-        // Single-line header: a wrapping title would make the
-        // measured card height depend on snarl's discard-pass
-        // measurement order (hash-ordered draw order), which
-        // rendered pixel goldens nondeterministic across
-        // processes. Extend keeps one line; the AccessKit name
-        // stays the full title either way.
-        ui.add(egui::Label::new(self.title(&snarl[node])).wrap_mode(egui::TextWrapMode::Truncate));
+        let title = self.title(&snarl[node]);
+        if self.industry {
+            ui.set_max_width(TOKENS.sankey_node_width - 2.0 * TOKENS.spacing_item_x);
+            let response = ui.add(egui::Label::new(&title).wrap());
+            if let Some(shown) = self.display.get(&snarl[node].type_id) {
+                response.on_hover_text(format!(
+                    "{title}\n{} · {}",
+                    shown.tier_label,
+                    shown.mode.label()
+                ));
+            }
+        } else {
+            ui.add(egui::Label::new(&title).truncate());
+        }
     }
 
     fn current_transform(
@@ -876,6 +1038,9 @@ impl SnarlViewer<SankeyNode> for SankeyViewer<'_> {
         snarl: &Snarl<SankeyNode>,
     ) -> egui::Frame {
         let mut frame = default;
+        if self.industry {
+            frame.inner_margin = egui::Margin::same(TOKENS.spacing_item_x as i8);
+        }
         frame.fill = TOKENS.bg_card;
         frame.stroke = egui::Stroke::new(TOKENS.sankey_node_stroke, TOKENS.stroke_hairline);
         if let Some(payload) = snarl.get_node(node) {
@@ -912,14 +1077,14 @@ impl SnarlViewer<SankeyNode> for SankeyViewer<'_> {
         ui: &mut egui::Ui,
         _snarl: &mut Snarl<SankeyNode>,
     ) -> impl egui_snarl::ui::SnarlPin + 'static {
-        ui.label(
-            egui::RichText::new("in")
-                .font(TOKENS.typography.small_font())
-                .color(TOKENS.text_disabled),
-        );
-        PinInfo::circle()
-            .with_fill(TOKENS.cyan_telemetry)
-            .with_wire_color(egui::Color32::TRANSPARENT)
+        if !self.industry {
+            ui.label(
+                egui::RichText::new("in")
+                    .font(TOKENS.typography.small_font())
+                    .color(TOKENS.text_disabled),
+            );
+        }
+        self.connection_pin()
     }
 
     fn outputs(&mut self, node: &SankeyNode) -> usize {
@@ -932,14 +1097,14 @@ impl SnarlViewer<SankeyNode> for SankeyViewer<'_> {
         ui: &mut egui::Ui,
         _snarl: &mut Snarl<SankeyNode>,
     ) -> impl egui_snarl::ui::SnarlPin + 'static {
-        ui.label(
-            egui::RichText::new("out")
-                .font(TOKENS.typography.small_font())
-                .color(TOKENS.text_disabled),
-        );
-        PinInfo::circle()
-            .with_fill(TOKENS.cyan_telemetry)
-            .with_wire_color(egui::Color32::TRANSPARENT)
+        if !self.industry {
+            ui.label(
+                egui::RichText::new("out")
+                    .font(TOKENS.typography.small_font())
+                    .color(TOKENS.text_disabled),
+            );
+        }
+        self.connection_pin()
     }
 
     fn has_body(&mut self, _node: &SankeyNode) -> bool {
@@ -961,6 +1126,10 @@ impl SnarlViewer<SankeyNode> for SankeyViewer<'_> {
         let Some(shown) = self.display.get(&type_id).cloned() else {
             return;
         };
+        if self.industry {
+            self.show_industry_node(ui, &shown);
+            return;
+        }
         // Snarl sizes node cards from first-frame content;
         // without an explicit floor the body wraps to a few
         // pixels wide. Pin the body to exactly the token body
@@ -1050,22 +1219,8 @@ impl SnarlViewer<SankeyNode> for SankeyViewer<'_> {
                 // stack, clear of the in/out pin row: the button
                 // is left-aligned and trailing space reserves
                 // the pin zone so text never collides with pins.
-                let action = match shown.mode {
-                    NodeMode::Buy => "Build".to_string(),
-                    _ => "Buy".to_string(),
-                };
                 ui.horizontal(|ui| {
-                    let response = ui.button(&action);
-                    // Visible label stays concise ("Buy"/"Build")
-                    // so the card never widens; the accessible
-                    // name keeps the full per-node action.
-                    let full_action = format!("{action} {}", shown.type_name);
-                    response.widget_info(move || {
-                        egui::WidgetInfo::labeled(egui::Role::Button, true, full_action.clone())
-                    });
-                    if response.clicked() {
-                        self.toggles.push(type_id);
-                    }
+                    self.show_toggle(ui, &shown);
                     ui.add_space(TOKENS.sankey_pin_clearance);
                 });
             }
@@ -1149,21 +1304,25 @@ impl SnarlViewer<SankeyNode> for SankeyViewer<'_> {
         if let Some(pattern) = background {
             pattern.draw(viewport, snarl_style, style, painter);
         }
-        let meshes = build_ribbon_meshes(
-            self.ribbons,
-            &|role| match role {
-                RibbonRole::FeedbackCredit => TOKENS
-                    .brass_sight
-                    .gamma_multiply(TOKENS.sankey_ribbon_gamma),
-                RibbonRole::Bottleneck => {
-                    TOKENS.negative.gamma_multiply(TOKENS.sankey_ribbon_gamma)
-                }
-                RibbonRole::Flow => TOKENS
-                    .cyan_telemetry
-                    .gamma_multiply(TOKENS.sankey_ribbon_gamma),
-            },
-            &self.bottleneck_targets,
-        );
+        let meshes = if self.industry {
+            build_colored_ribbon_meshes(self.ribbons, |ribbon| self.industry_ribbon_color(ribbon))
+        } else {
+            build_ribbon_meshes(
+                self.ribbons,
+                &|role| match role {
+                    RibbonRole::FeedbackCredit => TOKENS
+                        .brass_sight
+                        .gamma_multiply(TOKENS.sankey_ribbon_gamma),
+                    RibbonRole::Bottleneck => {
+                        TOKENS.negative.gamma_multiply(TOKENS.sankey_ribbon_gamma)
+                    }
+                    RibbonRole::Flow => TOKENS
+                        .cyan_telemetry
+                        .gamma_multiply(TOKENS.sankey_ribbon_gamma),
+                },
+                &self.bottleneck_targets,
+            )
+        };
         for mesh in meshes {
             painter.add(egui::Shape::mesh(mesh));
         }
@@ -1178,13 +1337,7 @@ impl SnarlViewer<SankeyNode> for SankeyViewer<'_> {
 /// `canvas.buy_type_ids`) so the host can recompute its plan
 /// summary in the same frame.
 ///
-/// Viewport contract (#643 repair P1-1): the canvas height
-/// derives from the solved layout (tallest layer, clamped to
-/// the token min/max), and from each layout revision's first
-/// frame the view fits the full origin-centered layout into
-/// the allocated rect via the viewer's `current_transform`
-/// override, re-fitting until that rect settles; after that,
-/// pan/zoom belongs to the user.
+/// The canvas height follows the tallest layer, clamped to the token range.
 #[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut egui::Ui,
@@ -1196,6 +1349,34 @@ pub fn show(
     highlighted_type_ids: &HashSet<i64>,
     id_salt: &'static str,
 ) -> Vec<i64> {
+    show_with_height(
+        ui,
+        canvas,
+        graph,
+        display,
+        name_for,
+        root_type_id,
+        highlighted_type_ids,
+        id_salt,
+        None,
+    )
+}
+
+/// Render in the host's allocated height, or size to the layout when absent.
+/// Each new layout is fitted until the view settles, then pan and zoom are
+/// controlled by the user.
+#[allow(clippy::too_many_arguments)]
+pub fn show_with_height(
+    ui: &mut egui::Ui,
+    canvas: &mut SankeyCanvasState,
+    graph: &DagGraph,
+    display: &HashMap<i64, NodeDisplay>,
+    name_for: &dyn Fn(i64) -> String,
+    root_type_id: Option<i64>,
+    highlighted_type_ids: &HashSet<i64>,
+    id_salt: &'static str,
+    height: Option<f32>,
+) -> Vec<i64> {
     if canvas.scope_to_root(root_type_id) {
         tracing::debug!("[INDUSTRY] sankey canvas rescoped to new root product, buy set cleared");
     }
@@ -1203,17 +1384,47 @@ pub fn show(
         ui.label(SANKEY_EMPTY_GRAPH);
         return Vec::new();
     }
-    let spacing = LayoutSpacing {
+    let industry = height.is_some();
+    let mut spacing = LayoutSpacing {
         node_width: TOKENS.sankey_node_width,
         node_height: TOKENS.sankey_node_height,
         rank_gap: TOKENS.sankey_rank_gap,
         layer_gap: TOKENS.sankey_layer_gap,
     };
-    let layout = canvas.layout_cache.ensure(graph, spacing).clone();
+    if industry {
+        // Compact cards need less vertical pitch. Wider rank gutters make the
+        // intermediate-to-output ribbon visible and use space freed by the rows.
+        spacing.node_height -= TOKENS.sankey_layer_gap;
+        spacing.rank_gap *= 3.0;
+    }
+    let mut layout = canvas.layout_cache.ensure(graph, spacing).clone();
     let revision = canvas.layout_cache.revision();
+    let mut ribbon_style = RibbonStyle::from_tokens();
+    if industry {
+        // When a rank is centered between rows, keep components above the
+        // midpoint and land the output below it. Both sit on the input grid.
+        let row_pitch = spacing.node_height + spacing.layer_gap;
+        let top = -layout.height / 2.0;
+        let output_rank = layout
+            .placements
+            .iter()
+            .find(|node| Some(graph[node.node].type_id) == root_type_id)
+            .map(|node| node.rank);
+        for node in &mut layout.placements {
+            let row = (node.y - top) / row_pitch;
+            let row = if Some(node.rank) == output_rank {
+                row.round()
+            } else {
+                row.floor()
+            };
+            node.y = top + row * row_pitch;
+        }
+        ribbon_style.min_width *= 2.0;
+        ribbon_style.route_skipped_ranks = true;
+    }
     canvas
         .ribbon_cache
-        .ensure(revision, graph, &layout, RibbonStyle::from_tokens());
+        .ensure(revision, graph, &layout, ribbon_style);
     if canvas.snarl_revision != Some(revision) || canvas.snarl.is_none() {
         let (snarl, ids) = build_snarl(graph, &layout, name_for);
         canvas.snarl = Some(snarl);
@@ -1240,12 +1451,15 @@ pub fn show(
         .filter(|shown| shown.bottleneck)
         .map(|shown| shown.type_id)
         .collect();
-    // Canvas height follows the layout: tallest layer at card
-    // pitch, clamped to the token band (P1-1).
     let width = ui.available_width();
-    let height = layout
-        .height
-        .clamp(TOKENS.sankey_min_height, TOKENS.sankey_max_height);
+    let height = height.map_or_else(
+        || {
+            layout
+                .height
+                .clamp(TOKENS.sankey_min_height, TOKENS.sankey_max_height)
+        },
+        |height| height.max(1.0),
+    );
     // Fit from the revision's first frame until the allocated
     // rect settles: predict the rect SnarlWidget will allocate
     // (min == max size at the cursor) and frame the full layout
@@ -1292,6 +1506,7 @@ pub fn show(
     };
     let mut viewer = SankeyViewer {
         display,
+        industry,
         ribbons: &canvas.ribbon_cache.meshes,
         bottleneck_targets,
         highlighted_type_ids,
@@ -1302,6 +1517,15 @@ pub fn show(
     };
     let mut style = SnarlStyle::new();
     style.collapsible = Some(false);
+    if industry {
+        style.pin_placement = Some(PinPlacement::Edge);
+        style.bg_frame = Some(egui::Frame::canvas(ui.style()).fill(TOKENS.bg_abyss));
+        style.header_drag_space = Some(egui::Vec2::ZERO);
+        style.header_frame = Some(egui::Frame::new().inner_margin(egui::Margin::symmetric(
+            TOKENS.spacing_item_x as i8,
+            TOKENS.spacing_item_y as i8,
+        )));
+    }
     // The token scale band must contain the fit scale or
     // snarl's own clamp would undo the fit next frame.
     style.min_scale = Some(TOKENS.sankey_min_scale);
@@ -1370,11 +1594,13 @@ mod tests {
                 coverage: Some(0.1),
                 bottleneck: true,
                 quote_label: "1.00 ISK".to_string(),
+                material_detail: "Deficit · 90 needed".to_string(),
             },
         );
         let highlighted: HashSet<i64> = [34].into_iter().collect();
         let mut viewer = SankeyViewer {
             display: &display,
+            industry: false,
             ribbons: &[],
             bottleneck_targets: HashSet::new(),
             highlighted_type_ids: &highlighted,
@@ -1412,6 +1638,7 @@ mod tests {
         max_width: 14.0,
         scale: 3.2,
         segments: 14,
+        route_skipped_ranks: false,
     };
 
     fn fixture() -> IndustryRef {
