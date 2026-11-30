@@ -224,17 +224,21 @@ pub fn isk_color(amount: f64) -> egui::Color32 {
     }
 }
 
-/// One aligned section of a pane. Small readouts inside it use the raised card surface.
-pub fn card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+/// Frame shared by standalone sections and aligned dashboard rows.
+pub(super) fn card_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(theme::BG_PANEL)
         .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
         .corner_radius(egui::CornerRadius::same(super::tokens::TOKENS.radius_card))
         .inner_margin(egui::Margin::symmetric(12, 8))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            add_contents(ui);
-        });
+}
+
+/// One aligned section of a pane. Small readouts inside it use the raised card surface.
+pub fn card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    card_frame().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        add_contents(ui);
+    });
 }
 
 /// Compact KPI tile with a muted uppercase-style label and large colored value.
