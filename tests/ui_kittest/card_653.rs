@@ -12,6 +12,62 @@ use mimir::app::state::View;
 use crate::harness;
 
 #[test]
+fn command_deck_card_edges_align_at_both_window_sizes() {
+    use egui::epaint::ClippedShape;
+    use mimir::ui::tokens::TOKENS;
+
+    fn section_rect(shapes: &[ClippedShape], heading: &str) -> egui::Rect {
+        let title = shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == heading => Some(text.pos),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing section {heading}"));
+        shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(frame)
+                    if frame.fill == TOKENS.bg_panel && frame.rect.contains(title) =>
+                {
+                    Some(frame.rect)
+                }
+                _ => None,
+            })
+            .min_by(|a, b| a.area().total_cmp(&b.area()))
+            .expect("section surface")
+    }
+
+    for size in harness::VIEWPORTS {
+        let mut app = harness::shell_harness(harness::demo_app(), size);
+        harness::show_view(&mut app, View::Dashboard);
+        let shapes = &app.output().shapes;
+        let [skills, wallet, jobs, fronts, recent] = [
+            "Skill queue & hull unlocks",
+            "Net worth & wallet velocity",
+            "Active operations & mining",
+            "Campaigns — Contested Frontlines",
+            "Recent combat encounters",
+        ]
+        .map(|heading| section_rect(shapes, heading));
+        let aligned = |a: f32, b: f32| (a - b).abs() <= 1.0;
+        assert!(skills.right() < wallet.left() && wallet.right() < jobs.left());
+        for sibling in [wallet, jobs] {
+            assert!(aligned(skills.top(), sibling.top()));
+            assert!(aligned(skills.bottom(), sibling.bottom()));
+            assert!(aligned(skills.width(), sibling.width()));
+        }
+        assert!(aligned(fronts.left(), skills.left()) && aligned(fronts.right(), wallet.right()));
+        assert!(aligned(recent.left(), jobs.left()) && aligned(recent.right(), jobs.right()));
+        assert!(aligned(fronts.top(), recent.top()) && fronts.top() > skills.bottom());
+        assert!(aligned(fronts.bottom(), recent.bottom()));
+        assert!(jobs.right() <= size.0);
+        // The fixture roster and activity rail both fit on the first screen.
+        assert!(fronts.bottom() < size.1);
+    }
+}
+
+#[test]
 fn raw_eve_id_detector_matches_only_raw_patterns() {
     assert!(harness::contains_raw_eve_id("#90000001"));
     assert!(harness::contains_raw_eve_id("Item #34"));

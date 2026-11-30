@@ -55,6 +55,7 @@ use crate::skills::plans::{apply_demo_action, DemoApplyOutcome, SkillPlan, Skill
 use crate::storage::db;
 use crate::storage::repositories::{self, CharacterRow, TokenMetaRow};
 use crate::ui;
+use crate::ui::tokens::TOKENS;
 use crate::EsiClient;
 
 /// Live backends constructed in `src/main.rs` and handed to the shell.
@@ -1918,12 +1919,17 @@ impl MimirApp {
                 state.combat_aar.ai_key_present
             );
         }
-        // Background Dogma warm-up (#648 repair): the shared
-        // OnceLock catalogue parses off-thread; Mining reads the
-        // landed handle and shows a loading label until then.
+        // Parse the shared catalogue off-thread. Wake the shell when the
+        // handle lands so views can read it without blocking startup.
         let (dogma_tx, dogma_receiver) = std::sync::mpsc::channel();
+        let wake = tx.clone();
         std::thread::spawn(move || {
-            let _ = dogma_tx.send(crate::fitting::dogma_catalogue::shared_bundled_dogma());
+            if dogma_tx
+                .send(crate::fitting::dogma_catalogue::shared_bundled_dogma())
+                .is_ok()
+            {
+                wake.request_repaint();
+            }
         });
         let last_active_id = state.active_character_id;
         let last_active_generation = state.active_character_generation;
@@ -2194,23 +2200,23 @@ impl MimirApp {
         }
     }
 
-    /// Drain a landed background Dogma catalogue before
-    /// parking, so a pop-out-only Fittings/Combat AAR
-    /// frame never waits on a dock pane that is showing
-    /// the popped-out placeholder.
-    fn poll_dogma_for_popouts(&mut self) {
-        if self.dogma_catalogue.is_none() {
-            if let Some(receiver) = &self.dogma_receiver {
-                if let Ok(landed) = receiver.try_recv() {
-                    tracing::debug!(
-                        "[FITTING] shared dogma catalogue landed for pop-out ready={}",
-                        landed.is_some()
-                    );
-                    self.dogma_load_failed = landed.is_none();
-                    self.dogma_catalogue = landed;
-                }
-            }
-        }
+    /// Land the background catalogue before any docked or detached view renders.
+    fn poll_dogma_catalogue(&mut self) -> bool {
+        let Some(landed) = self
+            .dogma_receiver
+            .as_ref()
+            .and_then(|receiver| receiver.try_recv().ok())
+        else {
+            return false;
+        };
+        tracing::debug!(
+            "[UI] shared Dogma catalogue landed ready={}",
+            landed.is_some()
+        );
+        self.dogma_receiver = None;
+        self.dogma_load_failed = landed.is_none();
+        self.dogma_catalogue = landed;
+        true
     }
 
     /// Move the shared state back out of the bridge
@@ -2278,7 +2284,6 @@ impl MimirApp {
             return;
         }
         // Prepare shared inputs the parked render needs.
-        self.poll_dogma_for_popouts();
         if self.state.viewports.is_detached(View::StarMap) && !self.starmap_load_failed {
             self.ensure_starmap_universe();
         }
@@ -7664,12 +7669,7 @@ impl MimirApp {
 
     fn apply_keys(&mut self, actions: KeyActions) {
         if actions.toggle_quick_sight {
-            let opening = !self.quick_sight.open;
-            self.quick_sight.toggle();
-            if opening {
-                self.rebuild_quick_sight_index();
-            }
-            tracing::debug!("[UI] Quick-Sight toggled open={}", self.quick_sight.open);
+            self.toggle_quick_sight();
         }
         if let Some(workspace) = actions.switch_workspace {
             self.activate_workspace(workspace);
@@ -7688,6 +7688,14 @@ impl MimirApp {
             tracing::debug!("[UI] keyboard focus-search requested");
             self.state.focus_search = true;
         }
+    }
+
+    fn toggle_quick_sight(&mut self) {
+        self.quick_sight.toggle();
+        if self.quick_sight.open {
+            self.rebuild_quick_sight_index();
+        }
+        tracing::debug!("[UI] Quick-Sight toggled open={}", self.quick_sight.open);
     }
 
     fn needs_tick(&self) -> bool {
@@ -7786,7 +7794,513 @@ fn queue_has_unfinished_skill(
     })
 }
 
+fn chrome_hairline() -> egui::Stroke {
+    egui::Stroke::new(1.0, TOKENS.stroke_hairline)
+}
+
+fn chrome_heading(ui: &mut egui::Ui, title: &str) {
+    ui.label(
+        egui::RichText::new(title)
+            .size(TOKENS.typography.small)
+            .strong()
+            .color(TOKENS.brass_sight),
+    );
+}
+
+fn paint_chrome_text(ui: &egui::Ui, text: &str, rect: egui::Rect, size: f32, ink: egui::Color32) {
+    let galley = egui::WidgetText::from(egui::RichText::new(text).color(ink)).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        rect.width().max(0.0),
+        egui::FontId::proportional(size),
+    );
+    ui.painter().galley(
+        egui::pos2(rect.left(), rect.center().y - galley.size().y / 2.0),
+        galley,
+        ink,
+    );
+}
+
+fn compact_rail_balance(balance: f64) -> String {
+    let magnitude = balance.abs();
+    if magnitude >= 1_000_000_000.0 {
+        format!("{:.1}B", balance / 1_000_000_000.0)
+    } else if magnitude >= 1_000_000.0 {
+        format!("{:.1}M", balance / 1_000_000.0)
+    } else if magnitude >= 1_000.0 {
+        format!("{:.1}K", balance / 1_000.0)
+    } else {
+        crate::ui::widgets::format_isk(balance)
+    }
+}
+
+fn paint_shortcut(ui: &egui::Ui, shortcut: &str, inset: egui::Rect) -> f32 {
+    let command_key = shortcut.strip_prefix('⌘');
+    let painter = ui.painter();
+    let key = painter.layout_no_wrap(
+        command_key.unwrap_or(shortcut).to_owned(),
+        egui::FontId::monospace(TOKENS.typography.small),
+        TOKENS.brass_sight,
+    );
+    let command_width = if command_key.is_some() { 13.0 } else { 0.0 };
+    let key_rect = egui::Align2::RIGHT_CENTER
+        .align_size_within_rect(key.size() + egui::vec2(8.0 + command_width, 2.0), inset);
+    painter.rect_stroke(key_rect, 4.0, chrome_hairline(), egui::StrokeKind::Inside);
+    if command_key.is_some() {
+        // The bundled fonts lack the Command glyph. Draw the loops and
+        // connecting strokes so the same shortcut renders on every host.
+        let center = egui::pos2(key_rect.left() + 9.5, key_rect.center().y);
+        let ink = egui::Stroke::new(1.0, TOKENS.brass_sight);
+        for offset in [-1.8, 1.8] {
+            painter.hline(center.x - 3.3..=center.x + 3.3, center.y + offset, ink);
+            painter.vline(center.x + offset, center.y - 3.3..=center.y + 3.3, ink);
+            for other in [-3.3, 3.3] {
+                painter.circle_stroke(center + egui::vec2(offset.signum() * 3.3, other), 1.5, ink);
+            }
+        }
+    }
+    painter.galley(
+        egui::pos2(
+            key_rect.left() + 4.0 + command_width,
+            key_rect.center().y - key.size().y / 2.0,
+        ),
+        key,
+        TOKENS.brass_sight,
+    );
+    key_rect.width() + 6.0
+}
+
+fn chrome_row(
+    ui: &mut egui::Ui,
+    size: egui::Vec2,
+    label: &str,
+    shortcut: &str,
+    selected: Option<bool>,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    response.widget_info(|| match selected {
+        Some(selected) => egui::WidgetInfo::selected(
+            egui::accesskit::Role::Button,
+            ui.is_enabled(),
+            selected,
+            label,
+        ),
+        None => egui::WidgetInfo::labeled(egui::accesskit::Role::Button, ui.is_enabled(), label),
+    });
+    if !shortcut.is_empty() {
+        ui.ctx().accesskit_node_builder(response.id, |node| {
+            node.set_keyboard_shortcut(shortcut.replace('⌘', "Command+"));
+        });
+    }
+
+    let (fill, border, ink) = if selected == Some(true) {
+        (
+            TOKENS.brass_tint(),
+            egui::Stroke::new(1.0, TOKENS.brass_sight.gamma_multiply(0.55)),
+            TOKENS.brass_sight,
+        )
+    } else if response.hovered() || response.has_focus() {
+        (TOKENS.bg_hover, chrome_hairline(), TOKENS.text_primary)
+    } else if selected.is_none() {
+        (TOKENS.bg_abyss, chrome_hairline(), TOKENS.text_muted)
+    } else {
+        (
+            egui::Color32::TRANSPARENT,
+            egui::Stroke::NONE,
+            TOKENS.text_muted,
+        )
+    };
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        TOKENS.radius_control,
+        fill,
+        border,
+        egui::StrokeKind::Inside,
+    );
+
+    let inset = rect.shrink2(egui::vec2(8.0, 0.0));
+    let shortcut_width = if shortcut.is_empty() {
+        0.0
+    } else {
+        paint_shortcut(ui, shortcut, inset)
+    };
+    let font_size = if selected.is_some() {
+        TOKENS.typography.body
+    } else {
+        TOKENS.typography.small
+    };
+    paint_chrome_text(
+        ui,
+        label,
+        inset.with_max_x(inset.right() - shortcut_width),
+        font_size,
+        ink,
+    );
+    response
+}
+
+fn pilot_card(
+    ui: &mut egui::Ui,
+    name: &str,
+    summary: Option<&crate::app::state::CharacterSummary>,
+    selected: bool,
+) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 46.0), egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::accesskit::Role::Button,
+            ui.is_enabled(),
+            selected,
+            name,
+        )
+    });
+    let painter = ui.painter();
+    let (fill, border, avatar_ink) = if selected {
+        (
+            TOKENS.brass_tint(),
+            egui::Stroke::new(1.0, TOKENS.brass_sight),
+            TOKENS.brass_sight,
+        )
+    } else if response.hovered() || response.has_focus() {
+        (TOKENS.bg_hover, chrome_hairline(), TOKENS.cyan_telemetry)
+    } else {
+        (
+            egui::Color32::TRANSPARENT,
+            egui::Stroke::NONE,
+            TOKENS.cyan_telemetry,
+        )
+    };
+    painter.rect(
+        rect,
+        TOKENS.radius_card,
+        fill,
+        border,
+        egui::StrokeKind::Inside,
+    );
+    let center = egui::pos2(rect.left() + 22.0, rect.center().y);
+    painter.circle(
+        center,
+        14.0,
+        TOKENS.bg_panel,
+        egui::Stroke::new(1.0, avatar_ink),
+    );
+    let initials: String = name
+        .split_whitespace()
+        .filter_map(|word| word.chars().next())
+        .take(2)
+        .flat_map(char::to_uppercase)
+        .collect();
+    painter.text(
+        center,
+        egui::Align2::CENTER_CENTER,
+        initials,
+        egui::FontId::proportional(TOKENS.typography.small),
+        avatar_ink,
+    );
+
+    let left = rect.left() + 44.0;
+    let right = rect.right() - 7.0;
+    let balance = summary
+        .and_then(|summary| summary.balance)
+        .filter(|value| value.is_finite());
+    let ship = summary
+        .and_then(|summary| summary.ship_name.as_deref())
+        .unwrap_or("Ship unknown");
+    // detail_summary_names formats custom ship names as "name (hull)".
+    // The rail has room for the hull; the tooltip retains the full name.
+    let hull = ship
+        .strip_suffix(')')
+        .and_then(|name| name.rsplit_once(" ("))
+        .map_or(ship, |(_, hull)| hull);
+    let mut ship_right = right;
+    if let Some(balance) = balance {
+        let balance = painter.text(
+            egui::pos2(right, rect.center().y + 9.0),
+            egui::Align2::RIGHT_CENTER,
+            compact_rail_balance(balance),
+            egui::FontId::monospace(TOKENS.typography.small),
+            TOKENS.brass_sight,
+        );
+        ship_right = balance.left() - 6.0;
+    }
+    for (text, right, y, size, ink) in [
+        (
+            name,
+            right,
+            -8.0,
+            TOKENS.typography.body,
+            TOKENS.text_primary,
+        ),
+        (
+            hull,
+            ship_right,
+            9.0,
+            TOKENS.typography.small,
+            TOKENS.text_muted,
+        ),
+    ] {
+        paint_chrome_text(
+            ui,
+            text,
+            egui::Rect::from_min_max(
+                egui::pos2(left, rect.center().y + y),
+                egui::pos2(right.max(left), rect.center().y + y),
+            ),
+            size,
+            ink,
+        );
+    }
+    let detail = match balance {
+        Some(balance) => format!("{ship} · {}", ui::widgets::format_isk(balance)),
+        None => ship.to_owned(),
+    };
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_description(&detail);
+    });
+    response.on_hover_text(format!("{name} · {detail}"))
+}
+
 impl MimirApp {
+    fn show_instrument_bar(&mut self, ui: &mut egui::Ui) {
+        let width = ui.available_width();
+        let (_, rect) = ui.allocate_space(egui::vec2(width, 28.0));
+        let drag_response = ui.interact(
+            rect,
+            ui.scope_id().with("top_bar_window_drag"),
+            egui::Sense::CLICK | egui::Sense::DRAG,
+        );
+        if drag_response.drag_started() {
+            tracing::debug!("[UI] top bar drag started; requesting window drag");
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        if drag_response.double_clicked() {
+            let maximized = ui.ctx().input(|i| i.viewport().maximized).unwrap_or(false);
+            tracing::debug!(
+                "[UI] top bar double-click toggling maximized={}",
+                !maximized
+            );
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+        }
+        let mut brand = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("instrument_brand")
+                .max_rect(rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        // The frame already reserves 12 points at either edge.
+        brand.add_space((ui::theme::traffic_light_inset() - 12.0).max(0.0));
+        chrome_heading(&mut brand, "ALIDADE");
+        if self.state.demo {
+            ui::widgets::badge(&mut brand, "DEMO", TOKENS.warning_bg, TOKENS.warning);
+        }
+        if self.state.offline {
+            ui::widgets::badge(&mut brand, "OFFLINE", TOKENS.negative_bg, TOKENS.negative);
+        }
+
+        let mut telemetry = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("instrument_telemetry")
+                .max_rect(rect)
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+        );
+        let refresh = if self.state.refresh_requested {
+            "Refresh pending"
+        } else {
+            "Refresh"
+        };
+        if telemetry
+            .button(egui::RichText::new(refresh).size(TOKENS.typography.small))
+            .on_hover_text("Refresh (Ctrl+R)")
+            .clicked()
+        {
+            self.state.request_refresh("top-bar button");
+        }
+        if width >= 600.0 {
+            let logs = if self.state.daemon_status == "Watching EVE logs" {
+                "Logs live"
+            } else if self.state.demo || !self.state.daemon_logs_enabled {
+                "Logs off"
+            } else {
+                "Logs idle"
+            };
+            if telemetry
+                .button(egui::RichText::new(logs).size(TOKENS.typography.small))
+                .on_hover_text(&self.state.daemon_status)
+                .clicked()
+            {
+                tracing::debug!("[UI] log watcher status opened Settings");
+                self.activate_view(View::Settings);
+            }
+        }
+        if width >= 900.0 {
+            let sde = if self.state.sde_build_number > 0 {
+                format!("SDE {}", self.state.sde_build_number)
+            } else {
+                "SDE bundled".to_owned()
+            };
+            ui::widgets::badge(&mut telemetry, &sde, TOKENS.bg_panel, TOKENS.text_muted);
+            if !self.state.demo {
+                let ai_route = match self.state.combat_aar.ai_mode {
+                    crate::ai::AiMode::Local => "AI local",
+                    crate::ai::AiMode::Byok => "AI keychain",
+                };
+                ui::widgets::badge(&mut telemetry, ai_route, TOKENS.bg_panel, TOKENS.text_muted);
+            }
+            let status = &self.state.status_message;
+            if !status.is_empty() && !(self.state.demo && status.starts_with("Demo mode:")) {
+                telemetry
+                    .add_sized(
+                        [120.0, 24.0],
+                        egui::Label::new(
+                            egui::RichText::new(status)
+                                .size(TOKENS.typography.small)
+                                .color(TOKENS.text_muted),
+                        )
+                        .truncate()
+                        .selectable(false),
+                    )
+                    .on_hover_text(status);
+            }
+        }
+        let left = brand.min_rect().right() + 12.0;
+        let right = telemetry.min_rect().left() - 12.0;
+        let center_x = rect.center().x;
+        let centered_width = 2.0 * (center_x - left).min(right - center_x);
+        let (center_x, width) = if centered_width >= 160.0 {
+            (center_x, centered_width.min(340.0))
+        } else {
+            ((left + right) / 2.0, (right - left).min(340.0))
+        };
+        if width >= 80.0 {
+            let search_rect = egui::Rect::from_center_size(
+                egui::pos2(center_x, rect.center().y),
+                egui::vec2(width, rect.height()),
+            );
+            let mut search = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt("instrument_search")
+                    .max_rect(search_rect),
+            );
+            let label = if width >= 260.0 {
+                "Sight ship, solar system, blueprint…"
+            } else {
+                "Quick-Sight"
+            };
+            if chrome_row(&mut search, search_rect.size(), label, "⌘K", None)
+                .on_hover_text("Open Quick-Sight (Cmd+K)")
+                .clicked()
+            {
+                self.toggle_quick_sight();
+            }
+        }
+        let content = ui.max_rect();
+        ui.painter().hline(
+            (content.left() - 12.0)..=(content.right() + 12.0),
+            rect.bottom() + 6.5,
+            chrome_hairline(),
+        );
+    }
+
+    fn show_navigation_rail(&mut self, ui: &mut egui::Ui) {
+        let rail = ui.max_rect();
+        let (body, footer) = rail.split_top_bottom_at_y(rail.bottom() - 30.0);
+        egui::ScrollArea::vertical()
+            .id_salt("navigation_rail_scroll")
+            .max_height((body.height() - ui.spacing().item_spacing.y).max(0.0))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                chrome_heading(ui, "Pilots");
+                if self.state.characters.is_empty() {
+                    ui.label(egui::RichText::new("No pilots linked").color(TOKENS.text_muted));
+                    if ui.button("Add character (EVE SSO)").clicked() {
+                        tracing::info!("[AUTH] add-character requested from rail");
+                        self.state.login_requested = true;
+                        self.activate_view(View::Characters);
+                    }
+                    if ui
+                        .add_enabled(!self.state.auth.is_busy(), egui::Button::new("Try demo"))
+                        .clicked()
+                    {
+                        tracing::info!("[DEMO] demo requested from rail");
+                        self.state.demo = true;
+                        crate::demo::data::seed_demo_state(&mut self.state);
+                    }
+                }
+                let mut pilot = None;
+                for character in &self.state.characters {
+                    let id = character.character_id;
+                    let selected = self.state.active_character_id == Some(id);
+                    if pilot_card(ui, &character.name, self.state.summaries.get(&id), selected)
+                        .clicked()
+                    {
+                        pilot = Some(id);
+                    }
+                }
+                if let Some(id) = pilot {
+                    tracing::debug!("[UI] pilot selected from navigation rail");
+                    self.state.set_active_character(id);
+                }
+                ui.add_space(8.0);
+                chrome_heading(ui, "Workspaces");
+                for workspace in ui::tiles::Workspace::ALL {
+                    if chrome_row(
+                        ui,
+                        egui::vec2(ui.available_width(), 29.0),
+                        workspace.label(),
+                        &format!("⌘{}", workspace.index() + 1),
+                        Some(self.active_workspace == workspace),
+                    )
+                    .clicked()
+                    {
+                        self.activate_workspace(workspace);
+                    }
+                }
+                ui.add_space(4.0);
+                egui::CollapsingHeader::new("All views")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        for view in View::ALL {
+                            let key = view_key_hint(view);
+                            if chrome_row(
+                                ui,
+                                egui::vec2(ui.available_width(), 28.0),
+                                view.label(),
+                                if key == "·" { "" } else { key },
+                                Some(self.state.view == view),
+                            )
+                            .clicked()
+                            {
+                                self.activate_view(view);
+                            }
+                        }
+                    });
+            });
+
+        let mut footer_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("navigation_rail_footer")
+                .max_rect(footer),
+        );
+        egui::Frame::new()
+            .fill(TOKENS.bg_abyss)
+            .stroke(chrome_hairline())
+            .corner_radius(TOKENS.radius_control)
+            .inner_margin(egui::Margin::symmetric(8, 4))
+            .show(&mut footer_ui, |ui| {
+                ui.set_min_height(ui.available_height());
+                ui.set_min_width(ui.available_width());
+                chrome_heading(ui, "Zero Raw IDs · Honest Math");
+            });
+        ui.painter().vline(
+            rail.right() + 9.5,
+            (rail.top() - 10.0)..=(rail.bottom() + 10.0),
+            chrome_hairline(),
+        );
+    }
+
     /// Whole-shell frame body; extracted so headless tests can drive it
     /// without constructing an `eframe::Frame` (its fields are crate-private).
     fn show_shell(&mut self, ui: &mut egui::Ui) {
@@ -7797,7 +8311,8 @@ impl MimirApp {
         // reclaim it before anything reads state.
         self.reclaim_popout_state();
         self.demo_mode = self.state.demo;
-        let background_landed = self.drain_requests();
+        let catalogue_landed = self.poll_dogma_catalogue();
+        let background_landed = self.drain_requests() || catalogue_landed;
         self.demo_mode = self.state.demo;
         // Deferred pop-outs repaint only on their own
         // events: wake each detached window explicitly
@@ -7843,78 +8358,13 @@ impl MimirApp {
         }
 
         let bar_frame = egui::Frame::new()
-            .fill(ui::theme::BG_PANEL)
-            .stroke(egui::Stroke::new(1.0_f32, ui::theme::BORDER_SUBTLE))
-            .inner_margin(egui::Margin::symmetric(14, 8));
+            .fill(TOKENS.bg_deck)
+            .inner_margin(egui::Margin::symmetric(12, 7));
 
-        egui::Panel::top("top_bar").frame(bar_frame).show(ui, |ui| {
-            // Drag/maximize on the empty top-bar area (macOS hides the
-            // native titlebar); widgets drawn afterwards keep their clicks.
-            let drag_response = ui.interact(
-                ui.available_rect_before_wrap(),
-                ui.scope_id().with("top_bar_window_drag"),
-                egui::Sense::click_and_drag(),
-            );
-            if drag_response.drag_started() {
-                tracing::debug!("[UI] top bar drag started; requesting window drag");
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
-            }
-            if drag_response.double_clicked() {
-                let maximized = ui.ctx().input(|i| i.viewport().maximized).unwrap_or(false);
-                tracing::debug!(
-                    "[UI] top bar double-click toggling maximized={}",
-                    !maximized
-                );
-                ui.ctx()
-                    .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
-            }
-            ui.horizontal(|ui| {
-                ui.add_space(ui::theme::traffic_light_inset());
-                ui.label(
-                    egui::RichText::new("ALIDADE")
-                        .size(ui::tokens::TOKENS.typography.heading)
-                        .strong()
-                        .color(ui::theme::ACCENT_BRASS),
-                );
-                if self.state.demo {
-                    ui::widgets::badge(ui, "DEMO", ui::theme::WARNING_BG, ui::theme::WARNING);
-                }
-                if self.state.offline {
-                    ui::widgets::badge(ui, "OFFLINE", ui::theme::NEGATIVE_BG, ui::theme::NEGATIVE);
-                }
-                if let Some(active) = self.state.active_character() {
-                    ui::widgets::badge(
-                        ui,
-                        &format!("Active: {}", active.name),
-                        ui::theme::BG_CARD_ALT,
-                        ui::theme::TEXT_PRIMARY,
-                    );
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Refresh (Ctrl+R)").clicked() {
-                        self.state.request_refresh("top-bar button");
-                    }
-                    if ui.button("Quick-Sight (Cmd+K)").clicked() {
-                        self.quick_sight.toggle();
-                        if self.quick_sight.open {
-                            self.rebuild_quick_sight_index();
-                        }
-                    }
-                    if !self.state.status_message.is_empty() {
-                        ui.label(
-                            egui::RichText::new(&self.state.status_message)
-                                .size(ui::tokens::TOKENS.typography.small)
-                                .color(ui::theme::TEXT_SECONDARY),
-                        );
-                    }
-                });
-            });
-        });
-
-        let sidebar_frame = egui::Frame::new()
-            .fill(ui::theme::BG_PANEL)
-            .stroke(egui::Stroke::new(1.0_f32, ui::theme::BORDER_SUBTLE))
-            .inner_margin(egui::Margin::symmetric(12, 12));
+        egui::Panel::top("top_bar")
+            .frame(bar_frame)
+            .show_separator_line(false)
+            .show(ui, |ui| self.show_instrument_bar(ui));
 
         if let Some(suggestion) = self.state.clipboard_suggestion.clone() {
             let text = match &suggestion {
@@ -7945,153 +8395,19 @@ impl MimirApp {
         }
 
         egui::Panel::left("character_rail")
-            .default_size(210.0)
+            .exact_size(210.0)
             .resizable(false)
-            .frame(sidebar_frame)
-            .show(ui, |ui| {
-                ui.label(
-                    egui::RichText::new("CHARACTERS")
-                        .size(ui::tokens::TOKENS.typography.small)
-                        .strong()
-                        .color(ui::theme::TEXT_SECONDARY),
-                );
-                ui.add_space(4.0);
-                if self.state.characters.is_empty() {
-                    ui.label(
-                        egui::RichText::new("No characters yet.").color(ui::theme::TEXT_SECONDARY),
-                    );
-                    if ui.button("Add character (EVE SSO)").clicked() {
-                        tracing::info!("[AUTH] add-character requested from rail");
-                        self.state.login_requested = true;
-                        self.state.switch_view(View::Characters);
-                    }
-                    if ui
-                        .add_enabled(!self.state.auth.is_busy(), egui::Button::new("Try demo"))
-                        .clicked()
-                    {
-                        tracing::info!("[DEMO] demo requested from rail");
-                        self.state.demo = true;
-                        crate::demo::data::seed_demo_state(&mut self.state);
-                    }
-                } else {
-                    let rows: Vec<(i64, String)> = self
-                        .state
-                        .characters
-                        .iter()
-                        .map(|c| (c.character_id, c.name.clone()))
-                        .collect();
-                    ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
-                        for (id, name) in rows {
-                            let selected = self.state.active_character_id == Some(id);
-                            if ui.selectable_label(selected, &name).clicked() {
-                                self.state.set_active_character(id);
-                            }
-                        }
-                    });
-                    ui.add_space(2.0);
-                    ui.label(
-                        egui::RichText::new("PageUp/PageDown switches character.")
-                            .size(ui::tokens::TOKENS.typography.small)
-                            .color(ui::theme::TEXT_SECONDARY),
-                    );
-                }
-                ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new("WORKSPACES (CMD+1-4)")
-                        .size(ui::tokens::TOKENS.typography.small)
-                        .strong()
-                        .color(ui::theme::TEXT_SECONDARY),
-                );
-                ui.add_space(4.0);
-                let mut clicked_workspace: Option<ui::tiles::Workspace> = None;
-                ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
-                    for workspace in ui::tiles::Workspace::ALL {
-                        let selected = self.active_workspace == workspace;
-                        if ui.selectable_label(selected, workspace.label()).clicked() {
-                            clicked_workspace = Some(workspace);
-                        }
-                    }
-                });
-                if let Some(workspace) = clicked_workspace {
-                    self.activate_workspace(workspace);
-                }
-                ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new("VIEWS (KEYS 1-9, 0, E)")
-                        .size(ui::tokens::TOKENS.typography.small)
-                        .strong()
-                        .color(ui::theme::TEXT_SECONDARY),
-                );
-                ui.add_space(4.0);
-                let mut clicked_view: Option<View> = None;
-                ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
-                    for view in View::ALL.iter() {
-                        let selected = self.state.view == *view;
-                        if ui
-                            .selectable_label(
-                                selected,
-                                format!("{}  {}", view_key_hint(*view), view.label()),
-                            )
-                            .clicked()
-                        {
-                            clicked_view = Some(*view);
-                        }
-                    }
-                });
-                if let Some(view) = clicked_view {
-                    self.activate_view(view);
-                }
-            });
-
-        let status_frame = egui::Frame::new()
-            .fill(ui::theme::BG_PANEL)
-            .stroke(egui::Stroke::new(1.0_f32, ui::theme::BORDER_SUBTLE))
-            .inner_margin(egui::Margin::symmetric(14, 6));
-
-        egui::Panel::bottom("status_bar")
-            .frame(status_frame)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(format!("View: {}", self.state.view.label()))
-                            .size(ui::tokens::TOKENS.typography.small)
-                            .color(ui::theme::TEXT_SECONDARY),
-                    );
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "Characters: {}",
-                            self.state.characters.len()
-                        ))
-                        .size(ui::tokens::TOKENS.typography.small)
-                        .color(ui::theme::TEXT_SECONDARY),
-                    );
-                    if self.state.refresh_requested {
-                        ui::widgets::badge(
-                            ui,
-                            "Refresh pending...",
-                            ui::theme::ACCENT_BLUE_FILL,
-                            ui::theme::ACCENT_CYAN,
-                        );
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            egui::RichText::new(
-                                "Keys: 1-9, 0, E views  |  Cmd+1-4 workspaces  |  Cmd+K Quick-Sight  |  Ctrl+R refresh  |  / search  |  PgUp/PgDn character",
-                            )
-                            .size(ui::tokens::TOKENS.typography.small)
-                            .color(ui::theme::TEXT_SECONDARY),
-                        );
-                    });
-                });
-            });
+            .frame(
+                egui::Frame::new()
+                    .fill(TOKENS.bg_deck)
+                    .inner_margin(egui::Margin::same(10)),
+            )
+            .show_separator_line(false)
+            .show(ui, |ui| self.show_navigation_rail(ui));
 
         let canvas_frame = egui::Frame::new()
-            .fill(ui::theme::BG_CANVAS)
-            .inner_margin(egui::Margin::same(16));
+            .fill(TOKENS.bg_abyss)
+            .inner_margin(egui::Margin::same(10));
 
         egui::CentralPanel::default()
             .frame(canvas_frame)
@@ -8102,17 +8418,38 @@ impl MimirApp {
                 self.ensure_tree(self.active_workspace);
                 let index = self.active_workspace.index();
                 if let Some(mut tree) = self.tiles_trees[index].take() {
+                    let previous_view = self.state.view;
                     let mut behavior = ViewBehavior {
                         app: self,
                         focused_view: None,
                     };
                     tree.ui(&mut behavior, ui);
+                    for id in tree.active_tiles() {
+                        if matches!(
+                            tree.tiles.get(id),
+                            Some(egui_tiles::Tile::Container(egui_tiles::Container::Tabs(_)))
+                        ) {
+                            if let Some(rect) = tree.tiles.rect(id) {
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    0.0,
+                                    chrome_hairline(),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                        }
+                    }
                     let focused = behavior.focused_view;
                     behavior.app.tiles_trees[index] = Some(tree);
-                    if let Some(view) = focused {
-                        if view != behavior.app.state.view {
-                            behavior.app.state.switch_view(view);
-                        }
+                    // The Dashboard links navigate from inside a pane. They take
+                    // precedence over the click that also focused their source.
+                    let requested_view = behavior.app.state.view;
+                    if requested_view != previous_view {
+                        tracing::debug!("[UI] pane requested view={}", requested_view.label());
+                        behavior.app.activate_view(requested_view);
+                        ui.ctx().request_repaint();
+                    } else if let Some(view) = focused.filter(|view| *view != previous_view) {
+                        behavior.app.state.switch_view(view);
                     }
                 }
             });
@@ -8188,89 +8525,99 @@ fn render_popout(ui: &mut egui::Ui, view: View, parked: &mut ParkedPopout) {
             view.label()
         );
     }
-    egui::Panel::top(format!("popout_bar_{}", view.label())).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new(view.label())
-                    .size(ui::tokens::TOKENS.typography.small)
-                    .color(ui::theme::TEXT_SECONDARY),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .button("Redock")
-                    .on_hover_text("Close this window and return the pane to the main window")
-                    .clicked()
-                {
-                    // No explicit Close command: the
-                    // redock flag makes the shell stop
-                    // showing this viewport next frame,
-                    // which closes it (and is correct in
-                    // embedded mode too, where this Ui is
-                    // the root viewport).
-                    tracing::info!("[UI] pop-out Redock clicked view={}", view.label());
-                    parked.state.viewports.redock(view);
-                }
+    egui::Panel::top(format!("popout_bar_{}", view.label()))
+        .frame(
+            egui::Frame::new()
+                .fill(TOKENS.bg_panel)
+                .stroke(chrome_hairline())
+                .inner_margin(egui::Margin::symmetric(10, 5)),
+        )
+        .show_separator_line(false)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                chrome_heading(ui, view.label());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .button("Redock")
+                        .on_hover_text("Close this window and return the pane to the main window")
+                        .clicked()
+                    {
+                        // No explicit Close command: the
+                        // redock flag makes the shell stop
+                        // showing this viewport next frame,
+                        // which closes it (and is correct in
+                        // embedded mode too, where this Ui is
+                        // the root viewport).
+                        tracing::info!("[UI] pop-out Redock clicked view={}", view.label());
+                        parked.state.viewports.redock(view);
+                    }
+                });
             });
         });
-    });
-    egui::CentralPanel::default().show(ui, |ui| {
-        egui::ScrollArea::vertical()
-            .id_salt(("popout", view.label()))
-            .show(ui, |ui| match view {
-                View::Fittings => ui::fittings::show(
-                    ui,
-                    &mut parked.state,
-                    &parked.resolver,
-                    parked.fitting_types.as_deref(),
-                    &parked.sde,
-                    &mut parked.portraits,
-                    parked.dogma.as_deref(),
-                    parked.dogma_load_failed,
-                    parked.gpu_formats,
-                ),
-                View::CombatAar => ui::combat_aar::show(
-                    ui,
-                    &mut parked.state,
-                    &parked.resolver,
-                    parked.fitting_types.as_deref(),
-                    parked.dogma.as_deref(),
-                    parked.gpu_formats,
-                ),
-                View::StarMap => {
-                    if parked.starmap_load_failed {
-                        ui.heading("Star Map");
-                        ui.label(
-                            "The bundled universe data failed to load, so the map is \
+    egui::CentralPanel::default()
+        .frame(
+            egui::Frame::new()
+                .fill(TOKENS.bg_panel)
+                .inner_margin(egui::Margin::same(10)),
+        )
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt(("popout", view.label()))
+                .show(ui, |ui| match view {
+                    View::Fittings => ui::fittings::show(
+                        ui,
+                        &mut parked.state,
+                        &parked.resolver,
+                        parked.fitting_types.as_deref(),
+                        &parked.sde,
+                        &mut parked.portraits,
+                        parked.dogma.as_deref(),
+                        parked.dogma_load_failed,
+                        parked.gpu_formats,
+                    ),
+                    View::CombatAar => ui::combat_aar::show(
+                        ui,
+                        &mut parked.state,
+                        &parked.resolver,
+                        parked.fitting_types.as_deref(),
+                        parked.dogma.as_deref(),
+                        parked.gpu_formats,
+                    ),
+                    View::StarMap => {
+                        if parked.starmap_load_failed {
+                            ui.heading("Star Map");
+                            ui.label(
+                                "The bundled universe data failed to load, so the map is \
                              unavailable in this session. Restart Alidade to try again.",
-                        );
-                    } else {
-                        let data = parked.starmap.as_ref().map(|(graph, picker)| {
-                            ui::starmap::StarMapData {
-                                graph,
-                                picker,
-                                gpu_formats: parked.gpu_formats,
-                                location_link: parked.location_link,
-                            }
-                        });
-                        ui::starmap::show(ui, &mut parked.state, data);
+                            );
+                        } else {
+                            let data = parked.starmap.as_ref().map(|(graph, picker)| {
+                                ui::starmap::StarMapData {
+                                    graph,
+                                    picker,
+                                    gpu_formats: parked.gpu_formats,
+                                    location_link: parked.location_link,
+                                }
+                            });
+                            ui::starmap::show(ui, &mut parked.state, data);
+                        }
                     }
-                }
-                View::Intel => ui::intel::show(ui, &mut parked.state),
-                // detach() admits only the four views
-                // above; anything else stays docked and
-                // can never reach this window.
-                _ => {
-                    ui.label("This view stays in the main window.");
-                }
-            });
-    });
+                    View::Intel => ui::intel::show(ui, &mut parked.state),
+                    // detach() admits only the four views
+                    // above; anything else stays docked and
+                    // can never reach this window.
+                    _ => {
+                        ui.label("This view stays in the main window.");
+                    }
+                });
+        });
 }
 
 /// `egui_tiles` behavior rendering each `View` pane with
 /// the shell's existing per-view dispatch. Panes scroll
 /// independently; a pointer press inside a pane records
-/// it as the focused view so `state.view` (keys, status
-/// bar, startup persistence) follows the dock focus.
+/// it as the focused view so `state.view` follows the
+/// dock focus for shortcuts and startup persistence.
 struct ViewBehavior<'a> {
     app: &'a mut MimirApp,
     focused_view: Option<View>,
@@ -8287,31 +8634,130 @@ impl egui_tiles::Behavior<View> for ViewBehavior<'_> {
         if ui.ui_contains_pointer() && ui.ctx().input(|i| i.pointer.any_pressed()) {
             self.focused_view = Some(view);
         }
+        let rect = ui.max_rect();
+        ui.painter().rect_filled(rect, 0.0, TOKENS.bg_panel);
+        let mut body = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("pane_body")
+                .accessibility_role(egui::Role::Group)
+                .accessibility_label(format!("{} pane", view.label()))
+                .max_rect(rect.shrink(10.0)),
+        );
         // A popped-out workspace renders only in its own
         // window (#656): the dock pane keeps its tiles
         // slot (layout persists untouched) and offers
         // the way back. Redocking restores this pane to
         // the real view on the next frame.
         if self.app.state.viewports.is_detached(view) {
-            ui.heading(view.label());
-            ui.label("This workspace is open in its own window.");
-            if ui
+            body.label("This workspace is open in its own window.");
+            if body
                 .button("Redock here")
                 .on_hover_text("Close the pop-out window and show the pane here again")
                 .clicked()
             {
+                tracing::debug!("[UI] dock pane requested redock view={}", view.label());
                 self.app.state.viewports.redock(view);
             }
             return egui_tiles::UiResponse::None;
         }
         egui::ScrollArea::vertical()
             .id_salt(("pane", view.label()))
-            .show(ui, |ui| self.app.show_view_pane(ui, view));
+            .show(&mut body, |ui| self.app.show_view_pane(ui, view));
         egui_tiles::UiResponse::None
     }
 
+    fn simplification_options(&self) -> egui_tiles::SimplificationOptions {
+        egui_tiles::SimplificationOptions {
+            all_panes_must_have_tabs: true,
+            ..Default::default()
+        }
+    }
+
+    fn gap_width(&self, _style: &egui::Style) -> f32 {
+        8.0
+    }
+
+    fn resize_stroke(&self, _style: &egui::Style, state: egui_tiles::ResizeState) -> egui::Stroke {
+        match state {
+            egui_tiles::ResizeState::Idle => egui::Stroke::NONE,
+            egui_tiles::ResizeState::Hovering => chrome_hairline(),
+            egui_tiles::ResizeState::Dragging => egui::Stroke::new(1.0, TOKENS.brass_sight),
+        }
+    }
+
+    fn tab_bar_height(&self, _style: &egui::Style) -> f32 {
+        28.0
+    }
+
+    fn tab_bar_color(&self, _visuals: &egui::Visuals) -> egui::Color32 {
+        TOKENS.bg_panel
+    }
+
+    fn tab_bar_hline_stroke(&self, _visuals: &egui::Visuals) -> egui::Stroke {
+        chrome_hairline()
+    }
+
+    fn tab_bg_color(
+        &self,
+        _visuals: &egui::Visuals,
+        _tiles: &egui_tiles::Tiles<View>,
+        _tile_id: egui_tiles::TileId,
+        state: &egui_tiles::TabState,
+    ) -> egui::Color32 {
+        if state.active {
+            TOKENS.bg_panel
+        } else {
+            egui::Color32::TRANSPARENT
+        }
+    }
+
+    fn tab_outline_stroke(
+        &self,
+        _visuals: &egui::Visuals,
+        _tiles: &egui_tiles::Tiles<View>,
+        _tile_id: egui_tiles::TileId,
+        state: &egui_tiles::TabState,
+    ) -> egui::Stroke {
+        if state.active {
+            chrome_hairline()
+        } else {
+            egui::Stroke::NONE
+        }
+    }
+
+    fn tab_text_color(
+        &self,
+        _visuals: &egui::Visuals,
+        _tiles: &egui_tiles::Tiles<View>,
+        _tile_id: egui_tiles::TileId,
+        state: &egui_tiles::TabState,
+    ) -> egui::Color32 {
+        if state.active {
+            TOKENS.brass_sight
+        } else {
+            TOKENS.text_muted
+        }
+    }
+
     fn tab_title_for_pane(&mut self, pane: &View) -> egui::WidgetText {
-        pane.label().into()
+        egui::RichText::new(pane.label())
+            .size(TOKENS.typography.small)
+            .color(ui::tokens::INHERIT_TEXT_COLOR)
+            .into()
+    }
+
+    fn on_tab_button(
+        &mut self,
+        tiles: &mut egui_tiles::Tiles<View>,
+        tile_id: egui_tiles::TileId,
+        response: egui::Response,
+    ) -> egui::Response {
+        if response.clicked() {
+            if let Some(egui_tiles::Tile::Pane(view)) = tiles.get(tile_id) {
+                self.focused_view = Some(*view);
+            }
+        }
+        response
     }
 }
 
@@ -8326,6 +8772,9 @@ impl MimirApp {
                 &self.sde,
                 &self.resolver,
                 &mut self.portrait_textures,
+                self.fitting_types
+                    .as_deref()
+                    .zip(self.dogma_catalogue.as_deref()),
             ),
             View::Characters => ui::characters::show(
                 ui,
@@ -8362,31 +8811,17 @@ impl MimirApp {
                 &self.resolver,
                 self.planet_schematics.as_deref(),
             ),
-            View::Fittings => {
-                if self.dogma_catalogue.is_none() {
-                    if let Some(receiver) = &self.dogma_receiver {
-                        if let Ok(landed) = receiver.try_recv() {
-                            tracing::debug!(
-                                "[FITTING] shared dogma catalogue landed ready={}",
-                                landed.is_some()
-                            );
-                            self.dogma_load_failed = landed.is_none();
-                            self.dogma_catalogue = landed;
-                        }
-                    }
-                }
-                ui::fittings::show(
-                    ui,
-                    &mut self.state,
-                    &self.resolver,
-                    self.fitting_types.as_deref(),
-                    &self.sde,
-                    &mut self.portrait_textures,
-                    self.dogma_catalogue.as_deref(),
-                    self.dogma_load_failed,
-                    self.wgpu_formats,
-                )
-            }
+            View::Fittings => ui::fittings::show(
+                ui,
+                &mut self.state,
+                &self.resolver,
+                self.fitting_types.as_deref(),
+                &self.sde,
+                &mut self.portrait_textures,
+                self.dogma_catalogue.as_deref(),
+                self.dogma_load_failed,
+                self.wgpu_formats,
+            ),
             View::Settings => ui::settings::show(ui, &mut self.state),
             View::Exploration => ui::exploration::show(ui, &mut self.state),
             View::Pantry => ui::pantry::show(
@@ -8395,50 +8830,22 @@ impl MimirApp {
                 &self.resolver,
                 &mut self.portrait_textures,
             ),
-            View::Mining => {
-                if self.dogma_catalogue.is_none() {
-                    if let Some(receiver) = &self.dogma_receiver {
-                        if let Ok(landed) = receiver.try_recv() {
-                            tracing::debug!(
-                                "[MINING] shared dogma catalogue landed ready={}",
-                                landed.is_some()
-                            );
-                            self.dogma_load_failed = landed.is_none();
-                            self.dogma_catalogue = landed;
-                        }
-                    }
-                }
-                ui::mining::show(
-                    ui,
-                    &mut self.state,
-                    &self.resolver,
-                    self.fitting_types.as_deref(),
-                    self.dogma_catalogue.as_deref(),
-                )
-            }
+            View::Mining => ui::mining::show(
+                ui,
+                &mut self.state,
+                &self.resolver,
+                self.fitting_types.as_deref(),
+                self.dogma_catalogue.as_deref(),
+            ),
             View::Corporation => ui::corporation::show(ui, &mut self.state, &self.resolver),
-            View::CombatAar => {
-                if self.dogma_catalogue.is_none() {
-                    if let Some(receiver) = &self.dogma_receiver {
-                        if let Ok(landed) = receiver.try_recv() {
-                            tracing::debug!(
-                                "[AAR] shared dogma catalogue landed ready={}",
-                                landed.is_some()
-                            );
-                            self.dogma_load_failed = landed.is_none();
-                            self.dogma_catalogue = landed;
-                        }
-                    }
-                }
-                ui::combat_aar::show(
-                    ui,
-                    &mut self.state,
-                    &self.resolver,
-                    self.fitting_types.as_deref(),
-                    self.dogma_catalogue.as_deref(),
-                    self.wgpu_formats,
-                )
-            }
+            View::CombatAar => ui::combat_aar::show(
+                ui,
+                &mut self.state,
+                &self.resolver,
+                self.fitting_types.as_deref(),
+                self.dogma_catalogue.as_deref(),
+                self.wgpu_formats,
+            ),
             View::StarMap => {
                 if self.starmap_load_failed {
                     ui.heading("Star Map");
@@ -12054,11 +12461,8 @@ mod tests {
 
     #[test]
     fn slash_focuses_only_the_focused_panes_search_box() {
-        // P2-2: with Fittings and Assets panes co-visible
-        // in Fitting & Hangar, '/' must focus the ACTIVE
-        // pane's search box, never whichever renders first.
-        // The focused widget id differs per pane, so the
-        // two scenarios must land on different ids.
+        // Each Fitting & Hangar tab must take '/' after it is activated.
+        // The focused widget id differs between the two views.
         fn focused_after_slash(view: View) -> Option<egui::Id> {
             let mut app = MimirApp::new(true, Arc::new(Mutex::new(Vec::new())), None, None);
             let ctx = egui::Context::default();
@@ -12089,32 +12493,115 @@ mod tests {
 
     #[test]
     fn top_bar_refresh_button_still_clickable_over_drag_area() {
-        let mut app = MimirApp::new(true, Arc::new(Mutex::new(Vec::new())), None, None);
-        let ctx = egui::Context::default();
-        let mut warmup = ctx.run_ui(shell_test_input(Vec::new()), |ui| {
-            app.show_shell(ui);
-        });
-        warmup.textures_delta.clear();
-        assert!(!app.state.refresh_requested);
-        let button_pos = egui::pos2(1210.0, 16.0);
-        for pressed in [true, false] {
-            let mut output = ctx.run_ui(
-                shell_test_input(vec![egui::Event::PointerButton {
-                    pos: button_pos,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: egui::Modifiers::default(),
-                }]),
-                |ui| {
-                    app.show_shell(ui);
-                },
-            );
-            output.textures_delta.clear();
-        }
+        use egui_kittest::kittest::Queryable;
+
+        let mut harness = shell_accesskit_harness(egui::vec2(1280.0, 800.0));
+        assert!(!harness.state().state.refresh_requested);
+        harness.get_by_label("Refresh").click();
+        // A subsequent frame consumes the request; the message records the
+        // demo refresh response even after the flag has been cleared.
+        harness.run_steps(2);
         assert!(
-            app.state.refresh_requested,
-            "Refresh button click must survive the top-bar drag area"
+            harness
+                .state()
+                .state
+                .status_message
+                .contains("no network refresh"),
+            "Refresh button click must survive the instrument bar drag area"
         );
+    }
+
+    fn shell_accesskit_harness(size: egui::Vec2) -> egui_kittest::Harness<'static, MimirApp> {
+        let app = MimirApp::new(true, Arc::new(Mutex::new(Vec::new())), None, None);
+        egui_kittest::Harness::builder()
+            .with_size(size)
+            .build_ui_state(|ui, app| app.show_shell(ui), app)
+    }
+
+    #[test]
+    fn quick_sight_button_is_centered_and_opens_from_instrument_bar() {
+        use egui_kittest::kittest::Queryable;
+
+        for width in [1280.0, 1440.0] {
+            let mut harness = shell_accesskit_harness(egui::vec2(width, 800.0));
+            let search = harness.get_by_label("Sight ship, solar system, blueprint…");
+            assert!((search.rect().center().x - width / 2.0).abs() <= 1.0);
+            search.click();
+            harness.run_steps(2);
+            let app = harness.state();
+            assert!(app.quick_sight.open && !app.quick_sight_index.is_empty());
+        }
+    }
+
+    #[test]
+    fn navigation_rail_keeps_footer_visible_when_all_views_expands() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut harness = shell_accesskit_harness(egui::vec2(1280.0, 800.0));
+        let footer = harness.get_by_label("Zero Raw IDs · Honest Math").rect();
+        assert!(
+            footer.bottom() <= 800.0 && footer.top() >= 750.0,
+            "{footer:?}"
+        );
+        assert!(harness.query_by_label("Mining").is_none());
+
+        harness.get_by_label("All views").click();
+        harness.run_steps(4);
+        assert!(harness.query_by_label("Mining").is_some());
+        assert_eq!(
+            footer,
+            harness.get_by_label("Zero Raw IDs · Honest Math").rect()
+        );
+    }
+
+    #[test]
+    fn pilot_card_switches_character_by_accesskit_name() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut harness = shell_accesskit_harness(egui::vec2(1280.0, 800.0));
+        let state = &harness.state().state;
+        let next = state
+            .characters
+            .iter()
+            .find(|row| Some(row.character_id) != state.active_character_id)
+            .expect("demo has multiple pilots");
+        let (id, name) = (next.character_id, next.name.clone());
+        harness
+            .get_all_by_role_and_label(egui::Role::Button, &name)
+            .find(|node| node.rect().right() <= 210.0)
+            .expect("pilot selector in navigation rail")
+            .click_accesskit();
+        harness.run_steps(2);
+        assert_eq!(harness.state().state.active_character_id, Some(id));
+    }
+
+    #[test]
+    fn dashboard_links_open_the_destination_pane_in_its_workspace() {
+        use egui_kittest::kittest::Queryable;
+        use ui::tiles::Workspace;
+
+        let mut harness = shell_accesskit_harness(egui::vec2(1280.0, 800.0));
+        for (label, view, workspace) in [
+            ("Open Wallet (key 4)", View::Wallet, Workspace::CommandDeck),
+            (
+                "Open Skills (key 3)",
+                View::Skills,
+                Workspace::ExplorationOps,
+            ),
+        ] {
+            harness.state_mut().activate_view(View::Dashboard);
+            harness.run_steps(2);
+            harness.get_by_label(label).click();
+            harness.run_steps(2);
+
+            let app = harness.state();
+            assert_eq!(app.state.view, view);
+            assert_eq!(app.active_workspace, workspace);
+            let tree = app.tiles_trees[workspace.index()].as_ref().unwrap();
+            assert!(tree.active_tiles().into_iter().any(|id| {
+                matches!(tree.tiles.get(id), Some(egui_tiles::Tile::Pane(pane)) if *pane == view)
+            }));
+        }
     }
 
     #[test]
@@ -12127,7 +12614,7 @@ mod tests {
         });
         warmup.textures_delta.clear();
 
-        let press_pos = egui::pos2(640.0, 16.0);
+        let press_pos = egui::pos2(340.0, 16.0);
         let mut press = ctx.run_ui(
             shell_test_input(vec![egui::Event::PointerButton {
                 pos: press_pos,
@@ -12142,7 +12629,7 @@ mod tests {
         press.textures_delta.clear();
 
         let mut saw_start_drag = false;
-        for moved in [egui::pos2(660.0, 16.0), egui::pos2(700.0, 16.0)] {
+        for moved in [egui::pos2(360.0, 16.0), egui::pos2(400.0, 16.0)] {
             let mut output = ctx.run_ui(
                 shell_test_input(vec![egui::Event::PointerMoved(moved)]),
                 |ui| {

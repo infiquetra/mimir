@@ -29,6 +29,16 @@
 
 ---
 
+## 2026-11-29
+
+### Command Deck rows need a common column width and gutter (#675)
+
+**Evidence.** The Wave 2 dashboard capture showed a 4.5-point edge mismatch. The native dashboard now derives both rows from the same three column widths. The headless test `command_deck_card_edges_align_at_both_window_sizes` checks the resulting painted frames at 1280×800 and 1440×900 with the production theme.
+
+**Mechanism.** Three equal columns consume two gutters. Dividing a second row into thirds after reserving just one gutter moves its vertical boundary by one third of a gutter. Text wrapping can also change a card’s height after its neighbor has already painted. The dashboard measures each row before finishing its frames, then uses the tallest body for every card in the row.
+
+**Generalizable rule.** Derive spanning cards from the tracks and gutters they cover. Test their rendered edges at supported window sizes.
+
 ## 2026-11-28
 
 ### A depth buffer nobody declared, a centroid in empty space, and goldens that enshrined both (#645 repair)

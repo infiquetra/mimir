@@ -123,12 +123,14 @@ fn wheel_provenance_popover_opens_with_methodology() {
 #[test]
 fn polar_provenance_popover_opens_with_methodology() {
     harness::warm_dogma();
-    // Taller than the golden viewports: the polar heading
-    // sits below the (now larger) wheel in the detail
-    // scroll area, and the Info click must land on-screen.
-    let size = (1600.0, 1200.0);
+    let size = harness::VIEWPORTS[1];
     let mut harness = harness::shell_harness(harness::demo_app(), size);
     harness::show_view(&mut harness, View::Fittings);
+    // The polar heading follows the wheel in the scrollable fitting pane.
+    harness
+        .get_by_label("About the polar envelope info")
+        .scroll_to_me();
+    harness.run_steps(8);
     harness
         .get_by_label("About the polar envelope info")
         .click();

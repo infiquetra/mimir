@@ -58,6 +58,7 @@ pub fn traffic_light_inset() -> f32 {
 /// on the egui context from [`TOKENS`].
 pub fn apply(ctx: &egui::Context) {
     let t = TOKENS;
+    ctx.set_theme(egui::Theme::Dark);
     let mut visuals = egui::Visuals::dark();
     visuals.dark_mode = true;
     visuals.override_text_color = Some(t.text_primary);

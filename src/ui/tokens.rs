@@ -20,6 +20,9 @@
 
 use egui::{Color32, FontId};
 
+/// egui substitutes the active tab's ink at paint time for this text-layout sentinel.
+pub const INHERIT_TEXT_COLOR: Color32 = Color32::PLACEHOLDER;
+
 /// Strict 3-size body typography plus tabular numerals.
 /// Sizes are points; `mono` backs every ISK, DPS, EHP,
 /// volume, and countdown readout (monospace digits are
@@ -257,7 +260,7 @@ pub struct DesignTokens {
 impl DesignTokens {
     /// Low-contrast background behind brass selection text and outlines.
     pub fn brass_tint(&self) -> Color32 {
-        self.bg_deck.lerp_to_gamma(self.brass_sight, 0.14)
+        self.bg_deck.lerp_to_gamma(self.brass_sight, 0.10)
     }
 
     /// The Astrometric palette. The only place in the
