@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use egui_kittest::kittest::NodeT;
-use egui_kittest::{Harness, SnapshotOptions};
+use egui_kittest::Harness;
 use mimir::app::state::View;
 use mimir::MimirApp;
 
@@ -97,8 +97,9 @@ pub fn snapshot_name(card: &str, view: View, size: (f32, f32)) -> String {
 
 /// Snapshot options anchored on `tests/snapshots` with the
 /// `kittest.toml` thresholds (0.6 YIQ, zero failed pixels).
-pub fn snapshot_options() -> SnapshotOptions {
-    SnapshotOptions::new().output_path("tests/snapshots")
+#[cfg(target_os = "linux")]
+pub fn snapshot_options() -> egui_kittest::SnapshotOptions {
+    egui_kittest::SnapshotOptions::new().output_path("tests/snapshots")
 }
 
 /// True when text looks like a raw EVE identifier: a `#<digits>`

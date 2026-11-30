@@ -23,6 +23,7 @@ scripts/sde/*.md5
 .serena/
 .neuralmind/
 graphify-out/
+/.reviews/
 .hermes/
 .remember/
 .codex/

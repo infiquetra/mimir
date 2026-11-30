@@ -49,7 +49,16 @@ fn apply_platform_chrome(viewport: egui::ViewportBuilder) -> egui::ViewportBuild
 
 /// Build native options; demo mode disables eframe window-state
 /// persistence so `--demo` writes no window geometry to disk.
-fn native_options(viewport: egui::ViewportBuilder, demo: bool) -> eframe::NativeOptions {
+fn native_options(
+    mut viewport: egui::ViewportBuilder,
+    demo: bool,
+    explicit_size: bool,
+) -> eframe::NativeOptions {
+    if explicit_size {
+        // eframe reads saved geometry even when persist_window is false.
+        // Sized runs share a separate app ID that never saves window geometry.
+        viewport = viewport.with_app_id("Alidade-sized");
+    }
     let mut options = eframe::NativeOptions {
         viewport,
         // 32-bit depth for the Star Map's depth-tested
@@ -58,9 +67,9 @@ fn native_options(viewport: egui::ViewportBuilder, demo: bool) -> eframe::Native
         depth_buffer: 32,
         ..Default::default()
     };
-    if demo {
+    if demo || explicit_size {
         options.persist_window = false;
-        tracing::debug!("[STARTUP] demo mode: eframe persist_window=false (no disk window state)");
+        tracing::debug!("[STARTUP] window persistence disabled for demo or explicitly sized run");
     }
     options
 }
@@ -88,6 +97,38 @@ fn parse_view_arg(args: &[String]) -> Option<View> {
         tracing::warn!("[STARTUP] ignoring unknown --view value {:?}", raw);
     }
     None
+}
+
+/// Parse the initial viewport size in logical pixels.
+fn parse_window_size_arg(args: &[String]) -> ([f32; 2], bool) {
+    const DEFAULT: [f32; 2] = [1280.0, 800.0];
+    let mut flags = args.iter().skip(1);
+    while let Some(arg) = flags.next() {
+        let value = if arg == "--window-size" {
+            flags.next().map(String::as_str)
+        } else if let Some(value) = arg.strip_prefix("--window-size=") {
+            Some(value)
+        } else {
+            continue;
+        };
+        let dimension = |s: &str| {
+            s.bytes()
+                .all(|b| b.is_ascii_digit())
+                .then(|| s.parse::<u16>().ok())
+                .flatten()
+        };
+        if let Some((width @ 640..=3840, height @ 480..=2160)) = value
+            .and_then(|s| s.split_once(['x', 'X']))
+            .and_then(|(w, h)| dimension(w).zip(dimension(h)))
+        {
+            tracing::debug!("[STARTUP] requested window size {width}x{height}");
+            return ([width.into(), height.into()], true);
+        }
+        tracing::warn!("[STARTUP] invalid or missing --window-size value; using 1280x800");
+        return (DEFAULT, true);
+    }
+    tracing::warn!("[STARTUP] --window-size omitted; using 1280x800");
+    (DEFAULT, false)
 }
 
 /// Writer that mirrors formatted log lines into the in-app log buffer.
@@ -215,15 +256,16 @@ fn main() -> eframe::Result<()> {
         Backends::open_live()
     };
 
+    let (window_size, explicit_size) = parse_window_size_arg(&args);
     let mut viewport = apply_platform_chrome(
         egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 800.0])
+            .with_inner_size(window_size)
             .with_title(window_title()),
     );
     if let Some(icon) = load_app_icon() {
         viewport = viewport.with_icon(icon);
     }
-    let options = native_options(viewport, demo);
+    let options = native_options(viewport, demo, explicit_size);
 
     eframe::run_native(
         APP_DISPLAY_NAME,
@@ -244,6 +286,53 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_size_accepts_both_forms_and_inclusive_limits() {
+        for (flags, expected) in [
+            (vec!["--window-size", "1440x900"], [1440.0, 900.0]),
+            (vec!["--demo", "--window-size=640X480"], [640.0, 480.0]),
+            (vec!["--window-size=3840x2160"], [3840.0, 2160.0]),
+        ] {
+            let args = std::iter::once("mimir")
+                .chain(flags)
+                .map(String::from)
+                .collect::<Vec<_>>();
+            assert_eq!(parse_window_size_arg(&args), (expected, true));
+        }
+    }
+
+    #[test]
+    fn window_size_defaults_for_omitted_missing_malformed_or_out_of_range_values() {
+        for flags in [
+            vec![],
+            vec!["--window-size"],
+            vec!["--window-size", "--demo"],
+            vec!["--window-size="],
+            vec!["--window-size=abc"],
+            vec!["--window-size=1440x"],
+            vec!["--window-size=x900"],
+            vec!["--window-size=1440x900x1"],
+            vec!["--window-size=100x100"],
+            vec!["--window-size=99999x99999"],
+            vec!["--window-size=639x900"],
+            vec!["--window-size=3841x900"],
+            vec!["--window-size=1440x479"],
+            vec!["--window-size=1440x2161"],
+            vec!["--window-size=+1440x900"],
+            vec!["--window-size=640x480.5"],
+        ] {
+            let args = std::iter::once("mimir")
+                .chain(flags)
+                .map(String::from)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                parse_window_size_arg(&args),
+                ([1280.0, 800.0], args.len() > 1),
+                "{args:?}"
+            );
+        }
+    }
 
     #[test]
     fn parse_view_arg_supports_space_and_equals_forms() {
@@ -302,10 +391,16 @@ mod tests {
 
     #[test]
     fn demo_disables_persist_window_live_keeps_it_on() {
-        let demo_options = native_options(egui::ViewportBuilder::default(), true);
+        let demo_options = native_options(egui::ViewportBuilder::default(), true, false);
         assert!(!demo_options.persist_window);
-        let live_options = native_options(egui::ViewportBuilder::default(), false);
+        let live_options = native_options(egui::ViewportBuilder::default(), false, false);
         assert!(live_options.persist_window);
+        assert!(live_options.viewport.app_id.is_none());
+        for demo in [true, false] {
+            let sized = native_options(egui::ViewportBuilder::default(), demo, true);
+            assert_eq!(sized.viewport.app_id.as_deref(), Some("Alidade-sized"));
+            assert!(!sized.persist_window);
+        }
     }
 
     #[test]

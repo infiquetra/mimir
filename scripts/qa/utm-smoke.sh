@@ -1,118 +1,402 @@
 #!/usr/bin/env bash
-# Tier 2 visual smoke inside the macos-test-02/03 UTM guest (ADR-013).
-# Never runs a GUI, screencapture, or cliclick on the operator host:
-# the host is refused with exit 2 before any ssh is attempted.
+# Tier 2 capture runs inside an allowlisted macOS guest, with the demo app
+# and guest lock owned by the same remote shell.
 set -euo pipefail
 
 usage() {
-    echo "usage: $0 [--host <macos-test-02|macos-test-03>] [--dry-run] [--view <name>] [--app <path>]" >&2
+    echo "usage: $0 [--host macos-test-02|macos-test-03] [--dry-run] [--view NAME] [--window-size WxH] [--app LOCAL_BUNDLE] [--out-dir DIR] [--git-sha SHA] [--git-branch BRANCH]" >&2
 }
 
-host="${ALIDADE_UTM_HOST:-${UTM_HOST:-macos-test-02}}"
-dry_run=0
-view="dashboard"
-app_path=""
+refuse() { echo "[UTM-SMOKE] refusing $*" >&2; exit 2; }
 
+host="${ALIDADE_UTM_HOST:-${UTM_HOST:-macos-test-03}}"
+dry_run=0
+view=dashboard
+window_size=1440x900
+app_path=""
+out_dir=/tmp/alidade-utm-smoke
+git_sha=""
+git_branch=""
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --host)
-            [ "$#" -ge 2 ] || { usage; exit 2; }
-            host="$2"; shift 2 ;;
         --dry-run) dry_run=1; shift ;;
-        --view)
-            [ "$#" -ge 2 ] || { usage; exit 2; }
-            view="$2"; shift 2 ;;
-        --app)
-            [ "$#" -ge 2 ] || { usage; exit 2; }
-            app_path="$2"; shift 2 ;;
+        --window-size=*) window_size="${1#*=}"; shift ;;
+        --host|--view|--window-size|--app|--out-dir|--git-sha|--git-branch)
+            [[ $# -ge 2 && -n $2 && $2 != --* ]] || { usage; exit 2; }
+            case "$1" in
+                --host) host="$2" ;;
+                --view) view="$2" ;;
+                --window-size) window_size="$2" ;;
+                --app) app_path="$2" ;;
+                --out-dir) out_dir="$2" ;;
+                --git-sha) git_sha="$2" ;;
+                --git-branch) git_branch="$2" ;;
+            esac
+            shift 2 ;;
         -h|--help) usage; exit 0 ;;
-        *) echo "unknown argument: $1" >&2; usage; exit 2 ;;
+        *) usage; refuse "unknown argument '$1'" ;;
     esac
 done
 
-# --view is interpolated into remote shell strings: allowlist the
-# exact CLI view names (View::from_cli_name in src/app/state.rs)
-# so no shell metacharacter can reach the guest.
 case "$view" in
-    dashboard|characters|char|skills|skill|wallet|assets|asset|market|industry|planets|pi|fittings|fitting|settings|exploration|explore|pantry|mining|corporation|corp) ;;
-    *)
-        echo "[UTM-SMOKE] refusing view '$view': not a known view name" >&2
-        exit 2 ;;
+    dashboard|characters|char|skills|skill|wallet|assets|asset|market|industry|planets|pi|fittings|fitting|settings|exploration|explore|pantry|mining|corporation|corp|starmap|star-map|map|combat-aar|aar|combat|intel) ;;
+    *) refuse "view '$view': not a known view name" ;;
 esac
+if [[ "$window_size" =~ ^([0-9]{1,4})[xX]([0-9]{1,4})$ ]]; then
+    width=$((10#${BASH_REMATCH[1]}))
+    height=$((10#${BASH_REMATCH[2]}))
+    ((width >= 640 && width <= 3840 && height >= 480 && height <= 2160)) ||
+        refuse "window size '$window_size': expected 640–3840 x 480–2160"
+else
+    refuse "window size '$window_size': expected WxH"
+fi
+window_size="${width}x${height}"
 
 local_name="$(uname -n)"
 case "$host" in
-    localhost|127.0.0.1|::1|"$local_name")
-        echo "[UTM-SMOKE] refusing host target '$host': Tier 2 runs only inside the UTM guest" >&2
-        exit 2 ;;
+    "$local_name"|"${local_name%.local}") refuse "host target '$host': names the local machine" ;;
     macos-test-02|macos-test-03) ;;
-    *)
-        echo "[UTM-SMOKE] refusing host target '$host': allowlist is macos-test-02|macos-test-03" >&2
-        exit 2 ;;
+    *) refuse "host target '$host': allowlist is macos-test-02|macos-test-03" ;;
 esac
 
-guest="${host}.local"
-# The bundle executable is Contents/MacOS/mimir (scripts/bundle-macos.sh
-# keeps CFBundleExecutable=mimir under the Alidade.app name).
-remote_app_dir="/tmp/alidade-utm-app"
-app_cmd="${app_path:-${remote_app_dir}/Alidade.app/Contents/MacOS/mimir}"
-shot_dir="/tmp/alidade-utm-smoke"
-lock_dir="/tmp/alidade-visual-qa.lock"
-q_app="$(printf '%q' "$app_cmd")"
-q_view="$(printf '%q' "$view")"
+if [ "$host" = macos-test-02 ]; then
+    lock_path="${ALIDADE_HEIMDALL_LOCK_PATH:-$HOME/native-test-workspace/infiquetra-company/.guest-runner.lock}"
+    python3 - "$lock_path" <<'PY'
+import fcntl
+import sys
 
-print_sequence() {
-    echo "ssh -4 -o BatchMode=yes ${guest} 'uname -n'  # must differ from local ${local_name}"
-    echo "ssh -4 -o BatchMode=yes ${guest} 'umask 077; mkdir ${lock_dir} && trap \"rmdir ${lock_dir}\" EXIT; mkdir -p ${shot_dir}'"
-    if [ -n "$app_path" ]; then
-        echo "scp -4 -r $(printf '%q' "$app_path") ${guest}:${remote_app_dir}/"
-    else
-        echo "# no --app given: using pre-staged ${app_cmd} on the guest"
-    fi
-    echo "ssh -4 -o BatchMode=yes ${guest} '${q_app} --demo --view ${q_view} >/tmp/alidade-utm.log 2>&1 </dev/null & echo \$! > ${shot_dir}/app.pid; sleep 5; kill -0 \$(cat ${shot_dir}/app.pid)'"
-    echo "ssh -4 -o BatchMode=yes ${guest} 'axcli tree --app Alidade > ${shot_dir}/${view}-accessibility.txt; axcli windows --app Alidade'"
-    echo "ssh -4 -o BatchMode=yes ${guest} 'wid=\$(axcli windows --app Alidade | head -n 1); screencapture -x -o -l \$wid ${shot_dir}/${view}-1440x900.png'"
-    echo "ssh -4 -o BatchMode=yes ${guest} 'kill \$(cat ${shot_dir}/app.pid) 2>/dev/null || true; rmdir ${lock_dir}'"
-    echo "scp -4 ${guest}:${shot_dir}/${view}-1440x900.png ${shot_dir}/${view}-1440x900.png"
-}
+path = sys.argv[1]
+try:
+    with open(path, "rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+except FileNotFoundError:
+    pass
+except BlockingIOError:
+    sys.exit(f"[UTM-SMOKE] refusing macos-test-02: Heimdall's guest lock is held ({path})")
+except OSError as exc:
+    sys.exit(f"[UTM-SMOKE] cannot verify Heimdall's guest lock: {exc}")
+PY
+fi
 
+guest="$host.local"
+script_dir="$(cd "$(dirname "$0")" && pwd)"
+git_sha="${git_sha:-$(git -C "$script_dir" rev-parse HEAD 2>/dev/null || printf unknown)}"
+git_branch="${git_branch:-$(git -C "$script_dir" rev-parse --abbrev-ref HEAD 2>/dev/null || printf unknown)}"
+guest_lock=/tmp/alidade-visual-qa.lock
+app_cmd=/tmp/alidade-utm-app/Alidade.app/Contents/MacOS/mimir
+candidate="$view-$window_size"
 if [ "$dry_run" -eq 1 ]; then
-    print_sequence
+    printf 'ssh -4 -o BatchMode=yes %s: verify guest hostname, create a temporary staging directory\n' "$guest"
+    if [ -n "$app_path" ]; then
+        printf 'scp -4 -r %q %s:<stage>/Alidade.app\n' "$app_path" "$guest"
+        app_cmd='<stage>/Alidade.app/Contents/MacOS/mimir'
+    fi
+    printf 'ssh -4 -o BatchMode=yes %s: acquire %s and launch %s --demo --view %s --window-size %s\n' "$guest" "$guest_lock" "$app_cmd" "$view" "$window_size"
+    printf 'alidade-ax-capture windows --app Alidade --json --pid <pid>\n'
+    printf 'alidade-ax-capture tree --app Alidade --bounds-out %s-bounds.json --pid <pid>\n' "$view"
+    printf 'prefer axcli windows --app Alidade --json when it identifies the launched window and supplies geometry\n'
+    printf 'if axcli windows --app Alidade matches the measured window ID, use axcli tree --app Alidade\n'
+    printf 'screencapture -x -o -l <window-id> %s.png\n' "$candidate"
+    printf 'scp -4 %s:<stage>/{%s.png,%s-accessibility.txt,%s-bounds.json} %q\n' "$guest" "$candidate" "$view" "$view" "$out_dir"
+    printf 'write %q (dry-run example, null fields require guest measurement)\n' "$out_dir/$candidate.capture.json"
+    python3 - "$view" "$window_size" "$git_sha" "$git_branch" "$guest" <<'PY'
+import json
+import sys
+
+view, size, sha, branch, guest = sys.argv[1:]
+print(json.dumps({
+    "scope": "window", "app": "Alidade", "isolated": True, "dry_run": True,
+    "view": view, "window_size": size, "host": guest, "window_id": None,
+    "pixel_width": None, "pixel_height": None, "backing_scale": None,
+    "git_sha": sha, "git_branch": branch,
+}))
+PY
     exit 0
 fi
 
-# Live path: prove the remote really is another machine.
-remote_name="$(ssh -4 -o BatchMode=yes -o ConnectTimeout=10 "$guest" 'uname -n' 2>/dev/null || true)"
-if [ -z "$remote_name" ]; then
-    echo "[UTM-SMOKE] guest $guest is offline/unreachable over ssh; not falling back to localhost" >&2
-    exit 1
+if [ -n "$app_path" ]; then
+    [[ "$app_path" = /* ]] || app_path="$PWD/$app_path"
+    [ -x "$app_path/Contents/MacOS/mimir" ] || refuse "app '$app_path': expected an Alidade.app bundle"
 fi
-if [ "$remote_name" = "$local_name" ]; then
-    echo "[UTM-SMOKE] refusing: remote uname -n matches local host ($local_name)" >&2
+helper="$script_dir/alidade-ax-capture.swift"
+[ -f "$helper" ] || { echo "[UTM-SMOKE] missing Swift capture helper $helper" >&2; exit 1; }
+
+# Recheck the target in each guest shell, including cleanup. The remote login
+# shell receives only quoted args and a fixed Bash command.
+# shellcheck disable=SC2016
+guest_guard='
+expected="$1"
+caller="$2"
+shift 2
+actual="$(uname -n)"
+if [ "$(uname -s)" != Darwin ] || [ "${actual%.local}" != "$expected" ] ||
+    [ "${actual%.local}" = "${caller%.local}" ]; then
+    printf "[UTM-SMOKE] refusing unexpected SSH target %s (expected %s)\\n" "$actual" "$expected" >&2
     exit 2
 fi
+exec /bin/bash -s -- "$@"
+'
+run_on_guest() {
+    local command
+    printf -v command '%q ' /bin/bash -c "$guest_guard" bash "$host" "$local_name" "$@"
+    ssh "${transport_options[@]}" -T "$guest" "$command"
+}
+transport_options=(-4 -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=3)
 
-# Guest lock: serialize Tier 2 runs; always released by trap in-guest
-# and by the explicit unlock at the end of this script.
-if ! ssh -4 -o BatchMode=yes "$guest" "umask 077; mkdir $lock_dir"; then
-    echo "[UTM-SMOKE] guest lock $lock_dir already held on $guest" >&2
+remote_stage=""
+local_stage=""
+output_lock=""
+cleanup() {
+    if [ -n "$remote_stage" ]; then
+        if ! run_on_guest "$remote_stage" <<'GUEST'
+rm -rf -- "$1"
+GUEST
+        then
+            echo "[UTM-SMOKE] could not remove guest staging directory $remote_stage" >&2
+        fi
+    fi
+    if [ -n "$local_stage" ]; then
+        rm -rf -- "$local_stage"
+    fi
+    if [ -n "$output_lock" ]; then
+        rmdir -- "$output_lock"
+    fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+mkdir -p -- "$out_dir"
+out_dir="$(cd -- "$out_dir" && pwd)"
+if ! mkdir -- "$out_dir/.$view.lock"; then
+    echo "[UTM-SMOKE] output directory is in use for $view: $out_dir" >&2
     exit 1
 fi
-unlock_guest() {
-    ssh -4 -o BatchMode=yes "$guest" "rmdir $lock_dir 2>/dev/null || true" || true
-}
-trap unlock_guest EXIT
+output_lock="$out_dir/.$view.lock"
+local_stage="$(mktemp -d "$out_dir/.capture.XXXXXX")"
+# Discard old files before collection, including the alternate sidecar that
+# visual-review checks first. Only validated files are ever published.
+rm -f -- "$out_dir/$candidate.png" "$out_dir/$candidate.capture.json" \
+    "$out_dir/$candidate.png.capture.json" "$out_dir/$view-accessibility.txt" "$out_dir/$view-bounds.json"
 
-ssh -4 -o BatchMode=yes "$guest" "mkdir -p $shot_dir"
+stage_reply="$(run_on_guest <<'GUEST'
+umask 077
+mktemp -d /tmp/alidade-utm-smoke.XXXXXX
+GUEST
+)"
+[[ "$stage_reply" =~ ^/tmp/alidade-utm-smoke\.[a-zA-Z0-9]{6}$ ]] || refuse "unexpected guest staging path"
+remote_stage="$stage_reply"
+scp "${transport_options[@]}" "$helper" "$guest:$remote_stage/"
 if [ -n "$app_path" ]; then
-    ssh -4 -o BatchMode=yes "$guest" "mkdir -p $remote_app_dir"
-    scp -4 -r "$app_path" "$guest:$remote_app_dir/"
+    scp "${transport_options[@]}" -r "$app_path" "$guest:$remote_stage/Alidade.app"
+    app_cmd="$remote_stage/Alidade.app/Contents/MacOS/mimir"
 fi
 
-ssh -4 -o BatchMode=yes "$guest" "$q_app --demo --view $q_view >/tmp/alidade-utm.log 2>&1 </dev/null & echo \$! > $shot_dir/app.pid; sleep 5; kill -0 \$(cat $shot_dir/app.pid)"
-ssh -4 -o BatchMode=yes "$guest" "axcli tree --app Alidade > $shot_dir/$view-accessibility.txt; axcli windows --app Alidade"
-ssh -4 -o BatchMode=yes "$guest" "wid=\$(axcli windows --app Alidade | head -n 1); screencapture -x -o -l \$wid $shot_dir/$view-1440x900.png"
-ssh -4 -o BatchMode=yes "$guest" "kill \$(cat $shot_dir/app.pid) 2>/dev/null || true"
-mkdir -p "$shot_dir"
-scp -4 "$guest:$shot_dir/$view-1440x900.png" "$shot_dir/$view-1440x900.png"
-echo "[UTM-SMOKE] captured $shot_dir/$view-1440x900.png from $guest"
+bounds_status="$(run_on_guest "$remote_stage" "$guest_lock" "$app_cmd" "$view" "$window_size" "$candidate" <<'GUEST'
+set -euo pipefail
+umask 077
+cd -- "$1"
+lock="$2"
+app="$3"
+view="$4"
+window_size="$5"
+candidate="$6"
+if ! mkdir -- "$lock"; then
+    echo "[UTM-SMOKE] guest lock is unavailable: $lock" >&2
+    exit 1
+fi
+app_pid=""
+cleanup_guest() {
+    if [ -n "$app_pid" ]; then
+        kill "$app_pid" 2>/dev/null || true
+        for attempt in 1 2 3 4 5; do
+            kill -0 "$app_pid" 2>/dev/null || break
+            sleep 0.2
+        done
+        kill -KILL "$app_pid" 2>/dev/null || true
+        wait "$app_pid" 2>/dev/null || true
+    fi
+    rmdir -- "$lock"
+}
+trap cleanup_guest EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+if [ ! -x "$app" ]; then
+    echo "[UTM-SMOKE] app is missing or is not executable: $app" >&2
+    exit 1
+fi
+RUST_LOG=info,mimir=debug "$app" --demo --view "$view" --window-size "$window_size" \
+    >app.log 2>&1 </dev/null &
+app_pid=$!
+
+measure_window() {
+    local output="$1" id owner field kind value
+    local measures=()
+    if [ "$window_source" = axcli ]; then
+        axcli windows --app Alidade --json >"$output" || return 1
+    else
+        "$tool" windows --app Alidade --json --pid "$app_pid" >"$output" || return 1
+    fi
+    id="$(plutil -extract wid raw -expect integer -o - "$output")" || return 1
+    owner="$(plutil -extract pid raw -expect integer -o - "$output")" || return 1
+    [[ "$id" =~ ^[1-9][0-9]*$ && "$owner" = "$app_pid" ]] || return 1
+    for field in width height backing_scale; do
+        kind="$(plutil -type "$field" "$output")" || return 1
+        [[ "$kind" = integer || "$kind" = float ]] || return 1
+        value="$(plutil -extract "$field" raw -o - "$output")" || return 1
+        # plutil prints equal integer and floating-point values differently.
+        value="$(awk -v number="$value" 'BEGIN {if (number <= 0) exit 1; printf "%.12g", number}')" || return 1
+        measures+=("$value")
+    done
+    printf '%s %s %s %s %s\n' "$id" "$owner" "${measures[@]}"
+}
+
+window_source=axcli
+measurement=""
+if command -v axcli >/dev/null; then
+    for attempt in 1 2 3; do
+        kill -0 "$app_pid" 2>/dev/null || break
+        if measurement="$(measure_window window.json 2>/dev/null)"; then
+            break
+        fi
+        # A text-only window ID can be used once Swift measures its geometry.
+        if [[ "$(axcli windows --app Alidade 2>/dev/null)" =~ ^[1-9][0-9]*$ ]]; then
+            # The window may have opened between the structured and text queries.
+            measurement="$(measure_window window.json 2>/dev/null)" || true
+            break
+        fi
+        sleep 1
+    done
+fi
+if [ -z "$measurement" ]; then
+    window_source=native
+    source_sha="$(shasum -a 256 alidade-ax-capture.swift)"
+    tool_dir="$HOME/Library/Caches/alidade-visual-qa/${source_sha%% *}"
+    mkdir -p -- "$tool_dir"
+    tool="$tool_dir/alidade-ax-capture"
+    if [ ! -x "$tool" ]; then
+        xcrun swiftc alidade-ax-capture.swift -o alidade-ax-capture
+        mv -f -- alidade-ax-capture "$tool"
+    fi
+    for attempt in {1..15}; do
+        kill -0 "$app_pid" 2>/dev/null || break
+        if measurement="$(measure_window window.json 2>window-error.log)"; then
+            break
+        fi
+        sleep 1
+    done
+    if [ -z "$measurement" ]; then
+        if [ -s window-error.log ]; then
+            cat window-error.log >&2
+        fi
+        echo "[UTM-SMOKE] Alidade did not open a capturable window" >&2
+        exit 1
+    fi
+fi
+
+# Wait for the first rendered frames before measuring and collecting.
+sleep 1
+measurement="$(measure_window window.json)" ||
+    { echo "[UTM-SMOKE] refusing window without verified app ownership" >&2; exit 2; }
+wid="${measurement%% *}"
+
+# Existing axcli installations can provide the tree if they report the same
+# unique window ID before and after querying by app name.
+if [ "$window_source" = axcli ]; then
+    axcli tree --app Alidade >"$view-accessibility.txt"
+elif command -v axcli >/dev/null &&
+    [ "$(axcli windows --app Alidade 2>/dev/null)" = "$wid" ] &&
+    axcli tree --app Alidade >"$view-accessibility.txt" &&
+    [ "$(axcli windows --app Alidade 2>/dev/null)" = "$wid" ] &&
+    [ -s "$view-accessibility.txt" ]; then
+    "$tool" tree --app Alidade --pid "$app_pid" --bounds-out "$view-bounds.json" >/dev/null 2>/dev/null ||
+        rm -f -- "$view-bounds.json"
+else
+    "$tool" tree --app Alidade --pid "$app_pid" --bounds-out "$view-bounds.json" >"$view-accessibility.txt"
+fi
+test -s "$view-accessibility.txt"
+verify_window() {
+    local current
+    current="$(measure_window window-after.json)" && [ "$current" = "$measurement" ] ||
+        { echo "[UTM-SMOKE] Alidade window changed during capture" >&2; exit 1; }
+}
+verify_window
+/usr/sbin/screencapture -x -o -l "$wid" "$candidate.png"
+verify_window
+if [ -s "$view-bounds.json" ]; then
+    printf 'bounds'
+fi
+GUEST
+)"
+
+files=("$candidate.png" "$view-accessibility.txt" window.json)
+case "$bounds_status" in
+    bounds) files+=("$view-bounds.json") ;;
+    "") ;;
+    *) refuse "unexpected guest capture response" ;;
+esac
+sources=()
+for file in "${files[@]}"; do
+    sources+=("$guest:$remote_stage/$file")
+done
+scp "${transport_options[@]}" "${sources[@]}" "$local_stage/"
+
+python3 - "$local_stage" "$view" "$window_size" "$git_sha" "$git_branch" "$guest" <<'PY'
+import json
+import math
+from pathlib import Path
+import struct
+import sys
+
+stage, view, size, sha, branch, guest = sys.argv[1:]
+stage = Path(stage)
+candidate = f"{view}-{size}"
+width, height = map(int, size.split("x"))
+try:
+    window = json.loads((stage / "window.json").read_text())
+    window_id = window["wid"]
+    if type(window_id) is not int or window_id <= 0:
+        raise ValueError(f"invalid window ID {window_id!r}")
+    scale = window["backing_scale"]
+    if isinstance(scale, bool) or not math.isfinite(scale) or scale <= 0:
+        raise ValueError(f"invalid backing scale {scale!r}")
+    measured = (window["width"], window["height"])
+    if measured != (width, height):
+        raise ValueError(f"measured logical size {measured}, requested {size}")
+    expected = (width * scale, height * scale)
+    with (stage / f"{candidate}.png").open("rb") as capture:
+        header = capture.read(24)
+    if header[:16] != b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" or len(header) != 24:
+        raise ValueError("capture lacks a PNG header")
+    pixels = struct.unpack(">II", header[16:])
+    if pixels != expected:
+        raise ValueError(f"captured pixels {pixels}, expected {expected} at backing scale {scale}")
+    if not (stage / f"{view}-accessibility.txt").read_text().strip():
+        raise ValueError("accessibility tree is empty")
+    bounds_file = stage / f"{view}-bounds.json"
+    if bounds_file.exists():
+        bounds = json.loads(bounds_file.read_text())
+        viewport = bounds["viewport"]
+        if (viewport["width"], viewport["height"]) != measured or not bounds["elements"]:
+            raise ValueError("accessibility bounds do not match the captured window")
+except (KeyError, OSError, TypeError, ValueError) as exc:
+    sys.exit(f"[UTM-SMOKE] invalid capture: {exc}")
+
+sidecar = {
+    "scope": "window", "app": "Alidade", "isolated": True,
+    "view": view, "window_size": size, "host": guest, "window_id": window_id,
+    "pixel_width": pixels[0], "pixel_height": pixels[1], "backing_scale": scale,
+    "git_sha": sha, "git_branch": branch,
+}
+(stage / f"{candidate}.capture.json").write_text(json.dumps(sidecar, indent=2) + "\n")
+PY
+
+if [ "$bounds_status" = bounds ]; then
+    mv -f -- "$local_stage/$view-bounds.json" "$out_dir/"
+fi
+mv -f -- "$local_stage/$view-accessibility.txt" "$local_stage/$candidate.png" "$out_dir/"
+mv -f -- "$local_stage/$candidate.capture.json" "$out_dir/"
+echo "[UTM-SMOKE] captured $out_dir/$candidate.png from $guest"

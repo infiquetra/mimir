@@ -81,9 +81,12 @@ jobs:
       - name: QA shell scripts
         run: |
           sudo apt-get install -y shellcheck
-          bash -n scripts/qa/utm-smoke.sh scripts/qa/utm-smoke-test.sh
-          shellcheck scripts/qa/utm-smoke.sh scripts/qa/utm-smoke-test.sh
+          scripts=(scripts/bundle-macos.sh scripts/qa/{utm-smoke,utm-smoke-test,visual-review-suite}.sh)
+          for script in "${scripts[@]}"; do bash -n "$script"; done
+          shellcheck "${scripts[@]}"
           ./scripts/qa/utm-smoke-test.sh
+          python3 scripts/qa/export-tokens.py --check
+          ./scripts/qa/visual-review-suite.sh --dry-run --compare-typesafe
 
       - name: Upload snapshot artifacts
         if: always()

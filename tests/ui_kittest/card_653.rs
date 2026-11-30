@@ -8,7 +8,6 @@
 use std::time::{Duration, Instant};
 
 use mimir::app::state::View;
-use mimir::ui::tiles::Workspace;
 
 use crate::harness;
 
@@ -94,7 +93,7 @@ fn card_653_pixel_snapshots_linux() {
     let mut results = egui_kittest::SnapshotResults::default();
     for size in harness::VIEWPORTS {
         let mut harness = harness::shell_harness(harness::demo_app(), size);
-        for workspace in Workspace::ALL {
+        for workspace in mimir::ui::tiles::Workspace::ALL {
             let first = workspace.preset_views()[0];
             harness::show_view(&mut harness, first);
             harness::assert_structural(&harness, first, size);
