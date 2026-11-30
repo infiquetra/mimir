@@ -101,7 +101,100 @@ fn fittings_wheel_labels_at_both_viewports() {
             !texts.iter().any(|t| t.contains("No envelope")),
             "demo polar envelope is in its empty state at {size:?}"
         );
+        let shapes = &harness.output().shapes;
+        let panel_for = |heading: &str| {
+            let heading = shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.job.text == heading => {
+                        Some(t.visual_bounding_rect())
+                    }
+                    _ => None,
+                })
+                .expect("visible instrument title");
+            shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Rect(r)
+                        if r.fill == TOKENS.bg_panel
+                            && r.stroke.width > 0.0
+                            && r.rect.contains_rect(heading)
+                            && r.rect.width() < size.0 * 0.65 =>
+                    {
+                        assert!(
+                            s.clip_rect.expand(1.0).contains_rect(r.rect),
+                            "instrument clipped at {size:?}: {:?} in {:?}",
+                            r.rect,
+                            s.clip_rect
+                        );
+                        Some(r.rect)
+                    }
+                    _ => None,
+                })
+                .expect("instrument frame")
+        };
+        let wheel = panel_for("Fitting wheel");
+        let polar = panel_for("Polar application envelope");
+        assert!(
+            (wheel.top() - polar.top()).abs() < 1.0
+                && (wheel.bottom() - polar.bottom()).abs() < 1.0
+        );
+        assert!(wheel.right() < polar.left() && polar.width() > wheel.width());
+        let speed = harness.get_by_role_and_label(egui::accesskit::Role::Slider, "Target speed");
+        assert!(polar.contains_rect(speed.rect()));
+        for node in harness.root().children_recursive() {
+            let label = node
+                .accesskit_node()
+                .label()
+                .or_else(|| node.value())
+                .unwrap_or_default();
+            if label.starts_with("High Slot ")
+                || label.starts_with("Medium Slot ")
+                || label.starts_with("Low Slot ")
+                || label.starts_with("Rig Slot ")
+                || label.starts_with("Shield Explosive resistance")
+            {
+                assert!(
+                    wheel.contains_rect(node.rect()),
+                    "outside wheel frame: {label}"
+                );
+            }
+        }
+        speed.set_value_accesskit(600.0);
+        harness.run_steps(2);
+        assert_eq!(
+            harness
+                .get_by_role_and_label(egui::accesskit::Role::Slider, "Target speed")
+                .accesskit_node()
+                .numeric_value(),
+            Some(600.0)
+        );
     }
+}
+
+#[test]
+fn saved_fit_selector_switches_the_instruments_and_actions() {
+    let mut app = harness::shell_harness(harness::demo_app(), harness::VIEWPORTS[1]);
+    harness::show_view(&mut app, View::Fittings);
+    let original = app.state().state.fittings_selected_fitting_id;
+    app.get_by_label("Resistance layer").click();
+    app.run_steps(2);
+    app.get_by_label("Armor").click();
+    app.run_steps(2);
+    assert!(accesskit_labels(&app)
+        .iter()
+        .any(|label| label.starts_with("Armor Thermal resistance")));
+    app.get_by_label("Choose saved fitting: Demo Brawler")
+        .click();
+    app.run_steps(3);
+    app.get_by_label("Mission Runner · Rifter").click();
+    app.run_steps(3);
+    assert_ne!(original, app.state().state.fittings_selected_fitting_id);
+    app.get_by_label("Choose saved fitting: Mission Runner");
+    app.get_by_label("Fit actions").click();
+    app.run_steps(3);
+    app.get_by_label("Copy as EFT");
+    app.get_by_label("Edit a copy in Mimir");
 }
 
 #[test]
@@ -126,11 +219,6 @@ fn polar_provenance_popover_opens_with_methodology() {
     let size = harness::VIEWPORTS[1];
     let mut harness = harness::shell_harness(harness::demo_app(), size);
     harness::show_view(&mut harness, View::Fittings);
-    // The polar heading follows the wheel in the scrollable fitting pane.
-    harness
-        .get_by_label("About the polar envelope info")
-        .scroll_to_me();
-    harness.run_steps(8);
     harness
         .get_by_label("About the polar envelope info")
         .click();

@@ -1,4 +1,4 @@
-//! Combat AAR view (#641): offline Damage tab, synchronized
+//! Combat AAR view (#641): synchronized encounter overview, offline damage ledger,
 //! `egui_plot` timeline scrubber with a polar-envelope
 //! range pin, fit-comparison BOM, and the explicit-CTA AI
 //! coaching panel.
@@ -13,16 +13,16 @@
 //! or `NameResolver` output) — raw numeric EVE ids never
 //! reach the screen. Logs with `[AAR]`.
 
-use egui::RichText;
-use egui_plot::{Line, Plot, VLine};
+use egui::{Align, Layout, RichText};
+use egui_plot::{AxisHints, GridMark, Line, Plot, VLine};
 
 use crate::ai::AiMode;
 use crate::app::state::{AarAnalysisCache, AarAnalysisKey, AarTab, AppState, LoadState};
 use crate::combat_aar::{
-    assess_evidence, attacker_matchup, bom_diff, correlate, format_tenths, parse_log_event,
-    segment_encounters, BomMode, CorrelationConfidence, DamageDirection, Encounter, EvidenceCta,
+    assess_evidence, attacker_matchup, bom_diff, correlate, parse_log_event, segment_encounters,
+    BomMode, CorrelationConfidence, DamageDirection, Dimension, Encounter, EvidenceCta,
     EvidenceInputs, EvidenceStatus, FitInventory, InventoryGroup, InventoryItem, Tenths,
-    TypeKnowledge, DAMAGE_TYPE_LABELS,
+    TypeKnowledge, DAMAGE_TYPE_LABELS, TENTHS_PER_HP,
 };
 use crate::esi::models::{CharacterFitting, FittingItem};
 use crate::fitting::dogma_catalogue::DogmaCatalogue;
@@ -53,18 +53,10 @@ pub fn show(
     dogma: Option<&DogmaCatalogue>,
     gpu_formats: Option<GpuFormats>,
 ) {
-    ui.heading("Combat AAR");
-    let now = state.now_utc();
-    ui.label(
-        RichText::new(format!(
-            "After-action review at {} EVE time. Damage, timeline, and fit comparison work fully offline.",
-            now.format("%Y.%m.%d %H:%M")
-        ))
-        .color(TOKENS.text_muted),
-    );
     rebuild_encounters(state);
 
     if state.combat_aar.encounters.is_empty() {
+        ui.heading("Combat AAR");
         widgets::empty_panel(
             ui,
             "No combat encounters yet. Damage lines from the EVE gamelog appear here as fights are logged.",
@@ -72,44 +64,60 @@ pub fn show(
         return;
     }
 
-    // Encounter picker (resolved start stamps, never ids).
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Encounter:");
-        let count = state.combat_aar.encounters.len();
-        for index in 0..count {
-            let label = encounter_label(&state.combat_aar.encounters[index], index);
-            if ui
-                .selectable_value(&mut state.combat_aar.selected_encounter, index, label)
-                .changed()
-            {
-                state.combat_aar.scrub_seconds = 0.0;
-                // One fight's coaching never renders under
-                // another (#641 repair, P2-3).
-                state.clear_aar_ai_outcome();
-                tracing::debug!("[AAR] encounter selected index={}", index);
-            }
-        }
-    });
     state.combat_aar.selected_encounter = state
         .combat_aar
         .selected_encounter
         .min(state.combat_aar.encounters.len() - 1);
-    let encounter = state.combat_aar.encounters[state.combat_aar.selected_encounter].clone();
-
-    // Tabs.
-    ui.horizontal(|ui| {
-        for tab in [
-            AarTab::Damage,
-            AarTab::Timeline,
-            AarTab::FitComparison,
-            AarTab::Coaching,
-        ] {
-            ui.selectable_value(&mut state.combat_aar.tab, tab, tab.label());
+    let selected = state.combat_aar.selected_encounter;
+    let mut encounter = state.combat_aar.encounters[selected].clone();
+    let mut analysis = analyze(state, &encounter, fitting_types);
+    ui.horizontal_wrapped(|ui| {
+        ui.heading("Combat AAR");
+        let mut chosen = selected;
+        let picker = egui::ComboBox::from_id_salt("aar_encounter")
+            .selected_text(format!("Fight {}", selected + 1))
+            .width(82.0)
+            .show_ui(ui, |ui| {
+                for (index, encounter) in state.combat_aar.encounters.iter().enumerate() {
+                    ui.selectable_value(&mut chosen, index, encounter_label(encounter, index));
+                }
+            });
+        picker.response.widget_info(|| {
+            let mut info =
+                egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), "Encounter");
+            info.current_text_value = Some(encounter_label(&encounter, selected));
+            info
+        });
+        picker
+            .response
+            .on_hover_text(encounter_label(&encounter, selected));
+        if chosen != selected {
+            state.combat_aar.selected_encounter = chosen;
+            state.combat_aar.scrub_seconds = 0.0;
+            // Coaching results belong to the encounter they were generated for.
+            state.clear_aar_ai_outcome();
+            tracing::debug!("[AAR] encounter selected index={chosen}");
+            encounter = state.combat_aar.encounters[chosen].clone();
+            analysis = analyze(state, &encounter, fitting_types);
         }
+        for (tab, label) in [
+            (AarTab::Damage, "Damage"),
+            (AarTab::Timeline, "Timeline"),
+            (AarTab::FitComparison, "Fit"),
+            (AarTab::Coaching, "AI"),
+        ] {
+            if ui
+                .selectable_value(&mut state.combat_aar.tab, tab, label)
+                .on_hover_text(tab.label())
+                .changed()
+            {
+                tracing::debug!("[AAR] report tab selected tab={}", tab.label());
+            }
+        }
+        evidence_badge(ui, &analysis.assessment);
     });
     ui.separator();
 
-    let analysis = analyze(state, &encounter, fitting_types);
     match state.combat_aar.tab {
         AarTab::Damage => show_damage_tab(ui, state, &encounter, &analysis, fitting_types),
         AarTab::Timeline => show_timeline_tab(
@@ -124,6 +132,22 @@ pub fn show(
         AarTab::FitComparison => show_fit_tab(ui, state, resolver),
         AarTab::Coaching => show_coaching_tab(ui, state),
     }
+}
+
+fn evidence_badge(ui: &mut egui::Ui, evidence: &crate::combat_aar::EvidenceAssessment) {
+    use crate::combat_aar::EvidenceBand;
+    let (bg, fg) = match evidence.band {
+        EvidenceBand::Complete | EvidenceBand::Good => (TOKENS.positive_bg, TOKENS.positive),
+        EvidenceBand::Partial | EvidenceBand::Low => (TOKENS.warning_bg, TOKENS.warning),
+    };
+    ui.scope(|ui| {
+        widgets::badge(ui, &format!("Evidence {}%", evidence.score_percent), bg, fg);
+    })
+    .response
+    .on_hover_text(format!(
+        "Evidence completeness · {}",
+        evidence.band.label(evidence.capped)
+    ));
 }
 
 fn encounter_label(encounter: &Encounter, index: usize) -> String {
@@ -165,6 +189,10 @@ pub(crate) fn rebuild_encounters(state: &mut AppState) {
         "[AAR] encounters rebuilt count={} for active pilot",
         encounters.len()
     );
+    if state.combat_aar.cache_key.is_none() && state.combat_aar.tab == AarTab::Damage {
+        state.combat_aar.tab = AarTab::Timeline;
+        tracing::debug!("[AAR] initialized report on timeline");
+    }
     state.combat_aar.encounters = encounters;
     state.combat_aar.cache_key = Some(key);
     if state.combat_aar.selected_encounter >= state.combat_aar.encounters.len() {
@@ -352,6 +380,51 @@ fn confidence_badge(ui: &mut egui::Ui, confidence: CorrelationConfidence) {
     widgets::badge(ui, confidence.label(), bg, fg);
 }
 
+fn format_damage(tenths: Tenths) -> String {
+    let whole = widgets::format_count(tenths / TENTHS_PER_HP);
+    let fraction = (tenths % TENTHS_PER_HP).abs();
+    if fraction == 0 {
+        format!("{whole} HP")
+    } else {
+        let sign = if (-TENTHS_PER_HP..0).contains(&tenths) {
+            "-"
+        } else {
+            ""
+        };
+        format!("{sign}{whole}.{fraction} HP")
+    }
+}
+
+fn damage_totals(ui: &mut egui::Ui, encounter: &Encounter) {
+    ui.columns(3, |columns| {
+        let metrics = [
+            (
+                "Incoming damage",
+                format_damage(encounter.total_incoming_tenths()),
+                TOKENS.negative,
+            ),
+            (
+                "Outgoing damage",
+                format_damage(encounter.total_outgoing_tenths()),
+                TOKENS.cyan_telemetry,
+            ),
+            (
+                "Duration",
+                format!("{} s", encounter.duration_seconds()),
+                TOKENS.text_primary,
+            ),
+        ];
+        for (ui, (label, value, color)) in columns.iter_mut().zip(metrics) {
+            ui.label(
+                RichText::new(label)
+                    .font(TOKENS.typography.small_font())
+                    .color(TOKENS.text_muted),
+            );
+            ui.label(widgets::numeric_text(value).strong().color(color));
+        }
+    });
+}
+
 fn show_damage_tab(
     ui: &mut egui::Ui,
     state: &mut AppState,
@@ -360,40 +433,7 @@ fn show_damage_tab(
     fitting_types: Option<&FittingTypes>,
 ) {
     let correlation = &analysis.correlation;
-    // Two fixed rows of two tiles: the Exploration & Ops
-    // pane is ~570px, so four 208px tiles in one row clip.
-    ui.horizontal(|ui| {
-        widgets::metric_tile(
-            ui,
-            "Incoming damage",
-            &format_tenths(encounter.total_incoming_tenths()),
-            TOKENS.negative,
-        );
-        widgets::metric_tile(
-            ui,
-            "Outgoing damage",
-            &format_tenths(encounter.total_outgoing_tenths()),
-            TOKENS.cyan_telemetry,
-        );
-    });
-    ui.horizontal(|ui| {
-        widgets::metric_tile(
-            ui,
-            "Duration",
-            &format!("{}s", encounter.duration_seconds()),
-            TOKENS.text_primary,
-        );
-        widgets::metric_tile(
-            ui,
-            "Evidence",
-            &format!(
-                "{}% {}",
-                analysis.assessment.score_percent,
-                analysis.assessment.band.label(analysis.assessment.capped)
-            ),
-            TOKENS.brass_sight,
-        );
-    });
+    damage_totals(ui, encounter);
 
     // Typed damage share bar (token damage colors).
     widgets::card(ui, |ui| {
@@ -402,7 +442,7 @@ fn show_damage_tab(
         if typed_total <= 0 {
             ui.label("Damage types unresolved: no logged weapon resolved to a damage profile.");
         } else {
-            let width = ui.available_width().max(TOKENS.aar_bar_min_width);
+            let width = ui.available_width();
             let (rect, _) = ui.allocate_exact_size(
                 egui::vec2(width, TOKENS.aar_bar_height),
                 egui::Sense::hover(),
@@ -429,7 +469,7 @@ fn show_damage_tab(
                     ui.label(format!(
                         "{}: {} ({}%)",
                         label,
-                        format_tenths(amount),
+                        format_damage(amount),
                         (i128::from(amount) * 100) / i128::from(typed_total)
                     ));
                 }
@@ -437,8 +477,13 @@ fn show_damage_tab(
         }
         if analysis.untyped > 0 {
             ui.label(format!(
-                "Untyped damage: {} (weapons unresolved: {})",
-                format_tenths(analysis.untyped),
+                "Untyped damage: {}",
+                format_damage(analysis.untyped)
+            ));
+        }
+        if !analysis.unknown_weapons.is_empty() {
+            ui.label(format!(
+                "Unresolved weapons: {}",
                 analysis.unknown_weapons.join(", ")
             ));
         }
@@ -448,32 +493,6 @@ fn show_damage_tab(
         );
     });
 
-    // Evidence checklist with inline CTAs (Invariant I1).
-    widgets::card(ui, |ui| {
-        widgets::section_title(ui, "Evidence completeness");
-        for row in &analysis.assessment.dimensions {
-            ui.horizontal(|ui| {
-                let color = match row.status {
-                    EvidenceStatus::Complete => TOKENS.positive,
-                    EvidenceStatus::Partial | EvidenceStatus::Inferred => TOKENS.warning,
-                    EvidenceStatus::Missing => TOKENS.negative,
-                    EvidenceStatus::Unavailable => TOKENS.text_muted,
-                };
-                ui.label(RichText::new(row.status.label()).color(color));
-                ui.label(format!("{}: {}", row.dimension.label(), row.detail));
-            });
-            if let Some(cta) = row.cta {
-                ui.horizontal(|ui| {
-                    ui.label(format!("+{} points", row.points_to_complete()));
-                    if ui.button(cta.label()).clicked() {
-                        apply_evidence_cta(state, cta);
-                        tracing::debug!("[AAR] evidence cta clicked label={}", cta.label());
-                    }
-                });
-            }
-        }
-    });
-
     // Attackers.
     widgets::card(ui, |ui| {
         widgets::section_title(ui, "Attackers");
@@ -481,7 +500,7 @@ fn show_damage_tab(
             ui.label("No incoming attackers in this encounter.");
         }
         for hit in &correlation.correlated {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(&hit.actor_name);
                 // Ship-type actors display the hull as their
                 // log name; repeating it would read "Sabre Sabre".
@@ -490,7 +509,7 @@ fn show_damage_tab(
                         ui.label(ship);
                     }
                 }
-                ui.label(widgets::numeric_text(format_tenths(hit.damage_tenths)));
+                ui.label(widgets::numeric_text(format_damage(hit.damage_tenths)));
                 confidence_badge(ui, hit.confidence);
             });
             ui.label(RichText::new(hit.signals.join(", ")).color(TOKENS.text_muted));
@@ -501,23 +520,23 @@ fn show_damage_tab(
                 .get(&actor.display_name)
                 .map(|r| r.label())
                 .unwrap_or("Unattributed");
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(&actor.display_name);
                 ui.label(actor.actor_class.label());
-                ui.label(widgets::numeric_text(format_tenths(actor.damage_tenths)));
+                ui.label(widgets::numeric_text(format_damage(actor.damage_tenths)));
                 ui.label(RichText::new(reason).color(TOKENS.text_muted));
             });
         }
         if correlation.npc_tenths > 0 {
             ui.label(format!(
                 "NPC damage: {}",
-                format_tenths(correlation.npc_tenths)
+                format_damage(correlation.npc_tenths)
             ));
         }
         if correlation.unattributed_tenths > 0 {
             ui.label(format!(
                 "Unattributed damage: {}",
-                format_tenths(correlation.unattributed_tenths)
+                format_damage(correlation.unattributed_tenths)
             ));
         }
         if !correlation.npc_classification_available {
@@ -570,6 +589,43 @@ fn show_damage_tab(
         }
     });
 
+    widgets::card(ui, |ui| {
+        widgets::section_title(ui, "Evidence completeness");
+        for row in &analysis.assessment.dimensions {
+            ui.horizontal_wrapped(|ui| {
+                let color = match row.status {
+                    EvidenceStatus::Complete => TOKENS.positive,
+                    EvidenceStatus::Partial | EvidenceStatus::Inferred => TOKENS.warning,
+                    EvidenceStatus::Missing => TOKENS.negative,
+                    EvidenceStatus::Unavailable => TOKENS.text_muted,
+                };
+                ui.label(RichText::new(row.status.label()).color(color));
+                let detail = match (row.dimension, row.status) {
+                    (
+                        Dimension::DamageProfile,
+                        EvidenceStatus::Partial | EvidenceStatus::Inferred,
+                    ) => {
+                        let typed = format_damage(analysis.typed.iter().sum());
+                        let incoming = format_damage(encounter.total_incoming_tenths());
+                        let unresolved = analysis.unknown_weapons.len();
+                        format!("{typed} of {incoming} typed · {unresolved} unresolved weapons")
+                    }
+                    _ => row.detail.clone(),
+                };
+                ui.label(format!("{}: {}", row.dimension.label(), detail));
+            });
+            if let Some(cta) = row.cta {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("+{} points", row.points_to_complete()));
+                    if ui.button(cta.label()).clicked() {
+                        apply_evidence_cta(state, cta);
+                        tracing::debug!("[AAR] evidence cta clicked label={}", cta.label());
+                    }
+                });
+            }
+        }
+    });
+
     // Per-attacker matchups (Confirmed/Probable only).
     let eligible: Vec<_> = correlation
         .correlated
@@ -600,7 +656,7 @@ fn show_damage_tab(
                     hit.damage_tenths,
                     state.combat_aar.pilot_defense.as_ref(),
                 );
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(format!("Your defense vs {}", matchup.attacker_name));
                     confidence_badge(ui, hit.confidence);
                 });
@@ -625,7 +681,10 @@ fn show_damage_tab(
                 ));
                 match matchup.ehp_total {
                     Some(ehp) => {
-                        ui.label(format!("Modeled EHP against this attacker: {ehp:.0}"));
+                        ui.label(format!(
+                            "Modeled EHP against this attacker: {} HP",
+                            widgets::format_count(ehp.round() as i64)
+                        ));
                         if let Some(hole) = matchup.primary_hole {
                             ui.label(format!(
                                 "Primary pressure: {} ({})",
@@ -782,24 +841,105 @@ fn show_timeline_tab(
 ) {
     let duration = encounter.duration_seconds().max(1) as f64;
     state.combat_aar.scrub_seconds = state.combat_aar.scrub_seconds.clamp(0.0, duration);
-    ui.horizontal(|ui| {
-        ui.label("Scrub (seconds):");
-        let response = ui.add(
-            egui::Slider::new(&mut state.combat_aar.scrub_seconds, 0.0..=duration)
-                .text("Timeline position"),
-        );
-        if response.changed() {
-            tracing::debug!(
-                "[AAR] timeline scrubbed second={:.0}",
-                state.combat_aar.scrub_seconds
+    let timeline_id = ui.make_persistent_id((
+        "aar_timeline",
+        state.active_character_id,
+        state.combat_aar.selected_encounter,
+        encounter.started_at.as_deref(),
+    ));
+    let compact = ui.clip_rect().height() < TOKENS.aar_plot_height * 2.0;
+    let details_id = timeline_id.with("telemetry_expanded");
+    let mut show_details = !compact || ui.data(|data| data.get_temp(details_id).unwrap_or(false));
+
+    let show_timeline = |ui: &mut egui::Ui, state: &mut AppState| {
+        ui.horizontal_wrapped(|ui| {
+            widgets::section_title(ui, "Damage rate");
+            for (label, color) in [
+                ("Incoming", TOKENS.negative),
+                ("Outgoing", TOKENS.cyan_telemetry),
+                ("HP/s · 5 s average", TOKENS.text_muted),
+            ] {
+                ui.label(
+                    RichText::new(label)
+                        .font(TOKENS.typography.small_font())
+                        .color(color),
+                );
+            }
+            ui.spacing_mut().slider_width = 78.0;
+            let response = ui.add(
+                egui::Slider::new(&mut state.combat_aar.scrub_seconds, 0.0..=duration)
+                    .integer()
+                    .text("Replay (s)"),
             );
+            if response.changed() {
+                tracing::debug!(
+                    "[AAR] timeline scrubbed second={:.0}",
+                    state.combat_aar.scrub_seconds
+                );
+            }
+        });
+
+        let height = if compact {
+            (ui.clip_rect().bottom() - ui.cursor().top() - ui.spacing().item_spacing.y)
+                .clamp(70.0, TOKENS.aar_plot_height_compact)
+        } else {
+            TOKENS.aar_plot_height
+        };
+        TimelinePlots::new(timeline_id, duration, state.combat_aar.scrub_seconds).show(
+            ui,
+            "damage",
+            height,
+            [
+                Line::new(
+                    "Incoming",
+                    rolling_dps(encounter, DamageDirection::Incoming),
+                )
+                .color(TOKENS.negative)
+                .width(2.0),
+                Line::new(
+                    "Outgoing",
+                    rolling_dps(encounter, DamageDirection::Outgoing),
+                )
+                .color(TOKENS.cyan_telemetry)
+                .width(2.0),
+            ],
+        );
+    };
+
+    let findings = |ui: &mut egui::Ui, show_details: &mut bool| {
+        if compact {
+            ui.spacing_mut().item_spacing.y *= 0.5;
         }
-    });
+        ui.horizontal_wrapped(|ui| {
+            widgets::section_title(ui, "Tactical findings");
+            if compact
+                && ui
+                    .toggle_value(show_details, "Telemetry and range pin")
+                    .changed()
+            {
+                ui.data_mut(|data| data.insert_temp(details_id, *show_details));
+            }
+        });
+        show_tactical_findings(ui, encounter, analysis);
+    };
+    timeline_columns(
+        ui,
+        |ui| show_timeline(ui, state),
+        |ui| findings(ui, &mut show_details),
+    );
+
+    if !show_details {
+        return;
+    }
+
+    ui.add_space(TOKENS.spacing_item_y);
+    ui.separator();
     let scrub = state.combat_aar.scrub_seconds;
     let range_at_scrub = telemetry_at(state, scrub, |s| s.range_km);
     let cap_at_scrub = telemetry_at(state, scrub, |s| s.capacitor_percent);
-    ui.horizontal(|ui| {
-        ui.label(format!("At {scrub:.0}s:"));
+    ui.horizontal_wrapped(|ui| {
+        widgets::section_title(ui, "Replay telemetry");
+        ui.label(widgets::numeric_text(format!("{scrub:.0} s")));
         match range_at_scrub {
             Some(km) => ui.label(format!("Range {km:.1} km")),
             None => ui.label("Range not recorded"),
@@ -810,56 +950,30 @@ fn show_timeline_tab(
         };
     });
 
-    let axis_group = egui::Id::unique("aar_timeline_axes");
-    let cursor_group = egui::Id::unique("aar_timeline_cursor");
-    let link_x = egui::Vec2b::new(true, false);
-    let plot =
-        |ui: &mut egui::Ui, id: &str, title: &str, series: Vec<[f64; 2]>, color: egui::Color32| {
-            ui.label(title);
-            if series.is_empty() {
-                ui.label(
-                    RichText::new("Not recorded for this encounter.").color(TOKENS.text_muted),
-                );
-                return;
-            }
-            Plot::new(id)
-                .height(TOKENS.aar_plot_height_compact)
-                .link_axis(axis_group, link_x)
-                .link_cursor(cursor_group, link_x)
-                .x_axis_label("Seconds")
-                .show(ui, |plot_ui| {
-                    plot_ui.line(Line::new(title, series).color(color));
-                    plot_ui.vline(
-                        VLine::new("Scrub position", scrub)
-                            .color(TOKENS.brass_sight)
-                            .width(TOKENS.aar_scrub_stroke),
-                    );
-                });
-        };
-
-    plot(
-        ui,
-        "aar_plot_dps_in",
-        "Incoming DPS (5s average)",
-        rolling_dps(encounter, DamageDirection::Incoming),
-        TOKENS.negative,
-    );
-    plot(
-        ui,
-        "aar_plot_dps_out",
-        "Outgoing DPS (5s average)",
-        rolling_dps(encounter, DamageDirection::Outgoing),
-        TOKENS.cyan_telemetry,
-    );
-    match ehp_remaining_series(encounter, analysis, state) {
-        Some(series) => plot(
-            ui,
-            "aar_plot_ehp",
-            "Modeled EHP remaining (%)",
-            series,
-            TOKENS.positive,
-        ),
-        None => {
+    let plots = TimelinePlots::new(timeline_id, duration, scrub);
+    let plot = |ui: &mut egui::Ui, id: &str, title: &str, series: Option<Vec<[f64; 2]>>, color| {
+        ui.label(title);
+        if let Some(series) = series.filter(|series| !series.is_empty()) {
+            plots.show(
+                ui,
+                id,
+                TOKENS.aar_plot_height_compact,
+                [Line::new(title, series).color(color)],
+            );
+        } else {
+            ui.label(RichText::new("Not recorded for this encounter.").color(TOKENS.text_muted));
+        }
+    };
+    let telemetry = |ui: &mut egui::Ui| {
+        if let Some(series) = ehp_remaining_series(encounter, analysis, state) {
+            plot(
+                ui,
+                "ehp",
+                "Modeled EHP remaining (%)",
+                Some(series),
+                TOKENS.positive,
+            );
+        } else {
             ui.label("Modeled EHP remaining (%)");
             ui.label(
                 RichText::new(
@@ -868,42 +982,163 @@ fn show_timeline_tab(
                 .color(TOKENS.text_muted),
             );
         }
-    }
-    plot(
-        ui,
-        "aar_plot_cap",
-        "Capacitor (%)",
-        telemetry_series(state, |s| s.capacitor_percent),
-        TOKENS.warning,
-    );
-    plot(
-        ui,
-        "aar_plot_range",
-        "Range (km)",
-        telemetry_series(state, |s| s.range_km),
-        TOKENS.brass_sight,
-    );
+        plot(
+            ui,
+            "capacitor",
+            "Capacitor (%)",
+            Some(telemetry_series(state, |s| s.capacitor_percent)),
+            TOKENS.warning,
+        );
+        plot(
+            ui,
+            "range",
+            "Range (km)",
+            Some(telemetry_series(state, |s| s.range_km)),
+            TOKENS.brass_sight,
+        );
+    };
+    let polar = |ui: &mut egui::Ui| {
+        widgets::card(ui, |ui| {
+            widgets::section_title(ui, "Polar envelope at scrub range");
+            match range_at_scrub {
+                Some(km) => ui.label(format!("Range pin: {km:.1} km at {scrub:.0} s")),
+                None => ui.label("Range pin unavailable: range is not recorded in combat logs."),
+            };
+            match polar_input(state, fitting_types, dogma, range_at_scrub) {
+                Some(input) => {
+                    // The polar pin label is centered on its marker, including at the right edge.
+                    egui::Frame::NONE
+                        .inner_margin(egui::Margin {
+                            right: 18,
+                            ..egui::Margin::ZERO
+                        })
+                        .show(ui, |ui| {
+                            show_polar_envelope(ui, "combat_aar", &input, gpu_formats)
+                        });
+                }
+                None => {
+                    ui.label("Polar envelope needs a baseline fit with a resolvable weapon (see Fit comparison).");
+                }
+            }
+        });
+    };
+    timeline_columns(ui, telemetry, polar);
+}
 
-    // Polar envelope with the scrub range pinned.
-    widgets::card(ui, |ui| {
-        widgets::section_title(ui, "Polar envelope at scrub range");
-        match range_at_scrub {
-            Some(km) => {
-                ui.label(format!("Range pin: {km:.1} km at {scrub:.0}s"));
-            }
-            None => {
-                ui.label("Range pin unavailable: range is not recorded in combat logs.");
-            }
+fn timeline_columns(
+    ui: &mut egui::Ui,
+    timeline: impl FnOnce(&mut egui::Ui),
+    findings: impl FnOnce(&mut egui::Ui),
+) {
+    if ui.available_width() >= 650.0 {
+        let timeline_width = (ui.available_width() - ui.spacing().item_spacing.x) * 0.55;
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(timeline_width, 0.0),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.set_width(timeline_width);
+                    timeline(ui);
+                },
+            );
+            ui.vertical(findings);
+        });
+    } else {
+        timeline(ui);
+        findings(ui);
+    }
+}
+
+struct TimelinePlots {
+    id: egui::Id,
+    duration: f64,
+    scrub: f64,
+}
+
+impl TimelinePlots {
+    fn new(id: egui::Id, duration: f64, scrub: f64) -> Self {
+        Self {
+            id,
+            duration,
+            scrub,
         }
-        match polar_input(state, fitting_types, dogma, range_at_scrub) {
-            Some(input) => show_polar_envelope(ui, "combat_aar", &input, gpu_formats),
-            None => {
-                ui.label(
-                    "Polar envelope needs a baseline fit with a resolvable weapon (see Fit comparison).",
+    }
+
+    fn show<'a>(
+        &self,
+        ui: &mut egui::Ui,
+        id: &str,
+        height: f32,
+        lines: impl IntoIterator<Item = Line<'a>>,
+    ) {
+        let x = egui::Vec2b::new(true, false);
+        let x_axis = AxisHints::new_x()
+            .label_spacing(egui::Rangef::new(30.0, 50.0))
+            .tick_label_font(TOKENS.typography.small_font())
+            .formatter(|mark, _| format!("{} s", format_tick(mark)));
+        let y_axis = AxisHints::new_y()
+            .tick_label_font(TOKENS.typography.small_font())
+            .formatter(|mark, _| format_tick(mark));
+        Plot::new(self.id.with(id))
+            .height(height)
+            .link_axis(self.id.with("axes"), x)
+            .link_cursor(self.id.with("cursor"), x)
+            .allow_scroll(false)
+            .allow_zoom(x)
+            .include_x(0.0)
+            .include_x(self.duration)
+            .include_y(0.0)
+            .custom_x_axes(vec![x_axis])
+            .custom_y_axes(vec![y_axis])
+            .show(ui, |plot_ui| {
+                for line in lines {
+                    plot_ui.line(line);
+                }
+                plot_ui.vline(
+                    VLine::new("Replay position", self.scrub)
+                        .color(TOKENS.brass_sight)
+                        .width(TOKENS.aar_scrub_stroke),
                 );
-            }
-        }
-    });
+            });
+    }
+}
+
+fn format_tick(mark: GridMark) -> String {
+    if mark.step_size >= 1.0 {
+        widgets::format_count(mark.value.round() as i64)
+    } else {
+        let decimals = (-mark.step_size.log10()).ceil() as usize;
+        egui_plot::format_number(mark.value, decimals.min(6))
+    }
+}
+
+fn show_tactical_findings(ui: &mut egui::Ui, encounter: &Encounter, analysis: &Analysis) {
+    damage_totals(ui, encounter);
+    let correlation = &analysis.correlation;
+    let largest = correlation
+        .correlated
+        .iter()
+        .map(|hit| (hit.actor_name.as_str(), hit.damage_tenths))
+        .chain(
+            correlation
+                .unattributed_actors
+                .iter()
+                .map(|actor| (actor.display_name.as_str(), actor.damage_tenths)),
+        )
+        .max_by_key(|(_, damage)| *damage);
+    if let Some((name, amount)) = largest {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Largest incoming source").color(TOKENS.text_muted));
+            ui.label(name);
+            ui.label(widgets::numeric_text(format_damage(amount)).color(TOKENS.negative));
+        });
+    }
+    if analysis.untyped > 0 {
+        ui.label(format!(
+            "Untyped damage: {}",
+            format_damage(analysis.untyped)
+        ));
+    }
 }
 
 /// First weapon option of the baseline fit as polar input,
