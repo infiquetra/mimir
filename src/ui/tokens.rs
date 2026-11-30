@@ -20,12 +20,17 @@
 
 use egui::{Color32, FontId};
 
+/// egui substitutes the active tab's ink at paint time for this text-layout sentinel.
+pub const INHERIT_TEXT_COLOR: Color32 = Color32::PLACEHOLDER;
+
 /// Strict 3-size body typography plus tabular numerals.
 /// Sizes are points; `mono` backs every ISK, DPS, EHP,
 /// volume, and countdown readout (monospace digits are
 /// tabular by construction).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Typography {
+    /// Single focal instrument readout, outside the three body sizes.
+    pub focal: f32,
     /// Panel and section headings (18 px).
     pub heading: f32,
     /// Primary row and control body (13.5 px).
@@ -71,6 +76,8 @@ pub struct DesignTokens {
     pub bg_input: Color32,
     pub bg_faint: Color32,
     pub bg_hover: Color32,
+    /// Opaque surface for the selected pilot, workspace and text selection.
+    pub bg_brass_tint: Color32,
     // Strokes.
     pub stroke_hairline: Color32,
     pub stroke_strong: Color32,
@@ -258,13 +265,14 @@ impl DesignTokens {
     pub const fn astrometric() -> Self {
         Self {
             bg_abyss: Color32::from_rgb(0x07, 0x0A, 0x10),
-            bg_deck: Color32::from_rgb(0x0D, 0x11, 0x17),
+            bg_deck: Color32::from_rgb(0x0D, 0x12, 0x1B),
             bg_panel: Color32::from_rgb(0x12, 0x19, 0x26),
             bg_card: Color32::from_rgb(0x17, 0x1F, 0x2C),
             bg_card_elevated: Color32::from_rgb(0x18, 0x22, 0x33),
             bg_input: Color32::from_rgb(0x0A, 0x0E, 0x14),
             bg_faint: Color32::from_rgb(0x15, 0x1D, 0x29),
             bg_hover: Color32::from_rgb(0x22, 0x30, 0x44),
+            bg_brass_tint: Color32::from_rgb(0x23, 0x22, 0x23),
             stroke_hairline: Color32::from_rgb(0x24, 0x32, 0x4A),
             stroke_strong: Color32::from_rgb(0x33, 0x41, 0x55),
             brass_sight: Color32::from_rgb(0xE5, 0xB5, 0x67),
@@ -396,6 +404,7 @@ impl DesignTokens {
             starmap_threat_size_boost: 0.8,
             campaigns_bar_width: 160.0,
             typography: Typography {
+                focal: 22.0,
                 heading: 18.0,
                 body: 13.5,
                 small: 12.0,
@@ -474,6 +483,14 @@ mod tests {
             (
                 "muted/elevated",
                 contrast_ratio(TOKENS.text_muted, TOKENS.bg_card_elevated),
+            ),
+            (
+                "muted/selection",
+                contrast_ratio(TOKENS.text_muted, TOKENS.bg_brass_tint),
+            ),
+            (
+                "brass/selection",
+                contrast_ratio(TOKENS.brass_sight, TOKENS.bg_brass_tint),
             ),
         ] {
             assert!(

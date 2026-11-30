@@ -21,7 +21,7 @@
 //! never reads or writes layouts ([`should_persist_layout`]).
 //! Logs nothing itself; the shell logs restores at debug.
 
-use egui_tiles::{Tile, Tiles, Tree};
+use egui_tiles::{Linear, LinearDir, Tile, Tiles, Tree};
 use serde::{Deserialize, Serialize};
 
 use crate::app::state::View;
@@ -82,16 +82,13 @@ impl Workspace {
             View::Dashboard | View::Characters | View::Wallet | View::Corporation => {
                 Workspace::CommandDeck
             }
-            View::Fittings | View::Assets | View::Pantry => Workspace::FittingHangar,
-            View::Industry | View::Planets | View::Market | View::Mining => {
+            View::Fittings | View::Assets | View::CombatAar => Workspace::FittingHangar,
+            View::Industry | View::Planets | View::Market | View::Mining | View::Pantry => {
                 Workspace::IndustryTrade
             }
-            View::Exploration
-            | View::Skills
-            | View::StarMap
-            | View::CombatAar
-            | View::Intel
-            | View::Settings => Workspace::ExplorationOps,
+            View::Exploration | View::Skills | View::StarMap | View::Intel | View::Settings => {
+                Workspace::ExplorationOps
+            }
         }
     }
 
@@ -100,64 +97,51 @@ impl Workspace {
     /// `View::ALL` exactly once (test-pinned).
     pub fn preset_views(&self) -> &'static [View] {
         match self {
-            // Corporation tabs with Dashboard/Characters so
-            // the deck stays two columns (never a squeezed
-            // third column); Wallet stands alone.
             Workspace::CommandDeck => &[
                 View::Dashboard,
+                View::Wallet,
                 View::Characters,
                 View::Corporation,
-                View::Wallet,
             ],
-            Workspace::FittingHangar => &[View::Fittings, View::Assets, View::Pantry],
-            Workspace::IndustryTrade => {
-                &[View::Industry, View::Planets, View::Market, View::Mining]
-            }
-            // Star Map (#645), Combat AAR (#641), and Intel
-            // (#647) tab with Exploration/Skills under the
-            // general all-but-last rule; Settings stands
-            // alone, so the workspace stays two columns.
+            Workspace::FittingHangar => &[View::Fittings, View::Assets, View::CombatAar],
+            Workspace::IndustryTrade => &[
+                View::Industry,
+                View::Planets,
+                View::Mining,
+                View::Market,
+                View::Pantry,
+            ],
             Workspace::ExplorationOps => &[
+                View::StarMap,
                 View::Exploration,
                 View::Skills,
-                View::StarMap,
-                View::CombatAar,
-                View::Intel,
                 View::Settings,
+                View::Intel,
             ],
         }
     }
 }
 
-/// Default pane tree for one workspace: a horizontal split whose
-/// first cell tabs every preset view except the last (so docking/tabs
-/// are visible out of the box) and whose last view stands alone.
-/// General rule (#648 repair): tab count = preset count - 1. For the
-/// three-view workspaces this is byte-identical to the previous
-/// first-two tabbing. Industry & Trade is the one special case: its
-/// tab tile is [Industry, Planets, Mining] and Market stands alone
-/// on the right, so Mining shares a pane instead of squeezing Market
-/// as a third column. Persisted user layouts with any arrangement of
-/// a workspace's preset views still restore unchanged
-/// (`tree_is_valid_for` allows any arrangement); no migration needed.
+/// Default pane tree. Each region has a tab bar, including single-view rails.
+/// Valid saved arrangements remain independent of these defaults.
 pub fn default_tree(workspace: Workspace) -> Tree<View> {
+    tracing::debug!("[UI] building workspace preset {}", workspace.label());
     let views = workspace.preset_views();
     let mut tiles = Tiles::default();
     let panes: Vec<_> = views.iter().map(|v| tiles.insert_pane(*v)).collect();
-    let root = if workspace == Workspace::IndustryTrade && panes.len() == 4 {
-        // Special case above: tabs [Industry, Planets, Mining],
-        // Market standalone. Preset order stays Industry, Planets,
-        // Market, Mining for coverage and navigation.
-        let tabs = tiles.insert_tab_tile(vec![panes[0], panes[1], panes[3]]);
-        tiles.insert_horizontal_tile(vec![tabs, panes[2]])
-    } else if panes.len() > 2 {
+    let root = if workspace == Workspace::CommandDeck {
+        tiles.insert_tab_tile(panes)
+    } else {
         let (tabbed, rest) = panes.split_at(panes.len() - 1);
         let tabs = tiles.insert_tab_tile(tabbed.to_vec());
-        let mut children = vec![tabs];
-        children.extend_from_slice(rest);
-        tiles.insert_horizontal_tile(children)
-    } else {
-        tiles.insert_horizontal_tile(panes)
+        let rail = tiles.insert_tab_tile(rest.to_vec());
+        let (dir, fraction) = match workspace {
+            Workspace::FittingHangar => (LinearDir::Vertical, 0.72),
+            Workspace::IndustryTrade => (LinearDir::Horizontal, 0.70),
+            Workspace::ExplorationOps => (LinearDir::Horizontal, 0.72),
+            Workspace::CommandDeck => unreachable!(),
+        };
+        tiles.insert_container(Linear::new_binary(dir, [tabs, rail], fraction))
     };
     Tree::new(egui::Id::unique(workspace.id_stem()), root, tiles)
 }
@@ -188,7 +172,7 @@ struct PersistedLayouts {
     trees: Vec<Option<Tree<View>>>,
 }
 
-const LAYOUT_VERSION: u32 = 1;
+const LAYOUT_VERSION: u32 = 2;
 
 /// Serialize layouts for `app_settings` storage. `None`
 /// only on a serde failure (treated as "do not persist").
@@ -225,6 +209,60 @@ fn tree_is_valid_for(tree: &Tree<View>, workspace: Workspace) -> bool {
     true
 }
 
+/// Recognize only the two version 1 stock layouts whose members remain valid
+/// after the preset reshuffle. Selected tabs may change without editing a dock.
+fn legacy_stock_active(tree: &Tree<View>, workspace: Workspace) -> Option<View> {
+    use egui_tiles::Container;
+    let (expected, rail) = match workspace {
+        Workspace::CommandDeck => (
+            &[View::Dashboard, View::Characters, View::Corporation][..],
+            View::Wallet,
+        ),
+        Workspace::IndustryTrade => (
+            &[View::Industry, View::Planets, View::Mining][..],
+            View::Market,
+        ),
+        _ => return None,
+    };
+    let root = tree.root?;
+    let Tile::Container(Container::Linear(linear)) = tree.tiles.get(root)? else {
+        return None;
+    };
+    if linear.dir != LinearDir::Horizontal
+        || linear.children.len() != 2
+        || linear.shares[linear.children[0]] <= 0.0
+        || linear.shares[linear.children[0]] != linear.shares[linear.children[1]]
+        || tree.tiles.len() != expected.len() + 3
+    {
+        return None;
+    }
+    let tabs_id = linear.children[0];
+    let rail_id = linear.children[1];
+    let Tile::Container(Container::Tabs(tabs)) = tree.tiles.get(tabs_id)? else {
+        return None;
+    };
+    if tabs.children.len() != expected.len()
+        || !tree.tiles.is_visible(root)
+        || !tree.tiles.is_visible(tabs_id)
+        || !tree.tiles.is_visible(rail_id)
+        || !matches!(tree.tiles.get(rail_id), Some(Tile::Pane(view)) if *view == rail)
+        || !tabs.children.iter().zip(expected).all(|(id, view)| {
+            tree.tiles.is_visible(*id)
+                && matches!(tree.tiles.get(*id), Some(Tile::Pane(actual)) if actual == view)
+        })
+    {
+        return None;
+    }
+    let active = tabs.active?;
+    if !tabs.children.contains(&active) {
+        return None;
+    }
+    match tree.tiles.get(active)? {
+        Tile::Pane(view) => Some(*view),
+        _ => None,
+    }
+}
+
 /// Restore layouts from persisted JSON. ANY error —
 /// corrupt JSON, wrong version, wrong arity, unknown
 /// view variant — returns `None` and the caller falls
@@ -233,16 +271,33 @@ fn tree_is_valid_for(tree: &Tree<View>, workspace: Workspace) -> bool {
 /// their workspace preset while valid siblings restore.
 pub fn restore_layouts(json: &str) -> Option<([Option<Tree<View>>; 4], Workspace)> {
     let persisted: PersistedLayouts = serde_json::from_str(json).ok()?;
-    if persisted.version != LAYOUT_VERSION || persisted.trees.len() != Workspace::ALL.len() {
+    if !(1..=LAYOUT_VERSION).contains(&persisted.version)
+        || persisted.trees.len() != Workspace::ALL.len()
+    {
         return None;
     }
     let mut trees: [Option<Tree<View>>; 4] = [None, None, None, None];
     for (index, (slot, tree)) in trees.iter_mut().zip(persisted.trees).enumerate() {
-        *slot = match tree {
-            Some(tree) if tree_is_valid_for(&tree, Workspace::ALL[index]) => Some(tree),
-            Some(_) => Some(default_tree(Workspace::ALL[index])),
-            None => None,
-        };
+        let Some(tree) = tree else { continue };
+        let workspace = Workspace::ALL[index];
+        if persisted.version == 1 {
+            if let Some(active) = legacy_stock_active(&tree, workspace) {
+                tracing::debug!(
+                    "[UI] migrating legacy workspace preset {}",
+                    workspace.label()
+                );
+                let mut replacement = default_tree(workspace);
+                replacement
+                    .make_active(|_, tile| matches!(tile, Tile::Pane(view) if *view == active));
+                *slot = Some(replacement);
+                continue;
+            }
+        }
+        *slot = Some(if tree_is_valid_for(&tree, workspace) {
+            tree
+        } else {
+            default_tree(workspace)
+        });
     }
     Some((trees, persisted.active))
 }
@@ -276,6 +331,170 @@ pub fn layout_write_due(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui_tiles::{Container, TileId};
+
+    fn legacy_stock(workspace: Workspace, resized: bool) -> Tree<View> {
+        let (views, rail) = match workspace {
+            Workspace::CommandDeck => (
+                &[View::Dashboard, View::Characters, View::Corporation][..],
+                View::Wallet,
+            ),
+            Workspace::IndustryTrade => (
+                &[View::Industry, View::Planets, View::Mining][..],
+                View::Market,
+            ),
+            _ => unreachable!(),
+        };
+        let mut tiles = Tiles::default();
+        let panes: Vec<_> = views.iter().map(|view| tiles.insert_pane(*view)).collect();
+        let rail = tiles.insert_pane(rail);
+        let tabs = tiles.insert_tab_tile(panes.clone());
+        if let Some(Tile::Container(Container::Tabs(tab))) = tiles.get_mut(tabs) {
+            tab.set_active(panes[1]);
+        }
+        let mut split = Linear::new(LinearDir::Horizontal, vec![tabs, rail]);
+        if resized {
+            split.shares.set_share(tabs, 2.0);
+        }
+        let root = tiles.insert_container(split);
+        Tree::new(egui::Id::unique("legacy"), root, tiles)
+    }
+
+    #[test]
+    fn migrates_legacy_stock_but_preserves_resized_layouts() {
+        for workspace in [Workspace::CommandDeck, Workspace::IndustryTrade] {
+            for resized in [false, true] {
+                let tree = legacy_stock(workspace, resized);
+                let original = serde_json::to_value(&tree).unwrap();
+                let mut trees: [Option<Tree<View>>; 4] = [None, None, None, None];
+                trees[workspace.index()] = Some(tree);
+                let json = serde_json::to_string(&PersistedLayouts {
+                    version: 1,
+                    active: workspace,
+                    trees: trees.to_vec(),
+                })
+                .unwrap();
+                let (restored, _) = restore_layouts(&json).unwrap();
+                let restored = restored[workspace.index()].as_ref().unwrap();
+                if resized {
+                    assert_eq!(serde_json::to_value(restored).unwrap(), original);
+                } else {
+                    assert_eq!(tree_views(restored).len(), workspace.preset_views().len());
+                    let active_view = match workspace {
+                        Workspace::CommandDeck => View::Characters,
+                        _ => View::Planets,
+                    };
+                    let root = restored.root.unwrap();
+                    let tabs_id = match restored.tiles.get(root).unwrap() {
+                        Tile::Container(Container::Tabs(_)) => root,
+                        Tile::Container(Container::Linear(split)) => split.children[0],
+                        _ => panic!("unexpected migrated root"),
+                    };
+                    let Tile::Container(Container::Tabs(tabs)) =
+                        restored.tiles.get(tabs_id).unwrap()
+                    else {
+                        panic!("expected tabs")
+                    };
+                    assert!(
+                        matches!(restored.tiles.get(tabs.active.unwrap()), Some(Tile::Pane(view)) if *view == active_view)
+                    );
+                    if workspace == Workspace::IndustryTrade {
+                        assert!(tree_contains(restored, View::Pantry));
+                    }
+                }
+            }
+        }
+    }
+
+    fn assert_tabs(tree: &Tree<View>, id: TileId, expected: &[View]) {
+        let Some(Tile::Container(Container::Tabs(tabs))) = tree.tiles.get(id) else {
+            panic!("expected tabs");
+        };
+        let actual: Vec<_> = tabs
+            .children
+            .iter()
+            .map(|id| match tree.tiles.get(*id) {
+                Some(Tile::Pane(view)) => *view,
+                _ => panic!("expected pane"),
+            })
+            .collect();
+        assert_eq!(actual, expected);
+        assert_eq!(tabs.active, tabs.children.first().copied());
+    }
+
+    #[test]
+    fn preset_shape_and_split_shares() {
+        let deck = default_tree(Workspace::CommandDeck);
+        assert_tabs(
+            &deck,
+            deck.root.unwrap(),
+            &[
+                View::Dashboard,
+                View::Wallet,
+                View::Characters,
+                View::Corporation,
+            ],
+        );
+        for (workspace, direction, fraction, main, rail) in [
+            (
+                Workspace::FittingHangar,
+                LinearDir::Vertical,
+                0.72,
+                &[View::Fittings, View::Assets][..],
+                View::CombatAar,
+            ),
+            (
+                Workspace::IndustryTrade,
+                LinearDir::Horizontal,
+                0.70,
+                &[View::Industry, View::Planets, View::Mining, View::Market][..],
+                View::Pantry,
+            ),
+            (
+                Workspace::ExplorationOps,
+                LinearDir::Horizontal,
+                0.72,
+                &[
+                    View::StarMap,
+                    View::Exploration,
+                    View::Skills,
+                    View::Settings,
+                ][..],
+                View::Intel,
+            ),
+        ] {
+            let tree = default_tree(workspace);
+            let Some(Tile::Container(Container::Linear(linear))) =
+                tree.tiles.get(tree.root.unwrap())
+            else {
+                panic!("expected split for {workspace:?}");
+            };
+            assert_eq!(linear.dir, direction);
+            assert_eq!(linear.children.len(), 2);
+            assert_tabs(&tree, linear.children[0], main);
+            assert_tabs(&tree, linear.children[1], &[rail]);
+            let split = linear.shares.split(&linear.children, 1.0);
+            assert!((split[0] - fraction).abs() < 0.0001);
+            assert!((split[1] - (1.0 - fraction)).abs() < 0.0001);
+        }
+    }
+
+    #[test]
+    fn manually_arranged_valid_layout_roundtrips() {
+        let mut tiles = Tiles::default();
+        let wallet = tiles.insert_pane(View::Wallet);
+        let dashboard = tiles.insert_pane(View::Dashboard);
+        let root = tiles.insert_vertical_tile(vec![wallet, dashboard]);
+        let tree = Tree::new(egui::Id::unique("manual"), root, tiles);
+        let original = serde_json::to_value(&tree).unwrap();
+        let json =
+            serialize_layouts(&[Some(tree), None, None, None], Workspace::CommandDeck).unwrap();
+        let (restored, _) = restore_layouts(&json).unwrap();
+        assert_eq!(
+            serde_json::to_value(restored[0].as_ref().unwrap()).unwrap(),
+            original
+        );
+    }
 
     #[test]
     fn presets_cover_every_view_exactly_once() {

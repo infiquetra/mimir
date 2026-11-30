@@ -137,7 +137,7 @@ fn encounter_label(encounter: &Encounter, index: usize) -> String {
 /// Only the active character's own gamelogs count (listener
 /// match when both sides name one), so another pilot's log
 /// file can never bleed into this review.
-fn rebuild_encounters(state: &mut AppState) {
+pub(crate) fn rebuild_encounters(state: &mut AppState) {
     // The active character is part of the key (repo
     // invariant 3): a pilot switch re-segments under the
     // new listener even when ring lengths are unchanged.

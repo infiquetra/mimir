@@ -12,7 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 ROLE_FIELDS = {
     "background": "bg_abyss bg_deck",
-    "surface": "bg_panel bg_card bg_card_elevated bg_input bg_faint bg_hover",
+    "surface": "bg_panel bg_card bg_card_elevated bg_input bg_faint bg_hover bg_brass_tint",
     "border": "stroke_hairline stroke_strong",
     "accent": "brass_sight cyan_telemetry accent_fill",
     "text": "text_primary text_muted text_disabled",

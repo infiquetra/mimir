@@ -58,7 +58,10 @@ fn ai_advisor_click_highlights_bottleneck_both_viewports() {
         // Real AccessKit click on the validated
         // recommendation button (names and counts only —
         // the label itself proves zero raw ids render).
-        harness.get_by_label("Buy 990 x Tritanium").click();
+        harness
+            .get_by_role_and_label(egui::Role::Group, "Pantry pane")
+            .get_by_label("Buy 990 x Tritanium")
+            .click();
         harness.run_steps(2);
         assert!(
             harness
@@ -82,7 +85,9 @@ fn ai_advisor_click_highlights_bottleneck_both_viewports() {
         // (its Sankey canvas consumes the highlight set).
         harness::show_view(&mut harness, View::Industry);
         harness::assert_structural(&harness, View::Industry, size);
-        let _advisor = harness.get_by_label("Buy 990 x Tritanium");
+        let _advisor = harness
+            .get_by_role_and_label(egui::Role::Group, "Industry pane")
+            .get_by_label("Buy 990 x Tritanium");
     }
 }
 
@@ -100,6 +105,7 @@ fn ai_advisor_unconfigured_settings_cta_routes_to_settings() {
     harness::assert_structural(&harness, View::Industry, size);
 
     harness
+        .get_by_role_and_label(egui::Role::Group, "Industry pane")
         .get_by_label("Configure Local / Keychain AI")
         .click();
     harness.run_steps(3);
@@ -126,6 +132,7 @@ fn ai_advisor_demo_generate_answers_offline_through_real_click() {
     assert!(harness.state().state.pantry_advisor.report.is_none());
 
     harness
+        .get_by_role_and_label(egui::Role::Group, "Pantry pane")
         .get_by_label("Generate advisor recommendations")
         .click();
     harness.run_steps(3);
@@ -200,7 +207,10 @@ fn ai_advisor_chain_click_highlights_real_sankey_node() {
         // the click activates Industry, landing on the
         // canvas that consumes the highlight.
         harness::show_view(&mut harness, View::Pantry);
-        harness.get_by_label(&expected_label).click();
+        harness
+            .get_by_role_and_label(egui::Role::Group, "Pantry pane")
+            .get_by_label(&expected_label)
+            .click();
         harness.run_steps(2);
         for bottleneck in &report.actions[0].bottleneck_type_ids {
             assert!(

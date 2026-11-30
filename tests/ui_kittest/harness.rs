@@ -35,6 +35,7 @@ pub fn demo_app() -> MimirApp {
 /// Build a harness at `size` around `app`, rendering the real shell.
 pub fn shell_harness(app: MimirApp, size: (f32, f32)) -> Harness<'static, MimirApp> {
     Harness::builder()
+        .with_context_setup(mimir::ui::theme::apply)
         .with_size(egui::vec2(size.0, size.1))
         .with_step_dt(STEP_DT)
         .with_max_steps(8)

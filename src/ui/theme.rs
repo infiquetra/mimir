@@ -58,6 +58,7 @@ pub fn traffic_light_inset() -> f32 {
 /// on the egui context from [`TOKENS`].
 pub fn apply(ctx: &egui::Context) {
     let t = TOKENS;
+    ctx.set_theme(egui::Theme::Dark);
     let mut visuals = egui::Visuals::dark();
     visuals.dark_mode = true;
     visuals.override_text_color = Some(t.text_primary);
@@ -70,14 +71,14 @@ pub fn apply(ctx: &egui::Context) {
     visuals.error_fg_color = t.negative;
     visuals.hyperlink_color = t.cyan_telemetry;
 
-    visuals.selection.bg_fill = t.accent_fill;
-    visuals.selection.stroke = Stroke::new(1.0_f32, t.cyan_telemetry);
+    visuals.selection.bg_fill = t.bg_brass_tint;
+    visuals.selection.stroke = Stroke::new(1.0_f32, t.brass_sight);
 
     let radius = CornerRadius::same(t.radius_control);
     visuals.window_corner_radius = CornerRadius::same(t.radius_window);
     visuals.window_stroke = Stroke::new(1.0_f32, t.stroke_strong);
 
-    visuals.widgets.noninteractive.bg_fill = t.bg_card;
+    visuals.widgets.noninteractive.bg_fill = t.bg_panel;
     visuals.widgets.noninteractive.weak_bg_fill = t.bg_panel;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, t.stroke_hairline);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, t.text_primary);
@@ -131,5 +132,5 @@ pub fn apply(ctx: &egui::Context) {
         .insert(TextStyle::Small, t.typography.small_font());
     ctx.set_global_style(style);
 
-    tracing::debug!("[UI] applied Astrometric DesignTokens theme");
+    tracing::debug!("[UI] applied Astrometric deck, pane and brass selection styles");
 }

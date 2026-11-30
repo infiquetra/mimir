@@ -23,6 +23,24 @@ pub struct WalletAnalytics {
     pub top_counterparties: Vec<(String, f64)>,
 }
 
+pub(super) fn activity_label(kind: &str) -> String {
+    if !kind.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
+        return "Unknown activity".to_owned();
+    }
+    match kind {
+        "ihub_defense" => "iHub defense".to_owned(),
+        _ => {
+            let mut chars = kind.chars();
+            let mut label = String::with_capacity(kind.len());
+            if let Some(first) = chars.next() {
+                label.extend(first.to_uppercase());
+            }
+            label.extend(chars.map(|ch| if ch == '_' { ' ' } else { ch }));
+            label
+        }
+    }
+}
+
 fn within_window(date: &str, now: DateTime<Utc>, days: Option<i64>) -> bool {
     match days {
         None => true,
@@ -195,9 +213,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResolver) {
                         for (ref_type, net) in ref_rows {
                             let selected =
                                 state.wallet_ref_filter.as_deref() == Some(ref_type.as_str());
+                            let label = activity_label(&ref_type);
                             ui.horizontal(|ui| {
-                                if ui.selectable_label(selected, &ref_type).clicked() {
-                                    tracing::debug!("[WALLET] ref-type filter {}", ref_type);
+                                if ui.selectable_label(selected, &label).clicked() {
+                                    tracing::debug!("[WALLET] ref-type filter {}", label);
                                     state.wallet_ref_filter =
                                         if selected { None } else { Some(ref_type) };
                                 }
@@ -252,6 +271,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResolver) {
                         .unwrap_or_default();
                     widgets::matches_search(&row.description, &query)
                         || widgets::matches_search(&row.ref_type, &query)
+                        || widgets::matches_search(&activity_label(&row.ref_type), &query)
                         || widgets::matches_search(&party, &query)
                 })
                 .collect();
@@ -317,7 +337,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResolver) {
                                             marker,
                                             widgets::format_date_short(&row.date)
                                         ));
-                                        ui.label(&row.ref_type);
+                                        ui.label(activity_label(&row.ref_type));
                                         ui.colored_label(
                                             widgets::isk_color(row.amount),
                                             widgets::format_isk_signed(row.amount),
@@ -432,6 +452,15 @@ fn show_loyalty_card(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activity_label_humanizes_wallet_and_campaign_types() {
+        assert_eq!(activity_label("bounty_prizes"), "Bounty prizes");
+        assert_eq!(activity_label("market_transaction"), "Market transaction");
+        assert_eq!(activity_label("ihub_defense"), "iHub defense");
+        assert_eq!(activity_label("90000001"), "Unknown activity");
+        assert_eq!(activity_label("#90000001"), "Unknown activity");
+    }
 
     fn row(amount: f64, ref_type: &str, date: &str, second: Option<i64>) -> WalletJournalItem {
         WalletJournalItem {

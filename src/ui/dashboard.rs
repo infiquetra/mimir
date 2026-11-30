@@ -1,5 +1,4 @@
-//! Dashboard: multi-character overview grid, combined wealth, training
-//! overview with countdowns, and a wallet summary.
+//! Command Deck: training, wallet activity, operations, and the pilot roster.
 
 use std::collections::{HashMap, HashSet};
 
@@ -8,9 +7,12 @@ use chrono::Utc;
 use super::portraits::{self, PortraitImageCache};
 use super::skills;
 use super::theme;
-use super::wallet::compute_analytics;
+use super::wallet::activity_label;
 use super::widgets;
 use crate::app::state::{AppState, CharacterSummary, LoadState, SkillsData, View};
+use crate::esi::models::SkillQueueItem;
+use crate::fitting::{eft::CATEGORY_SHIP, DogmaCatalogue};
+use crate::names::fitting_types::FittingTypes;
 use crate::names::resolver::NameResolver;
 use crate::names::sde::Sde;
 use crate::storage::repositories::CharacterRow;
@@ -89,6 +91,7 @@ pub struct OpsMetric {
     pub value: String,
     pub detail: Option<String>,
     pub tone: OpsTone,
+    meter: Option<(u8, String)>,
 }
 
 impl OpsMetric {
@@ -97,6 +100,7 @@ impl OpsMetric {
             value: value.into(),
             detail: None,
             tone,
+            meter: None,
         }
     }
 }
@@ -171,10 +175,17 @@ pub fn operations_snapshot(state: &AppState, now: chrono::DateTime<Utc>) -> Oper
                     } else {
                         ("No industry jobs".to_string(), OpsTone::Secondary)
                     };
+                    let visible_jobs = active + ready + paused;
+                    let meter = status_meter(
+                        ready,
+                        visible_jobs,
+                        format!("{ready} of {visible_jobs} active, ready, or paused jobs are ready to deliver"),
+                    );
                     OpsMetric {
                         value,
                         detail,
                         tone,
+                        meter,
                     }
                 }
                 Err(e) if e.needs_reauthorize => {
@@ -198,9 +209,10 @@ pub fn operations_snapshot(state: &AppState, now: chrono::DateTime<Utc>) -> Oper
                     let total_pins: i64 = colonies
                         .iter()
                         .fold(0i64, |acc, c| acc.saturating_add(c.num_pins.max(0)));
-                    let mut detail =
-                        format!("{} total", format_count_noun(total_pins, "pin", "pins"));
+                    let pins = format_count_noun(total_pins, "pin", "pins");
+                    let mut detail = format!("{pins} total");
                     let mut tone = OpsTone::Accent;
+                    let mut meter = None;
                     if let Some(selected) = &bundle.detail {
                         if Some(selected.selection.character_id) == state.active_character_id
                             && Some(selected.selection.planet_id)
@@ -210,8 +222,20 @@ pub fn operations_snapshot(state: &AppState, now: chrono::DateTime<Utc>) -> Oper
                                 if super::planets::has_active_extractor(&colony.pins, now) {
                                     detail.push_str(" — extracting");
                                     tone = OpsTone::Positive;
+                                    meter = colony.pins.iter()
+                                        .filter(|pin| pin.extractor_details.as_ref().and_then(|details| details.product_type_id).is_some_and(|id| id > 0))
+                                        .filter_map(|pin| {
+                                            let expiry = widgets::parse_esi_date(pin.expiry_time.as_deref()?)?;
+                                            let install = widgets::parse_esi_date(&pin.install_time)?;
+                                            (expiry > now && expiry > install && install <= now).then_some((pin, expiry))
+                                        })
+                                        .min_by_key(|(_, expiry)| *expiry)
+                                        .map(|(pin, _)| (
+                                            (widgets::progress_fraction(Some(&pin.install_time), pin.expiry_time.as_deref(), now) * 100.0).round() as u8,
+                                            "Progress of the next extractor program to finish on the selected colony".to_owned(),
+                                        ));
                                 } else {
-                                    detail.push_str(" — selected colony idle");
+                                    detail = format!("{pins} · Selected colony idle");
                                 }
                             }
                         }
@@ -220,6 +244,7 @@ pub fn operations_snapshot(state: &AppState, now: chrono::DateTime<Utc>) -> Oper
                         value,
                         detail: Some(detail),
                         tone,
+                        meter,
                     }
                 }
             }
@@ -243,13 +268,24 @@ pub fn operations_snapshot(state: &AppState, now: chrono::DateTime<Utc>) -> Oper
             } else {
                 let distinct_locations: HashSet<i64> =
                     data.items.iter().map(|item| item.location_id).collect();
+                let hangar_stacks = data
+                    .items
+                    .iter()
+                    .filter(|item| item.location_flag == "Hangar")
+                    .count();
+                let total_stacks = data.items.len();
                 OpsMetric {
-                    value: format_count_noun(data.items.len() as i64, "stack", "stacks"),
+                    value: format_count_noun(total_stacks as i64, "stack", "stacks"),
                     detail: Some(format!(
                         "Across {}",
                         format_count_noun(distinct_locations.len() as i64, "location", "locations")
                     )),
                     tone: OpsTone::Primary,
+                    meter: status_meter(
+                        hangar_stacks,
+                        total_stacks,
+                        format!("{hangar_stacks} of {total_stacks} stacks are directly in hangars"),
+                    ),
                 }
             }
         }
@@ -264,10 +300,36 @@ pub fn operations_snapshot(state: &AppState, now: chrono::DateTime<Utc>) -> Oper
                 if list.is_empty() {
                     OpsMetric::plain("No saved fittings", OpsTone::Secondary)
                 } else {
-                    OpsMetric::plain(
+                    let mut metric = OpsMetric::plain(
                         format_count_noun(list.len() as i64, "saved fitting", "saved fittings"),
                         OpsTone::Primary,
-                    )
+                    );
+                    let fitted = list
+                        .iter()
+                        .filter(|fit| {
+                            fit.items.iter().any(|item| {
+                                use super::fittings::{section_for_flag, FittingSection};
+                                item.quantity > 0
+                                    && matches!(
+                                        section_for_flag(&item.flag),
+                                        FittingSection::Low
+                                            | FittingSection::Medium
+                                            | FittingSection::High
+                                            | FittingSection::Rig
+                                            | FittingSection::Subsystem
+                                    )
+                            })
+                        })
+                        .count();
+                    metric.meter = status_meter(
+                        fitted,
+                        list.len(),
+                        format!(
+                            "{fitted} of {} saved fittings have slotted equipment",
+                            list.len()
+                        ),
+                    );
+                    metric
                 }
             }
             Err(e) if e.needs_reauthorize => {
@@ -285,43 +347,8 @@ pub fn operations_snapshot(state: &AppState, now: chrono::DateTime<Utc>) -> Oper
     }
 }
 
-fn render_ops_tile(ui: &mut egui::Ui, label: &str, metric: &OpsMetric, button_label: &str) -> bool {
-    let mut clicked = false;
-    egui::Frame::new()
-        .fill(theme::BG_CARD_ALT)
-        .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-        .corner_radius(egui::CornerRadius::same(6))
-        .inner_margin(egui::Margin::symmetric(10, 8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(
-                egui::RichText::new(label)
-                    .size(super::tokens::TOKENS.typography.small)
-                    .color(theme::TEXT_SECONDARY),
-            );
-            ui.add_space(2.0);
-            ui.label(
-                widgets::numeric_text(metric.value.clone())
-                    .size(super::tokens::TOKENS.typography.heading)
-                    .strong()
-                    .color(metric.tone.color()),
-            );
-            ui.add_space(1.0);
-            // Keep uniform card height so quick-open buttons align across the row.
-            let detail_text = metric.detail.as_deref().unwrap_or(" ");
-            ui.label(
-                egui::RichText::new(detail_text)
-                    .size(super::tokens::TOKENS.typography.small)
-                    .color(theme::TEXT_SECONDARY),
-            );
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if ui.button(button_label).clicked() {
-                    clicked = true;
-                }
-            });
-        });
-    clicked
+fn status_meter(count: usize, total: usize, label: String) -> Option<(u8, String)> {
+    (total > 0).then(|| ((count as f64 / total as f64 * 100.0).round() as u8, label))
 }
 
 /// Sum wallet balances across the current character roster, falling back to the
@@ -334,14 +361,11 @@ pub fn combined_wallet_balance(
 ) -> Option<f64> {
     let mut combined: Option<f64> = None;
     for character in characters {
-        let balance = summaries
-            .get(&character.character_id)
-            .and_then(|s| s.balance)
-            .or(if active_id == Some(character.character_id) {
-                active_balance
-            } else {
-                None
-            });
+        let balance = character_balance(
+            summaries.get(&character.character_id),
+            active_id == Some(character.character_id),
+            active_balance,
+        );
         if let Some(value) = balance {
             combined = Some(combined.unwrap_or(0.0) + value);
         }
@@ -351,8 +375,11 @@ pub fn combined_wallet_balance(
         characters.len(),
         combined.is_some()
     );
-    combined
+    combined.filter(|value| value.is_finite())
 }
+
+const THREE_CARD_MIN_WIDTH: f32 = 860.0;
+const SPLIT_MIN_WIDTH: f32 = 690.0;
 
 pub fn show(
     ui: &mut egui::Ui,
@@ -360,23 +387,16 @@ pub fn show(
     sde: &Sde,
     resolver: &NameResolver,
     cache: &mut PortraitImageCache,
+    hull_catalogues: Option<(&FittingTypes, &DogmaCatalogue)>,
 ) {
-    ui.heading("Dashboard");
-    widgets::mode_notice(ui, state.demo, state.offline);
-    crate::ui::campaigns::show_compact(ui, state, resolver);
-    // Portraits for every visible character: freed textures for
-    // removed characters go first, then one fetch is queued per
-    // character that has no portrait in flight or failed yet. In
-    // demo mode the shell drains without spawning, so this makes
-    // zero network calls and every portrait stays a placeholder.
-    cache.prune(state);
-    let visible_ids: Vec<i64> = state.characters.iter().map(|c| c.character_id).collect();
-    for id in visible_ids {
-        portraits::ensure_portrait_requested(state, id);
+    ui.spacing_mut().item_spacing.y = 3.0;
+    if state.offline && !state.demo {
+        widgets::mode_notice(ui, state.demo, state.offline);
     }
     if state.characters.is_empty() {
+        widgets::card(ui, |ui| super::campaigns::show_compact(ui, state, resolver));
         widgets::no_character_panel(ui);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.button("Add character (EVE SSO)").clicked() {
                 tracing::info!("[AUTH] add-character requested from dashboard");
                 state.login_requested = true;
@@ -394,388 +414,1164 @@ pub fn show(
         return;
     }
 
-    // --- Top KPI summary row ---
+    cache.prune(state);
+    let visible_ids: Vec<_> = state.characters.iter().map(|c| c.character_id).collect();
+    for id in visible_ids {
+        portraits::ensure_portrait_requested(state, id);
+    }
+    super::combat_aar::rebuild_encounters(state);
+
     let now = state.now_utc();
-    let active_id = state.active_character_id;
+    let mut actions = DashboardActions::default();
+    let gap = ui.spacing().item_spacing.x;
+    let column = (ui.available_width() - 2.0 * gap) / 3.0;
+    if ui.available_width() >= THREE_CARD_MIN_WIDTH {
+        aligned_cards(
+            ui,
+            "command_deck_top",
+            [column; 3],
+            |index, ui| match index {
+                0 => show_training(ui, &state.skills, sde, hull_catalogues, now, &mut actions),
+                1 => show_wallet(ui, state, now, &mut actions),
+                _ => show_operations(ui, state, now, &mut actions),
+            },
+        );
+    } else {
+        widgets::card(ui, |ui| {
+            show_training(ui, &state.skills, sde, hull_catalogues, now, &mut actions);
+        });
+        widgets::card(ui, |ui| show_wallet(ui, state, now, &mut actions));
+        widgets::card(ui, |ui| show_operations(ui, state, now, &mut actions));
+    }
+
+    let mut switch_character = None;
+    let mut show_roster = |ui: &mut egui::Ui| {
+        // Short, wide panes have room beside the frontlines for the clocks.
+        let clocks_beside = ui.available_width() >= 600.0 && ui.available_height() < 500.0;
+        if clocks_beside {
+            ui.horizontal_top(|ui| {
+                let fronts_width = ui.available_width() * 0.65;
+                ui.vertical(|ui| {
+                    ui.set_width(fronts_width);
+                    super::campaigns::show_compact(ui, state, resolver);
+                });
+                ui.vertical(|ui| show_production_clocks(ui, state, resolver, now));
+            });
+        } else {
+            super::campaigns::show_compact(ui, state, resolver);
+        }
+        ui.separator();
+        switch_character = show_characters(ui, state, sde, resolver, cache, now);
+        if !clocks_beside {
+            ui.separator();
+            show_production_clocks(ui, state, resolver, now);
+        }
+    };
+    if ui.available_width() >= SPLIT_MIN_WIDTH {
+        aligned_cards(
+            ui,
+            "command_deck_bottom",
+            [column * 2.0 + gap, column],
+            |index, ui| {
+                if index == 0 {
+                    ui.set_min_height(ui.available_height());
+                    show_roster(ui);
+                } else {
+                    show_recent_activity(ui, state, &mut actions);
+                }
+            },
+        );
+    } else {
+        widgets::card(ui, show_roster);
+        widgets::card(ui, |ui| show_recent_activity(ui, state, &mut actions));
+    }
+
+    state.retry_requested |= actions.retry;
+    if let Some(id) = switch_character {
+        state.set_active_character(id);
+    }
+    if let Some(view) = actions.open {
+        tracing::debug!("[UI] dashboard quick-open view={}", view.label());
+        state.switch_view(view);
+    }
+}
+
+#[derive(Default)]
+struct DashboardActions {
+    open: Option<View>,
+    retry: bool,
+}
+
+impl DashboardActions {
+    fn button(&mut self, ui: &mut egui::Ui, label: &str, view: View) {
+        if ui
+            .add(
+                egui::Button::new(egui::RichText::new(label).color(theme::ACCENT_CYAN))
+                    .frame(false),
+            )
+            .clicked()
+        {
+            self.open = Some(view);
+        }
+    }
+}
+
+fn aligned_cards<const N: usize>(
+    ui: &mut egui::Ui,
+    id: &str,
+    widths: [f32; N],
+    mut render: impl FnMut(usize, &mut egui::Ui),
+) {
+    let space = ui.available_rect_before_wrap();
+    let gap = ui.spacing().item_spacing.x;
+    let mut left = space.left();
+    let cards: [_; N] = std::array::from_fn(|index| {
+        let right = left + widths[index];
+        let mut column = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt((id, index))
+                .max_rect(egui::Rect::from_min_max(
+                    egui::pos2(left, space.top()),
+                    egui::pos2(right, space.bottom()),
+                ))
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        left = right + gap;
+        let mut card = widgets::card_frame().begin(&mut column);
+        card.content_ui
+            .set_min_width(card.content_ui.available_width());
+        render(index, &mut card.content_ui);
+        (column, card)
+    });
+    let bottom = cards
+        .iter()
+        .map(|(_, card)| card.content_ui.min_rect().bottom())
+        .fold(space.top(), f32::max);
+    let mut used = egui::Rect::NOTHING;
+    for (mut column, mut card) in cards {
+        // set_min_height starts at the cursor, which is already below the content.
+        card.content_ui.expand_to_include_y(bottom);
+        used = used.union(card.end(&mut column).rect);
+    }
+    ui.advance_cursor_after_rect(used);
+}
+
+fn caption(ui: &mut egui::Ui, text: impl Into<String>) {
+    ui.label(
+        egui::RichText::new(text)
+            .size(super::tokens::TOKENS.typography.small)
+            .color(theme::TEXT_SECONDARY),
+    );
+}
+
+struct ProductionWindow {
+    start: chrono::DateTime<Utc>,
+    end: chrono::DateTime<Utc>,
+    type_id: i64,
+}
+
+impl ProductionWindow {
+    fn show(
+        &self,
+        ui: &mut egui::Ui,
+        label: &str,
+        resolver: &NameResolver,
+        now: chrono::DateTime<Utc>,
+        color: egui::Color32,
+    ) {
+        let product = resolver
+            .cached(self.type_id)
+            .unwrap_or(crate::names::resolver::UNKNOWN_ITEM);
+        ui.label(format!("{label} · {product}"));
+        let detail = if self.end <= now {
+            format!("Window ended · {}", self.end.format("%b %d %H:%M UTC"))
+        } else {
+            format!(
+                "Ends in {}",
+                widgets::format_countdown((self.end - now).num_seconds())
+            )
+        };
+        caption(ui, detail);
+        let elapsed = (now - self.start).as_seconds_f64();
+        let duration = (self.end - self.start).as_seconds_f64();
+        ui.add(
+            egui::ProgressBar::new((elapsed / duration) as f32)
+                .desired_width(ui.available_width())
+                .desired_height(5.0)
+                .fill(color),
+        );
+    }
+}
+
+/// Choose the next scheduled end, or the most recently elapsed window if
+/// none are upcoming. A missing or reversed interval cannot drive a clock.
+fn nearest_schedule<'a>(
+    intervals: impl Iterator<Item = (&'a str, &'a str, i64)>,
+    now: chrono::DateTime<Utc>,
+) -> Option<ProductionWindow> {
+    intervals
+        .filter_map(|(start, end, type_id)| {
+            let start = widgets::parse_esi_date(start)?;
+            let end = widgets::parse_esi_date(end)?;
+            (start < end).then_some(ProductionWindow {
+                start,
+                end,
+                type_id,
+            })
+        })
+        .min_by_key(|window| (window.end <= now, (window.end - now).abs()))
+}
+
+fn show_production_clocks(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    resolver: &NameResolver,
+    now: chrono::DateTime<Utc>,
+) {
+    let job = state
+        .industry
+        .as_ready()
+        .and_then(|data| data.jobs.as_ref().ok())
+        .and_then(|data| {
+            nearest_schedule(
+                data.jobs
+                    .iter()
+                    .filter(|job| job.status == "active")
+                    .map(|job| {
+                        (
+                            job.start_date.as_str(),
+                            job.end_date.as_str(),
+                            job.product_type_id
+                                .filter(|id| *id > 0)
+                                .unwrap_or(job.blueprint_type_id),
+                        )
+                    }),
+                now,
+            )
+        });
+    let extractor = state
+        .planetary
+        .as_ready()
+        .and_then(|data| data.detail.as_ref())
+        .filter(|detail| {
+            Some(detail.selection.character_id) == state.active_character_id
+                && Some(detail.selection.planet_id) == state.planetary_selected_planet_id
+        })
+        .and_then(|detail| detail.result.as_ref().ok())
+        .and_then(|colony| {
+            nearest_schedule(
+                colony.pins.iter().filter_map(|pin| {
+                    let product = pin
+                        .extractor_details
+                        .as_ref()?
+                        .product_type_id
+                        .filter(|id| *id > 0)?;
+                    Some((
+                        pin.install_time.as_str(),
+                        pin.expiry_time.as_deref()?,
+                        product,
+                    ))
+                }),
+                now,
+            )
+        });
+
+    tracing::trace!(
+        "[UI] Command Deck production clocks industry={} extractor={}",
+        job.is_some(),
+        extractor.is_some()
+    );
+    widgets::section_title(ui, "Production clocks");
+    let clocks = [
+        ("Industry job", job, theme::ACCENT_BRASS),
+        ("Planetary extractor", extractor, theme::ACCENT_CYAN),
+    ];
+    let columns = if ui.available_width() >= 360.0 { 2 } else { 1 };
+    for (index, row) in clocks.chunks(columns).enumerate() {
+        if index > 0 {
+            ui.add_space(8.0);
+        }
+        ui.columns(row.len(), |cells| {
+            for (ui, (label, clock, color)) in cells.iter_mut().zip(row) {
+                egui::Frame::new()
+                    .fill(theme::BG_CARD)
+                    .corner_radius(super::tokens::TOKENS.radius_control)
+                    .inner_margin(8)
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_min_width(ui.available_width());
+                            if let Some(clock) = clock {
+                                clock.show(ui, label, resolver, now, *color);
+                            } else {
+                                ui.label(*label);
+                                caption(ui, "No schedule available");
+                            }
+                        });
+                    });
+            }
+        });
+    }
+}
+
+fn show_training(
+    ui: &mut egui::Ui,
+    data: &LoadState<SkillsData>,
+    sde: &Sde,
+    hull_catalogues: Option<(&FittingTypes, &DogmaCatalogue)>,
+    now: chrono::DateTime<Utc>,
+    actions: &mut DashboardActions,
+) {
+    widgets::section_title(ui, "Skill queue & hull unlocks");
+    match data {
+        LoadState::Loading => widgets::loading_panel(ui, "Loading training..."),
+        LoadState::Empty => widgets::empty_panel(ui, "No skill data yet."),
+        LoadState::Error(note) => actions.retry |= widgets::error_panel_with_retry(ui, note),
+        LoadState::Ready(data) => {
+            let upcoming = skills::upcoming_queue_items(&data.queue, now);
+            let completed = data
+                .queue
+                .iter()
+                .filter_map(|item| {
+                    Some((item, widgets::parse_esi_date(item.finish_date.as_deref()?)?))
+                })
+                .filter(|(_, finish)| *finish <= now)
+                .max_by_key(|(_, finish)| *finish)
+                .map(|(item, _)| item);
+            let head = upcoming.first().copied();
+            let item = head.or(completed);
+            let timing = item.and_then(|item| training_telemetry(item, now));
+            let detail = |ui: &mut egui::Ui| {
+                if let Some(item) = item {
+                    let name = sde.skill_name_quiet(item.skill_id);
+                    ui.label(
+                        egui::RichText::new(format!("{name} level {}", item.finished_level))
+                            .strong(),
+                    );
+                    let status = match (head, timing) {
+                        (None, _) => "Last completed".to_owned(),
+                        (Some(_), Some(value)) if value.started => format!(
+                            "Training · {}",
+                            widgets::countdown_label(item.finish_date.as_deref(), now)
+                        ),
+                        (Some(_), _) if item.finish_date.is_none() => {
+                            "Queued · training paused".to_owned()
+                        }
+                        (Some(_), _) => "Queued".to_owned(),
+                    };
+                    caption(ui, status);
+                    if let Some(rate) = timing.and_then(|entry| entry.rate) {
+                        widgets::badge(
+                            ui,
+                            &format!("≈{} SP/hr", widgets::format_count(rate)),
+                            theme::BG_CARD,
+                            theme::ACCENT_CYAN,
+                        );
+                    } else if head.is_some() {
+                        caption(ui, "Training rate unavailable");
+                    }
+                } else {
+                    ui.label("Skill queue is empty.");
+                }
+            };
+            if ui.available_width() >= 185.0 {
+                ui.horizontal_top(|ui| {
+                    show_training_ring(ui, timing.map(|item| item.progress));
+                    ui.vertical(detail);
+                });
+            } else {
+                show_training_ring(ui, timing.map(|item| item.progress));
+                detail(ui);
+            }
+            if let Some(next) = upcoming.get(1) {
+                ui.label(format!(
+                    "Next · {} level {}",
+                    sde.skill_name_quiet(next.skill_id),
+                    next.finished_level
+                ));
+            } else {
+                caption(ui, "No further skills queued");
+            }
+            ui.label(widgets::numeric_text(format!(
+                "Total skill points: {}",
+                widgets::format_sp(data.skills.total_sp)
+            )));
+            if let Some(head) = head {
+                if let Some((fitting_types, dogma)) = hull_catalogues {
+                    show_hull_unlocks(
+                        ui,
+                        data,
+                        head,
+                        bundled_hull_requirements(fitting_types, dogma),
+                    );
+                } else {
+                    caption(ui, "Hull requirements unavailable");
+                }
+            }
+        }
+    }
+    actions.button(ui, "Open Skills (key 3)", View::Skills);
+}
+
+struct HullRequirements {
+    name: String,
+    skills: Vec<(i64, i32)>,
+}
+
+fn bundled_hull_requirements(
+    fittings: &FittingTypes,
+    dogma: &DogmaCatalogue,
+) -> &'static [HullRequirements] {
+    use std::sync::OnceLock;
+    static HULL_REQUIREMENTS: OnceLock<Vec<HullRequirements>> = OnceLock::new();
+    HULL_REQUIREMENTS.get_or_init(|| {
+        // Skill and level attributes are paired by slot.
+        // https://developers.eveonline.com/docs/guides/staticdata/#skill-requirements
+        const SKILL_SLOTS: [(i64, i64); 6] = [
+            (182, 277),
+            (183, 278),
+            (184, 279),
+            (1285, 1286),
+            (1289, 1287),
+            (1290, 1288),
+        ];
+        let mut requirements: Vec<_> = fittings
+            .types
+            .iter()
+            .filter(|hull| hull.category_id == CATEGORY_SHIP)
+            .filter_map(|hull| {
+                let row = dogma.type_by_id(hull.type_id)?;
+                let mut skills = Vec::new();
+                for (skill_attr, level_attr) in SKILL_SLOTS {
+                    let Some(skill) = row.attribute(skill_attr).filter(|skill| *skill > 0.0) else {
+                        continue;
+                    };
+                    let level = row.attribute(level_attr)?;
+                    if skill.fract() != 0.0 || level.fract() != 0.0 || !(1.0..=5.0).contains(&level)
+                    {
+                        return None;
+                    }
+                    skills.push((skill as i64, level as i32));
+                }
+                (!skills.is_empty()).then(|| HullRequirements {
+                    name: hull.name.clone(),
+                    skills,
+                })
+            })
+            .collect();
+        requirements.sort_by(|a, b| a.name.cmp(&b.name));
+        tracing::debug!(
+            "[SKILLS] Command Deck hull requirements indexed hulls={}",
+            requirements.len()
+        );
+        requirements
+    })
+}
+
+fn show_hull_unlocks(
+    ui: &mut egui::Ui,
+    data: &SkillsData,
+    item: &SkillQueueItem,
+    hulls: &[HullRequirements],
+) {
+    let current_levels: HashMap<_, _> = data
+        .skills
+        .skills
+        .iter()
+        .map(|skill| (skill.skill_id, skill.active_skill_level))
+        .collect();
+    let mut matches = hulls
+        .iter()
+        .filter(|hull| hull_unlocked_by(hull, &current_levels, item));
+    let first = matches.next();
+    if let Some(hull) = first {
+        let others = matches.count();
+        let more = if others == 0 {
+            String::new()
+        } else {
+            format!(" +{others}")
+        };
+        caption(
+            ui,
+            format!("Hull requirements met after training · {}{more}", hull.name),
+        );
+    } else {
+        caption(ui, "No bundled hull requirements completed by this skill");
+    }
+}
+
+fn hull_unlocked_by(
+    hull: &HullRequirements,
+    levels: &HashMap<i64, i32>,
+    item: &SkillQueueItem,
+) -> bool {
+    let mut unmet = hull
+        .skills
+        .iter()
+        .filter(|(skill, level)| levels.get(skill).copied().unwrap_or(0) < *level);
+    let Some(&(skill, level)) = unmet.next() else {
+        return false;
+    };
+    skill == item.skill_id && level <= item.finished_level && unmet.next().is_none()
+}
+
+#[derive(Clone, Copy)]
+struct TrainingTelemetry {
+    progress: f32,
+    rate: Option<i64>,
+    started: bool,
+}
+
+fn training_telemetry(
+    item: &SkillQueueItem,
+    now: chrono::DateTime<Utc>,
+) -> Option<TrainingTelemetry> {
+    let start = widgets::parse_esi_date(item.start_date.as_deref()?)?;
+    let end = widgets::parse_esi_date(item.finish_date.as_deref()?)?;
+    let seconds = (end - start).num_seconds();
+    if seconds <= 0 {
+        return None;
+    }
+    let rate = item
+        .training_start_sp
+        .zip(item.level_end_sp)
+        .and_then(|(start_sp, end_sp)| {
+            let trained = end_sp.checked_sub(start_sp)?;
+            (start_sp >= 0 && trained > 0)
+                .then(|| (trained as f64 / seconds as f64 * 3600.0).round() as i64)
+        });
+    Some(TrainingTelemetry {
+        progress: widgets::progress_fraction(
+            item.start_date.as_deref(),
+            item.finish_date.as_deref(),
+            now,
+        ),
+        rate,
+        started: start <= now,
+    })
+}
+
+fn show_training_ring(ui: &mut egui::Ui, progress: Option<f32>) {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(76.0, 76.0), egui::Sense::hover());
+    let center = rect.center();
+    let painter = ui.painter();
+    painter.circle_stroke(center, 33.0, egui::Stroke::new(1.0, theme::BORDER_SUBTLE));
+    let label = if let Some(fraction) = progress {
+        let segments = (fraction * 64.0).ceil() as usize;
+        if segments > 0 {
+            let points = (0..=segments)
+                .map(|index| {
+                    let angle = fraction * std::f32::consts::TAU * index as f32 / segments as f32
+                        - std::f32::consts::FRAC_PI_2;
+                    center + egui::vec2(angle.cos(), angle.sin()) * 33.0
+                })
+                .collect();
+            painter.add(egui::Shape::line(
+                points,
+                egui::Stroke::new(3.0, theme::ACCENT_CYAN),
+            ));
+        }
+        format!("{:.0}%", fraction * 100.0)
+    } else {
+        "—".to_owned()
+    };
+    painter.text(
+        center,
+        egui::Align2::CENTER_CENTER,
+        &label,
+        egui::FontId::monospace(super::tokens::TOKENS.typography.heading),
+        theme::TEXT_PRIMARY,
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::Label,
+            true,
+            if progress.is_some() {
+                format!("Training progress {label}")
+            } else {
+                "Training progress unavailable".to_owned()
+            },
+        )
+    });
+}
+
+fn recent_date(date: &str, now: chrono::DateTime<Utc>) -> bool {
+    widgets::parse_esi_date(date)
+        .is_some_and(|date| date >= now - chrono::TimeDelta::days(30) && date <= now)
+}
+
+fn show_wallet(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    now: chrono::DateTime<Utc>,
+    actions: &mut DashboardActions,
+) {
+    widgets::section_title(ui, "Net worth & wallet velocity");
     let active_balance = state.wallet.as_ready().map(|w| w.balance);
     let combined = combined_wallet_balance(
         &state.characters,
         &state.summaries,
-        active_id,
+        state.active_character_id,
         active_balance,
     );
-    let wallet_kpi_value = combined
-        .or(active_balance)
-        .map(widgets::format_isk)
-        .unwrap_or_else(|| "Not loaded".to_string());
-    let wallet_kpi_color = if combined.or(active_balance).is_some() {
-        theme::ACCENT_CYAN
-    } else {
-        theme::TEXT_SECONDARY
-    };
-    let (training_kpi_value, training_kpi_color) = match &state.skills {
-        LoadState::Ready(data) => {
-            if let Some(next) = skills::upcoming_queue_items(&data.queue, now).first() {
-                (
-                    format!(
-                        "{} ({})",
-                        sde.skill_name(next.skill_id),
-                        widgets::countdown_label(next.finish_date.as_deref(), now)
-                    ),
-                    theme::TEXT_PRIMARY,
-                )
-            } else if data.queue.is_empty() {
-                ("Idle (empty queue)".to_string(), theme::TEXT_SECONDARY)
-            } else {
-                (
-                    "All queued skills finished".to_string(),
-                    theme::TEXT_SECONDARY,
-                )
-            }
-        }
-        LoadState::Loading => ("Loading...".to_string(), theme::TEXT_SECONDARY),
-        _ => ("Not loaded".to_string(), theme::TEXT_SECONDARY),
-    };
-    let (net_kpi_value, net_kpi_color) = match &state.wallet {
-        LoadState::Ready(w) => {
-            let analytics = compute_analytics(&w.journal, now, Some(30), active_id, resolver);
-            if analytics.counted == 0 {
-                ("0.00 ISK".to_string(), theme::TEXT_SECONDARY)
-            } else {
-                (
-                    widgets::format_isk_signed(analytics.net),
-                    widgets::isk_color(analytics.net),
-                )
-            }
-        }
-        LoadState::Loading => ("Loading...".to_string(), theme::TEXT_SECONDARY),
-        _ => ("Not loaded".to_string(), theme::TEXT_SECONDARY),
-    };
-    ui.horizontal_wrapped(|ui| {
-        widgets::metric_tile(ui, "Combined Wallet", &wallet_kpi_value, wallet_kpi_color);
-        widgets::metric_tile(
-            ui,
-            "Active Training",
-            &training_kpi_value,
-            training_kpi_color,
+    if let Some(combined) = combined {
+        ui.label(
+            widgets::numeric_text(widgets::format_isk(combined))
+                .strong()
+                .size(super::tokens::TOKENS.typography.focal)
+                .color(theme::ACCENT_BRASS),
         );
-        widgets::metric_tile(ui, "30-Day Net (Active)", &net_kpi_value, net_kpi_color);
-    });
-    ui.add_space(4.0);
-
-    // --- Multi-character overview ---
-    let rows: Vec<(i64, String, String, bool)> = state
-        .characters
-        .iter()
-        .map(|c| {
-            (
-                c.character_id,
-                c.name.clone(),
-                resolver.name(c.corporation_id),
-                Some(c.character_id) == active_id,
-            )
-        })
-        .collect();
-    let mut switch_to: Option<i64> = None;
-    widgets::card(ui, |ui| {
-        widgets::section_title(ui, "All characters");
-        ui.add_space(4.0);
-        egui::ScrollArea::horizontal()
-            .id_salt("dashboard_overview_hscroll")
-            .show(ui, |ui| {
-                egui::Grid::new("dashboard_overview")
-                    .striped(true)
-                    .spacing([12.0, 8.0])
-                    .show(ui, |ui| {
-                        for header in [
-                            "Portrait",
-                            "Character",
-                            "Corporation",
-                            "Wallet",
-                            "Training",
-                            "Finishes",
-                            "Queue",
-                            "Location / ship",
-                        ] {
-                            ui.label(
-                                egui::RichText::new(header)
-                                    .strong()
-                                    .color(theme::TEXT_SECONDARY),
-                            );
-                        }
-                        ui.end_row();
-                        for (id, name, corp, is_active) in &rows {
-                            portraits::show_portrait(
-                                ui,
-                                cache,
-                                state,
-                                *id,
-                                name,
-                                portraits::LIST_PORTRAIT_PX,
-                            );
-                            let summary = state.summaries.get(id);
-                            if ui
-                                .selectable_label(
-                                    *is_active,
-                                    format!(
-                                        "{}{}",
-                                        name,
-                                        if *is_active { " (active)" } else { "" }
-                                    ),
-                                )
-                                .clicked()
-                            {
-                                switch_to = Some(*id);
-                            }
-                            ui.label(corp);
-                            let balance = summary.and_then(|s| s.balance).or(if *is_active {
-                                active_balance
-                            } else {
-                                None
-                            });
-                            match balance {
-                                Some(val) => ui.colored_label(
-                                    theme::TEXT_PRIMARY,
-                                    widgets::numeric_text(widgets::format_isk(val)),
-                                ),
-                                None => ui.colored_label(theme::TEXT_SECONDARY, "not loaded"),
-                            };
-                            let active_skills = if *is_active {
-                                state.skills.as_ready()
-                            } else {
-                                None
-                            };
-                            let (training_text, training_muted, finishes_text, finishes_muted) =
-                                character_training_cells(summary, active_skills, sde, now);
-                            if training_muted {
-                                ui.colored_label(
-                                    theme::TEXT_SECONDARY,
-                                    widgets::numeric_text(training_text),
-                                );
-                            } else {
-                                ui.label(widgets::numeric_text(training_text));
-                            }
-                            if finishes_muted {
-                                ui.colored_label(
-                                    theme::TEXT_SECONDARY,
-                                    widgets::numeric_text(finishes_text),
-                                );
-                            } else {
-                                ui.label(widgets::numeric_text(finishes_text));
-                            }
-                            let queue_len = summary.and_then(|s| s.queue_len).or_else(|| {
-                                if *is_active {
-                                    state.skills.as_ready().map(|d| d.queue.len())
-                                } else {
-                                    None
-                                }
-                            });
-                            ui.label(
-                                queue_len
-                                    .map(|n| format!("{n}"))
-                                    .unwrap_or_else(|| "not loaded".to_string()),
-                            );
-                            let place = match summary {
-                                Some(s) => {
-                                    match (s.location_name.as_deref(), s.ship_name.as_deref()) {
-                                        (Some(loc), Some(ship)) => format!("{loc} / {ship}"),
-                                        (Some(loc), None) => loc.to_string(),
-                                        (None, Some(ship)) => ship.to_string(),
-                                        (None, None) => "not loaded".to_string(),
-                                    }
-                                }
-                                None => "not loaded".to_string(),
-                            };
-                            ui.label(place);
-                            ui.end_row();
-                        }
-                    });
-            });
-        ui.add_space(4.0);
-        match (combined, active_balance) {
-            (Some(total), _) => {
-                ui.label(
-                    egui::RichText::new(format!(
-                        "Combined wallet (loaded characters): {}",
-                        widgets::format_isk(total)
-                    ))
-                    .color(theme::TEXT_SECONDARY),
-                );
-            }
-            (None, Some(balance)) => {
-                ui.label(format!(
-                    "Active character wallet: {} (switch characters to load the rest)",
-                    widgets::format_isk(balance)
-                ));
-            }
-            (None, None) => match &state.wallet {
-                LoadState::Loading => widgets::loading_panel(ui, "Loading wallet..."),
-                LoadState::Empty => widgets::empty_panel(ui, "No wallet data yet."),
-                LoadState::Error(e) => {
-                    if widgets::error_panel_with_retry(ui, e) {
-                        state.retry_requested = true;
-                    }
+        let loaded = state
+            .characters
+            .iter()
+            .filter(|c| {
+                character_balance(
+                    state.summaries.get(&c.character_id),
+                    Some(c.character_id) == state.active_character_id,
+                    active_balance,
+                )
+                .is_some()
+            })
+            .count();
+        caption(
+            ui,
+            format!(
+                "Combined wallet · {loaded}/{} characters · cash only",
+                state.characters.len()
+            ),
+        );
+    }
+    match &state.wallet {
+        LoadState::Ready(wallet) => {
+            caption(ui, "30-day cash flow · Active pilot");
+            let mut income = 0.0;
+            let mut expenses = 0.0;
+            let mut counted = 0;
+            for row in wallet
+                .journal
+                .iter()
+                .filter(|row| row.amount.is_finite() && recent_date(&row.date, now))
+            {
+                counted += 1;
+                if row.is_income() {
+                    income += row.amount;
+                } else {
+                    expenses -= row.amount;
                 }
-                LoadState::Ready(_) => {}
-            },
+            }
+            if counted == 0 {
+                ui.label("No journal activity in the last 30 days.");
+            } else {
+                show_cash_flow(ui, income, expenses);
+                ui.columns(2, |cols| {
+                    for (ui, (label, amount, color)) in cols.iter_mut().zip([
+                        ("Income", income, theme::POSITIVE),
+                        ("Expenses", -expenses, theme::NEGATIVE),
+                    ]) {
+                        caption(ui, label);
+                        ui.colored_label(
+                            color,
+                            widgets::numeric_text(widgets::format_isk_signed(amount)),
+                        );
+                    }
+                });
+            }
+            let transactions = wallet
+                .transactions
+                .iter()
+                .filter(|row| recent_date(&row.date, now))
+                .count();
+            caption(
+                ui,
+                format!(
+                    "{} transactions · 30 days",
+                    widgets::format_count(transactions as i64)
+                ),
+            );
         }
-    });
-    if let Some(id) = switch_to {
-        state.set_active_character(id);
+        LoadState::Loading => widgets::loading_panel(ui, "Loading wallet..."),
+        LoadState::Empty => widgets::empty_panel(ui, "No wallet data yet."),
+        LoadState::Error(note) => actions.retry |= widgets::error_panel_with_retry(ui, note),
     }
+    let order_status = match &state.market {
+        LoadState::Ready(data) if data.selection.character_id == state.active_character_id => {
+            match &data.character_orders {
+                Ok(data) => format!(
+                    "{}{} active orders",
+                    widgets::format_count(data.orders.len() as i64),
+                    if data.truncated { "+" } else { "" },
+                ),
+                Err(note) if note.needs_reauthorize => {
+                    "Active orders need authorization".to_owned()
+                }
+                Err(_) => "Active orders unavailable".to_owned(),
+            }
+        }
+        LoadState::Loading => "Loading active orders…".to_owned(),
+        LoadState::Error(_) => "Active orders unavailable".to_owned(),
+        _ => "Active orders not loaded".to_owned(),
+    };
+    caption(ui, order_status);
+    actions.button(ui, "Open Wallet (key 4)", View::Wallet);
+}
 
-    // --- Two-column cards: Training + 30-day Wallet summary ---
-    let mut open_skills = false;
-    let mut open_wallet = false;
-    let mut retry = false;
-    let skills_snap = state.skills.clone();
-    let wallet_snap = state.wallet.clone();
-    ui.columns(2, |cols| {
-        widgets::card(&mut cols[0], |ui| {
-            widgets::section_title(ui, "Training (active character)");
-            ui.add_space(4.0);
-            match &skills_snap {
-                LoadState::Ready(data) => {
-                    ui.label(format!(
-                        "Total skill points: {}",
-                        widgets::format_sp(data.skills.total_sp)
-                    ));
-                    let upcoming = skills::upcoming_queue_items(&data.queue, now);
-                    if data.queue.is_empty() {
-                        ui.label("Skill queue is empty.");
-                    } else if upcoming.is_empty() {
-                        ui.label("All queued skills have finished.");
-                    } else {
-                        for next in upcoming.iter().take(3) {
-                            ui.label(format!(
-                                "{} level {} — {}",
-                                sde.skill_name(next.skill_id),
-                                next.finished_level,
-                                widgets::countdown_label(next.finish_date.as_deref(), now)
-                            ));
-                        }
-                    }
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Open Skills (key 3)").clicked() {
-                            open_skills = true;
-                        }
-                    });
-                }
-                LoadState::Loading => widgets::loading_panel(ui, "Loading training..."),
-                LoadState::Empty => widgets::empty_panel(ui, "No skill data yet."),
-                LoadState::Error(e) => {
-                    if widgets::error_panel_with_retry(ui, e) {
-                        retry = true;
-                    }
-                }
-            }
-        });
-        widgets::card(&mut cols[1], |ui| {
-            widgets::section_title(ui, "Wallet summary (30 days, active character)");
-            ui.add_space(4.0);
-            match &wallet_snap {
-                LoadState::Ready(w) => {
-                    let analytics =
-                        compute_analytics(&w.journal, now, Some(30), active_id, resolver);
-                    if analytics.counted == 0 {
-                        ui.label("No journal activity in the last 30 days.");
-                    } else {
-                        egui::Grid::new("dashboard_wallet_30d")
-                            .spacing([12.0, 4.0])
-                            .show(ui, |ui| {
-                                ui.label("Income");
-                                ui.colored_label(
-                                    theme::POSITIVE,
-                                    widgets::format_isk_signed(analytics.total_in),
-                                );
-                                ui.end_row();
-                                ui.label("Expenses");
-                                ui.colored_label(
-                                    theme::NEGATIVE,
-                                    widgets::format_isk_signed(-analytics.total_out),
-                                );
-                                ui.end_row();
-                                ui.label("Net");
-                                ui.colored_label(
-                                    widgets::isk_color(analytics.net),
-                                    widgets::format_isk_signed(analytics.net),
-                                );
-                                ui.end_row();
-                            });
-                    }
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Open Wallet (key 4)").clicked() {
-                            open_wallet = true;
-                        }
-                    });
-                }
-                LoadState::Loading => widgets::loading_panel(ui, "Loading wallet..."),
-                LoadState::Empty => widgets::empty_panel(ui, "No wallet data yet."),
-                LoadState::Error(e) => {
-                    if widgets::error_panel_with_retry(ui, e) {
-                        retry = true;
-                    }
-                }
-            }
-        });
-    });
-    if retry {
-        state.retry_requested = true;
+fn show_cash_flow(ui: &mut egui::Ui, income: f64, expenses: f64) {
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 10.0), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 2.0, theme::BORDER_SUBTLE);
+    let total = income + expenses;
+    if total > 0.0 && total.is_finite() {
+        let split = egui::lerp(rect.x_range(), (income / total) as f32);
+        painter.rect_filled(
+            egui::Rect::from_min_max(rect.min, egui::pos2(split, rect.max.y)),
+            2.0,
+            theme::POSITIVE,
+        );
+        painter.rect_filled(
+            egui::Rect::from_min_max(egui::pos2(split, rect.min.y), rect.max),
+            2.0,
+            theme::NEGATIVE,
+        );
     }
-    if open_skills {
-        state.switch_view(View::Skills);
-    }
-    if open_wallet {
-        state.switch_view(View::Wallet);
-    }
+}
 
-    // --- Operations at a glance (already-loaded active character bundles) ---
-    let ops = operations_snapshot(state, now);
-    let mut open_ops_view: Option<View> = None;
-    widgets::card(ui, |ui| {
-        widgets::section_title(ui, "Operations at a glance (active character)");
-        ui.add_space(6.0);
-        ui.columns(4, |cols| {
-            if render_ops_tile(
-                &mut cols[0],
-                "Industry",
-                &ops.industry,
-                "Open Industry (key 7)",
-            ) {
-                open_ops_view = Some(View::Industry);
+fn show_operations(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    now: chrono::DateTime<Utc>,
+    actions: &mut DashboardActions,
+) {
+    widgets::section_title(ui, "Active operations & mining");
+    let operations = operations_snapshot(state, now);
+    let rows = [
+        (
+            "Industry",
+            &operations.industry,
+            "Open Industry (key 7)",
+            View::Industry,
+        ),
+        (
+            "Planetary industry",
+            &operations.planets,
+            "Open Planets (key 8)",
+            View::Planets,
+        ),
+        (
+            "Asset hangars",
+            &operations.assets,
+            "Open Assets (key 5)",
+            View::Assets,
+        ),
+        (
+            "Saved fittings",
+            &operations.fittings,
+            "Open Fittings (key 9)",
+            View::Fittings,
+        ),
+    ];
+    for pair in rows.chunks(2) {
+        let mut render =
+            |ui: &mut egui::Ui, &(label, metric, button, view): &(&str, &OpsMetric, &str, View)| {
+                caption(ui, label);
+                ui.colored_label(
+                    metric.tone.color(),
+                    widgets::numeric_text(metric.value.clone()),
+                );
+                if let Some(detail) = &metric.detail {
+                    caption(ui, detail);
+                }
+                if let Some((fraction, explanation)) = &metric.meter {
+                    ui.add(
+                        egui::ProgressBar::new(f32::from(*fraction) / 100.0)
+                            .desired_height(4.0)
+                            .fill(metric.tone.color()),
+                    )
+                    .on_hover_text(explanation);
+                }
+                actions.button(ui, button, view);
+            };
+        if ui.available_width() >= 240.0 {
+            ui.columns(2, |columns| {
+                for (ui, row) in columns.iter_mut().zip(pair) {
+                    ui.vertical(|ui| render(ui, row));
+                }
+            });
+        } else {
+            for row in pair {
+                render(ui, row);
             }
-            if render_ops_tile(
-                &mut cols[1],
-                "Planetary Industry",
-                &ops.planets,
-                "Open Planets (key 8)",
-            ) {
-                open_ops_view = Some(View::Planets);
-            }
-            if render_ops_tile(&mut cols[2], "Assets", &ops.assets, "Open Assets (key 5)") {
-                open_ops_view = Some(View::Assets);
-            }
-            if render_ops_tile(
-                &mut cols[3],
-                "Saved Fittings",
-                &ops.fittings,
-                "Open Fittings (key 9)",
-            ) {
-                open_ops_view = Some(View::Fittings);
+        }
+    }
+    if let LoadState::Ready(data) = &state.mining {
+        if !data.needs_reauthorize && !data.entries.is_empty() {
+            caption(
+                ui,
+                format_count_noun(
+                    data.entries.len() as i64,
+                    "mining ledger entry",
+                    "mining ledger entries",
+                ),
+            );
+        }
+    }
+}
+
+fn character_balance(
+    summary: Option<&CharacterSummary>,
+    is_active: bool,
+    active_balance: Option<f64>,
+) -> Option<f64> {
+    summary
+        .and_then(|summary| summary.balance)
+        .filter(|value| value.is_finite())
+        .or(active_balance.filter(|value| is_active && value.is_finite()))
+}
+
+fn show_characters(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    sde: &Sde,
+    resolver: &NameResolver,
+    cache: &mut PortraitImageCache,
+    now: chrono::DateTime<Utc>,
+) -> Option<i64> {
+    let mut switch_to = None;
+    widgets::section_title(ui, "All characters");
+    let table = ui.available_width() >= 510.0;
+    if table {
+        ui.columns(3, |columns| {
+            for (column, heading) in columns.iter_mut().zip(["Pilot", "Wallet", "Training"]) {
+                caption(column, heading);
             }
         });
-    });
-    if let Some(view) = open_ops_view {
-        tracing::info!("[UI] dashboard quick-open view={}", view.label());
-        state.switch_view(view);
+    }
+    for (index, character) in state.characters.iter().enumerate() {
+        if index != 0 {
+            ui.separator();
+        }
+        let id = character.character_id;
+        let summary = state.summaries.get(&id);
+        let active = state.active_character_id == Some(id);
+        let balance = character_balance(
+            summary,
+            active,
+            state.wallet.as_ready().map(|wallet| wallet.balance),
+        );
+        let live_skills = state.skills.as_ready().filter(|_| active);
+        let (training, _, finishes, _) = character_training_cells(summary, live_skills, sde, now);
+        let queue = summary
+            .and_then(|summary| summary.queue_len)
+            .or_else(|| live_skills.map(|data| data.queue.len()));
+        let location = summary.and_then(|summary| summary.location_name.as_deref());
+        let ship = summary.and_then(|summary| summary.ship_name.as_deref());
+        let mut pilot = |ui: &mut egui::Ui| {
+            ui.horizontal_top(|ui| {
+                portraits::show_portrait(
+                    ui,
+                    cache,
+                    state,
+                    id,
+                    &character.name,
+                    portraits::LIST_PORTRAIT_PX,
+                );
+                let label = if active {
+                    format!("{} (active)", character.name)
+                } else {
+                    character.name.clone()
+                };
+                if ui
+                    .selectable_label(active, label)
+                    .on_hover_text("Switch character")
+                    .clicked()
+                {
+                    switch_to = Some(id);
+                }
+            });
+            caption(ui, resolver.name(character.corporation_id));
+        };
+        let finances = |ui: &mut egui::Ui| {
+            if !table {
+                caption(ui, "Wallet");
+            }
+            ui.label(widgets::numeric_text(
+                balance
+                    .map(widgets::format_isk)
+                    .unwrap_or_else(|| "not loaded".to_owned()),
+            ));
+            if let Some(ship) = ship {
+                caption(ui, ship);
+            }
+        };
+        let training_rows = |ui: &mut egui::Ui| {
+            if !table {
+                caption(ui, "Training");
+            }
+            ui.label(&training);
+            caption(
+                ui,
+                format!(
+                    "{finishes} · Queue {}",
+                    queue
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "not loaded".to_owned())
+                ),
+            );
+        };
+        ui.push_id(id, |ui| {
+            if table {
+                ui.columns(3, |columns| {
+                    pilot(&mut columns[0]);
+                    finances(&mut columns[1]);
+                    training_rows(&mut columns[2]);
+                });
+            } else {
+                pilot(ui);
+                if ui.available_width() >= 300.0 {
+                    ui.columns(2, |columns| {
+                        finances(&mut columns[0]);
+                        training_rows(&mut columns[1]);
+                    });
+                } else {
+                    finances(ui);
+                    training_rows(ui);
+                }
+            }
+            if let Some(location) = location {
+                caption(ui, location);
+            }
+        });
+    }
+    switch_to
+}
+
+fn show_recent_activity(ui: &mut egui::Ui, state: &AppState, actions: &mut DashboardActions) {
+    widgets::section_title(ui, "Recent combat encounters");
+    if state.combat_aar.encounters.is_empty() {
+        caption(ui, "No encounters in the loaded combat log");
+    }
+    for encounter in state.combat_aar.encounters.iter().rev().take(3) {
+        let time = encounter
+            .started_at
+            .as_deref()
+            .and_then(crate::combat_aar::parser_and_correlation::parse_timestamp_seconds)
+            .and_then(|unix| chrono::DateTime::from_timestamp(unix, 0));
+        ui.label(widgets::numeric_text(time.map_or_else(
+            || "Time unavailable".to_owned(),
+            |time| time.format("%Y-%m-%d %H:%M UTC").to_string(),
+        )));
+        caption(
+            ui,
+            format!(
+                "{} · {}",
+                format_count_noun(encounter.events.len() as i64, "logged hit", "logged hits"),
+                widgets::format_countdown(encounter.duration_seconds()),
+            ),
+        );
+    }
+    actions.button(ui, "Open Combat AAR", View::CombatAar);
+    ui.add_space(5.0);
+    widgets::section_title(ui, "Recent wallet activity");
+    match &state.wallet {
+        LoadState::Ready(wallet) => {
+            let mut recent: [Option<(
+                chrono::DateTime<Utc>,
+                &crate::esi::models::WalletJournalItem,
+            )>; 8] = [None; 8];
+            for entry in wallet.journal.iter().filter(|row| row.amount.is_finite()) {
+                let Some(date) = widgets::parse_esi_date(&entry.date) else {
+                    continue;
+                };
+                if let Some(index) = recent
+                    .iter()
+                    .position(|item| item.is_none_or(|(time, _)| date > time))
+                {
+                    recent[index..].rotate_right(1);
+                    recent[index] = Some((date, entry));
+                }
+            }
+            if recent[0].is_none() {
+                caption(ui, "No dated wallet activity");
+            }
+            // A journal row contains one control-height amount and one caption.
+            let row_height = ui.spacing().interact_size.y
+                + ui.text_style_height(&egui::TextStyle::Small)
+                + 2.0 * ui.spacing().item_spacing.y;
+            let visible = ((ui.available_height() / row_height) as usize).clamp(5, recent.len());
+            for (date, entry) in recent.into_iter().flatten().take(visible) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(activity_label(&entry.ref_type));
+                    ui.colored_label(
+                        widgets::isk_color(entry.amount),
+                        widgets::numeric_text(widgets::format_isk_signed(entry.amount)),
+                    );
+                });
+                caption(ui, date.format("%Y-%m-%d %H:%M UTC").to_string());
+            }
+        }
+        LoadState::Loading => widgets::loading_panel(ui, "Loading wallet..."),
+        LoadState::Empty => caption(ui, "No wallet data yet."),
+        LoadState::Error(_) => caption(ui, "Wallet activity unavailable"),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn production_clock_prefers_the_next_end_then_the_latest_elapsed_window() {
+        let start = "2026-11-20T12:00:00Z";
+        let intervals = [
+            (start, "2026-11-21T12:00:00Z", 1),
+            (start, "2026-11-24T12:00:00Z", 2),
+            (start, "2026-11-23T12:00:00Z", 3),
+        ];
+        let now = widgets::parse_esi_date("2026-11-22T12:00:00Z").unwrap();
+        assert_eq!(
+            nearest_schedule(intervals.into_iter(), now)
+                .unwrap()
+                .type_id,
+            3
+        );
+        let later = now + chrono::TimeDelta::days(7);
+        assert_eq!(
+            nearest_schedule(intervals.into_iter(), later)
+                .unwrap()
+                .type_id,
+            2
+        );
+        assert!(
+            nearest_schedule([("unknown", start, 1), (start, start, 2)].into_iter(), now).is_none()
+        );
+    }
+
+    #[test]
+    fn training_telemetry_uses_the_scheduled_span_and_known_skill_points() {
+        let now = widgets::parse_esi_date("2026-11-28T12:00:00Z").expect("valid date");
+        let mut item = SkillQueueItem {
+            start_date: Some((now - chrono::TimeDelta::hours(1)).to_rfc3339()),
+            finish_date: Some((now + chrono::TimeDelta::hours(3)).to_rfc3339()),
+            level_end_sp: Some(10_000),
+            training_start_sp: Some(2_000),
+            ..Default::default()
+        };
+        let telemetry = training_telemetry(&item, now).expect("valid training schedule");
+        assert_eq!(telemetry.progress, 0.25);
+        assert_eq!(telemetry.rate, Some(2_000));
+        assert!(telemetry.started);
+
+        item.training_start_sp = None;
+        assert_eq!(
+            training_telemetry(&item, now).and_then(|entry| entry.rate),
+            None
+        );
+        item.finish_date = None;
+        assert!(training_telemetry(&item, now).is_none());
+    }
+
+    #[test]
+    fn hull_unlock_requires_the_queued_skill_to_be_the_only_unmet_requirement() {
+        let fitting = FittingTypes::shared_bundled().expect("bundled fitting types");
+        let dogma = crate::fitting::shared_bundled_dogma().expect("bundled dogma");
+        let hull = bundled_hull_requirements(&fitting, &dogma)
+            .iter()
+            .find(|hull| hull.name == "Stork")
+            .expect("bundled command destroyer");
+        let item = SkillQueueItem {
+            skill_id: 33092,
+            finished_level: 5,
+            ..Default::default()
+        };
+        assert!(!hull_unlocked_by(hull, &HashMap::from([(33092, 4)]), &item));
+        assert!(hull_unlocked_by(
+            hull,
+            &HashMap::from([(33092, 4), (37615, 1)]),
+            &item
+        ));
+        assert!(!hull_unlocked_by(
+            hull,
+            &HashMap::from([(33092, 5), (37615, 1)]),
+            &item
+        ));
+    }
+
+    #[test]
+    fn command_deck_wraps_narrow_panes_and_preserves_quick_actions() {
+        use egui_kittest::{kittest::Queryable, Harness};
+
+        let sde = Sde::load_bundled().expect("bundled skills");
+        let mut resolver = NameResolver::new();
+        for name in crate::demo::data::load_demo_names().expect("demo names") {
+            resolver.insert(name.id, name.name);
+        }
+        for width in [440.0, 1000.0, 1160.0] {
+            let mut state = AppState::new(true);
+            crate::demo::data::seed_demo_state(&mut state);
+            let mut cache = PortraitImageCache::new();
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(width, 1600.0))
+                .build_ui_state(
+                    |ui, state| {
+                        theme::apply(ui.ctx());
+                        show(ui, state, &sde, &resolver, &mut cache, None);
+                    },
+                    state,
+                );
+            harness.run();
+            let titles = [
+                "Skill queue & hull unlocks",
+                "Net worth & wallet velocity",
+                "Active operations & mining",
+                "Campaigns — Contested Frontlines",
+                "Recent combat encounters",
+            ];
+            let positions: Vec<_> = titles
+                .iter()
+                .map(|title| {
+                    harness
+                        .output()
+                        .shapes
+                        .iter()
+                        .find_map(|shape| match &shape.shape {
+                            egui::Shape::Text(text) if text.galley.job.text == *title => {
+                                Some(text.pos)
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| panic!("missing {title} at width {width}"))
+                })
+                .collect();
+            if width < THREE_CARD_MIN_WIDTH {
+                assert!(positions.windows(2).all(|pair| pair[0].y < pair[1].y));
+            } else {
+                assert_eq!(positions[0].y, positions[1].y);
+                assert_eq!(positions[1].y, positions[2].y);
+                assert_eq!(positions[3].y, positions[4].y);
+            }
+            for shape in &harness.output().shapes {
+                if let egui::Shape::Text(text) = &shape.shape {
+                    let rect = text.visual_bounding_rect();
+                    assert!(
+                        rect.left() >= 0.0 && rect.right() <= width + 1.0,
+                        "{} at {rect:?} overflows width {width}",
+                        text.galley.job.text
+                    );
+                }
+            }
+            for label in [
+                "Open Skills (key 3)",
+                "Open Wallet (key 4)",
+                "Open Industry (key 7)",
+                "Open Planets (key 8)",
+                "Open Assets (key 5)",
+                "Open Fittings (key 9)",
+                "Open Combat AAR",
+            ] {
+                harness.get_by_label(label);
+            }
+            assert!(!harness.state().combat_aar.encounters.is_empty());
+        }
+    }
 
     fn char_row(id: i64, name: &str) -> CharacterRow {
         CharacterRow {
