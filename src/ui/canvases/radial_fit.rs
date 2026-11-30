@@ -43,6 +43,9 @@ use crate::fitting::dogma_pipeline::ModuleState;
 use crate::fitting::resources::{
     fitting_resources_with_skills, FittingResources, ResourceSkillLevels,
 };
+use crate::fitting::ship_cap_stability::{
+    fitting_cap_stability_with_module_bonuses, CapStabilityOutcome,
+};
 use crate::fitting::ship_resistances::{
     ship_resistances_with_module_bonuses, BonusedShipResistancesOutcome, ResistLayer,
 };
@@ -199,6 +202,8 @@ pub struct WheelModel {
     pub rings: Vec<WheelRingModel>,
     pub gauges: Vec<GaugeModel>,
     pub resists: Vec<ResistModel>,
+    pub capacitor: CapStabilityOutcome,
+    pub capacitor_disclosure: String,
     /// Tech-3 hull: base layout comes from subsystems.
     pub subsystem_layout: bool,
     /// No usable slot layout at all (Capsule / unknown hull).
@@ -397,11 +402,20 @@ pub fn build_wheel_model(
         }
     }
 
+    let cap = catalogue.map(|cat| fitting_cap_stability_with_module_bonuses(&effective, cat));
+    let capacitor = cap.map_or(CapStabilityOutcome::Unavailable, |value| value.outcome);
+    let capacitor_disclosure = cap.map_or_else(
+        || "Capacitor data unavailable.".to_owned(),
+        |value| format!("Continuous cycling estimate with fitted module bonuses; offline modules excluded. Ship bonuses, skills, implants, boosters and external effects are not modelled. {} modules have unknown capacitor use; {} modules have unknown bonuses; {} capacity and {} recharge bonuses could not be applied.", value.excluded_modules, value.bonus_excluded_modules, value.capacitor_capacity_unapplied_modules, value.capacitor_recharge_unapplied_modules),
+    );
+    tracing::debug!("[FITTING] built radial instrument model with offline modules excluded");
     WheelModel {
         ship_name: resolver.name(fitting.ship_type_id).to_string(),
         rings,
         gauges,
         resists,
+        capacitor,
+        capacitor_disclosure,
         subsystem_layout,
         layout_unavailable,
     }
@@ -590,7 +604,6 @@ fn gauge_color(index: usize, over: bool) -> Color32 {
 /// cover it. The wheel takes its required size for the
 /// ring count, shrinking only when the pane is narrower.
 pub fn show_radial_wheel(ui: &mut egui::Ui, model: &WheelModel, salt: &str) -> Option<String> {
-    let mut clicked: Option<String> = None;
     ui.colored_label(TOKENS.text_primary, model.ship_name.as_str());
     let required = required_wheel_size(model.rings.len());
     let available = ui.available_width();
@@ -600,14 +613,25 @@ pub fn show_radial_wheel(ui: &mut egui::Ui, model: &WheelModel, salt: &str) -> O
         required
     };
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let clicked = paint_wheel(ui, model, salt, rect);
+
+    show_wheel_legend(ui, model);
+    clicked
+}
+
+fn paint_wheel(ui: &mut egui::Ui, model: &WheelModel, salt: &str, rect: Rect) -> Option<String> {
+    let mut clicked = None;
+    let size = rect.width();
+    let scale = size / required_wheel_size(model.rings.len());
+    let slot_size = TOKENS.radial_slot_size * scale;
     let center = rect.center();
-    let wheel_radius = ((size - TOKENS.radial_slot_size) / 2.0).max(1.0);
-    let radii = ring_radii(wheel_radius, model.rings.len());
+    let wheel_radius = ((size - slot_size) / 2.0).max(1.0);
+    let radii: Vec<f32> = (0..model.rings.len())
+        .map(|index| wheel_radius - index as f32 * ring_spacing() * scale)
+        .collect();
     let hub_radius = radii
         .last()
-        .map_or(TOKENS.radial_hub_radius, |inner| {
-            inner - TOKENS.radial_slot_size / 2.0
-        })
+        .map_or(TOKENS.radial_hub_radius, |inner| inner - slot_size / 2.0)
         .max(1.0);
     let painter = ui.painter().clone();
 
@@ -620,7 +644,7 @@ pub fn show_radial_wheel(ui: &mut egui::Ui, model: &WheelModel, salt: &str) -> O
         let background = arc_points(center, radius, gauge_start, sweep);
         painter.add(egui::Shape::line(
             background,
-            Stroke::new(TOKENS.radial_gauge_stroke, TOKENS.stroke_hairline),
+            Stroke::new(TOKENS.radial_gauge_stroke * scale, TOKENS.stroke_hairline),
         ));
         let color = gauge_color(index, gauge.over);
         let value_sweep = sweep * gauge.fraction.clamp(0.0, 1.0);
@@ -628,7 +652,7 @@ pub fn show_radial_wheel(ui: &mut egui::Ui, model: &WheelModel, salt: &str) -> O
             let foreground = arc_points(center, radius, gauge_start, value_sweep);
             painter.add(egui::Shape::line(
                 foreground,
-                Stroke::new(TOKENS.radial_gauge_stroke, color),
+                Stroke::new(TOKENS.radial_gauge_stroke * scale, color),
             ));
         }
     }
@@ -637,6 +661,18 @@ pub fn show_radial_wheel(ui: &mut egui::Ui, model: &WheelModel, salt: &str) -> O
         hub_radius * TOKENS.radial_center_frac,
         TOKENS.bg_card_elevated,
     );
+    // A stylized hull silhouette gives the instrument a visual center.
+    let glyph = hub_radius * TOKENS.radial_center_frac * 0.7;
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            center + Vec2::new(0.0, -glyph),
+            center + Vec2::new(glyph * 0.5, glyph * 0.55),
+            center + Vec2::new(0.0, glyph * 0.3),
+            center + Vec2::new(-glyph * 0.5, glyph * 0.55),
+        ],
+        TOKENS.brass_sight,
+        Stroke::new(1.0, TOKENS.text_primary),
+    ));
     let painter = &painter;
     // No ship-name text inside the hub: the header above
     // the wheel carries it, so bands and slots can never
@@ -672,26 +708,13 @@ pub fn show_radial_wheel(ui: &mut egui::Ui, model: &WheelModel, salt: &str) -> O
         for (index, slot) in ring_model.slots.iter().enumerate() {
             let angle = slot_angle(position, index, count);
             let slot_center = polar_pos(center, radius, angle);
-            let slot_rect =
-                Rect::from_center_size(slot_center, Vec2::splat(TOKENS.radial_slot_size));
+            let slot_rect = Rect::from_center_size(slot_center, Vec2::splat(slot_size));
             match (slot.flag.as_ref(), slot.state) {
                 (Some(_flag), Some(_state)) => {
                     occupied_slots.push((slot_rect, slot));
                 }
                 _ => {
                     empty_slots.push((slot_rect, slot));
-                    painter.circle_stroke(
-                        slot_center,
-                        TOKENS.radial_slot_size / 2.0,
-                        Stroke::new(TOKENS.radial_ring_stroke, TOKENS.stroke_hairline),
-                    );
-                    painter.text(
-                        slot_center,
-                        egui::Align2::CENTER_CENTER,
-                        slot.short.as_str(),
-                        TOKENS.typography.mono_font(),
-                        TOKENS.text_disabled,
-                    );
                 }
             }
         }
@@ -702,6 +725,19 @@ pub fn show_radial_wheel(ui: &mut egui::Ui, model: &WheelModel, salt: &str) -> O
     // full layout ("High Slot 3: Empty") without pretending
     // an empty slot is a button.
     for (slot_rect, slot) in empty_slots {
+        painter.circle_filled(slot_rect.center(), slot_size / 2.0, TOKENS.bg_card);
+        painter.circle_stroke(
+            slot_rect.center(),
+            slot_size / 2.0,
+            Stroke::new(TOKENS.radial_ring_stroke, TOKENS.stroke_hairline),
+        );
+        painter.text(
+            slot_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            slot.short.as_str(),
+            TOKENS.typography.mono_font(),
+            TOKENS.text_muted,
+        );
         let id = ui.make_persistent_id(("radial_empty_slot", salt, slot.label.as_str()));
         let response = ui.interact(slot_rect, id, Sense::hover());
         response.widget_info(|| {
@@ -763,6 +799,10 @@ pub fn show_radial_wheel(ui: &mut egui::Ui, model: &WheelModel, salt: &str) -> O
         }
     }
 
+    clicked
+}
+
+fn show_wheel_legend(ui: &mut egui::Ui, model: &WheelModel) {
     // Legend: ring colors, gauge readouts, resist bars.
     ui.horizontal_wrapped(|ui| {
         for ring_model in &model.rings {
@@ -826,6 +866,155 @@ pub fn show_radial_wheel(ui: &mut egui::Ui, model: &WheelModel, salt: &str) -> O
                 }
             }
         });
+    }
+}
+
+/// Compact fitting instrument within the supplied total height, including readouts.
+pub fn show_radial_instrument(
+    ui: &mut egui::Ui,
+    model: &WheelModel,
+    salt: &str,
+    height: f32,
+    resistance_layer: &str,
+) -> Option<String> {
+    let width = ui.available_width().max(0.0);
+    let height = height.max(0.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let readout_height = 96.0_f32.min(height);
+    let wheel_space = (height - readout_height).max(0.0);
+    let size = width
+        .min(wheel_space)
+        .min(required_wheel_size(model.rings.len()));
+    let wheel_rect = Rect::from_center_size(
+        Pos2::new(rect.center().x, rect.top() + wheel_space / 2.0),
+        Vec2::splat(size),
+    );
+    let clicked = if size > 0.0 {
+        paint_wheel(ui, model, salt, wheel_rect)
+    } else {
+        None
+    };
+    let painter = ui.painter();
+    let y = rect.top() + wheel_space;
+    let names = ["EM", "Therm", "Kin", "Exp"];
+    let full_names = ["Electromagnetic", "Thermal", "Kinetic", "Explosive"];
+    let colors = [
+        TOKENS.dmg_em,
+        TOKENS.dmg_thermal,
+        TOKENS.dmg_kinetic,
+        TOKENS.dmg_explosive,
+    ];
+    let layer = model
+        .resists
+        .iter()
+        .find(|layer| layer.layer == resistance_layer);
+    for index in 0..4 {
+        let top = y + index as f32 * 14.0;
+        let value = layer.and_then(|layer| layer.channels[index]);
+        let value_text = value.map_or_else(|| "—".to_owned(), |v| format!("{v:.0}%"));
+        painter.text(
+            Pos2::new(rect.left(), top),
+            egui::Align2::LEFT_TOP,
+            names[index],
+            TOKENS.typography.small_font(),
+            TOKENS.text_muted,
+        );
+        painter.text(
+            Pos2::new(rect.right(), top),
+            egui::Align2::RIGHT_TOP,
+            &value_text,
+            TOKENS.typography.mono_font(),
+            TOKENS.text_primary,
+        );
+        let bar = Rect::from_min_max(
+            Pos2::new(rect.left() + 48.0_f32.min(width * 0.3), top + 4.0),
+            Pos2::new(
+                (rect.right() - 42.0_f32.min(width * 0.3))
+                    .max(rect.left() + 48.0_f32.min(width * 0.3)),
+                top + 10.0,
+            ),
+        );
+        painter.rect_filled(bar, 0.0, TOKENS.bg_input);
+        if let Some(percent) = value {
+            painter.rect_filled(
+                Rect::from_min_size(
+                    bar.min,
+                    Vec2::new(
+                        bar.width() * (percent as f32 / 100.0).clamp(0.0, 1.0),
+                        bar.height(),
+                    ),
+                ),
+                0.0,
+                colors[index],
+            );
+        }
+        let label = format!(
+            "{resistance_layer} {} resistance: {}",
+            full_names[index], value_text
+        );
+        let response = ui.interact(
+            Rect::from_min_size(Pos2::new(rect.left(), top), Vec2::new(width, 14.0)),
+            ui.make_persistent_id((salt, "resist", index)),
+            Sense::hover(),
+        );
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, false, &label));
+        response.on_hover_text(label);
+    }
+    let cap = match model.capacitor {
+        CapStabilityOutcome::Stable { percent } => format!("Cap stable {:.0}%", percent),
+        CapStabilityOutcome::Depletes { seconds } => format!("Cap {:.0} s", seconds),
+        CapStabilityOutcome::Unavailable => "Cap —".to_owned(),
+    };
+    for (index, name) in ["CPU", "Powergrid", "Calibration", "Capacitor"]
+        .iter()
+        .enumerate()
+    {
+        let gauge = model.gauges.iter().find(|g| g.label == *name);
+        let short = match *name {
+            "Powergrid" => "PG",
+            "Calibration" => "Calib",
+            other => other,
+        };
+        let text = if index == 3 {
+            cap.clone()
+        } else {
+            gauge.map_or_else(
+                || format!("{short} —"),
+                |g| {
+                    if g.label == "Calibration" {
+                        g.text.replacen("Calibration", "Calib", 1)
+                    } else {
+                        format!("{short} {:.0}%", g.fraction * 100.0)
+                    }
+                },
+            )
+        };
+        let full = if index == 3 {
+            format!("{text}. {}", model.capacitor_disclosure)
+        } else {
+            gauge.map_or_else(|| format!("{name} unavailable"), |g| g.text.clone())
+        };
+        let cell = Rect::from_min_size(
+            Pos2::new(
+                rect.left() + (index % 2) as f32 * width / 2.0,
+                y + 58.0 + (index / 2) as f32 * 18.0,
+            ),
+            Vec2::new(width / 2.0, 18.0),
+        );
+        painter.text(
+            cell.left_center(),
+            egui::Align2::LEFT_CENTER,
+            text,
+            TOKENS.typography.mono_font(),
+            gauge.map_or(TOKENS.text_primary, |g| gauge_color(index, g.over)),
+        );
+        let response = ui.interact(
+            cell,
+            ui.make_persistent_id((salt, "resource", index)),
+            Sense::hover(),
+        );
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, false, &full));
+        response.on_hover_text(full);
     }
     clicked
 }
@@ -1084,6 +1273,22 @@ mod tests {
         // Active behaves like Online for these calculators.
         let active = model_for(Some(ModuleState::Active));
         assert!((shield_em(&active) - shield_em(&online)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn capacitor_uses_the_same_offline_filtered_fitting() {
+        let catalogue = FittingTypes::load_bundled().expect("bundled catalogue");
+        let fit = fitting(587, vec![item("LoSlot0", 2048)]);
+        let states = HashMap::from([((42, "LoSlot0".to_owned()), ModuleState::Offline)]);
+        let model = build_wheel_model(&fit, Some(&catalogue), &fixture_resolver(), &states, None);
+        let filtered = fitting_without_offline(&fit, &states);
+        assert_eq!(
+            model.capacitor,
+            fitting_cap_stability_with_module_bonuses(&filtered, &catalogue).outcome
+        );
+        assert!(model
+            .capacitor_disclosure
+            .contains("offline modules excluded"));
     }
 
     #[test]

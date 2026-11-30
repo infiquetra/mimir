@@ -31,6 +31,14 @@
 
 ## 2026-11-29
 
+### A fitting envelope needs different speed inputs for turrets and missiles (#675)
+
+**Evidence.** The Fitting Hangar dial in `src/ui/canvases/polar_wgpu.rs` plots damage application by range and bearing. Its headless render test samples the CPU mesh and the GPU shader for both weapon families.
+
+**Mechanism.** A turret tracks the component of target speed across the line of sight. At the same range and speed, turning across the sight line changes its expected damage. A missile uses total target speed, so changing bearing alone leaves its application unchanged. The combat replay also uses range, but needs a linear axis to place its recorded range pin.
+
+**Generalizable rule.** Share the weapon solver across plots. Test each plot’s mapping from screen position to physical inputs, including a case where changing direction must leave damage unchanged.
+
 ### Export the color that the selection actually paints (#675)
 
 **Evidence.** The native Command Deck review of `d9d364c` identified `#232223` on 0.93% of the window. The selected pilot and workspace both used that shade.

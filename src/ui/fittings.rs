@@ -65,14 +65,13 @@ use crate::fitting::write_map::{build_save_request, DropReason, DroppedFittingIt
 use crate::names::fitting_types::FittingTypes;
 use crate::names::resolver::NameResolver;
 use crate::names::sde::Sde;
-use crate::ui::canvases::polar_wgpu::{show_polar_envelope, PolarInput};
+use crate::ui::canvases::polar_wgpu::{show_polar_dial, PolarInput};
 use crate::ui::canvases::radial_fit::{
-    build_wheel_model, module_state_label, next_module_state, show_radial_wheel,
+    build_wheel_model, module_state_label, next_module_state, show_radial_instrument,
 };
 use crate::ui::canvases::GpuFormats;
-use crate::ui::portraits::{
-    ensure_type_icon_requested, show_type_icon, PortraitImageCache, TYPE_ICON_PX,
-};
+use crate::ui::portraits::{ensure_type_icon_requested, PortraitImageCache, TYPE_ICON_PX};
+use crate::ui::tokens::TOKENS;
 use std::collections::HashMap;
 
 pub const FITTINGS_RENDER_MAX: usize = 100;
@@ -1368,6 +1367,40 @@ fn queue_save_request(state: &mut AppState, character_id: i64, mapping: SaveMapp
 /// row ensures one type icon inside the capped iterator; the
 /// imported caller passes `None` and gets byte-identical text rows
 /// with no icon widget and no ensure.
+fn fitting_icon(
+    ui: &mut egui::Ui,
+    cache: &mut PortraitImageCache,
+    state: &AppState,
+    type_id: i64,
+    name: &str,
+) {
+    if let Some(image) = cache.texture(ui.ctx(), state, crate::portraits::ImageKind::Type, type_id)
+    {
+        ui.add(egui::Image::new((
+            image.id(),
+            egui::Vec2::splat(TYPE_ICON_PX),
+        )));
+    } else {
+        let (rect, _) =
+            ui.allocate_exact_size(egui::Vec2::splat(TYPE_ICON_PX), egui::Sense::hover());
+        let painter = ui.painter();
+        painter.circle(
+            rect.center(),
+            rect.height() * 0.48,
+            TOKENS.bg_card,
+            egui::Stroke::new(1.0, TOKENS.stroke_hairline),
+        );
+        let initial = name.chars().find(|c| c.is_alphabetic()).unwrap_or('·');
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            initial.to_uppercase().to_string(),
+            TOKENS.typography.mono_font(),
+            TOKENS.brass_sight,
+        );
+    }
+}
+
 fn render_fitting_items(
     ui: &mut egui::Ui,
     item_rows: &[FittingItemRow],
@@ -1402,7 +1435,7 @@ fn render_fitting_items(
                         format!("{} x{}", row.type_name, row.quantity)
                     };
                     ui.horizontal(|ui| {
-                        show_type_icon(ui, cache, state, row.type_id, TYPE_ICON_PX);
+                        fitting_icon(ui, cache, state, row.type_id, &row.type_name);
                         ui.label(label_text);
                     });
                 }
@@ -3979,7 +4012,8 @@ fn slot_layout_lines(layout: &SlotLayout) -> Vec<(String, bool)> {
 }
 
 const FITTINGS_WHEEL_HEADING: &str = "Fitting wheel";
-const FITTINGS_POLAR_HEADING: &str = "Polar damage application";
+const FITTINGS_POLAR_HEADING: &str = "Polar application envelope";
+const WHEEL_METHODOLOGY: &str = "Rings show this hull's real slot layout (High, Medium, Low, Rig, and Subsystem on tech-3 hulls) with fitted modules placed by their slot flags. Clicking a fitted module cycles its planning state (Online, Active, Overheated, Offline) on this wheel only; the saved fitting and the statistics panels below never change. Offline modules contribute no bonuses and no CPU or powergrid need to the wheel's arcs and resist bars. Overheated is a marker only: the bundled calculators behind these arcs carry no overheat bonus data, so an overheated module still reads at its online values here. CPU, powergrid, and calibration arcs and the resist bars otherwise read the same calculators as the text panels below.";
 
 /// Representative target signature radii (metres) offered
 /// for the polar envelope. Planning assumptions chosen by
@@ -4020,41 +4054,132 @@ fn render_radial_wheel_and_polar(
     levels: Option<ResourceSkillLevels>,
     salt: &'static str,
 ) {
-    ui.heading(FITTINGS_WHEEL_HEADING);
-    widgets::provenance_popover(
-        ui,
-        "About the fitting wheel",
-        "Rings show this hull's real slot layout (High, Medium, Low, Rig, and Subsystem on tech-3 hulls) with fitted modules placed by their slot flags. Clicking a fitted module cycles its planning state (Online, Active, Overheated, Offline) on this wheel only; the saved fitting and the statistics panels below never change. Offline modules contribute no bonuses and no CPU or powergrid need to the wheel's arcs and resist bars. Overheated is a marker only: the bundled calculators behind these arcs carry no overheat bonus data, so an overheated module still reads at its online values here. CPU, powergrid, and calibration arcs and the resist bars otherwise read the same calculators as the text panels below.",
-    );
-    let model = build_wheel_model(
-        fitting,
-        fitting_types,
-        resolver,
-        &state.fittings_module_states,
-        levels,
-    );
-    if let Some(flag) = show_radial_wheel(ui, &model, salt) {
-        let current = state
-            .fittings_module_states
-            .get(&(fitting.fitting_id, flag.clone()))
-            .copied()
-            .unwrap_or(ModuleState::Online);
-        let next = next_module_state(current);
-        tracing::info!(
-            "[FITTING] radial module state cycled to {}",
-            module_state_label(next)
-        );
-        state
-            .fittings_module_states
-            .insert((fitting.fitting_id, flag), next);
+    let gap = ui.spacing().item_spacing.x;
+    let width = ui.available_width();
+    let wheel_width = (width - gap) * 0.38;
+    let height = (ui.available_height() - 2.0).clamp(295.0, 600.0);
+    let frame = widgets::card_frame();
+    let content_height = height - frame.total_margin().sum().y;
+    let wheel = |ui: &mut egui::Ui, state: &mut AppState| {
+        widgets::card(ui, |ui| {
+            ui.set_min_height(content_height);
+            let layer_id = ui.make_persistent_id(("resistance_layer", salt));
+            let mut layer = ui.data(|data| data.get_temp(layer_id)).unwrap_or("Shield");
+            ui.horizontal(|ui| {
+                widgets::section_title(ui, FITTINGS_WHEEL_HEADING);
+                widgets::provenance_popover(ui, "About the fitting wheel", WHEEL_METHODOLOGY);
+                let picker = egui::ComboBox::from_id_salt("resistances")
+                    .selected_text(format!("{layer} resists"))
+                    .show_ui(ui, |ui| {
+                        for name in ["Shield", "Armor", "Hull"] {
+                            if ui.selectable_value(&mut layer, name, name).changed() {
+                                ui.data_mut(|data| data.insert_temp(layer_id, layer));
+                            }
+                        }
+                    });
+                picker.response.widget_info(|| {
+                    let mut info =
+                        egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Resistance layer");
+                    info.current_text_value = Some(layer.to_owned());
+                    info
+                });
+            });
+            let model = build_wheel_model(
+                fitting,
+                fitting_types,
+                resolver,
+                &state.fittings_module_states,
+                levels,
+            );
+            let instrument_height =
+                content_height - (ui.next_widget_position().y - ui.min_rect().top());
+            if let Some(flag) = show_radial_instrument(ui, &model, salt, instrument_height, layer) {
+                let current = state
+                    .fittings_module_states
+                    .get(&(fitting.fitting_id, flag.clone()))
+                    .copied()
+                    .unwrap_or(ModuleState::Online);
+                let next = next_module_state(current);
+                tracing::info!(
+                    "[FITTING] radial module state cycled to {}",
+                    module_state_label(next)
+                );
+                state
+                    .fittings_module_states
+                    .insert((fitting.fitting_id, flag), next);
+            }
+        });
+    };
+    let polar = |ui: &mut egui::Ui, state: &mut AppState| {
+        widgets::card(ui, |ui| {
+            ui.set_min_height(content_height);
+            show_fitting_envelope(
+                ui,
+                state,
+                fitting,
+                imported,
+                resolver,
+                fitting_types,
+                dogma,
+                dogma_load_failed,
+                gpu_format,
+                salt,
+                content_height,
+            );
+        });
+    };
+    if width >= 760.0 {
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(wheel_width);
+                wheel(ui, state);
+            });
+            ui.vertical(|ui| {
+                ui.set_width(width - gap - wheel_width);
+                polar(ui, state);
+            });
+        });
+    } else {
+        wheel(ui, state);
+        polar(ui, state);
     }
+}
 
-    ui.heading(FITTINGS_POLAR_HEADING);
-    widgets::provenance_popover(
-        ui,
-        "About the polar envelope",
-        "Expected damage application by range (across) and target transversal or velocity (up), from EVE's turret tracking formula (with the wrecking/glancing hit-quality average) and missile application formula at base dogma values: skills, ammo modifiers, hull bonuses, and implants are not applied. Target signature choices are representative planning assumptions. On a GPU frame the same math runs per pixel in WGSL; headless windows draw the identical CPU grid instead. Contours mark 25, 50, 75, and 90 percent application.",
-    );
+#[allow(clippy::too_many_arguments)]
+fn show_fitting_envelope(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    fitting: &CharacterFitting,
+    imported: Option<&ImportedFitting>,
+    resolver: &NameResolver,
+    fitting_types: Option<&FittingTypes>,
+    dogma: Option<&DogmaCatalogue>,
+    dogma_load_failed: bool,
+    gpu_format: Option<GpuFormats>,
+    salt: &str,
+    height: f32,
+) {
+    let top = ui.next_widget_position().y;
+    let speed_id = ui.make_persistent_id((
+        "target_speed",
+        salt,
+        state.active_character_id,
+        fitting.fitting_id,
+    ));
+    let mut speed: f64 = ui.data(|data| data.get_temp(speed_id)).unwrap_or(1_150.0);
+    ui.horizontal_wrapped(|ui| {
+        widgets::section_title(ui, FITTINGS_POLAR_HEADING);
+        widgets::provenance_popover(ui, "About the polar envelope",
+            "Radius shows range. Bearing shows the target's direction of travel relative to the line of sight. Turrets use transverse speed and the wrecking/glancing hit-quality average. Missiles use total target speed. The envelope uses base dogma values without skills, ammunition modifiers, hull bonuses or implants. Signature presets are planning assumptions.");
+        let label = ui.label("Target speed");
+        ui.spacing_mut().slider_width = 80.0;
+        let slider = ui.add(egui::Slider::new(&mut speed, 0.0..=DEFAULT_MAX_TRANSVERSAL_MS)
+            .integer().suffix(" m/s"));
+        if slider.labelled_by(label.id).changed() {
+            ui.data_mut(|data| data.insert_temp(speed_id, speed));
+            tracing::debug!("[FITTING] polar target speed changed to {speed:.0} m/s");
+        }
+    });
     let (Some(catalogue), Some(dogma)) = (fitting_types, dogma) else {
         if fitting_types.is_none() {
             ui.label("Polar envelope unavailable: bundled fitting data has not loaded.");
@@ -4099,50 +4224,70 @@ fn render_radial_wheel_and_polar(
                 .position(|option| &option.flag == flag)
         })
         .unwrap_or(0);
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Weapon:");
-        for (index, option) in weapons.options.iter().enumerate() {
-            let mut label = resolver.name(option.module_type_id).to_string();
-            if let Some(charge_id) = option.charge_type_id {
-                label.push_str(" + ");
-                label.push_str(&resolver.name(charge_id));
-            }
-            if ui
-                .selectable_label(index == selected_index, label)
-                .clicked()
-            {
-                tracing::info!("[FITTING] polar envelope weapon selected");
-                state
-                    .fittings_polar_weapons
-                    .insert(fitting.fitting_id, option.flag.clone());
-            }
+    let weapon_label = |index: usize| {
+        let option = &weapons.options[index];
+        let mut name = resolver.name(option.module_type_id).to_string();
+        if let Some(charge) = option.charge_type_id {
+            name.push_str(" + ");
+            name.push_str(&resolver.name(charge));
         }
-    });
+        name
+    };
+    let mut index = selected_index;
+    let mut sig = target_sig;
+    ui.add_space(TOKENS.spacing_item_y);
     ui.horizontal_wrapped(|ui| {
-        ui.label("Target:");
-        for (label, sig) in POLAR_TARGET_PRESETS {
-            let selected = (target_sig - sig).abs() < 0.5;
-            if ui.selectable_label(selected, label).clicked() {
-                tracing::info!("[FITTING] polar envelope target selected sig_m={sig}");
-                state
-                    .fittings_polar_target_sigs
-                    .insert(fitting.fitting_id, sig);
-            }
-        }
+        let width = ui.available_width();
+        egui::ComboBox::from_id_salt(("weapon", salt))
+            .width((width * 0.43).clamp(100.0, 230.0))
+            .truncate()
+            .selected_text(weapon_label(index))
+            .show_ui(ui, |ui| {
+                for i in 0..weapons.options.len() {
+                    if ui
+                        .selectable_value(&mut index, i, weapon_label(i))
+                        .clicked()
+                    {
+                        tracing::debug!("[FITTING] polar weapon selected");
+                        state
+                            .fittings_polar_weapons
+                            .insert(fitting.fitting_id, weapons.options[i].flag.clone());
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Fitted weapon and ammunition");
+        let selected = POLAR_TARGET_PRESETS
+            .iter()
+            .find(|(_, radius)| (*radius - sig).abs() < 0.5);
+        egui::ComboBox::from_id_salt(("target", salt))
+            .selected_text(selected.map_or("Target signature", |(name, _)| *name))
+            .show_ui(ui, |ui| {
+                for (name, radius) in POLAR_TARGET_PRESETS {
+                    if ui.selectable_value(&mut sig, radius, name).clicked() {
+                        tracing::debug!("[FITTING] polar target signature selected");
+                        state
+                            .fittings_polar_target_sigs
+                            .insert(fitting.fitting_id, radius);
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Assumed target signature radius");
     });
-    let chosen = &weapons.options[selected_index];
-    show_polar_envelope(
+    let dial_height = (height - (ui.next_widget_position().y - top)).max(160.0);
+    show_polar_dial(
         ui,
         salt,
         &PolarInput {
-            params: chosen.params,
-            target_sig_radius_m: target_sig,
-            max_transversal_ms: DEFAULT_MAX_TRANSVERSAL_MS,
+            params: weapons.options[index].params,
+            target_sig_radius_m: sig,
+            max_transversal_ms: speed,
             pin_range_km: None,
         },
         gpu_format,
+        dial_height,
     );
-    ui.label("Damage application by range (across) and transversal or velocity (up); greener applies more.");
     if weapons.excluded_weapons > 0 {
         ui.label(format!(
             "{} fitted weapon(s) have no bundled application data and are not shown.",
@@ -4817,25 +4962,7 @@ fn show_saved_fitting_detail(
     dogma_load_failed: bool,
     gpu_format: Option<GpuFormats>,
 ) {
-    let display_name = fitting_display_name(&selected.name);
-    ui.heading(display_name.clone());
-    let ship_type_id = selected.ship_type_id;
-    if ship_type_id > 0 {
-        ensure_type_icon_requested(state, ship_type_id);
-        let ship_name = resolver.name(ship_type_id).to_string();
-        ui.horizontal(|ui| {
-            show_type_icon(ui, cache, state, ship_type_id, TYPE_ICON_PX);
-            ui.label(ship_name);
-        });
-    } else {
-        ui.label(resolver.name(ship_type_id));
-    }
-    if let Some(desc) = selected.description.as_deref() {
-        let sanitized = sanitize_single_line(desc);
-        if !sanitized.is_empty() {
-            ui.label(sanitized);
-        }
-    }
+    // The selector bar already identifies this fitting and hull.
     let levels = state
         .skills
         .as_ready()
@@ -4853,28 +4980,48 @@ fn show_saved_fitting_detail(
         levels,
         "saved",
     );
-    let item_rows = fitting_item_rows(selected, resolver);
-    if item_rows.is_empty() {
-        ui.label("This fitting has no items to show.");
-    } else {
-        render_fitting_items(ui, &item_rows, Some((state, cache)));
+    egui::CollapsingHeader::new("Fitted modules and ship statistics")
+        .id_salt(("saved_fit_statistics", selected.fitting_id))
+        .show(ui, |ui| {
+            let item_rows = fitting_item_rows(selected, resolver);
+            if item_rows.is_empty() {
+                ui.label("This fitting has no items to show.");
+            } else {
+                render_fitting_items(ui, &item_rows, Some((state, cache)));
+            }
+            render_fitting_resources(ui, selected, fitting_types, levels, sde);
+            render_rig_calibration(ui, selected, fitting_types);
+            render_bay_usage(ui, selected, fitting_types);
+            render_fitting_dps(ui, selected, None, fitting_types);
+            render_fitting_cap_stability(ui, selected, fitting_types);
+            render_fitting_cap_stability_with_module_bonuses(ui, selected, fitting_types);
+            render_fitting_active_repair(ui, selected, fitting_types);
+            render_slot_layout(ui, selected, fitting_types);
+            render_ship_base_stats(ui, selected, fitting_types);
+            render_ship_shield_peak_recharge_with_module_bonuses(ui, selected, fitting_types);
+            render_ship_resistances(ui, selected, fitting_types);
+            render_ship_resistances_with_module_bonuses(ui, selected, fitting_types);
+            render_ship_base_ehp(ui, selected, fitting_types);
+            render_ship_ehp_with_module_bonuses(ui, selected, fitting_types);
+            render_ship_nav_targeting(ui, selected, fitting_types);
+            render_ship_nav_targeting_with_module_bonuses(ui, selected, fitting_types);
+        });
+}
+
+fn saved_fit_actions(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    selected: &CharacterFitting,
+    resolver: &NameResolver,
+    fitting_types: Option<&FittingTypes>,
+) {
+    let display_name = fitting_display_name(&selected.name);
+    if let Some(description) = &selected.description {
+        let description = sanitize_single_line(description);
+        if !description.is_empty() {
+            ui.label(description);
+        }
     }
-    render_fitting_resources(ui, selected, fitting_types, levels, sde);
-    render_rig_calibration(ui, selected, fitting_types);
-    render_bay_usage(ui, selected, fitting_types);
-    render_fitting_dps(ui, selected, None, fitting_types);
-    render_fitting_cap_stability(ui, selected, fitting_types);
-    render_fitting_cap_stability_with_module_bonuses(ui, selected, fitting_types);
-    render_fitting_active_repair(ui, selected, fitting_types);
-    render_slot_layout(ui, selected, fitting_types);
-    render_ship_base_stats(ui, selected, fitting_types);
-    render_ship_shield_peak_recharge_with_module_bonuses(ui, selected, fitting_types);
-    render_ship_resistances(ui, selected, fitting_types);
-    render_ship_resistances_with_module_bonuses(ui, selected, fitting_types);
-    render_ship_base_ehp(ui, selected, fitting_types);
-    render_ship_ehp_with_module_bonuses(ui, selected, fitting_types);
-    render_ship_nav_targeting(ui, selected, fitting_types);
-    render_ship_nav_targeting_with_module_bonuses(ui, selected, fitting_types);
     ui.horizontal_wrapped(|ui| {
         if ui.button("Copy as EFT").clicked() {
             tracing::info!(
@@ -5128,110 +5275,125 @@ fn show_saved_fittings_section(
                         return;
                     }
                     let rows = fitting_rows(fittings, resolver);
-                    let total_w = ui.available_width();
-                    let render_list = |ui: &mut egui::Ui, state: &mut AppState| {
+                    ui.horizontal_wrapped(|ui| {
                         widgets::section_title(ui, "Saved fittings");
-                        let focus = widgets::search_box(
-                            ui,
-                            &mut state.fittings_search,
-                            "Search fittings and ships",
-                            state.focus_search && state.view == View::Fittings,
-                        );
-                        state.text_input_focused |= focus;
-                        if focus && state.view == View::Fittings {
-                            state.focus_search = false;
-                        }
-                        let query = state.fittings_search.clone();
-                        let filtered: Vec<&FittingRow> = rows
+                        saved_fit_picker(ui, state, &rows);
+                        if let Some(fit) = fittings
                             .iter()
-                            .filter(|row| fitting_matches_search(row, &query))
-                            .collect();
-                        if filtered.is_empty() {
-                            ui.label("No fittings match that search.");
-                        } else {
-                            let shown = filtered.len().min(FITTINGS_RENDER_MAX);
-                            ui.label(format!("Showing {shown} of {} fittings.", filtered.len()));
-                            egui::ScrollArea::vertical()
-                                .id_salt("fittings_saved_scroll")
-                                .max_height(520.0)
-                                .show(ui, |ui| {
-                                    for row in filtered.iter().take(FITTINGS_RENDER_MAX) {
-                                        let selected = Some(row.fitting_id)
-                                            == state.fittings_selected_fitting_id;
-                                        if ui
-                                            .selectable_label(selected, row.display_name.clone())
-                                            .clicked()
-                                        {
-                                            tracing::info!(
-                                                "[FITTING] selected fitting name={}",
-                                                row.display_name
-                                            );
-                                            state.fittings_selected_fitting_id =
-                                                Some(row.fitting_id);
-                                            state.fittings_pending_selection = None;
-                                        }
-                                        ui.label(
-                                            egui::RichText::new(format!(
-                                                "{} • {} items",
-                                                row.ship_name, row.item_count
-                                            ))
-                                            .size(super::tokens::TOKENS.typography.small)
-                                            .color(super::theme::TEXT_SECONDARY),
-                                        );
-                                    }
+                            .find(|fit| Some(fit.fitting_id) == state.fittings_selected_fitting_id)
+                        {
+                            let hull = resolver.name(fit.ship_type_id);
+                            ensure_type_icon_requested(state, fit.ship_type_id);
+                            fitting_icon(ui, cache, state, fit.ship_type_id, &hull);
+                            ui.label(egui::RichText::new(hull.as_str()).strong());
+                            ui.colored_label(
+                                TOKENS.text_muted,
+                                format!("{} items", fit.items.len()),
+                            );
+                            let button = ui.button("Fit actions");
+                            egui::Popup::menu(&button)
+                                .width(320.0)
+                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                .show(|ui| {
+                                    saved_fit_actions(ui, state, fit, resolver, fitting_types)
                                 });
                         }
-                    };
-                    let render_detail =
-                        |ui: &mut egui::Ui,
-                         state: &mut AppState,
-                         cache: &mut PortraitImageCache| {
-                            let selected_id = state.fittings_selected_fitting_id;
-                            match selected_id
-                                .and_then(|sid| fittings.iter().find(|f| f.fitting_id == sid))
-                            {
-                                Some(selected) => show_saved_fitting_detail(
-                                    ui,
-                                    state,
-                                    selected,
-                                    resolver,
-                                    fitting_types,
-                                    sde,
-                                    cache,
-                                    dogma,
-                                    dogma_load_failed,
-                                    gpu_format,
-                                ),
-                                None => {
-                                    widgets::empty_panel(
-                                    ui,
-                                    "Select a saved fitting to view details and ship statistics.",
-                                );
-                                }
-                            }
-                        };
-
-                    if total_w >= 640.0 {
-                        let left_w = (total_w * 0.30).clamp(240.0, 320.0);
-                        let right_w = (total_w - left_w - 16.0).max(280.0);
-                        ui.horizontal_top(|ui| {
-                            ui.vertical(|ui| {
-                                ui.set_width(left_w);
-                                widgets::card(ui, |ui| render_list(ui, state));
-                            });
-                            ui.vertical(|ui| {
-                                ui.set_width(right_w);
-                                widgets::card(ui, |ui| render_detail(ui, state, cache));
-                            });
-                        });
+                    });
+                    if let Some(selected) = fittings
+                        .iter()
+                        .find(|fit| Some(fit.fitting_id) == state.fittings_selected_fitting_id)
+                    {
+                        show_saved_fitting_detail(
+                            ui,
+                            state,
+                            selected,
+                            resolver,
+                            fitting_types,
+                            sde,
+                            cache,
+                            dogma,
+                            dogma_load_failed,
+                            gpu_format,
+                        );
                     } else {
-                        widgets::card(ui, |ui| render_list(ui, state));
-                        widgets::card(ui, |ui| render_detail(ui, state, cache));
+                        widgets::empty_panel(
+                            ui,
+                            "Select a saved fitting to view details and ship statistics.",
+                        );
                     }
                 }
             }
         }
     }
+}
+
+fn saved_fit_picker(ui: &mut egui::Ui, state: &mut AppState, rows: &[FittingRow]) {
+    let selected = rows
+        .iter()
+        .find(|row| Some(row.fitting_id) == state.fittings_selected_fitting_id);
+    let title = selected.map_or("Choose a fitting", |row| row.display_name.as_str());
+    let button = ui.add_sized(
+        [ui.available_width().clamp(100.0, 220.0), 26.0],
+        egui::Button::new(title).right_text("Select").truncate(),
+    );
+    button.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::Button,
+            true,
+            format!("Choose saved fitting: {title}"),
+        )
+    });
+    let search = state.focus_search && state.view == View::Fittings;
+    let popup = egui::Popup::menu(&button)
+        .width(320.0)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    if search {
+        egui::Popup::open_id(ui.ctx(), popup.get_id());
+    }
+    popup.show(|ui| {
+        let focused = widgets::search_box(
+            ui,
+            &mut state.fittings_search,
+            "Search fittings and ships",
+            search,
+        );
+        state.text_input_focused |= focused;
+        if search {
+            state.focus_search = false;
+        }
+        let matches: Vec<_> = rows
+            .iter()
+            .filter(|row| fitting_matches_search(row, &state.fittings_search))
+            .collect();
+        if matches.is_empty() {
+            ui.label("No fittings match that search.");
+        }
+        egui::ScrollArea::vertical()
+            .max_height(260.0)
+            .show(ui, |ui| {
+                for row in matches.iter().take(FITTINGS_RENDER_MAX) {
+                    let label = format!("{} · {}", row.display_name, row.ship_name);
+                    if ui
+                        .selectable_label(
+                            Some(row.fitting_id) == state.fittings_selected_fitting_id,
+                            label,
+                        )
+                        .clicked()
+                    {
+                        tracing::debug!("[FITTING] selected saved fitting");
+                        state.fittings_selected_fitting_id = Some(row.fitting_id);
+                        state.fittings_pending_selection = None;
+                        ui.close();
+                    }
+                }
+            });
+        if matches.len() > FITTINGS_RENDER_MAX {
+            ui.label(format!(
+                "Showing {FITTINGS_RENDER_MAX} of {} fittings.",
+                matches.len()
+            ));
+        }
+    });
 }
 
 fn ensure_ship_rows_built(state: &mut AppState, catalogue: &FittingTypes) {
@@ -5257,7 +5419,6 @@ pub fn show(
     dogma_load_failed: bool,
     gpu_format: Option<GpuFormats>,
 ) {
-    ui.heading("Fittings");
     cache.prune(state);
     widgets::mode_notice(ui, state.demo, state.offline);
     if state.active_character().is_none() {
@@ -5282,7 +5443,7 @@ pub fn show(
         dogma_load_failed,
         gpu_format,
     );
-    // 2. Saved fittings workspace (two-pane list + stats detail).
+    // 2. Saved fitting selector and instruments.
     show_saved_fittings_section(
         ui,
         state,

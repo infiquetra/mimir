@@ -1,15 +1,10 @@
 //! WGSL polar damage-application envelope (#640).
 //!
-//! Renders [`crate::fitting::polar_envelope`] as a heatmap
-//! over (range, transversal): on a real frame the fragment
-//! shader in `src/ui/shaders/polar_envelope.wgsl` evaluates
-//! the formulas per pixel through an `egui_wgpu` paint
-//! callback; when no `RenderState` exists (headless
-//! `egui_kittest`, any software-only host) the CPU 64x64
-//! grid is tessellated into one `epaint::Mesh` instead.
-//! Both paths share one heat ramp from [`TOKENS`] and the
-//! same axis labels, so the fallback is the same instrument
-//! at lower resolution, never a different answer.
+//! Renders [`crate::fitting::polar_envelope`] as a circular
+//! range and bearing dial in Fittings and a Cartesian chart
+//! with a recorded range pin in Combat AAR. Both projections
+//! use the same weapon formulas in an `egui_wgpu` callback
+//! or a tessellated CPU mesh when no `RenderState` exists.
 //!
 //! GPU resources live in `CallbackResources` keyed by this
 //! module's types (never global statics), with one uniform
@@ -192,12 +187,76 @@ impl PolarUniforms {
         }
         uniforms
     }
+
+    fn for_dial(input: &PolarInput, target_format: wgpu::TextureFormat) -> Self {
+        let mut uniforms = Self::from_input(input, target_format);
+        // The lowest band is the painted dial backdrop. The remaining four
+        // bands fit the same color slots the Cartesian ramp and contours use.
+        let [_, (_, low, _), (_, mid, _), (_, high, _), (_, peak, _)] = DIAL_BANDS;
+        uniforms.color_low = linear(low);
+        uniforms.color_mid = linear(mid);
+        uniforms.color_high = linear(high);
+        uniforms.contour_color = linear(peak);
+        uniforms
+    }
 }
 
 struct CanvasBuffers {
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum PolarProjection {
+    Cartesian,
+    Dial,
+}
+
+const POLAR_SHADER: &str = concat!(
+    include_str!("../shaders/polar_envelope.wgsl"),
+    r#"
+@fragment
+fn fs_dial(input: VertexOut) -> @location(0) vec4<f32> {
+    let offset = input.uv * 2.0 - vec2<f32>(1.0);
+    let radius = length(offset);
+    if (radius > 1.0) {
+        discard;
+    }
+
+    let distance_m = radius * u.axis_max_range_m;
+    let speed_ms = sane(u.axis_max_transversal_ms);
+    var application = 0.0;
+    if (u.mode == 0u) {
+        // abs(y) / radius is abs(sin(bearing)) measured from the line of sight.
+        let transversal_ms = speed_ms * abs(offset.y) / max(radius, 1e-6);
+        let angular = transversal_ms / max(distance_m, 1.0);
+        application = expected_hit_multiplier(turret_chance_to_hit(distance_m, angular));
+    } else if (distance_m <= u.missile_max_range_m) {
+        application = missile_application(speed_ms);
+    }
+
+    // Leave the opaque dial backdrop visible below 25% application.
+    if (application < 0.25) {
+        discard;
+    }
+    var color = u.color_low;
+    if (application >= 0.90) {
+        color = u.contour_color;
+    } else if (application >= 0.75) {
+        color = u.color_high;
+    } else if (application >= 0.50) {
+        color = u.color_mid;
+    }
+    if (u.target_is_srgb == 1u) {
+        return color;
+    }
+    return vec4<f32>(gamma_from_linear_rgb(color.rgb), color.a);
+}
+"#
+);
+
+#[derive(Default)]
+struct PolarPipelines(HashMap<PolarProjection, PolarResources>);
 
 struct PolarResources {
     pipeline: wgpu::RenderPipeline,
@@ -209,11 +268,11 @@ struct PolarResources {
 }
 
 impl PolarResources {
-    fn new(device: &wgpu::Device, formats: GpuFormats) -> Self {
+    fn new(device: &wgpu::Device, formats: GpuFormats, projection: PolarProjection) -> Self {
         let target_format = formats.color;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("polar_envelope"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/polar_envelope.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(POLAR_SHADER.into()),
         });
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("polar_envelope_layout"),
@@ -244,7 +303,10 @@ impl PolarResources {
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: Some("fs_main"),
+                entry_point: Some(match projection {
+                    PolarProjection::Cartesian => "fs_main",
+                    PolarProjection::Dial => "fs_dial",
+                }),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: target_format,
                     blend: Some(wgpu::BlendState::REPLACE),
@@ -310,6 +372,7 @@ struct PolarCallback {
     key: u64,
     formats: GpuFormats,
     uniforms: PolarUniforms,
+    projection: PolarProjection,
 }
 
 impl egui_wgpu::CallbackTrait for PolarCallback {
@@ -326,20 +389,31 @@ impl egui_wgpu::CallbackTrait for PolarCallback {
         // reconfigure): a pipeline baked for other
         // formats would fail validation, and its gamma
         // path would be wrong.
-        let stale = callback_resources
-            .get::<PolarResources>()
-            .is_some_and(|resources| resources.formats != self.formats);
-        if stale || !callback_resources.contains::<PolarResources>() {
+        if !callback_resources.contains::<PolarPipelines>() {
+            callback_resources.insert(PolarPipelines::default());
+        }
+        let Some(pipelines) = callback_resources.get_mut::<PolarPipelines>() else {
+            return Vec::new();
+        };
+        let stale = pipelines
+            .0
+            .get(&self.projection)
+            .is_none_or(|resources| resources.formats != self.formats);
+        if stale {
             tracing::debug!(
-                "[FITTING] polar pipeline (re)created target_is_srgb={} depth={:?}",
+                "[FITTING] polar {:?} pipeline created target_is_srgb={} depth={:?}",
+                self.projection,
                 self.formats.color.is_srgb(),
                 self.formats.depth
             );
-            callback_resources.insert(PolarResources::new(device, self.formats));
+            pipelines.0.insert(
+                self.projection,
+                PolarResources::new(device, self.formats, self.projection),
+            );
         }
-        if let Some(resources) = callback_resources.get_mut::<PolarResources>() {
-            let buffer = resources.buffers(device, self.key).uniform_buffer.clone();
-            queue.write_buffer(&buffer, 0, bytemuck::bytes_of(&self.uniforms));
+        if let Some(resources) = pipelines.0.get_mut(&self.projection) {
+            let buffer = &resources.buffers(device, self.key).uniform_buffer;
+            queue.write_buffer(buffer, 0, bytemuck::bytes_of(&self.uniforms));
         }
         Vec::new()
     }
@@ -350,7 +424,10 @@ impl egui_wgpu::CallbackTrait for PolarCallback {
         render_pass: &mut wgpu::RenderPass<'static>,
         callback_resources: &egui_wgpu::CallbackResources,
     ) {
-        let Some(resources) = callback_resources.get::<PolarResources>() else {
+        let Some(resources) = callback_resources
+            .get::<PolarPipelines>()
+            .and_then(|pipelines| pipelines.0.get(&self.projection))
+        else {
             return;
         };
         let Some(canvas) = resources.canvases.get(&self.key) else {
@@ -461,6 +538,7 @@ pub fn show_polar_envelope(
                     key,
                     formats,
                     uniforms: PolarUniforms::from_input(input, formats.color),
+                    projection: PolarProjection::Cartesian,
                 },
             );
             painter.add(callback);
@@ -550,22 +628,424 @@ pub fn show_polar_envelope(
     }
 }
 
+const DIAL_BEARING_CELLS: usize = 128;
+const DIAL_BANDS: [(f64, Color32, &str); 5] = [
+    (0.0, TOKENS.negative_bg, "<25%"),
+    (0.25, TOKENS.warning_bg, "25–<50%"),
+    (0.50, TOKENS.brass_sight, "50–<75%"),
+    (0.75, TOKENS.positive_bg, "75–<90%"),
+    (0.90, TOKENS.positive, "≥90%"),
+];
+
+fn dial_band(application: f64) -> Option<Color32> {
+    DIAL_BANDS[1..]
+        .iter()
+        .rev()
+        .find_map(|(threshold, color, _)| (application >= *threshold).then_some(*color))
+}
+
+fn dial_target_speed(input: &PolarInput) -> f64 {
+    let speed_ms = input.max_transversal_ms;
+    if speed_ms.is_finite() {
+        speed_ms.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+fn dial_effective_speed(input: &PolarInput, sine_bearing: f64) -> f64 {
+    let speed_ms = dial_target_speed(input);
+    match input.params {
+        WeaponParams::Turret(_) => speed_ms * sine_bearing.abs(),
+        WeaponParams::Missile(_) => speed_ms,
+    }
+}
+
+fn dial_direction(bearing: f64) -> Vec2 {
+    Vec2::new(bearing.cos() as f32, -(bearing.sin() as f32))
+}
+
+fn paint_cpu_dial(painter: &egui::Painter, plot: Rect, input: &PolarInput) {
+    let center = plot.center();
+    let radius = plot.width() * 0.5;
+    let max_range_m = input.params.axis_max_range_m();
+    let bearing_step = std::f64::consts::TAU / DIAL_BEARING_CELLS as f64;
+    let mut mesh = egui::Mesh::default();
+    for sector in 0..DIAL_BEARING_CELLS {
+        let angle = sector as f64 * bearing_step;
+        let start = dial_direction(angle);
+        let end = dial_direction(angle + bearing_step);
+        let speed_ms = dial_effective_speed(input, (angle + bearing_step * 0.5).sin());
+        for ring in 0..GRID_CELLS {
+            let inner = ring as f32 / GRID_CELLS as f32;
+            let outer = (ring + 1) as f32 / GRID_CELLS as f32;
+            let distance_m = max_range_m * f64::from((inner + outer) * 0.5);
+            let Some(color) = dial_band(input.application_at(distance_m, speed_ms)) else {
+                continue;
+            };
+            let base = mesh.vertices.len() as u32;
+            for offset in [start * inner, start * outer, end * outer, end * inner] {
+                mesh.colored_vertex(center + offset * radius, color);
+            }
+            mesh.add_triangle(base, base + 1, base + 2);
+            mesh.add_triangle(base, base + 2, base + 3);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+fn paint_dial_legend(painter: &egui::Painter, outer: Rect) {
+    let font = TOKENS.typography.small_font();
+    let labels = DIAL_BANDS.map(|(_, color, label)| {
+        (
+            color,
+            painter.layout_no_wrap(label.to_owned(), font.clone(), TOKENS.text_muted),
+        )
+    });
+    let swatch_size = TOKENS.spacing_item_x;
+    let gap = TOKENS.spacing_item_x * 0.5;
+    let label_width: f32 = labels
+        .iter()
+        .map(|(_, label)| swatch_size + gap + label.size().x)
+        .sum();
+    let gaps = (labels.len() - 1) as f32;
+    let spacing = ((outer.width() - label_width) / gaps).clamp(0.0, TOKENS.spacing_item_x);
+    let width = label_width + spacing * gaps;
+    let mut x = outer.center().x - width * 0.5;
+    for (color, label) in labels {
+        let y = outer.bottom() - label.size().y * 0.5;
+        let swatch = Rect::from_center_size(
+            Pos2::new(x + swatch_size * 0.5, y),
+            Vec2::splat(swatch_size),
+        );
+        painter.rect_filled(swatch, 1.0, color);
+        painter.rect_stroke(
+            swatch,
+            1.0,
+            Stroke::new(TOKENS.polar_contour_stroke, TOKENS.stroke_strong),
+            egui::StrokeKind::Outside,
+        );
+        x += swatch_size + gap;
+        let label_size = label.size();
+        painter.galley(
+            Pos2::new(x, outer.bottom() - label_size.y),
+            label,
+            TOKENS.text_muted,
+        );
+        x += label_size.x + spacing;
+    }
+}
+
+fn paint_dial_label(
+    painter: &egui::Painter,
+    pos: Pos2,
+    anchor: egui::Align2,
+    label: String,
+    font: egui::FontId,
+) {
+    let galley = painter.layout_no_wrap(label, font, TOKENS.text_primary);
+    let rect = anchor.anchor_size(pos, galley.size());
+    painter.rect_filled(rect.expand2(Vec2::new(3.0, 0.0)), 2.0, TOKENS.bg_abyss);
+    painter.galley(rect.min, galley, TOKENS.text_primary);
+}
+
+/// Draw the fitting damage dial. Radius is range, and bearing is the target's
+/// direction of travel relative to the line of sight. For this projection,
+/// `input.max_transversal_ms` supplies the target's full speed.
+pub fn show_polar_dial(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    input: &PolarInput,
+    gpu_format: Option<GpuFormats>,
+    height: f32,
+) {
+    let (outer, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
+    if !ui.is_rect_visible(outer) {
+        return;
+    }
+    let painter = ui.painter().with_clip_rect(outer);
+    let turret = matches!(input.params, WeaponParams::Turret(_));
+    let label_font = TOKENS.typography.small_font();
+    let label_row = painter.fonts_mut(|fonts| fonts.row_height(&label_font));
+    let top_space = if turret { label_row } else { 0.0 };
+    let room = Rect::from_min_max(
+        outer.min + Vec2::new(TOKENS.spacing_item_x, top_space + TOKENS.spacing_item_y),
+        outer.max - Vec2::new(TOKENS.spacing_item_x, label_row + TOKENS.spacing_item_y),
+    );
+    let diameter = room.width().min(room.height());
+    if diameter <= 0.0 {
+        return;
+    }
+    let center = room.center();
+    let plot = Rect::from_center_size(center, Vec2::splat(diameter));
+    let radius = diameter * 0.5;
+    let max_range_km = input.params.axis_max_range_m() / 1000.0;
+    let bearing_hint = if turret {
+        "Horizontal motion is along the line of sight. Vertical motion is across it."
+    } else {
+        "Missile application uses the full target speed at every bearing."
+    };
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::Image,
+            true,
+            format!("Damage application dial, outer range {max_range_km:.0} km. {bearing_hint}"),
+        )
+    });
+
+    painter.rect_filled(outer, 0.0, TOKENS.bg_abyss);
+    painter.circle_filled(center, radius, DIAL_BANDS[0].1);
+    match gpu_format {
+        Some(formats) => {
+            painter.add(egui_wgpu::Callback::new_paint_callback(
+                plot,
+                PolarCallback {
+                    key: ui.make_persistent_id(("polar_dial", id_salt)).value(),
+                    formats,
+                    uniforms: PolarUniforms::for_dial(input, formats.color),
+                    projection: PolarProjection::Dial,
+                },
+            ));
+        }
+        None => paint_cpu_dial(&painter, plot, input),
+    }
+
+    let stroke = Stroke::new(TOKENS.polar_contour_stroke, TOKENS.stroke_strong);
+    if turret {
+        painter.hline(plot.x_range(), center.y, stroke);
+        painter.vline(center.x, plot.y_range(), stroke);
+        painter.text(
+            Pos2::new(center.x, plot.top() - TOKENS.spacing_item_y * 0.5),
+            egui::Align2::CENTER_BOTTOM,
+            "Across line of sight",
+            label_font.clone(),
+            TOKENS.text_muted,
+        );
+        paint_dial_label(
+            &painter,
+            Pos2::new(plot.right() - TOKENS.spacing_item_x, center.y),
+            egui::Align2::RIGHT_CENTER,
+            "Along".to_owned(),
+            label_font,
+        );
+    }
+    for ring in 1..=3 {
+        let fraction = ring as f32 / 3.0;
+        let range_km = max_range_km * f64::from(fraction);
+        let ring_radius = radius * fraction;
+        painter.circle_stroke(center, ring_radius, stroke);
+        if ring == 3 || radius / 3.0 >= label_row * 1.5 {
+            let label = if ring == 3 {
+                format!("{max_range_km:.0} km")
+            } else {
+                format!("{range_km:.1} km")
+            };
+            let label_pos = center + dial_direction(std::f64::consts::FRAC_PI_4) * ring_radius;
+            paint_dial_label(
+                &painter,
+                label_pos,
+                egui::Align2::CENTER_CENTER,
+                label,
+                TOKENS.typography.mono_font(),
+            );
+        }
+    }
+    paint_dial_legend(&painter, outer);
+
+    if let Some(pos) = response.hover_pos() {
+        let offset = pos - center;
+        let distance_px = offset.length();
+        if distance_px <= radius {
+            let distance_m = f64::from(distance_px / radius) * input.params.axis_max_range_m();
+            let speed_ms = dial_effective_speed(input, f64::from(offset.y / distance_px.max(1e-6)));
+            let application = input.application_at(distance_m, speed_ms) * 100.0;
+            let range_km = distance_m / 1000.0;
+            let readout = if turret {
+                let bearing = (-offset.y)
+                    .atan2(offset.x)
+                    .to_degrees()
+                    .round()
+                    .rem_euclid(360.0);
+                format!("{range_km:.1} km · {bearing:.0}°\n{speed_ms:.0} m/s transversal · {application:.1}% applied")
+            } else {
+                format!(
+                    "{range_km:.1} km\n{speed_ms:.0} m/s target speed · {application:.1}% applied"
+                )
+            };
+            painter.circle_filled(pos, TOKENS.spacing_item_y * 0.5, TOKENS.cyan_telemetry);
+            response.on_hover_text_at_pointer(readout);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fitting::polar_envelope::{MissileParams, TurretParams};
+    use egui_kittest::{kittest::Queryable, Harness};
+
+    fn dial_turret() -> PolarInput {
+        PolarInput {
+            params: WeaponParams::Turret(TurretParams {
+                tracking: 400.0,
+                signature_resolution: 40_000.0,
+                optimal_m: 10_000.0,
+                falloff_m: 5_000.0,
+            }),
+            target_sig_radius_m: 40.0,
+            max_transversal_ms: 3_000.0,
+            pin_range_km: None,
+        }
+    }
+
+    #[test]
+    fn polar_dial_exposes_range_and_bearing_accessibly() {
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(300.0, 240.0))
+            .build_ui_state(
+                |ui, input| show_polar_dial(ui, "dial", input, None, 220.0),
+                dial_turret(),
+            );
+        harness.run_steps(2);
+        harness.get_by_label(
+            "Damage application dial, outer range 20 km. Horizontal motion is along the line of sight. Vertical motion is across it.",
+        );
+        let texts: Vec<_> = harness
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => {
+                    let bounds = text.visual_bounding_rect();
+                    assert!(bounds.left() >= clipped.clip_rect.left());
+                    assert!(bounds.right() <= clipped.clip_rect.right());
+                    Some(text.galley.text())
+                }
+                _ => None,
+            })
+            .collect();
+        for label in [
+            "6.7 km",
+            "13.3 km",
+            "20 km",
+            "Across line of sight",
+            "Along",
+            "<25%",
+            "25–<50%",
+            "50–<75%",
+            "75–<90%",
+            "≥90%",
+        ] {
+            assert!(texts.contains(&label), "missing dial label {label}");
+        }
+    }
+
+    #[test]
+    fn polar_dial_cpu_and_gpu_render_matching_bands() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let adapter_available = runtime.block_on(async {
+            let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+            descriptor.backends.remove(wgpu::Backends::BROWSER_WEBGPU);
+            let instance = wgpu::Instance::new(descriptor);
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
+            )
+            .await
+            .is_ok_and(|result| result.is_ok())
+        });
+        if !adapter_available {
+            assert!(
+                !std::env::var("CI").is_ok_and(|value| value == "true"),
+                "CI needs a wgpu adapter for fitting dial pixel parity"
+            );
+            eprintln!("[FITTING] no wgpu adapter; fitting dial pixel parity skipped locally");
+            return;
+        }
+
+        let formats = GpuFormats {
+            color: wgpu::TextureFormat::Rgba8Unorm,
+            depth: None,
+        };
+        let turret = dial_turret();
+        let missile = PolarInput {
+            params: WeaponParams::Missile(MissileParams {
+                explosion_radius_m: 100.0,
+                explosion_velocity_ms: 100.0,
+                damage_reduction_factor: 0.5,
+                max_range_m: 50_000.0,
+            }),
+            ..turret
+        };
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(640.0, 480.0))
+            .build_ui_state(
+                move |ui, _| {
+                    for (id, input) in [("turret", &turret), ("missile", &missile)] {
+                        ui.columns(2, |columns| {
+                            show_polar_dial(&mut columns[0], id, input, None, 220.0);
+                            show_polar_dial(&mut columns[1], id, input, Some(formats), 220.0);
+                        });
+                    }
+                },
+                (),
+            );
+        harness.run_steps(2);
+        let image = harness.render().expect("render fitting dials");
+        let outer_rings: Vec<_> = harness
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Circle(circle)
+                    if circle.radius > 75.0 && circle.stroke.width > 0.0 =>
+                {
+                    Some(circle)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(outer_rings.len(), 4);
+        // Sample away from band and reticle edges. The missile's full speed puts
+        // application below 25% even when its trajectory is along the line of sight.
+        for (index, ring) in outer_rings.into_iter().enumerate() {
+            let colors = if index < 2 {
+                [
+                    TOKENS.positive,
+                    TOKENS.warning_bg,
+                    TOKENS.brass_sight,
+                    TOKENS.positive_bg,
+                ]
+            } else {
+                [TOKENS.negative_bg; 4]
+            };
+            for (offset, token) in [
+                (Vec2::new(-0.37, 0.025), colors[0]),
+                (Vec2::new(-0.025, 0.39), colors[1]),
+                (Vec2::new(-0.28, 0.28), colors[2]),
+                (Vec2::new(-0.35, 0.20), colors[3]),
+                (Vec2::new(-0.075, 0.18), TOKENS.negative_bg),
+                (Vec2::new(-0.85, -0.85), TOKENS.bg_abyss),
+            ] {
+                let pos = ring.center + offset * ring.radius;
+                let pixel = image.get_pixel(pos.x as u32, pos.y as u32).0;
+                for (actual, expected) in pixel.into_iter().zip(token.to_array()) {
+                    assert!(
+                        actual.abs_diff(expected) <= 2,
+                        "dial {index} at {offset:?} used {pixel:?} instead of {token:?}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn polar_wgpu_shader_valid() {
-        // Parse and validate the REAL shipped shader file (the
-        // same source `include_str!` feeds the pipeline).
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/src/ui/shaders/polar_envelope.wgsl"
-        );
-        let source = std::fs::read_to_string(path).expect("shipped polar shader");
-        assert_eq!(source, include_str!("../shaders/polar_envelope.wgsl"));
-        let module = naga::front::wgsl::parse_str(&source).expect("WGSL must parse");
+        let module = naga::front::wgsl::parse_str(POLAR_SHADER).expect("WGSL must parse");
         let mut validator = naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
             naga::valid::Capabilities::all(),
@@ -579,6 +1059,7 @@ mod tests {
             .collect();
         assert!(names.contains(&"vs_main"), "{names:?}");
         assert!(names.contains(&"fs_main"), "{names:?}");
+        assert!(names.contains(&"fs_dial"), "{names:?}");
     }
 
     #[test]
@@ -680,6 +1161,7 @@ mod tests {
                 depth: None,
             },
             uniforms: PolarUniforms::from_input(&input, format),
+            projection: PolarProjection::Cartesian,
         };
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("polar_frame_cost_target"),
