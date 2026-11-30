@@ -26,6 +26,8 @@ use egui::{Color32, FontId};
 /// tabular by construction).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Typography {
+    /// Single focal instrument readout, outside the three body sizes.
+    pub focal: f32,
     /// Panel and section headings (18 px).
     pub heading: f32,
     /// Primary row and control body (13.5 px).
@@ -401,6 +403,7 @@ impl DesignTokens {
             starmap_threat_size_boost: 0.8,
             campaigns_bar_width: 160.0,
             typography: Typography {
+                focal: 22.0,
                 heading: 18.0,
                 body: 13.5,
                 small: 12.0,
