@@ -21,7 +21,9 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use egui_snarl::ui::{BackgroundPattern, PinInfo, SnarlStyle, SnarlViewer, SnarlWidget};
+use egui_snarl::ui::{
+    BackgroundPattern, PinInfo, PinPlacement, SnarlStyle, SnarlViewer, SnarlWidget,
+};
 use egui_snarl::{InPin, InPinId, NodeId, OutPin, OutPinId, Snarl};
 use petgraph::stable_graph::NodeIndex;
 use petgraph::visit::{EdgeRef, IntoEdgeReferences};
@@ -540,6 +542,24 @@ pub fn plan_coverage(
     }
 }
 
+/// Group nonnegative solver hours after rounding to two decimals.
+pub(crate) fn format_slot_hours(hours: f64) -> String {
+    let decimal = format!("{hours:.2}");
+    let Some((whole, fraction)) = decimal.split_once('.') else {
+        return decimal;
+    };
+    let mut result = String::new();
+    for (offset, digit) in whole.char_indices() {
+        if offset > 0 && (whole.len() - offset).is_multiple_of(3) {
+            result.push(',');
+        }
+        result.push(digit);
+    }
+    result.push('.');
+    result.push_str(fraction);
+    result
+}
+
 /// The summary block under the canvas, pure over the valuation
 /// so host-view tests assert the wording without a frame.
 /// Unknowns render their honest labels, never `0 ISK`.
@@ -567,7 +587,7 @@ pub fn sankey_summary_lines(
             "Buy cost (priced subtotal): {} + {} ({} items)",
             widgets::format_isk(valuation.priced_buy_subtotal_isk),
             MARKET_QUOTE_NEEDED_LABEL,
-            valuation.unquoted_type_ids.len()
+            widgets::format_count(valuation.unquoted_type_ids.len() as i64)
         )),
     }
     match valuation.job_fees_isk {
@@ -586,9 +606,12 @@ pub fn sankey_summary_lines(
         )),
         None => lines.push(format!("Sell revenue: {MARKET_QUOTE_NEEDED_LABEL}")),
     }
-    lines.push(format!("Job runs: {}", plan.total_runs));
+    lines.push(format!(
+        "Job runs: {}",
+        widgets::format_count(plan.total_runs)
+    ));
     match slot_hours {
-        Some(hours) => lines.push(format!("Slot hours: {hours:.2}")),
+        Some(hours) => lines.push(format!("Slot hours: {}", format_slot_hours(hours))),
         None => lines.push(SANKEY_SLOT_HOURS_UNAVAILABLE.to_string()),
     }
     match (stock_loaded, coverage) {
@@ -757,6 +780,7 @@ fn build_snarl(
 /// toggles, and the ribbon background pass.
 struct SankeyViewer<'a> {
     display: &'a HashMap<i64, NodeDisplay>,
+    industry: bool,
     ribbons: &'a [RibbonMesh],
     bottleneck_targets: HashSet<i64>,
     /// Advisor-highlighted node types (#644): a clicked
@@ -776,6 +800,71 @@ struct SankeyViewer<'a> {
 }
 
 impl SankeyViewer<'_> {
+    fn show_toggle(&mut self, ui: &mut egui::Ui, shown: &NodeDisplay) {
+        let action = match shown.mode {
+            NodeMode::Buy => "Build",
+            _ => "Buy",
+        };
+        let response = ui.button(action);
+        let full_action = format!("{action} {}", shown.type_name);
+        response.widget_info(move || {
+            egui::WidgetInfo::labeled(egui::Role::Button, true, full_action.clone())
+        });
+        if response.clicked() {
+            self.toggles.push(shown.type_id);
+        }
+    }
+
+    fn show_industry_node(&mut self, ui: &mut egui::Ui, shown: &NodeDisplay) {
+        let body_width = TOKENS.sankey_node_width - 2.0 * TOKENS.spacing_item_x;
+        ui.set_min_width(body_width);
+        ui.set_max_width(body_width);
+        ui.vertical(|ui| {
+            let quantity = if shown.quantity_required > 0 {
+                shown.quantity_required
+            } else {
+                shown.quantity_supplied
+            };
+            ui.horizontal(|ui| {
+                ui.label(widgets::numeric_text(format!(
+                    "x {}",
+                    widgets::format_count(quantity)
+                )));
+                if shown.show_ring {
+                    self.paint_coverage_ring(ui, shown);
+                    if let Some(fraction) = shown.coverage {
+                        ui.label(widgets::numeric_text(format!(
+                            "{}%",
+                            coverage_percent_display(fraction)
+                        )))
+                        .on_hover_text("Pantry stock coverage");
+                    }
+                }
+            });
+            let missing_quote = shown.quote_label == MARKET_QUOTE_NEEDED_LABEL;
+            let (quote, color) = if missing_quote {
+                ("Quote needed", TOKENS.warning)
+            } else {
+                (
+                    shown.quote_label.trim_end_matches("/unit"),
+                    TOKENS.text_muted,
+                )
+            };
+            ui.label(widgets::numeric_text(quote).color(color))
+                .on_hover_text(&shown.quote_label);
+            if shown.toggleable {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(shown.mode.label())
+                            .font(TOKENS.typography.small_font())
+                            .color(TOKENS.text_muted),
+                    );
+                    self.show_toggle(ui, shown);
+                });
+            }
+        });
+    }
+
     fn paint_coverage_ring(&self, ui: &mut egui::Ui, shown: &NodeDisplay) {
         let size = TOKENS.sankey_ring_size;
         let (rect, _response) =
@@ -850,7 +939,17 @@ impl SnarlViewer<SankeyNode> for SankeyViewer<'_> {
         // rendered pixel goldens nondeterministic across
         // processes. Extend keeps one line; the AccessKit name
         // stays the full title either way.
-        ui.add(egui::Label::new(self.title(&snarl[node])).wrap_mode(egui::TextWrapMode::Truncate));
+        let title = self.title(&snarl[node]);
+        let response = ui.add(egui::Label::new(&title).wrap_mode(egui::TextWrapMode::Truncate));
+        if self.industry {
+            if let Some(shown) = self.display.get(&snarl[node].type_id) {
+                response.on_hover_text(format!(
+                    "{title}\n{} · {}",
+                    shown.tier_label,
+                    shown.mode.label()
+                ));
+            }
+        }
     }
 
     fn current_transform(
@@ -876,6 +975,9 @@ impl SnarlViewer<SankeyNode> for SankeyViewer<'_> {
         snarl: &Snarl<SankeyNode>,
     ) -> egui::Frame {
         let mut frame = default;
+        if self.industry {
+            frame.inner_margin = egui::Margin::same(TOKENS.spacing_item_x as i8);
+        }
         frame.fill = TOKENS.bg_card;
         frame.stroke = egui::Stroke::new(TOKENS.sankey_node_stroke, TOKENS.stroke_hairline);
         if let Some(payload) = snarl.get_node(node) {
@@ -912,11 +1014,13 @@ impl SnarlViewer<SankeyNode> for SankeyViewer<'_> {
         ui: &mut egui::Ui,
         _snarl: &mut Snarl<SankeyNode>,
     ) -> impl egui_snarl::ui::SnarlPin + 'static {
-        ui.label(
-            egui::RichText::new("in")
-                .font(TOKENS.typography.small_font())
-                .color(TOKENS.text_disabled),
-        );
+        if !self.industry {
+            ui.label(
+                egui::RichText::new("in")
+                    .font(TOKENS.typography.small_font())
+                    .color(TOKENS.text_disabled),
+            );
+        }
         PinInfo::circle()
             .with_fill(TOKENS.cyan_telemetry)
             .with_wire_color(egui::Color32::TRANSPARENT)
@@ -932,11 +1036,13 @@ impl SnarlViewer<SankeyNode> for SankeyViewer<'_> {
         ui: &mut egui::Ui,
         _snarl: &mut Snarl<SankeyNode>,
     ) -> impl egui_snarl::ui::SnarlPin + 'static {
-        ui.label(
-            egui::RichText::new("out")
-                .font(TOKENS.typography.small_font())
-                .color(TOKENS.text_disabled),
-        );
+        if !self.industry {
+            ui.label(
+                egui::RichText::new("out")
+                    .font(TOKENS.typography.small_font())
+                    .color(TOKENS.text_disabled),
+            );
+        }
         PinInfo::circle()
             .with_fill(TOKENS.cyan_telemetry)
             .with_wire_color(egui::Color32::TRANSPARENT)
@@ -961,6 +1067,10 @@ impl SnarlViewer<SankeyNode> for SankeyViewer<'_> {
         let Some(shown) = self.display.get(&type_id).cloned() else {
             return;
         };
+        if self.industry {
+            self.show_industry_node(ui, &shown);
+            return;
+        }
         // Snarl sizes node cards from first-frame content;
         // without an explicit floor the body wraps to a few
         // pixels wide. Pin the body to exactly the token body
@@ -1050,22 +1160,8 @@ impl SnarlViewer<SankeyNode> for SankeyViewer<'_> {
                 // stack, clear of the in/out pin row: the button
                 // is left-aligned and trailing space reserves
                 // the pin zone so text never collides with pins.
-                let action = match shown.mode {
-                    NodeMode::Buy => "Build".to_string(),
-                    _ => "Buy".to_string(),
-                };
                 ui.horizontal(|ui| {
-                    let response = ui.button(&action);
-                    // Visible label stays concise ("Buy"/"Build")
-                    // so the card never widens; the accessible
-                    // name keeps the full per-node action.
-                    let full_action = format!("{action} {}", shown.type_name);
-                    response.widget_info(move || {
-                        egui::WidgetInfo::labeled(egui::Role::Button, true, full_action.clone())
-                    });
-                    if response.clicked() {
-                        self.toggles.push(type_id);
-                    }
+                    self.show_toggle(ui, &shown);
                     ui.add_space(TOKENS.sankey_pin_clearance);
                 });
             }
@@ -1178,13 +1274,7 @@ impl SnarlViewer<SankeyNode> for SankeyViewer<'_> {
 /// `canvas.buy_type_ids`) so the host can recompute its plan
 /// summary in the same frame.
 ///
-/// Viewport contract (#643 repair P1-1): the canvas height
-/// derives from the solved layout (tallest layer, clamped to
-/// the token min/max), and from each layout revision's first
-/// frame the view fits the full origin-centered layout into
-/// the allocated rect via the viewer's `current_transform`
-/// override, re-fitting until that rect settles; after that,
-/// pan/zoom belongs to the user.
+/// The canvas height follows the tallest layer, clamped to the token range.
 #[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut egui::Ui,
@@ -1196,6 +1286,34 @@ pub fn show(
     highlighted_type_ids: &HashSet<i64>,
     id_salt: &'static str,
 ) -> Vec<i64> {
+    show_with_height(
+        ui,
+        canvas,
+        graph,
+        display,
+        name_for,
+        root_type_id,
+        highlighted_type_ids,
+        id_salt,
+        None,
+    )
+}
+
+/// Render in the host's allocated height, or size to the layout when absent.
+/// Each new layout is fitted until the view settles, then pan and zoom are
+/// controlled by the user.
+#[allow(clippy::too_many_arguments)]
+pub fn show_with_height(
+    ui: &mut egui::Ui,
+    canvas: &mut SankeyCanvasState,
+    graph: &DagGraph,
+    display: &HashMap<i64, NodeDisplay>,
+    name_for: &dyn Fn(i64) -> String,
+    root_type_id: Option<i64>,
+    highlighted_type_ids: &HashSet<i64>,
+    id_salt: &'static str,
+    height: Option<f32>,
+) -> Vec<i64> {
     if canvas.scope_to_root(root_type_id) {
         tracing::debug!("[INDUSTRY] sankey canvas rescoped to new root product, buy set cleared");
     }
@@ -1203,12 +1321,19 @@ pub fn show(
         ui.label(SANKEY_EMPTY_GRAPH);
         return Vec::new();
     }
-    let spacing = LayoutSpacing {
+    let industry = height.is_some();
+    let mut spacing = LayoutSpacing {
         node_width: TOKENS.sankey_node_width,
         node_height: TOKENS.sankey_node_height,
         rank_gap: TOKENS.sankey_rank_gap,
         layer_gap: TOKENS.sankey_layer_gap,
     };
+    if industry {
+        // Compact cards need less vertical pitch. Wider rank gutters make the
+        // intermediate-to-output ribbon visible and use space freed by the rows.
+        spacing.node_height -= TOKENS.sankey_layer_gap;
+        spacing.rank_gap *= 3.0;
+    }
     let layout = canvas.layout_cache.ensure(graph, spacing).clone();
     let revision = canvas.layout_cache.revision();
     canvas
@@ -1240,12 +1365,15 @@ pub fn show(
         .filter(|shown| shown.bottleneck)
         .map(|shown| shown.type_id)
         .collect();
-    // Canvas height follows the layout: tallest layer at card
-    // pitch, clamped to the token band (P1-1).
     let width = ui.available_width();
-    let height = layout
-        .height
-        .clamp(TOKENS.sankey_min_height, TOKENS.sankey_max_height);
+    let height = height.map_or_else(
+        || {
+            layout
+                .height
+                .clamp(TOKENS.sankey_min_height, TOKENS.sankey_max_height)
+        },
+        |height| height.max(1.0),
+    );
     // Fit from the revision's first frame until the allocated
     // rect settles: predict the rect SnarlWidget will allocate
     // (min == max size at the cursor) and frame the full layout
@@ -1292,6 +1420,7 @@ pub fn show(
     };
     let mut viewer = SankeyViewer {
         display,
+        industry,
         ribbons: &canvas.ribbon_cache.meshes,
         bottleneck_targets,
         highlighted_type_ids,
@@ -1302,6 +1431,9 @@ pub fn show(
     };
     let mut style = SnarlStyle::new();
     style.collapsible = Some(false);
+    if industry {
+        style.pin_placement = Some(PinPlacement::Edge);
+    }
     // The token scale band must contain the fit scale or
     // snarl's own clamp would undo the fit next frame.
     style.min_scale = Some(TOKENS.sankey_min_scale);
@@ -1375,6 +1507,7 @@ mod tests {
         let highlighted: HashSet<i64> = [34].into_iter().collect();
         let mut viewer = SankeyViewer {
             display: &display,
+            industry: false,
             ribbons: &[],
             bottleneck_targets: HashSet::new(),
             highlighted_type_ids: &highlighted,

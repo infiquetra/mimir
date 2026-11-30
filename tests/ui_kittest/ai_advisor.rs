@@ -81,12 +81,15 @@ fn ai_advisor_click_highlights_bottleneck_both_viewports() {
         );
         harness::assert_structural(&harness, View::Pantry, size);
 
-        // The Industry surface shows the same advisor card
-        // (its Sankey canvas consumes the highlight set).
+        // Industry consumes the highlight. The paired Pantry pane owns the only advisor.
         harness::show_view(&mut harness, View::Industry);
         harness::assert_structural(&harness, View::Industry, size);
-        let _advisor = harness
+        assert!(harness
             .get_by_role_and_label(egui::Role::Group, "Industry pane")
+            .query_by_label("AI Pantry Advisor")
+            .is_none());
+        harness
+            .get_by_role_and_label(egui::Role::Group, "Pantry pane")
             .get_by_label("Buy 990 x Tritanium");
     }
 }
@@ -94,7 +97,7 @@ fn ai_advisor_click_highlights_bottleneck_both_viewports() {
 #[test]
 fn ai_advisor_unconfigured_settings_cta_routes_to_settings() {
     // Live mode with the shipped defaults (no model named,
-    // no keychain key): the Industry advisor surface must
+    // no keychain key): the Pantry rail beside Industry must
     // show the one-click Configure CTA, and clicking it
     // must land on Settings where the provider card lives.
     let mut app = MimirApp::new(false, Arc::new(Mutex::new(Vec::new())), None, None);
@@ -105,7 +108,7 @@ fn ai_advisor_unconfigured_settings_cta_routes_to_settings() {
     harness::assert_structural(&harness, View::Industry, size);
 
     harness
-        .get_by_role_and_label(egui::Role::Group, "Industry pane")
+        .get_by_role_and_label(egui::Role::Group, "Pantry pane")
         .get_by_label("Configure Local / Keychain AI")
         .click();
     harness.run_steps(3);
@@ -133,7 +136,7 @@ fn ai_advisor_demo_generate_answers_offline_through_real_click() {
 
     harness
         .get_by_role_and_label(egui::Role::Group, "Pantry pane")
-        .get_by_label("Generate advisor recommendations")
+        .get_by_label("Generate advice")
         .click();
     harness.run_steps(3);
     let report = harness

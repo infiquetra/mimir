@@ -19,9 +19,7 @@ use egui_table::{
     AutoSizeMode, CellInfo, Column, HeaderCellInfo, HeaderRow, PrefetchInfo, Table, TableDelegate,
 };
 
-use super::portraits::{
-    ensure_type_icon_requested, show_type_icon, PortraitImageCache, TYPE_ICON_PX,
-};
+use super::portraits::{ensure_type_icon_requested, PortraitImageCache, TYPE_ICON_PX};
 use super::tokens::{TABLE_HEADER_HEIGHT, TABLE_ROW_HEIGHT, TOKENS};
 use super::widgets;
 use crate::app::state::{AppState, LoadState, StepUpRequest, View};
@@ -46,7 +44,9 @@ const COL_BASIS_WIDTHS: [f32; 5] = [280.0, 150.0, 230.0, 140.0, 100.0];
 /// Hangar split pane at 1280x800 without clipping Quantity.
 const COL_MIN_WIDTHS: [f32; 5] = [155.0, 90.0, 125.0, 65.0, 60.0];
 const COL_BASIS_TOTAL: f32 = 900.0;
-const COL_MIN_PANE_WIDTH: f32 = 320.0;
+const COMPACT_TABLE_WIDTH: f32 = 520.0;
+const QUANTITY_WIDTH: f32 = 78.0;
+const CELL_INSET: f32 = 6.0;
 
 /// Fit-Readiness ring geometry (points).
 const RING_DIAMETER: f32 = 56.0;
@@ -58,7 +58,14 @@ const RING_STEPS: usize = 48;
 /// pass clamps measured widths into `range`, so the floor is
 /// what keeps every column legible in narrow tiles.
 fn pantry_columns(available_width: f32) -> Vec<Column> {
-    let unit = available_width.max(COL_MIN_PANE_WIDTH) / COL_BASIS_TOTAL;
+    if available_width < COMPACT_TABLE_WIDTH {
+        let quantity = QUANTITY_WIDTH.min(available_width * 0.4);
+        return [available_width - quantity, quantity]
+            .into_iter()
+            .map(|width| Column::new(width).range(width..=width).resizable(false))
+            .collect();
+    }
+    let unit = available_width / COL_BASIS_TOTAL;
     COL_BASIS_WIDTHS
         .iter()
         .zip(COL_MIN_WIDTHS)
@@ -81,6 +88,7 @@ fn display_location_name(resolver: &NameResolver, location_id: i64) -> String {
 }
 
 struct PantryDelegate<'a> {
+    compact: bool,
     rows: Vec<PantryDisplayRow>,
     /// Indices into `rows` surviving the search filter, in
     /// build-sort order. The table renders only these.
@@ -126,21 +134,31 @@ impl TableDelegate for PantryDelegate<'_> {
     }
 
     fn header_cell_ui(&mut self, ui: &mut egui::Ui, cell: &HeaderCellInfo) {
-        let label = match cell.col_range.start {
+        let column = cell.col_range.start;
+        let label = match column {
             0 => "Item",
+            1 if self.compact => "Quantity",
             1 => "Character",
             2 => "Location",
             3 => "Bay",
             _ => "Quantity",
         };
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(label)
-                    .color(TOKENS.text_muted)
-                    .font(TOKENS.typography.small_font()),
-            )
-            .truncate(),
-        );
+        let layout = if label == "Quantity" {
+            egui::Layout::right_to_left(egui::Align::Center)
+        } else {
+            egui::Layout::left_to_right(egui::Align::Center)
+        };
+        ui.with_layout(layout, |ui| {
+            ui.add_space(CELL_INSET);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(label)
+                        .color(TOKENS.text_muted)
+                        .font(TOKENS.typography.small_font()),
+                )
+                .truncate(),
+            );
+        });
     }
 
     fn cell_ui(&mut self, ui: &mut egui::Ui, cell: &CellInfo) {
@@ -151,70 +169,112 @@ impl TableDelegate for PantryDelegate<'_> {
         else {
             return;
         };
-        // Clone the row's display fields so the icon call below
-        // can borrow state and cache mutably.
-        let row = row.clone();
-        match cell.col_nr {
+        match if self.compact && cell.col_nr == 1 {
+            4
+        } else {
+            cell.col_nr
+        } {
             0 => {
-                show_type_icon(ui, self.cache, self.state, row.type_id, TYPE_ICON_PX);
+                ui.add_space(CELL_INSET);
+                if let Some(icon) =
+                    self.cache
+                        .texture(ui.ctx(), self.state, ImageKind::Type, row.type_id)
+                {
+                    ui.add(egui::Image::new((
+                        icon.id(),
+                        egui::Vec2::splat(TYPE_ICON_PX),
+                    )));
+                } else {
+                    let (rect, _) = ui
+                        .allocate_exact_size(egui::Vec2::splat(TYPE_ICON_PX), egui::Sense::hover());
+                    ui.painter()
+                        .rect_filled(rect, TOKENS.radius_control, TOKENS.bg_card_elevated);
+                    let initial = row.type_name.chars().next().unwrap_or('?');
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        initial,
+                        TOKENS.typography.mono_font(),
+                        TOKENS.cyan_telemetry,
+                    );
+                }
                 let mut label = row.type_name.clone();
                 if row.is_blueprint_copy {
                     label.push_str(" (copy)");
                 }
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(label)
-                            .color(TOKENS.text_primary)
-                            .font(TOKENS.typography.body_font()),
-                    )
-                    .truncate(),
-                );
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let item = if self.compact { &row.type_name } else { &label };
+                    ui.add(egui::Label::new(item).truncate());
+                    if self.compact {
+                        let location = short_location(&row.location_name);
+                        let detail = if row.is_blueprint_copy {
+                            format!("Copy · {location}")
+                        } else {
+                            location.to_owned()
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(detail)
+                                    .font(TOKENS.typography.small_font())
+                                    .color(TOKENS.text_muted),
+                            )
+                            .truncate(),
+                        );
+                    }
+                })
+                .response
+                .on_hover_text(format!(
+                    "{label}\n{}\n{} · {}",
+                    row.location_name, row.character_name, row.location_flag
+                ));
             }
-            1 => {
+            column @ 1..=3 => {
+                let text = match column {
+                    1 => &row.character_name,
+                    2 => &row.location_name,
+                    _ => &row.location_flag,
+                };
+                ui.add_space(CELL_INSET);
                 ui.add(
                     egui::Label::new(
-                        egui::RichText::new(&row.character_name)
+                        egui::RichText::new(text)
                             .color(TOKENS.text_muted)
                             .font(TOKENS.typography.small_font()),
                     )
                     .truncate(),
-                );
-            }
-            2 => {
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(&row.location_name)
-                            .color(TOKENS.text_muted)
-                            .font(TOKENS.typography.small_font()),
-                    )
-                    .truncate(),
-                );
-            }
-            3 => {
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(&row.location_flag)
-                            .color(TOKENS.text_muted)
-                            .font(TOKENS.typography.small_font()),
-                    )
-                    .truncate(),
-                );
+                )
+                .on_hover_text(text);
             }
             _ => {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        egui::RichText::new(widgets::format_count(row.quantity))
-                            .color(TOKENS.brass_sight)
-                            .font(TOKENS.typography.mono_font()),
-                    );
+                    ui.add_space(CELL_INSET);
+                    let quantity = widgets::format_count(row.quantity);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&quantity)
+                                .color(TOKENS.brass_sight)
+                                .font(TOKENS.typography.mono_font()),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(quantity);
                 });
             }
         }
     }
 
     fn default_row_height(&self) -> f32 {
-        TABLE_ROW_HEIGHT
+        if self.compact {
+            TABLE_ROW_HEIGHT.max(40.0)
+        } else {
+            TABLE_ROW_HEIGHT
+        }
     }
+}
+
+fn short_location(name: &str) -> &str {
+    name.split_once(" - ").map_or(name, |(place, _)| place)
 }
 
 /// Requirements for one copy of a saved fit: hull plus items
@@ -312,10 +372,10 @@ fn readiness_panel(ui: &mut egui::Ui, state: &AppState, resolver: &NameResolver)
     // excluded at cache build) — never a per-frame aggregate.
     let readiness = compute_readiness(&requirements, &state.pantry_cache.available_by_type);
     widgets::card(ui, |ui| {
-        widgets::section_title(ui, &format!("Fit readiness — {}", fit.name));
+        widgets::section_title(ui, "Fit readiness");
         ui.horizontal(|ui| {
             // Completion ring: background track plus ratio arc.
-            let (rect, _) = ui.allocate_exact_size(
+            let (rect, ring) = ui.allocate_exact_size(
                 egui::vec2(RING_DIAMETER, RING_DIAMETER),
                 egui::Sense::hover(),
             );
@@ -328,6 +388,17 @@ fn readiness_panel(ui: &mut egui::Ui, state: &AppState, resolver: &NameResolver)
                 egui::Stroke::new(RING_STROKE, TOKENS.stroke_hairline),
             );
             let ratio = readiness.completion_ratio.clamp(0.0, 1.0) as f32;
+            let percent = format!("{:.0}%", ratio * 100.0);
+            painter.text(
+                center,
+                egui::Align2::CENTER_CENTER,
+                &percent,
+                TOKENS.typography.mono_font(),
+                TOKENS.text_primary,
+            );
+            ring.on_hover_text(format!(
+                "{percent} of the materials for one fit are in stock"
+            ));
             if ratio > 0.0 {
                 let steps = RING_STEPS;
                 let points: Vec<egui::Pos2> = (0..=(steps as f32 * ratio) as usize)
@@ -345,16 +416,21 @@ fn readiness_panel(ui: &mut egui::Ui, state: &AppState, resolver: &NameResolver)
                 }
             }
             ui.vertical(|ui| {
-                ui.label(
-                    egui::RichText::new(format!("{} buildable", readiness.buildable_copies))
-                        .color(TOKENS.brass_sight)
-                        .font(TOKENS.typography.heading_font()),
-                );
-                ui.add(
-                    egui::ProgressBar::new(readiness.completion_ratio as f32).text(format!(
-                        "{:.0}% of next copy",
-                        readiness.completion_ratio * 100.0
-                    )),
+                ui.add(egui::Label::new(egui::RichText::new(&fit.name).strong()).truncate())
+                    .on_hover_text(&fit.name);
+                let (surface, ink) = if readiness.buildable_copies > 0 {
+                    (TOKENS.positive_bg, TOKENS.positive)
+                } else {
+                    (TOKENS.warning_bg, TOKENS.warning)
+                };
+                widgets::badge(
+                    ui,
+                    &format!(
+                        "{} buildable",
+                        widgets::format_count(readiness.buildable_copies)
+                    ),
+                    surface,
+                    ink,
                 );
             });
         });
@@ -369,26 +445,25 @@ fn readiness_panel(ui: &mut egui::Ui, state: &AppState, resolver: &NameResolver)
             );
         }
         if !readiness.multibuy_block.is_empty() {
-            ui.label(
-                egui::RichText::new("Missing for the next copy (EVE Multibuy):")
-                    .color(TOKENS.text_muted)
-                    .font(TOKENS.typography.small_font()),
-            );
-            ui.label(
-                egui::RichText::new(&readiness.multibuy_block)
-                    .color(TOKENS.text_primary)
-                    .font(TOKENS.typography.mono_font()),
-            );
-            if ui.button("Copy Multibuy block").clicked() {
-                tracing::info!("[PANTRY] copied Multibuy block for fit readiness");
-                ui.ctx().copy_text(readiness.multibuy_block.clone());
-            }
+            ui.horizontal_wrapped(|ui| {
+                ui.menu_button(
+                    format!("Missing ({})", readiness.missing_for_next_copy.len()),
+                    |ui| {
+                        ui.set_max_width(320.0);
+                        ui.label(widgets::numeric_text(&readiness.multibuy_block));
+                    },
+                );
+                if ui.button("Copy Multibuy block").clicked() {
+                    tracing::info!("[PANTRY] copied Multibuy block for fit readiness");
+                    ui.ctx().copy_text(readiness.multibuy_block.clone());
+                }
+            });
         }
     });
 }
 
-/// AI Pantry Advisor surface (#644), shared by the Pantry and
-/// Industry views. Explicit-click only: rendering this panel
+/// AI Pantry Advisor surface (#644) in the Pantry rail.
+/// Explicit-click only: rendering this panel
 /// makes zero network calls — the Generate button sets a
 /// request flag the shell drains (live: `generate_advice`
 /// through the #641 provider settings; demo: the deterministic
@@ -400,7 +475,14 @@ fn readiness_panel(ui: &mut egui::Ui, state: &AppState, resolver: &NameResolver)
 /// is resolved names and solver figures — zero raw ids.
 pub(crate) fn advisor_panel(ui: &mut egui::Ui, state: &mut AppState) {
     widgets::card(ui, |ui| {
-        widgets::section_title(ui, "AI Pantry Advisor");
+        ui.horizontal(|ui| {
+            widgets::section_title(ui, "AI Pantry Advisor");
+            if state.demo {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    widgets::badge(ui, "Offline", TOKENS.bg_card_elevated, TOKENS.text_muted);
+                });
+            }
+        });
         let configured = state.demo
             || crate::pantry::ai_advisor::advisor_configured(
                 state.combat_aar.ai_mode,
@@ -409,13 +491,6 @@ pub(crate) fn advisor_panel(ui: &mut egui::Ui, state: &mut AppState) {
                 state.combat_aar.ai_key_present,
             );
         if !configured {
-            ui.label(
-                egui::RichText::new(
-                    "No local or keychain AI endpoint is configured yet. Deterministic Pantry and Sankey recommendations stay active.",
-                )
-                .color(TOKENS.text_muted)
-                .font(TOKENS.typography.small_font()),
-            );
             if ui
                 .button("Configure Local / Keychain AI")
                 .on_hover_text(
@@ -431,9 +506,9 @@ pub(crate) fn advisor_panel(ui: &mut egui::Ui, state: &mut AppState) {
         let can_generate = !state.pantry_advisor.in_flight;
         ui.horizontal_wrapped(|ui| {
             if ui
-                .add_enabled(can_generate, egui::Button::new("Generate advisor recommendations"))
+                .add_enabled(can_generate, egui::Button::new("Generate advice"))
                 .on_hover_text(
-                    "Sends the deterministic snapshot (item names and counts only) to the configured endpoint. Nothing is sent until you press this.",
+                    if state.demo { "Generate a recommendation from the offline solver snapshot." } else { "Send item names and counts from the solver snapshot to your configured endpoint." },
                 )
                 .clicked()
             {
@@ -456,15 +531,6 @@ pub(crate) fn advisor_panel(ui: &mut egui::Ui, state: &mut AppState) {
         });
         if state.pantry_advisor.in_flight {
             ui.label("Generating advisor recommendations...");
-        }
-        if state.demo {
-            ui.label(
-                egui::RichText::new(
-                    "Demo mode: the advisor answers from the deterministic solver snapshot offline; nothing is fetched or written.",
-                )
-                .color(TOKENS.text_muted)
-                .font(TOKENS.typography.small_font()),
-            );
         }
         if let Some(error) = &state.pantry_advisor.error {
             let error = error.clone();
@@ -576,10 +642,7 @@ fn step_up_badges(ui: &mut egui::Ui, state: &mut AppState, step_up_character_ids
                 .add_enabled(enabled, egui::Button::new("Re-authorize with EVE SSO"))
                 .clicked()
             {
-                tracing::info!(
-                    "[PANTRY] step-up re-authorize requested character_id={}",
-                    character_id
-                );
+                tracing::info!("[PANTRY] step-up re-authorize requested");
                 state.stepup_requested =
                     Some(StepUpRequest::new(*character_id, EveConfig::ASSETS_SCOPES));
                 state.status_message =
@@ -599,6 +662,16 @@ pub fn show(
     ui.heading("Pantry");
     widgets::mode_notice(ui, state.demo, state.offline);
     cache.prune(state);
+    if !state.characters.is_empty()
+        && state
+            .pantry
+            .as_ready()
+            .is_some_and(|snapshot| !snapshot.items.is_empty())
+    {
+        ensure_pantry_cache(state, resolver);
+        readiness_panel(ui, state, resolver);
+    }
+    advisor_panel(ui, state);
     if state.characters.is_empty() {
         widgets::no_character_panel(ui);
         return;
@@ -636,13 +709,20 @@ pub fn show(
         );
         return;
     }
-    ensure_pantry_cache(state, resolver);
-    readiness_panel(ui, state, resolver);
-    advisor_panel(ui, state);
+    widgets::card(ui, |ui| stockpile_table(ui, state, resolver, cache));
+}
+
+fn stockpile_table(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    resolver: &NameResolver,
+    cache: &mut PortraitImageCache,
+) {
+    widgets::section_title(ui, "Stockpile");
     let focus = widgets::search_box(
         ui,
         &mut state.pantry_search,
-        "Filter stockpile by item, character, or location (press / to focus)",
+        "Find item, pilot or location",
         state.focus_search && state.view == View::Pantry,
     );
     state.text_input_focused |= focus;
@@ -655,16 +735,37 @@ pub fn show(
     // Bucket summary: cached root places with resolved names only.
     ui.horizontal_wrapped(|ui| {
         for bucket in state.pantry_cache.buckets.iter().take(8) {
-            ui.label(
-                egui::RichText::new(format!(
-                    "{} · {} · {} items",
-                    bucket.display_name,
-                    bucket.kind.label(),
-                    widgets::format_count(bucket.total_quantity)
-                ))
-                .color(TOKENS.text_muted)
-                .font(TOKENS.typography.small_font()),
+            let caption = format!(
+                "{} · {}",
+                short_location(&bucket.display_name),
+                widgets::format_count(bucket.total_quantity)
             );
+            // Wrap whole chips to another row. Only a single name longer than
+            // the rail needs to be truncated inside its own chip.
+            let text = egui::WidgetText::from(
+                egui::RichText::new(caption)
+                    .font(TOKENS.typography.small_font())
+                    .color(TOKENS.text_primary),
+            );
+            let galley = text.into_galley(
+                ui,
+                Some(egui::TextWrapMode::Truncate),
+                (ui.max_rect().width() - ui.spacing().button_padding.x * 2.0).max(1.0),
+                egui::TextStyle::Small,
+            );
+            ui.add(
+                egui::Button::new(galley)
+                    .fill(TOKENS.bg_card_elevated)
+                    .stroke(egui::Stroke::NONE)
+                    .corner_radius(TOKENS.radius_control)
+                    .sense(egui::Sense::hover()),
+            )
+            .on_hover_text(format!(
+                "{}\n{} · {} items",
+                bucket.display_name,
+                bucket.kind.label(),
+                widgets::format_count(bucket.total_quantity)
+            ));
         }
     });
     let visible_len = state.pantry_cache.filtered.len();
@@ -674,7 +775,7 @@ pub fn show(
     }
     ui.label(
         egui::RichText::new(format!(
-            "{} stockpile rows across {} character(s)",
+            "{} stacks · {} pilots",
             widgets::format_count(visible_len as i64),
             state.characters.len()
         ))
@@ -686,14 +787,16 @@ pub fn show(
     let rows = std::mem::take(&mut state.pantry_cache.rows);
     let visible = std::mem::take(&mut state.pantry_cache.filtered);
     let (rows, visible) = {
+        let compact = ui.available_width() < COMPACT_TABLE_WIDTH;
         let mut delegate = PantryDelegate {
+            compact,
             rows,
             visible,
             state,
             cache,
         };
         Table::new()
-            .id_salt("pantry_table")
+            .id_salt(("pantry_table", compact))
             .num_rows(visible_len as u64)
             .columns(pantry_columns(ui.available_width()))
             // Fit columns to the pane on resize (range floors

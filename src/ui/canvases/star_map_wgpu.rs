@@ -147,6 +147,20 @@ fn security_color(node: &crate::starmap::graph::SystemNode) -> egui::Color32 {
     }
 }
 
+fn security_size_scale(mode: HeatmapMode, node: &crate::starmap::graph::SystemNode) -> f32 {
+    // Keep the dense null-security field readable and let high-security
+    // stars stand out without changing the meaning of the security colors.
+    if mode != HeatmapMode::Security {
+        1.0
+    } else if node.security >= 0.45 {
+        1.22
+    } else if node.security <= 0.0 && !node.is_wormhole_space() {
+        0.82
+    } else {
+        1.0
+    }
+}
+
 /// Continuous Contested Frontlines ramp (#650 repair):
 /// uncontested paints muted, then interpolates muted ->
 /// warning -> negative by weight in linear space, so
@@ -265,7 +279,7 @@ pub fn build_star_instances_weighted(
                 // token sizes (both values stay tokens).
                 (TOKENS.starmap_star_size_px + TOKENS.starmap_star_size_selected_px) * 0.5
             } else {
-                TOKENS.starmap_star_size_px
+                TOKENS.starmap_star_size_px * security_size_scale(mode, node)
             };
             StarInstance {
                 position: node.position_ly().to_array(),
@@ -818,6 +832,17 @@ pub struct StarMapFrame<'a> {
     pub sphere_nodes: &'a [(u32, f32)],
 }
 
+/// Opening and Reset view framing for the workspace. Keep the known-space
+/// center and bring the rim closer now that the canvas fills the pane.
+pub fn workspace_camera(graph: &UniverseGraph) -> Camera3d {
+    let overview = crate::starmap::picking::default_camera(graph);
+    let distance = overview.distance_ly * 0.75;
+    // The opening orbit puts the nearer edge of the disk below the centroid.
+    // Center that projected footprint while keeping the same orbit.
+    let (_, up) = overview.basis();
+    Camera3d::new(overview.target - up * (distance * 0.095), distance)
+}
+
 /// Render the interactive canvas into `rect`: orbit /
 /// pan / zoom input, smoothed camera, hover picking,
 /// then the GPU callback or CPU fallback.
@@ -827,13 +852,14 @@ pub fn show_star_map(
     frame: StarMapFrame<'_>,
 ) -> CanvasOutcome {
     let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, true, "Star Map canvas"));
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, TOKENS.radius_card, TOKENS.bg_abyss);
     painter.rect_stroke(
         rect,
         TOKENS.radius_card,
         egui::Stroke::new(TOKENS.starmap_border_stroke, TOKENS.stroke_hairline),
-        egui::StrokeKind::Outside,
+        egui::StrokeKind::Inside,
     );
 
     // --- Input: orbit (primary drag), pan (secondary), zoom (wheel).
@@ -852,7 +878,9 @@ pub fn show_star_map(
             .pan(delta.x * world_per_point, delta.y * world_per_point);
     }
     if response.hovered() {
-        let scroll = ui.input(|input| input.smooth_scroll_delta.y);
+        let scroll = ui
+            .ctx()
+            .input_mut(|input| std::mem::take(&mut input.smooth_scroll_delta.y));
         if scroll.abs() > 0.01 {
             frame
                 .camera
@@ -887,7 +915,8 @@ pub fn show_star_map(
             continue;
         };
         let margin = TOKENS.starmap_cull_margin_px;
-        if screen.x < -margin
+        if !(0.0..=1.0).contains(&screen.z)
+            || screen.x < -margin
             || screen.y < -margin
             || screen.x > size.x + margin
             || screen.y > size.y + margin
@@ -959,10 +988,10 @@ pub fn show_star_map(
                 StarMapCallback {
                     formats,
                     uniforms,
-                    stars: frame.stars,
-                    gates: frame.gates,
-                    route: frame.route,
-                    spheres: frame.spheres,
+                    stars: Arc::clone(&frame.stars),
+                    gates: Arc::clone(&frame.gates),
+                    route: Arc::clone(&frame.route),
+                    spheres: Arc::clone(&frame.spheres),
                     stamp: frame.stamp,
                 },
             );
@@ -984,7 +1013,123 @@ pub fn show_star_map(
             );
         }
     }
+    paint_system_labels(&painter, rect, &frame, &screen_by_node, outcome.hovered);
     outcome
+}
+
+/// Resolve these landmarks through the current universe so static annotations
+/// use the same names and coordinates as search, selection, and jump planning.
+const MAP_LANDMARKS: [i64; 8] = [
+    30_000_142, // Jita
+    30_002_187, // Amarr
+    30_005_196, // Ahbazon
+    30_002_813, // Tama
+    30_002_538, // Vard
+    30_002_659, // Dodixie
+    30_004_759, // 1DQ1-A
+    30_001_269, // H-PA29
+];
+
+fn paint_system_labels(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    frame: &StarMapFrame<'_>,
+    screen_by_node: &[Option<egui::Pos2>],
+    hovered: Option<u32>,
+) {
+    let origin = frame.sphere_nodes.first().map(|&(index, _)| index);
+    let mut threats: Vec<(u32, f32)> = frame
+        .stars
+        .iter()
+        .zip(screen_by_node)
+        .enumerate()
+        .filter_map(|(index, (star, pos))| {
+            (star.threat > 0.01 && pos.is_some_and(|pos| rect.contains(pos)))
+                .then_some((index as u32, star.threat))
+        })
+        .collect();
+    threats.sort_by(|(_, a), (_, b)| b.total_cmp(a));
+    let candidates = [hovered, frame.selected, origin]
+        .into_iter()
+        .flatten()
+        .chain(threats.iter().take(3).map(|&(index, _)| index))
+        .chain(
+            MAP_LANDMARKS
+                .into_iter()
+                .filter_map(|id| frame.graph.index_of(id)),
+        );
+    let padding = TOKENS.starmap_hover_ring_pad;
+    let gap = TOKENS.starmap_star_size_selected_px + padding;
+    let mut occupied = Vec::with_capacity(MAP_LANDMARKS.len() + 3);
+    for index in candidates {
+        if occupied.iter().any(|(placed, _)| *placed == index) {
+            continue;
+        }
+        let Some(pos) = screen_by_node.get(index as usize).copied().flatten() else {
+            continue;
+        };
+        if !rect.contains(pos) {
+            continue;
+        }
+        let Some(node) = frame.graph.node(index) else {
+            continue;
+        };
+        let color = if Some(index) == origin || Some(index) == frame.selected {
+            TOKENS.brass_sight
+        } else if frame
+            .stars
+            .get(index as usize)
+            .is_some_and(|star| star.threat > 0.01)
+        {
+            TOKENS.negative
+        } else {
+            TOKENS.text_primary
+        };
+        let caption = if Some(index) == hovered {
+            format!("{} · {:.3}", node.name, node.security)
+        } else {
+            node.name.clone()
+        };
+        let galley = painter.layout_no_wrap(caption, TOKENS.typography.small_font(), color);
+        let label_size = galley.size() + egui::vec2(4.0 * padding, 2.0 * padding);
+        let label = [
+            egui::pos2(pos.x + gap, pos.y - label_size.y * 0.5),
+            egui::pos2(pos.x - gap - label_size.x, pos.y - label_size.y * 0.5),
+            egui::pos2(pos.x - label_size.x * 0.5, pos.y - gap - label_size.y),
+            egui::pos2(pos.x - label_size.x * 0.5, pos.y + gap),
+        ]
+        .into_iter()
+        .map(|start| egui::Rect::from_min_size(start, label_size))
+        .find(|label| {
+            rect.shrink(padding).contains_rect(*label)
+                && occupied
+                    .iter()
+                    .all(|&(_, prior): &(u32, egui::Rect)| !label.expand(padding).intersects(prior))
+        });
+        let Some(label) = label else {
+            continue;
+        };
+        let leader = egui::pos2(
+            pos.x.clamp(label.left(), label.right()),
+            pos.y.clamp(label.top(), label.bottom()),
+        );
+        let line_start = pos + (leader - pos).normalized() * TOKENS.starmap_star_size_px;
+        painter.line_segment(
+            [line_start, leader],
+            egui::Stroke::new(TOKENS.starmap_border_stroke, color),
+        );
+        painter.rect_filled(
+            label,
+            TOKENS.radius_card,
+            TOKENS.bg_abyss.gamma_multiply(0.94),
+        );
+        painter.galley(
+            label.min + egui::vec2(2.0 * padding, padding),
+            galley,
+            color,
+        );
+        occupied.push((index, label));
+    }
 }
 
 /// Light-years covered by one egui point at the camera
@@ -1033,15 +1178,23 @@ fn paint_cpu_fallback(
         painter.add(egui::Shape::mesh(gate_mesh));
     }
 
-    // Jump spheres as projected outline circles.
-    let sphere_stroke = egui::Stroke::new(TOKENS.starmap_sphere_stroke, TOKENS.cyan_telemetry);
+    // Jump spheres as translucent projected circles on the CPU fallback.
+    let mut projected_spheres = Vec::with_capacity(frame.sphere_nodes.len());
+    let world_per_point = world_per_point(frame.camera, rect.height());
     for &(node_index, radius_ly) in frame.sphere_nodes {
         let Some(Some(center)) = screen_by_node.get(node_index as usize) else {
             continue;
         };
-        let world_per_point = world_per_point(frame.camera, rect.height());
         if world_per_point > 0.0 {
-            painter.circle_stroke(*center, radius_ly / world_per_point, sphere_stroke);
+            let radius = radius_ly / world_per_point;
+            projected_spheres.push((*center, radius));
+            painter.circle_filled(
+                *center,
+                radius,
+                TOKENS
+                    .cyan_telemetry
+                    .gamma_multiply(TOKENS.starmap_sphere_alpha * 0.3),
+            );
         }
     }
 
@@ -1076,7 +1229,7 @@ fn paint_cpu_fallback(
         let radius = if is_selected {
             TOKENS.starmap_star_size_selected_px * 0.5
         } else {
-            TOKENS.starmap_cpu_star_radius
+            TOKENS.starmap_cpu_star_radius * security_size_scale(frame.mode, node)
         };
         let color = if frame.mode == HeatmapMode::Security {
             security_color(node)
@@ -1090,6 +1243,13 @@ fn paint_cpu_fallback(
     }
     if !star_mesh.is_empty() {
         painter.add(egui::Shape::mesh(star_mesh));
+    }
+    for (center, radius) in projected_spheres {
+        painter.circle_stroke(
+            center,
+            radius,
+            egui::Stroke::new(TOKENS.starmap_sphere_stroke, TOKENS.cyan_telemetry),
+        );
     }
     // Intel threat pulse rings (#647 CPU parity with the
     // shader ring): the instance vector is node-aligned

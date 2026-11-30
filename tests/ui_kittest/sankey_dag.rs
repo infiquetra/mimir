@@ -19,6 +19,7 @@ use mimir::industry_dag::DagGraph;
 use mimir::names::industry_ref::IndustryRef;
 use mimir::production_chain::{build_chain, build_plan, ChainNode};
 use mimir::ui::canvases::sankey_dag::{self, SankeyCanvasState};
+use mimir::ui::tokens::TOKENS;
 
 use crate::harness;
 
@@ -245,35 +246,75 @@ fn sankey_canvas_renders_nodes_rings_and_toggle_click() {
 fn industry_view_structural_contract_at_both_viewports() {
     for size in harness::VIEWPORTS {
         let mut harness = harness::shell_harness(harness::demo_app(), size);
-        harness.state_mut().state.industry_chain_selected_type_id = Some(17404);
+        assert!(harness
+            .state()
+            .state
+            .industry_chain_selected_type_id
+            .is_none());
         harness::show_view(&mut harness, View::Industry);
         // Snarl settle allowance (see the pixel suite).
         harness.run_steps(9);
         harness::assert_structural(&harness, View::Industry, size);
-        // The flow is open by default at the top of the view:
-        // its heading AND a real canvas node card must be
-        // rendered, not merely hosted without panic (P1-1/P2-4).
-        // The asserted card texts (quantity + mode lines) are
-        // painted ONLY by snarl node cards; the top raw node is
-        // inside the first visible slice at both viewports
-        // (deeper cards legitimately cull below the fold at
-        // 1280x800 until the pane scrolls).
+        assert_eq!(
+            harness.state().state.industry_chain_selected_type_id,
+            Some(17404)
+        );
         let texts = harness::painter_texts(&harness.output().shapes);
         assert!(
             texts.iter().any(|t| t.contains(sankey_dag::SANKEY_HEADING)),
             "flow heading not painted at {size:?}"
         );
-        // Node cards paint (mode + quantity lines). Which
-        // specific cards are inside the canvas viewport
-        // depends on fit/pan, so assert the card text
-        // shapes rather than one node's exact lines.
+        for expected in ["x 1,596", "5.75 ISK", "100%", "Quote needed", "Build"] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "canvas readout {expected:?} not painted at {size:?} in {texts:?}"
+            );
+        }
+        assert!(texts.iter().any(|t| t == "Methodology"));
+        assert!(!texts
+            .iter()
+            .any(|t| t == mimir::ui::industry::SANKEY_DISCLOSURE));
+
+        let shapes = &harness.output().shapes;
+        let text_clip = |label: &str| {
+            let (clip, bounds) = shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == label => {
+                        Some((shape.clip_rect, text.visual_bounding_rect()))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{label:?} must be painted in the initial viewport"));
+            assert!(
+                clip.contains_rect(bounds),
+                "{label:?} is clipped at {size:?}"
+            );
+            clip
+        };
+        let pane_clip = text_clip("Industry jobs");
+        text_clip("4 jobs loaded, 3 in progress.");
+        let ribbon_colors = [TOKENS.cyan_telemetry, TOKENS.negative]
+            .map(|color| color.gamma_multiply(TOKENS.sankey_ribbon_gamma));
+        let canvas_clip = shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Mesh(mesh)
+                    if mesh
+                        .vertices
+                        .first()
+                        .is_some_and(|v| ribbon_colors.contains(&v.color)) =>
+                {
+                    Some(shape.clip_rect)
+                }
+                _ => None,
+            })
+            .expect("throughput ribbons are painted on the demo canvas");
+        let share = canvas_clip.height() / pane_clip.height();
         assert!(
-            texts.iter().any(|t| t.contains("| Mode:")),
-            "canvas node mode line not painted at {size:?} in {texts:?}"
-        );
-        assert!(
-            texts.iter().any(|t| t.starts_with("x ")),
-            "canvas node quantity line not painted at {size:?}"
+            (0.65..=0.75).contains(&share),
+            "canvas takes {:.0}% of pane height at {size:?}",
+            share * 100.0
         );
     }
 }
@@ -312,7 +353,6 @@ fn card_643_sankey_pixel_snapshots_linux() {
     // Industry view goldens at both shell viewports.
     for size in harness::VIEWPORTS {
         let mut harness = harness::shell_harness(harness::demo_app(), size);
-        harness.state_mut().state.industry_chain_selected_type_id = Some(17404);
         harness::show_view(&mut harness, View::Industry);
         // Same snarl settle allowance as the direct canvas.
         harness.run_steps(9);

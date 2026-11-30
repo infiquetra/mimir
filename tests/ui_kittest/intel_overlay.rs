@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 
+use egui_kittest::kittest::Queryable;
 use mimir::app::state::View;
 use mimir::starmap::graph::{SystemNode, UniverseGraph};
 use mimir::starmap::HeatmapMode;
@@ -46,11 +47,8 @@ fn intel_view_structural_at_both_viewports() {
         let texts = accesskit_texts(&harness);
         for expected in [
             "Threat pulses",
-            "Critical (75%+)",
-            "Elevated (45%+)",
-            "Watch (20%+)",
-            "Fading",
-            "Clear",
+            "Threat pulses info",
+            "Live intel feed info",
             "Avoid threatened systems when routing",
             "Live intel feed",
             "All channels",
@@ -72,12 +70,8 @@ fn intel_view_structural_at_both_viewports() {
             );
         }
         assert!(
-            any_contains(&texts, "tracked system(s)"),
+            any_contains(&texts, "systems tracked"),
             "intel header missing at {size:?}; texts: {texts:?}"
-        );
-        assert!(
-            any_contains(&texts, "chat stays on this machine"),
-            "intel privacy summary missing at {size:?}"
         );
         assert!(
             any_contains(&texts, "4m ago"),
@@ -87,10 +81,30 @@ fn intel_view_structural_at_both_viewports() {
             any_contains(&texts, "2m ago"),
             "Jita age should derive from pinned demo clock at {size:?}; texts: {texts:?}"
         );
+        let demo_status = "Demo mode: kills lookups off (no network).";
+        assert!(!any_contains(&texts, demo_status));
+        assert!(!any_contains(&texts, "Pulses fade over 30 minutes"));
+        let pane = harness.get_by_role_and_label(egui::Role::Group, "Intel pane");
+        let threat_help = pane.get_by_label("Threat pulses info");
+        let feed_help = pane.get_by_label("Live intel feed info");
         assert!(
-            any_contains(&texts, "Demo mode: kills lookups off (no network)."),
-            "demo kills status missing at {size:?}"
+            (threat_help.rect().right() - feed_help.rect().right()).abs() <= 1.0,
+            "both card headers align on the right edge at {size:?}"
         );
+        threat_help.click();
+        harness.run_steps(2);
+        let threat_details = accesskit_texts(&harness);
+        for explanation in [
+            "Critical (75%+)",
+            "Elevated (45%+)",
+            "Watch (20%+)",
+            "chat stays on this machine",
+        ] {
+            assert!(any_contains(&threat_details, explanation));
+        }
+        harness.get_by_label("Live intel feed info").click();
+        harness.run_steps(2);
+        assert!(any_contains(&accesskit_texts(&harness), demo_status));
         assert!(
             !harness.state().state.intel.avoid_threatened,
             "avoid threatened systems must default off"
