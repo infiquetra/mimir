@@ -29,6 +29,18 @@
 
 ---
 
+## 2026-11-30
+
+### Shared `CARGO_TARGET_DIR` across git worktrees can silently reuse another worktree's newer binary (#675)
+
+**Author.** Alidade Visual Review pod (Wave 3b verification)
+**Evidence.** During Wave 3b-1 verification on `macos-test-03`, building `/tmp/alidade-wt-wave3b-fit` with `CARGO_TARGET_DIR=/tmp/alidade-shared-target` printed `Finished in 0.81s` with no `Compiling` line and packaged the exact binary SHA-256 (`7e2ad11121a2`) built 9 minutes earlier from `/tmp/alidade-wt-wave3b-dag-map`.
+**Mechanism.** Separate git worktrees of the same package share one Cargo unit fingerprint directory in `CARGO_TARGET_DIR` and judge freshness by file mtime; when worktree B builds more recently than worktree A's newest source edit, Cargo treats worktree A as up to date.
+**Fix (or queued).** Run `cargo clean -p mimir --release` (or `--profile dev`) before building when switching worktrees in a shared `CARGO_TARGET_DIR`, and assert a `Compiling mimir` line plus distinct binary SHA-256 in verification scripts.
+**Validation.** Cleaning package `mimir` before Wave 3b-1 and Wave 3b-2 Round 2/3 builds produced distinct binaries (`b99dba106bbd`, `47bc7415e6c0`, `4b0a8d43ffef`) and passed visual hygiene (`5.00`) across all four workspaces.
+**Generalizable rule.** Always run `cargo clean -p <package>` when switching git worktrees under a shared `CARGO_TARGET_DIR`, never trusting a zero-compile `Finished` line.
+**Refs.** `scripts/bundle-macos.sh`, `docs/plans/2026-11-29-alidade-visual-review-plan.md`, issue #675.
+
 ## 2026-11-29
 
 ### A fitting envelope needs different speed inputs for turrets and missiles (#675)
