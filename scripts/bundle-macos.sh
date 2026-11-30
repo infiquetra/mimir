@@ -9,7 +9,8 @@ Build and package Alidade as a native macOS Alidade.app bundle.
 
 Options:
   --profile <release|debug>  Cargo build profile to bundle (default: release)
-  --skip-build               Reuse the existing target/<profile>/mimir binary
+  --skip-build               Reuse the existing binary in the Cargo target directory
+  --out-dir <DIR>            Package Alidade.app and optional zip here (default: <target>/<profile>/bundle)
   --install                  Install Alidade.app into /Applications (or ~/Applications if not writable)
   --no-install               Explicit no-op: package only, do not install (default)
   --install-dir <DIR>        Install Alidade.app into a specific directory (implies --install)
@@ -22,6 +23,7 @@ EOF
 }
 
 PROFILE="release"
+OUT_DIR=""
 SKIP_BUILD=0
 DO_INSTALL=0
 INSTALL_DIR=""
@@ -40,6 +42,12 @@ while [[ $# -gt 0 ]]; do
         --skip-build)
             SKIP_BUILD=1
             shift
+            ;;
+        --out-dir)
+            [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || { echo "error: --out-dir requires a directory" >&2; exit 2; }
+            OUT_DIR="$2"
+            [[ "$OUT_DIR" == /* ]] || OUT_DIR="$PWD/$OUT_DIR"
+            shift 2
             ;;
         --install)
             DO_INSTALL=1
@@ -141,13 +149,14 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
     fi
 fi
 
-BIN_PATH="target/$PROFILE/mimir"
+TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+BIN_PATH="$TARGET_DIR/$PROFILE/mimir"
 if [[ ! -x "$BIN_PATH" ]]; then
     echo "error: binary not found or not executable at $BIN_PATH" >&2
     exit 1
 fi
 
-BUNDLE_ROOT="target/$PROFILE/bundle"
+BUNDLE_ROOT="${OUT_DIR:-$TARGET_DIR/$PROFILE/bundle}"
 APP_BUNDLE="$BUNDLE_ROOT/Alidade.app"
 rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"

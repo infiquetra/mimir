@@ -1197,3 +1197,13 @@ the provenance model. Do not collapse back to unstructured prompt-only evidence.
 **Rejected alternatives.** Recording inner size but still rebuilding the builder from live rects each frame (fixes growth but keeps per-frame `OuterPosition` snap-back off second monitors); passing a builder with no position/size after creation (also stable, but the frozen-creation builder keeps title/min-size/clamp fields explicit and makes the patch-silence tests assert on real values); reading `state.demo` in `persist_egui_memory` with only the same-mode placeholder as defense (correct today, one refactor away from silently lying - the never-parked flag is the durable half); keeping the `CI` tray arm for automation convenience (headless automation can set `ALIDADE_DISABLE_TRAY=1` explicitly).
 **Revisit when.** egui reports per-monitor work areas (creation clamp can target the saved rect's actual monitor and drop the inset guess); deferred callbacks gain borrowed access (retire the bridge and the placeholder discipline with it); or a Tier 2 UTM run exercises real multi-monitor windows.
 **Refs.** `src/app/viewports.rs` (`from_live_rects`, `creation`, `MENU_BAR_INSET`, patch tests), `src/app/shell.rs` (`demo_mode`, `render_popout`, `repaint_viewport_ids` fan-out), `src/app/tray.rs` (`runtime_headless`), `/tmp/alidade-review-656.md`, issue #656, PR #674.
+
+### Reproducible Alidade visual reviews (2026-11-29, issue #675)
+
+**Decision.** Set the demo viewport at startup and capture the Alidade window on macos-test-03. Explicitly sized runs use a separate eframe app ID with window persistence disabled, since eframe reads previously saved geometry before creating the window. Check the PNG dimensions against the requested logical size and the measured display scale. Keep the revision, guest, and window identity next to the capture. Package each build round in its own directory so the verifier can select the intended bundle.
+
+**Rationale.** The four reference views share one HTML page. Headless Chrome selects the matching tab and records its layout together with its image. Both providers then evaluate the same native capture against the same reference and Rust color palette. Separate packet and ledger directories preserve each provider's results and answer cache.
+
+**Alternatives considered.** Resizing a running app would require extra desktop permissions. Full-desktop captures include unrelated windows. Keeping a second handwritten palette would let the review drift from the app.
+
+**Revisit when.** The reference mockup changes its view structure, the guest display or accessibility interface changes, or the review plugin changes its capture and palette formats.
