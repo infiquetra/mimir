@@ -76,6 +76,8 @@ pub struct DesignTokens {
     pub bg_input: Color32,
     pub bg_faint: Color32,
     pub bg_hover: Color32,
+    /// Opaque surface for the selected pilot, workspace and text selection.
+    pub bg_brass_tint: Color32,
     // Strokes.
     pub stroke_hairline: Color32,
     pub stroke_strong: Color32,
@@ -258,11 +260,6 @@ pub struct DesignTokens {
 }
 
 impl DesignTokens {
-    /// Low-contrast background behind brass selection text and outlines.
-    pub fn brass_tint(&self) -> Color32 {
-        self.bg_deck.lerp_to_gamma(self.brass_sight, 0.10)
-    }
-
     /// The Astrometric palette. The only place in the
     /// crate where `Color32::from_rgb` literals may exist.
     pub const fn astrometric() -> Self {
@@ -275,6 +272,7 @@ impl DesignTokens {
             bg_input: Color32::from_rgb(0x0A, 0x0E, 0x14),
             bg_faint: Color32::from_rgb(0x15, 0x1D, 0x29),
             bg_hover: Color32::from_rgb(0x22, 0x30, 0x44),
+            bg_brass_tint: Color32::from_rgb(0x23, 0x22, 0x23),
             stroke_hairline: Color32::from_rgb(0x24, 0x32, 0x4A),
             stroke_strong: Color32::from_rgb(0x33, 0x41, 0x55),
             brass_sight: Color32::from_rgb(0xE5, 0xB5, 0x67),
@@ -485,6 +483,14 @@ mod tests {
             (
                 "muted/elevated",
                 contrast_ratio(TOKENS.text_muted, TOKENS.bg_card_elevated),
+            ),
+            (
+                "muted/selection",
+                contrast_ratio(TOKENS.text_muted, TOKENS.bg_brass_tint),
+            ),
+            (
+                "brass/selection",
+                contrast_ratio(TOKENS.brass_sight, TOKENS.bg_brass_tint),
             ),
         ] {
             assert!(

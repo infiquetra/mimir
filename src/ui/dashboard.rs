@@ -209,8 +209,8 @@ pub fn operations_snapshot(state: &AppState, now: chrono::DateTime<Utc>) -> Oper
                     let total_pins: i64 = colonies
                         .iter()
                         .fold(0i64, |acc, c| acc.saturating_add(c.num_pins.max(0)));
-                    let mut detail =
-                        format!("{} total", format_count_noun(total_pins, "pin", "pins"));
+                    let pins = format_count_noun(total_pins, "pin", "pins");
+                    let mut detail = format!("{pins} total");
                     let mut tone = OpsTone::Accent;
                     let mut meter = None;
                     if let Some(selected) = &bundle.detail {
@@ -235,7 +235,7 @@ pub fn operations_snapshot(state: &AppState, now: chrono::DateTime<Utc>) -> Oper
                                             "Progress of the next extractor program to finish on the selected colony".to_owned(),
                                         ));
                                 } else {
-                                    detail.push_str(" — selected colony idle");
+                                    detail = format!("{pins} · Selected colony idle");
                                 }
                             }
                         }
@@ -446,9 +446,26 @@ pub fn show(
 
     let mut switch_character = None;
     let mut show_roster = |ui: &mut egui::Ui| {
-        super::campaigns::show_compact(ui, state, resolver);
+        // Short, wide panes have room beside the frontlines for the clocks.
+        let clocks_beside = ui.available_width() >= 600.0 && ui.available_height() < 500.0;
+        if clocks_beside {
+            ui.horizontal_top(|ui| {
+                let fronts_width = ui.available_width() * 0.65;
+                ui.vertical(|ui| {
+                    ui.set_width(fronts_width);
+                    super::campaigns::show_compact(ui, state, resolver);
+                });
+                ui.vertical(|ui| show_production_clocks(ui, state, resolver, now));
+            });
+        } else {
+            super::campaigns::show_compact(ui, state, resolver);
+        }
         ui.separator();
         switch_character = show_characters(ui, state, sde, resolver, cache, now);
+        if !clocks_beside {
+            ui.separator();
+            show_production_clocks(ui, state, resolver, now);
+        }
     };
     if ui.available_width() >= SPLIT_MIN_WIDTH {
         aligned_cards(
@@ -457,6 +474,7 @@ pub fn show(
             [column * 2.0 + gap, column],
             |index, ui| {
                 if index == 0 {
+                    ui.set_min_height(ui.available_height());
                     show_roster(ui);
                 } else {
                     show_recent_activity(ui, state, &mut actions);
@@ -544,6 +562,155 @@ fn caption(ui: &mut egui::Ui, text: impl Into<String>) {
             .size(super::tokens::TOKENS.typography.small)
             .color(theme::TEXT_SECONDARY),
     );
+}
+
+struct ProductionWindow {
+    start: chrono::DateTime<Utc>,
+    end: chrono::DateTime<Utc>,
+    type_id: i64,
+}
+
+impl ProductionWindow {
+    fn show(
+        &self,
+        ui: &mut egui::Ui,
+        label: &str,
+        resolver: &NameResolver,
+        now: chrono::DateTime<Utc>,
+        color: egui::Color32,
+    ) {
+        let product = resolver
+            .cached(self.type_id)
+            .unwrap_or(crate::names::resolver::UNKNOWN_ITEM);
+        ui.label(format!("{label} · {product}"));
+        let detail = if self.end <= now {
+            format!("Window ended · {}", self.end.format("%b %d %H:%M UTC"))
+        } else {
+            format!(
+                "Ends in {}",
+                widgets::format_countdown((self.end - now).num_seconds())
+            )
+        };
+        caption(ui, detail);
+        let elapsed = (now - self.start).as_seconds_f64();
+        let duration = (self.end - self.start).as_seconds_f64();
+        ui.add(
+            egui::ProgressBar::new((elapsed / duration) as f32)
+                .desired_width(ui.available_width())
+                .desired_height(5.0)
+                .fill(color),
+        );
+    }
+}
+
+/// Choose the next scheduled end, or the most recently elapsed window if
+/// none are upcoming. A missing or reversed interval cannot drive a clock.
+fn nearest_schedule<'a>(
+    intervals: impl Iterator<Item = (&'a str, &'a str, i64)>,
+    now: chrono::DateTime<Utc>,
+) -> Option<ProductionWindow> {
+    intervals
+        .filter_map(|(start, end, type_id)| {
+            let start = widgets::parse_esi_date(start)?;
+            let end = widgets::parse_esi_date(end)?;
+            (start < end).then_some(ProductionWindow {
+                start,
+                end,
+                type_id,
+            })
+        })
+        .min_by_key(|window| (window.end <= now, (window.end - now).abs()))
+}
+
+fn show_production_clocks(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    resolver: &NameResolver,
+    now: chrono::DateTime<Utc>,
+) {
+    let job = state
+        .industry
+        .as_ready()
+        .and_then(|data| data.jobs.as_ref().ok())
+        .and_then(|data| {
+            nearest_schedule(
+                data.jobs
+                    .iter()
+                    .filter(|job| job.status == "active")
+                    .map(|job| {
+                        (
+                            job.start_date.as_str(),
+                            job.end_date.as_str(),
+                            job.product_type_id
+                                .filter(|id| *id > 0)
+                                .unwrap_or(job.blueprint_type_id),
+                        )
+                    }),
+                now,
+            )
+        });
+    let extractor = state
+        .planetary
+        .as_ready()
+        .and_then(|data| data.detail.as_ref())
+        .filter(|detail| {
+            Some(detail.selection.character_id) == state.active_character_id
+                && Some(detail.selection.planet_id) == state.planetary_selected_planet_id
+        })
+        .and_then(|detail| detail.result.as_ref().ok())
+        .and_then(|colony| {
+            nearest_schedule(
+                colony.pins.iter().filter_map(|pin| {
+                    let product = pin
+                        .extractor_details
+                        .as_ref()?
+                        .product_type_id
+                        .filter(|id| *id > 0)?;
+                    Some((
+                        pin.install_time.as_str(),
+                        pin.expiry_time.as_deref()?,
+                        product,
+                    ))
+                }),
+                now,
+            )
+        });
+
+    tracing::trace!(
+        "[UI] Command Deck production clocks industry={} extractor={}",
+        job.is_some(),
+        extractor.is_some()
+    );
+    widgets::section_title(ui, "Production clocks");
+    let clocks = [
+        ("Industry job", job, theme::ACCENT_BRASS),
+        ("Planetary extractor", extractor, theme::ACCENT_CYAN),
+    ];
+    let columns = if ui.available_width() >= 360.0 { 2 } else { 1 };
+    for (index, row) in clocks.chunks(columns).enumerate() {
+        if index > 0 {
+            ui.add_space(8.0);
+        }
+        ui.columns(row.len(), |cells| {
+            for (ui, (label, clock, color)) in cells.iter_mut().zip(row) {
+                egui::Frame::new()
+                    .fill(theme::BG_CARD)
+                    .corner_radius(super::tokens::TOKENS.radius_control)
+                    .inner_margin(8)
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_min_width(ui.available_width());
+                            if let Some(clock) = clock {
+                                clock.show(ui, label, resolver, now, *color);
+                            } else {
+                                ui.label(*label);
+                                caption(ui, "No schedule available");
+                            }
+                        });
+                    });
+            }
+        });
+    }
 }
 
 fn show_training(
@@ -1026,7 +1193,7 @@ fn show_operations(
         if ui.available_width() >= 240.0 {
             ui.columns(2, |columns| {
                 for (ui, row) in columns.iter_mut().zip(pair) {
-                    render(ui, row);
+                    ui.vertical(|ui| render(ui, row));
                 }
             });
         } else {
@@ -1209,7 +1376,7 @@ fn show_recent_activity(ui: &mut egui::Ui, state: &AppState, actions: &mut Dashb
             let mut recent: [Option<(
                 chrono::DateTime<Utc>,
                 &crate::esi::models::WalletJournalItem,
-            )>; 5] = [None; 5];
+            )>; 8] = [None; 8];
             for entry in wallet.journal.iter().filter(|row| row.amount.is_finite()) {
                 let Some(date) = widgets::parse_esi_date(&entry.date) else {
                     continue;
@@ -1225,7 +1392,12 @@ fn show_recent_activity(ui: &mut egui::Ui, state: &AppState, actions: &mut Dashb
             if recent[0].is_none() {
                 caption(ui, "No dated wallet activity");
             }
-            for (date, entry) in recent.into_iter().flatten() {
+            // A journal row contains one control-height amount and one caption.
+            let row_height = ui.spacing().interact_size.y
+                + ui.text_style_height(&egui::TextStyle::Small)
+                + 2.0 * ui.spacing().item_spacing.y;
+            let visible = ((ui.available_height() / row_height) as usize).clamp(5, recent.len());
+            for (date, entry) in recent.into_iter().flatten().take(visible) {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(activity_label(&entry.ref_type));
                     ui.colored_label(
@@ -1245,6 +1417,33 @@ fn show_recent_activity(ui: &mut egui::Ui, state: &AppState, actions: &mut Dashb
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn production_clock_prefers_the_next_end_then_the_latest_elapsed_window() {
+        let start = "2026-11-20T12:00:00Z";
+        let intervals = [
+            (start, "2026-11-21T12:00:00Z", 1),
+            (start, "2026-11-24T12:00:00Z", 2),
+            (start, "2026-11-23T12:00:00Z", 3),
+        ];
+        let now = widgets::parse_esi_date("2026-11-22T12:00:00Z").unwrap();
+        assert_eq!(
+            nearest_schedule(intervals.into_iter(), now)
+                .unwrap()
+                .type_id,
+            3
+        );
+        let later = now + chrono::TimeDelta::days(7);
+        assert_eq!(
+            nearest_schedule(intervals.into_iter(), later)
+                .unwrap()
+                .type_id,
+            2
+        );
+        assert!(
+            nearest_schedule([("unknown", start, 1), (start, start, 2)].into_iter(), now).is_none()
+        );
+    }
 
     #[test]
     fn training_telemetry_uses_the_scheduled_span_and_known_skill_points() {

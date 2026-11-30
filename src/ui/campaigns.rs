@@ -78,6 +78,7 @@ pub fn show_compact(ui: &mut egui::Ui, state: &AppState, resolver: &NameResolver
             }
             let sov = snap.top_sov_campaigns(3);
             if !sov.is_empty() {
+                ui.add_space(6.0);
                 ui.label(
                     egui::RichText::new("Sovereignty campaigns")
                         .size(TOKENS.typography.small)
@@ -120,12 +121,14 @@ fn progress_row(ui: &mut egui::Ui, name: &str, ratio: f64, detail: &str) {
     };
     if width >= 330.0 {
         ui.horizontal(|ui| {
+            let name_width = width * 0.24;
             ui.allocate_ui_with_layout(
-                egui::vec2(width * 0.24, 0.0),
-                egui::Layout::top_down(egui::Align::Min),
+                egui::vec2(name_width, ui.spacing().interact_size.y),
+                egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
-                    ui.set_min_width(width * 0.24);
-                    ui.label(egui::RichText::new(name).strong());
+                    ui.set_width(name_width);
+                    ui.add(egui::Label::new(egui::RichText::new(name).strong()).truncate())
+                        .on_hover_text(name);
                 },
             );
             bar(ui, TOKENS.campaigns_bar_width.min(width * 0.25));

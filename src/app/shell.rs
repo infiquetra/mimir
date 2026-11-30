@@ -7895,8 +7895,8 @@ fn chrome_row(
 
     let (fill, border, ink) = if selected == Some(true) {
         (
-            TOKENS.brass_tint(),
-            egui::Stroke::new(1.0, TOKENS.brass_sight.gamma_multiply(0.55)),
+            TOKENS.bg_brass_tint,
+            egui::Stroke::new(1.0, TOKENS.brass_sight),
             TOKENS.brass_sight,
         )
     } else if response.hovered() || response.has_focus() {
@@ -7959,7 +7959,7 @@ fn pilot_card(
     let painter = ui.painter();
     let (fill, border, avatar_ink) = if selected {
         (
-            TOKENS.brass_tint(),
+            TOKENS.bg_brass_tint,
             egui::Stroke::new(1.0, TOKENS.brass_sight),
             TOKENS.brass_sight,
         )
@@ -8001,7 +8001,7 @@ fn pilot_card(
     );
 
     let left = rect.left() + 44.0;
-    let right = rect.right() - 7.0;
+    let right = rect.right() - 16.0;
     let balance = summary
         .and_then(|summary| summary.balance)
         .filter(|value| value.is_finite());

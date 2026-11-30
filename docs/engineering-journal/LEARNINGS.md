@@ -31,6 +31,14 @@
 
 ## 2026-11-29
 
+### Export the color that the selection actually paints (#675)
+
+**Evidence.** The native Command Deck review of `d9d364c` identified `#232223` on 0.93% of the window. The selected pilot and workspace both used that shade.
+
+**Mechanism.** The theme mixed deck and brass at runtime. The palette exporter reads explicit RGB fields in `DesignTokens::astrometric()`, so neither input described the painted selection surface. The shell and the exported surface role now share `bg_brass_tint`.
+
+**Generalizable rule.** Give a persistent selection surface its own opaque token and check text contrast on that surface.
+
 ### Command Deck rows need a common column width and gutter (#675)
 
 **Evidence.** The Wave 2 dashboard capture showed a 4.5-point edge mismatch. The native dashboard now derives both rows from the same three column widths. The headless test `command_deck_card_edges_align_at_both_window_sizes` checks the resulting painted frames at 1280×800 and 1440×900 with the production theme.

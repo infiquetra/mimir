@@ -71,7 +71,7 @@ pub fn apply(ctx: &egui::Context) {
     visuals.error_fg_color = t.negative;
     visuals.hyperlink_color = t.cyan_telemetry;
 
-    visuals.selection.bg_fill = t.brass_tint();
+    visuals.selection.bg_fill = t.bg_brass_tint;
     visuals.selection.stroke = Stroke::new(1.0_f32, t.brass_sight);
 
     let radius = CornerRadius::same(t.radius_control);
