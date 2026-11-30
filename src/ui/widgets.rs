@@ -224,21 +224,23 @@ pub fn isk_color(amount: f64) -> egui::Color32 {
     }
 }
 
-/// Framed card container using Mimir's EVE dark theme tokens.
+/// One aligned section of a pane. Small readouts inside it use the raised card surface.
 pub fn card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
-        .fill(theme::BG_CARD)
+        .fill(theme::BG_PANEL)
         .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-        .corner_radius(egui::CornerRadius::same(8))
-        .inner_margin(egui::Margin::symmetric(14, 10))
-        .outer_margin(egui::Margin::symmetric(0, 4))
-        .show(ui, add_contents);
+        .corner_radius(egui::CornerRadius::same(super::tokens::TOKENS.radius_card))
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            add_contents(ui);
+        });
 }
 
 /// Compact KPI tile with a muted uppercase-style label and large colored value.
 pub fn metric_tile(ui: &mut egui::Ui, label: &str, value: &str, value_color: egui::Color32) {
     egui::Frame::new()
-        .fill(theme::BG_CARD_ALT)
+        .fill(theme::BG_CARD)
         .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
         .corner_radius(egui::CornerRadius::same(8))
         .inner_margin(egui::Margin::symmetric(14, 10))
@@ -284,7 +286,7 @@ pub fn section_title(ui: &mut egui::Ui, text: &str) {
         egui::RichText::new(text)
             .size(super::tokens::TOKENS.typography.heading)
             .strong()
-            .color(theme::ACCENT_CYAN),
+            .color(theme::ACCENT_BRASS),
     );
 }
 
@@ -366,38 +368,18 @@ pub fn no_character_panel(ui: &mut egui::Ui) {
     ui.label("Keys: 1-9, 0, E switch views, PageUp/PageDown switch character.");
 }
 
-/// Demo/offline notice shown at the top of data views.
+/// The main titlebar owns the demo badge. A detached data view supplies its own.
 pub fn mode_notice(ui: &mut egui::Ui, demo: bool, offline: bool) {
-    let message = if demo {
-        Some((
-            "DEMO",
-            "Demo data: invented sample rows, no network or EVE account involved.",
-            theme::WARNING_BG,
-            theme::WARNING,
-        ))
+    if demo {
+        if ui.ctx().viewport_id() != egui::ViewportId::ROOT {
+            badge(ui, "DEMO", theme::BG_DECK, theme::ACCENT_BRASS);
+        }
     } else if offline {
-        Some((
-            "OFFLINE",
-            "Offline: showing cached data; it may be stale.",
-            theme::WARNING_BG,
-            theme::WARNING,
-        ))
-    } else {
-        None
-    };
-    if let Some((tag, text, bg, fg)) = message {
-        egui::Frame::new()
-            .fill(bg)
-            .stroke(egui::Stroke::new(1.0_f32, fg.gamma_multiply(0.45)))
-            .corner_radius(egui::CornerRadius::same(6))
-            .inner_margin(egui::Margin::symmetric(10, 6))
-            .outer_margin(egui::Margin::symmetric(0, 4))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    badge(ui, tag, bg, fg);
-                    ui.colored_label(fg, text);
-                });
-            });
+        ui.label(
+            egui::RichText::new("Offline · Cached data may be stale")
+                .size(super::tokens::TOKENS.typography.small)
+                .color(theme::WARNING),
+        );
     }
 }
 
@@ -431,6 +413,41 @@ pub fn search_box(ui: &mut egui::Ui, text: &mut String, hint: &str, grab_focus: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stacked_sections_fill_the_column_for_short_and_long_labels() {
+        let ctx = egui::Context::default();
+        let mut edges = Vec::new();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_width(320.0);
+            for label in ["Short", "A longer section of telemetry"] {
+                card(ui, |ui| {
+                    ui.label(label);
+                    edges.push(ui.min_rect().x_range());
+                });
+            }
+        });
+        output.textures_delta.clear();
+        assert_eq!(edges[0], edges[1]);
+        // The frame consumes 12 points of padding and a 1-point stroke on each side.
+        assert_eq!(edges[0].span(), 294.0);
+    }
+
+    #[test]
+    fn root_demo_notice_takes_no_room_and_offline_notice_stays_visible() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let start = ui.cursor().top();
+            mode_notice(ui, true, true);
+            assert_eq!(ui.cursor().top(), start);
+            mode_notice(ui, false, true);
+            assert!(ui.cursor().top() > start);
+        });
+        output.textures_delta.clear();
+        assert!(output.shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::Shape::Text(text) if text.galley.job.text.contains("Cached data")
+        )));
+    }
 
     #[test]
     fn numeric_text_uses_tabular_monospace_family() {

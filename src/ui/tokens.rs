@@ -253,12 +253,17 @@ pub struct DesignTokens {
 }
 
 impl DesignTokens {
+    /// Low-contrast background behind brass selection text and outlines.
+    pub fn brass_tint(&self) -> Color32 {
+        self.bg_deck.lerp_to_gamma(self.brass_sight, 0.14)
+    }
+
     /// The Astrometric palette. The only place in the
     /// crate where `Color32::from_rgb` literals may exist.
     pub const fn astrometric() -> Self {
         Self {
             bg_abyss: Color32::from_rgb(0x07, 0x0A, 0x10),
-            bg_deck: Color32::from_rgb(0x0D, 0x11, 0x17),
+            bg_deck: Color32::from_rgb(0x0D, 0x12, 0x1B),
             bg_panel: Color32::from_rgb(0x12, 0x19, 0x26),
             bg_card: Color32::from_rgb(0x17, 0x1F, 0x2C),
             bg_card_elevated: Color32::from_rgb(0x18, 0x22, 0x33),
