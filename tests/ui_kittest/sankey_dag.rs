@@ -264,12 +264,31 @@ fn industry_view_structural_contract_at_both_viewports() {
             texts.iter().any(|t| t.contains(sankey_dag::SANKEY_HEADING)),
             "flow heading not painted at {size:?}"
         );
-        for expected in ["x 1,596", "5.75 ISK", "100%", "Quote needed", "Build"] {
+        for expected in [
+            "Stocked",
+            "Deficit",
+            "Output",
+            "x 1,596",
+            "5.75 ISK",
+            "100%",
+            "In Pantry",
+            "Deficit · 1 needed",
+            "2 direct inputs",
+            "Build",
+        ] {
             assert!(
                 texts.iter().any(|text| text == expected),
                 "canvas readout {expected:?} not painted at {size:?} in {texts:?}"
             );
         }
+        assert_eq!(
+            texts
+                .iter()
+                .filter(|text| text.as_str() == "Quote needed")
+                .count(),
+            1,
+            "the unpriced net profit must remain explicit"
+        );
         assert!(texts
             .iter()
             .any(|text| text == "Self-Harmonizing Power Core"));
@@ -297,6 +316,8 @@ fn industry_view_structural_contract_at_both_viewports() {
         };
         let pane_clip = text_clip("Industry jobs");
         text_clip("4 jobs loaded, 3 in progress.");
+        text_clip("Blueprints · 4");
+        text_clip("Calculators");
         let ribbon_colors = [TOKENS.positive, TOKENS.danger, TOKENS.brass_sight];
         let ribbons: Vec<_> = shapes
             .iter()
@@ -313,12 +334,32 @@ fn industry_view_structural_contract_at_both_viewports() {
             assert!(ribbons.iter().any(|ribbon| ribbon.0 == color));
         }
         let canvas_clip = ribbons[0].1;
+        let node_title_y = |label: &str| {
+            shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text)
+                        if text.galley.text() == label
+                            && canvas_clip.contains(text.visual_bounding_rect().center()) =>
+                    {
+                        Some(text.pos.y)
+                    }
+                    _ => None,
+                })
+                .expect("node title in flow canvas")
+        };
+        assert!((node_title_y("Small Blaster Battery") - node_title_y("Mexallon")).abs() <= 1.0);
         let share = canvas_clip.height() / pane_clip.height();
         assert!(
             (0.72..=0.77).contains(&share),
             "canvas takes {:.0}% of pane height at {size:?}",
             share * 100.0
         );
+        harness.get_by_label("Blueprints · 4").click();
+        harness.run_steps(3);
+        assert!(harness::painter_texts(&harness.output().shapes)
+            .iter()
+            .any(|text| text == "4 blueprints loaded (2 originals, 2 copies)."));
     }
 }
 

@@ -431,6 +431,8 @@ pub struct NodeDisplay {
     pub bottleneck: bool,
     /// Unit buy VWAP label or `Market Quote Needed`.
     pub quote_label: String,
+    /// Pantry or bill-of-materials readout when the Industry card has no unit price.
+    pub material_detail: String,
 }
 
 /// Build the per-node display map. `pantry_available` is `None`
@@ -465,16 +467,10 @@ pub fn build_node_display(
             }
             None => payload.kind == DagNodeKind::RawMaterial,
         };
-        let coverage = if show_ring {
-            pantry_available.and_then(|available| {
-                coverage_fraction(
-                    available.get(&payload.type_id).copied().unwrap_or(0),
-                    payload.quantity_required,
-                )
-            })
-        } else {
-            None
-        };
+        let stock = pantry_available
+            .filter(|_| show_ring)
+            .map(|available| available.get(&payload.type_id).copied().unwrap_or(0).max(0));
+        let coverage = stock.and_then(|have| coverage_fraction(have, payload.quantity_required));
         let mode = if Some(payload.type_id) == root_type_id {
             NodeMode::Output
         } else {
@@ -497,6 +493,22 @@ pub fn build_node_display(
             Some(unit) => format!("{}/unit", widgets::format_isk(unit)),
             None => MARKET_QUOTE_NEEDED_LABEL.to_string(),
         };
+        let material_detail = if let Some(have) = stock {
+            let missing = payload.quantity_required.saturating_sub(have);
+            if missing > 0 {
+                format!("Deficit · {} needed", widgets::format_count(missing))
+            } else {
+                "In Pantry".into()
+            }
+        } else if show_ring {
+            "Stock unavailable".into()
+        } else {
+            match graph.edges_directed(node, Direction::Incoming).count() {
+                0 => "Recipe input".into(),
+                1 => "1 direct input".into(),
+                inputs => format!("{} direct inputs", widgets::format_count(inputs as i64)),
+            }
+        };
         display.insert(
             payload.type_id,
             NodeDisplay {
@@ -512,6 +524,7 @@ pub fn build_node_display(
                 coverage,
                 bottleneck: show_ring && is_bottleneck(coverage),
                 quote_label,
+                material_detail,
             },
         );
     }
@@ -898,12 +911,12 @@ impl SankeyViewer<'_> {
                     }
                 }
             });
-            let quote = if shown.quote_label == MARKET_QUOTE_NEEDED_LABEL {
-                "Quote needed"
+            let detail = if shown.quote_label == MARKET_QUOTE_NEEDED_LABEL {
+                &shown.material_detail
             } else {
                 shown.quote_label.trim_end_matches("/unit")
             };
-            ui.label(widgets::numeric_text(quote).color(TOKENS.text_muted))
+            ui.label(widgets::numeric_text(detail).color(TOKENS.text_muted))
                 .on_hover_text(&shown.quote_label);
             if shown.toggleable {
                 ui.horizontal(|ui| {
@@ -1388,11 +1401,23 @@ pub fn show_with_height(
     let revision = canvas.layout_cache.revision();
     let mut ribbon_style = RibbonStyle::from_tokens();
     if industry {
-        // Align ranks to the same rows even when they contain different numbers of cards.
+        // When a rank is centered between rows, keep components above the
+        // midpoint and land the output below it. Both sit on the input grid.
         let row_pitch = spacing.node_height + spacing.layer_gap;
         let top = -layout.height / 2.0;
+        let output_rank = layout
+            .placements
+            .iter()
+            .find(|node| Some(graph[node.node].type_id) == root_type_id)
+            .map(|node| node.rank);
         for node in &mut layout.placements {
-            node.y = top + ((node.y - top) / row_pitch).floor() * row_pitch;
+            let row = (node.y - top) / row_pitch;
+            let row = if Some(node.rank) == output_rank {
+                row.round()
+            } else {
+                row.floor()
+            };
+            node.y = top + row * row_pitch;
         }
         ribbon_style.min_width *= 2.0;
         ribbon_style.route_skipped_ranks = true;
@@ -1569,6 +1594,7 @@ mod tests {
                 coverage: Some(0.1),
                 bottleneck: true,
                 quote_label: "1.00 ISK".to_string(),
+                material_detail: "Deficit · 90 needed".to_string(),
             },
         );
         let highlighted: HashSet<i64> = [34].into_iter().collect();

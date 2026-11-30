@@ -80,13 +80,7 @@ fn starmap_view_structural_contract_at_both_viewports() {
         );
 
         let labels = harness::painter_texts(&harness.output().shapes);
-        for name in [
-            "Turnur",
-            "Jita",
-            "Wormhole subway",
-            "Thera",
-            "6 verified hops",
-        ] {
+        for name in ["Turnur", "Jita", "Wormhole subway", "6 verified hops"] {
             assert!(
                 labels.iter().any(|label| label == name),
                 "{name} missing at {size:?}"
@@ -132,6 +126,59 @@ fn starmap_view_structural_contract_at_both_viewports() {
         let sphere = starmap.cached_spheres[0].center_radius;
         assert_eq!(&sphere[..3], &origin.position_ly().to_array());
         assert!(sphere[3] > 0.0);
+
+        let cards: Vec<_> = harness
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(card)
+                    if card.fill == TOKENS.bg_deck
+                        && card.stroke.width == TOKENS.starmap_border_stroke
+                        && card.rect.top() > canvas.bottom()
+                        && clipped.clip_rect.expand(0.5).contains_rect(card.rect) =>
+                {
+                    Some(card.rect)
+                }
+                _ => None,
+            })
+            .collect();
+        let expected_cards = if size.0 == 1440.0 { 5 } else { 4 };
+        assert_eq!(cards.len(), expected_cards, "visible hop cards at {size:?}");
+        let first = cards[0];
+        for card in &cards[1..] {
+            assert_eq!(card.y_range(), first.y_range(), "hop card alignment");
+            assert!((card.width() - first.width()).abs() <= 0.5);
+        }
+        let effect = harness
+            .output()
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Cataclysmic Variable 3" => {
+                    assert!(!text.galley.elided);
+                    Some(text.galley.rect.translate(text.pos.to_vec2()))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing J001348 effect at {size:?}"));
+        assert!(cards.iter().any(|card| card.contains_rect(effect)));
+
+        harness.event(egui::Event::PointerMoved(first.center()));
+        harness.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(-size.0, 0.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run_steps(3);
+        assert!(
+            harness::painter_texts(&harness.output().shapes)
+                .iter()
+                .any(|label| label == "Thera"),
+            "last hop card is unreachable at {size:?}"
+        );
     }
 }
 

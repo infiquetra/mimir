@@ -497,24 +497,72 @@ fn wormhole_strip(ui: &mut egui::Ui, state: &AppState) {
         });
     });
     let connector_width = TOKENS.typography.small;
+    let connector_gap = TOKENS.strip_connector_width;
     let card_margin = egui::Margin::symmetric(6, 6);
     let card_stroke = egui::Stroke::new(TOKENS.starmap_border_stroke, TOKENS.stroke_hairline);
-    let join_width = connector_width + 2.0 * TOKENS.strip_connector_width;
-    let card_width = ((ui.available_width() - join_width * connectors.len() as f32)
-        / nodes.len() as f32
-        - card_margin.sum().x
-        - 2.0 * card_stroke.width)
-        .max(TOKENS.typography.small * 5.0);
+    let join_width = connector_width + 2.0 * connector_gap;
+    let labels: Vec<_> = nodes
+        .iter()
+        .map(|node| {
+            let band = match node.band {
+                SecurityBand::High => TOKENS.sec_high,
+                SecurityBand::Low => TOKENS.sec_low,
+                SecurityBand::Null => TOKENS.sec_null,
+                SecurityBand::Wormhole => TOKENS.sec_wh,
+            };
+            let class = if node.class_label == node.system_name {
+                "Hub"
+            } else {
+                &node.class_label
+            };
+            let (detail, detail_color) = if node.eol {
+                ("Under 4h", TOKENS.warning)
+            } else {
+                (node.effect_label.as_str(), TOKENS.text_muted)
+            };
+            [
+                egui::RichText::new(&node.system_name).strong(),
+                egui::RichText::new(class)
+                    .font(TOKENS.typography.small_font())
+                    .color(band),
+                egui::RichText::new(detail)
+                    .font(TOKENS.typography.small_font())
+                    .color(detail_color),
+            ]
+            .map(|text| {
+                egui::WidgetText::from(text).into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Extend),
+                    f32::INFINITY,
+                    egui::FontSelection::Default,
+                )
+            })
+        })
+        .collect();
+    // Keep every text row on one line and let overflow scroll as a single chain.
+    let min_card_width = labels
+        .iter()
+        .flatten()
+        .map(|label| label.size().x)
+        .fold(TOKENS.typography.small * 5.0, f32::max)
+        .ceil();
+    let frame_width = card_margin.sum().x + 2.0 * card_stroke.width;
+    let width_with_connector = ui.available_width() + join_width;
+    let cards_that_fit =
+        (width_with_connector / (min_card_width + frame_width + join_width)) as usize;
+    let visible_cards = nodes.len().min(cards_that_fit.clamp(1, 5));
+    let card_width = (width_with_connector / visible_cards as f32 - join_width - frame_width)
+        .max(min_card_width);
     egui::ScrollArea::horizontal()
         .id_salt("starmap_subway")
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = TOKENS.strip_connector_width;
-                for (index, node) in nodes.iter().enumerate() {
+                ui.spacing_mut().item_spacing.x = connector_gap;
+                for (index, (node, labels)) in nodes.iter().zip(labels).enumerate() {
                     if index > 0 {
                         let expiring = connectors.get(index - 1).is_some_and(|leg| leg.eol);
                         let (line, response) = ui.allocate_exact_size(
-                            egui::vec2(TOKENS.typography.small, TOKENS.strip_connector_width),
+                            egui::vec2(connector_width, connector_gap),
                             egui::Sense::hover(),
                         );
                         let x = |fraction: f32| {
@@ -537,12 +585,6 @@ fn wormhole_strip(ui: &mut egui::Ui, state: &AppState) {
                             response.on_hover_text("Verified wormhole connection");
                         }
                     }
-                    let band = match node.band {
-                        SecurityBand::High => TOKENS.sec_high,
-                        SecurityBand::Low => TOKENS.sec_low,
-                        SecurityBand::Null => TOKENS.sec_null,
-                        SecurityBand::Wormhole => TOKENS.sec_wh,
-                    };
                     egui::Frame::new()
                         .fill(TOKENS.bg_deck)
                         .stroke(card_stroke)
@@ -551,34 +593,9 @@ fn wormhole_strip(ui: &mut egui::Ui, state: &AppState) {
                         .show(ui, |ui| {
                             ui.vertical(|ui| {
                                 ui.set_width(card_width);
-                                ui.label(egui::RichText::new(&node.system_name).strong());
-                                let class = if node.class_label == node.system_name {
-                                    "Hub"
-                                } else {
-                                    &node.class_label
-                                };
-                                ui.label(
-                                    egui::RichText::new(class)
-                                        .font(TOKENS.typography.small_font())
-                                        .color(band),
-                                );
-                                let detail = if node.eol {
-                                    "Under 4h"
-                                } else {
-                                    &node.effect_label
-                                };
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(detail)
-                                            .font(TOKENS.typography.small_font())
-                                            .color(if node.eol {
-                                                TOKENS.warning
-                                            } else {
-                                                TOKENS.text_muted
-                                            }),
-                                    )
-                                    .truncate(),
-                                );
+                                for label in labels {
+                                    ui.label(label);
+                                }
                             })
                         })
                         .response

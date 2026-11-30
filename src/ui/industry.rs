@@ -415,21 +415,19 @@ fn show_jobs_section(
                 widgets::format_count(counts.total as i64),
                 widgets::format_count(counts.in_progress as i64)
             );
-            ui.horizontal_wrapped(|ui| {
-                let jobs = ui.menu_button("Industry jobs", |ui| {
-                    egui::ScrollArea::vertical()
-                        .max_height(320.0)
-                        .show(ui, |ui| show_job_rows(ui, &rows, data.truncated, now));
-                });
-                if jobs.response.clicked() && jobs.inner.is_some() {
-                    tracing::debug!("[INDUSTRY] opened job details");
-                }
-                ui.label(summary);
-                if data.truncated {
-                    ui.label(egui::RichText::new("Partial list").color(TOKENS.warning))
-                        .on_hover_text("Counts cover the pages of jobs loaded so far.");
-                }
+            let jobs = ui.menu_button("Industry jobs", |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(320.0)
+                    .show(ui, |ui| show_job_rows(ui, &rows, data.truncated, now));
             });
+            if jobs.response.clicked() && jobs.inner.is_some() {
+                tracing::debug!("[INDUSTRY] opened job details");
+            }
+            ui.label(summary);
+            if data.truncated {
+                ui.label(egui::RichText::new("Partial list").color(TOKENS.warning))
+                    .on_hover_text("Counts cover the pages of jobs loaded so far.");
+            }
         }
     }
 }
@@ -488,7 +486,38 @@ fn show_blueprints_section(
     resolver: &NameResolver,
     panel_shown: bool,
 ) {
-    ui.heading("Blueprints");
+    let caption = match blueprints {
+        Ok(data) => format!(
+            "Blueprints · {}{}",
+            widgets::format_count(data.blueprints.len() as i64),
+            if data.truncated { "+" } else { "" }
+        ),
+        Err(_) => "Blueprints · unavailable".into(),
+    };
+    let button = ui.button(caption);
+    let mut popup =
+        egui::Popup::menu(&button).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    if state.focus_search
+        && state.view == View::Industry
+        && blueprints
+            .as_ref()
+            .is_ok_and(|data| !data.blueprints.is_empty())
+    {
+        popup = popup.open_memory(egui::SetOpenCommand::Bool(true));
+    }
+    popup.show(|ui| {
+        ui.set_width(360.0);
+        show_blueprint_details(ui, state, blueprints, resolver, panel_shown);
+    });
+}
+
+fn show_blueprint_details(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    blueprints: &crate::app::state::SectionResult<BlueprintsData>,
+    resolver: &NameResolver,
+    panel_shown: bool,
+) {
     match blueprints {
         Err(error) => section_error_label(ui, "blueprints", error, panel_shown),
         Ok(data) => {
@@ -1494,7 +1523,25 @@ fn show_production_chain_calculator(
         state.industry_chain_selected_type_id = Some(DEMO_PRODUCTION_PRODUCT);
         tracing::debug!("[INDUSTRY] selected the bundled demo production product");
     }
-    widgets::section_title(ui, sankey_dag::SANKEY_HEADING);
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), 0.0),
+        egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+        |ui| {
+            widgets::section_title(ui, sankey_dag::SANKEY_HEADING);
+            ui.add_space(TOKENS.spacing_item_x);
+            for (label, color) in [
+                ("Stocked", TOKENS.positive),
+                ("Deficit", TOKENS.danger),
+                ("Output", TOKENS.brass_sight),
+            ] {
+                ui.label(
+                    egui::RichText::new(label)
+                        .font(TOKENS.typography.small_font())
+                        .color(color),
+                );
+            }
+        },
+    );
     ui.horizontal_wrapped(|ui| {
         ui.horizontal(|ui| show_product_picker(ui, state, industry_data, fitting_types));
         for (label, draft, width) in [
@@ -1612,6 +1659,30 @@ pub fn show(
     widgets::mode_notice(ui, state.demo, state.offline);
     show_production_chain_calculator(ui, state, resolver, industry_data, fitting_types);
 
+    let calculators = |ui: &mut egui::Ui, state: &mut AppState| {
+        let button = ui.button("Calculators");
+        egui::Popup::menu(&button)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.set_width(460.0);
+                egui::ScrollArea::vertical()
+                    .max_height(360.0)
+                    .show(ui, |ui| {
+                        egui::CollapsingHeader::new(INVENTION_CALCULATOR_HEADING)
+                            .show(ui, |ui| show_invention_calculator(ui, state));
+                        egui::CollapsingHeader::new(REACTION_CALCULATOR_HEADING).show(ui, |ui| {
+                            show_reaction_calculator(
+                                ui,
+                                state,
+                                resolver,
+                                industry_data,
+                                fitting_types,
+                            );
+                        });
+                    });
+            });
+    };
+
     // --- Active character Jobs & Blueprints below the flow ---
     if state.active_character().is_none() {
         widgets::card(ui, widgets::no_character_panel);
@@ -1643,32 +1714,24 @@ pub fn show(
                     });
                 }
                 widgets::card(ui, |ui| {
-                    show_jobs_section(ui, &bundle.jobs, resolver, panel_shown, state.now_utc());
+                    ui.horizontal_wrapped(|ui| {
+                        show_jobs_section(ui, &bundle.jobs, resolver, panel_shown, state.now_utc());
+                        show_blueprints_section(
+                            ui,
+                            state,
+                            &bundle.blueprints,
+                            resolver,
+                            panel_shown,
+                        );
+                        calculators(ui, state);
+                    });
                 });
-                widgets::card(ui, |ui| {
-                    show_blueprints_section(ui, state, &bundle.blueprints, resolver, panel_shown);
-                });
+                return;
             }
         }
     }
 
-    // --- Offline Calculators below ---
-    ui.add_space(4.0);
-    widgets::section_title(ui, "Industry Calculators");
-    widgets::card(ui, |ui| {
-        egui::CollapsingHeader::new(INVENTION_CALCULATOR_HEADING)
-            .default_open(false)
-            .show(ui, |ui| {
-                show_invention_calculator(ui, state);
-            });
-    });
-    widgets::card(ui, |ui| {
-        egui::CollapsingHeader::new(REACTION_CALCULATOR_HEADING)
-            .default_open(false)
-            .show(ui, |ui| {
-                show_reaction_calculator(ui, state, resolver, industry_data, fitting_types);
-            });
-    });
+    calculators(ui, state);
 }
 
 #[cfg(test)]
