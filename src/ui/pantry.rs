@@ -474,7 +474,14 @@ fn readiness_panel(ui: &mut egui::Ui, state: &AppState, resolver: &NameResolver)
 /// bottleneck nodes on the Sankey canvas. All rendered text
 /// is resolved names and solver figures — zero raw ids.
 pub(crate) fn advisor_panel(ui: &mut egui::Ui, state: &mut AppState) {
-    widgets::card(ui, |ui| {
+    let mut frame = widgets::card_frame().fill(TOKENS.bg_deck);
+    frame.stroke.color = TOKENS.bg_deck;
+    // Put the section gap outside the advisor so the action stays grouped
+    // with its heading and the stockpile starts on the next rail row.
+    frame.outer_margin.bottom = TOKENS.spacing_item_y as i8;
+    frame.inner_margin.bottom -= frame.outer_margin.bottom;
+    frame.show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
         ui.horizontal(|ui| {
             widgets::section_title(ui, "AI Pantry Advisor");
             if state.demo {
@@ -506,7 +513,11 @@ pub(crate) fn advisor_panel(ui: &mut egui::Ui, state: &mut AppState) {
         let can_generate = !state.pantry_advisor.in_flight;
         ui.horizontal_wrapped(|ui| {
             if ui
-                .add_enabled(can_generate, egui::Button::new("Generate advice"))
+                .add_enabled(
+                    can_generate,
+                    egui::Button::new(egui::RichText::new("Generate advice").color(TOKENS.cyan_telemetry))
+                        .frame(false),
+                )
                 .on_hover_text(
                     if state.demo { "Generate a recommendation from the offline solver snapshot." } else { "Send item names and counts from the solver snapshot to your configured endpoint." },
                 )
@@ -709,7 +720,14 @@ pub fn show(
         );
         return;
     }
-    widgets::card(ui, |ui| stockpile_table(ui, state, resolver, cache));
+    egui::Frame::new()
+        .fill(TOKENS.bg_deck)
+        .corner_radius(TOKENS.radius_card)
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            stockpile_table(ui, state, resolver, cache);
+        });
 }
 
 fn stockpile_table(
@@ -740,8 +758,8 @@ fn stockpile_table(
                 short_location(&bucket.display_name),
                 widgets::format_count(bucket.total_quantity)
             );
-            // Wrap whole chips to another row. Only a single name longer than
-            // the rail needs to be truncated inside its own chip.
+            // Wrap whole location chips, allowing an unusually long name to
+            // truncate within its chip.
             let text = egui::WidgetText::from(
                 egui::RichText::new(caption)
                     .font(TOKENS.typography.small_font())
@@ -755,7 +773,7 @@ fn stockpile_table(
             );
             ui.add(
                 egui::Button::new(galley)
-                    .fill(TOKENS.bg_card_elevated)
+                    .fill(TOKENS.bg_panel)
                     .stroke(egui::Stroke::NONE)
                     .corner_radius(TOKENS.radius_control)
                     .sense(egui::Sense::hover()),

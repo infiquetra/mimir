@@ -228,7 +228,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, data: Option<StarMapData<'_
         );
     }
 
-    let canvas_height = (pane_height * 0.70).max(TOKENS.strip_height);
+    // Leave room for the hop cards and jump controls on shorter windows.
+    let canvas_height = (pane_height * 0.70)
+        .min(pane_height - TOKENS.strip_height - 78.0)
+        .max(TOKENS.strip_height);
     let canvas_rect = egui::Rect::from_min_size(
         ui.cursor().min,
         egui::vec2(ui.available_width(), canvas_height),
@@ -266,8 +269,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, data: Option<StarMapData<'_
         select_and_center(state, graph, index);
     }
 
-    wormhole_strip(ui, state);
-    planner_card(ui, state, graph, data.picker, sphere_origin);
+    widgets::card(ui, |ui| wormhole_strip(ui, state));
+    widgets::card(ui, |ui| {
+        planner_card(ui, state, graph, data.picker, sphere_origin)
+    });
     waypoint_reauthorize_panel(ui, state);
     if state.starmap.selected_system_id.is_some() {
         selected_card(ui, state, graph);
@@ -475,16 +480,36 @@ fn wormhole_strip(ui: &mut egui::Ui, state: &AppState) {
             .collect();
         super::exploration::ordered_chain(&local, &public, reference, now)
     });
+    let Some((nodes, connectors)) = chain.filter(|(nodes, _)| !nodes.is_empty()) else {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("Wormhole subway");
+            ui.colored_label(TOKENS.text_muted, "No charted chain");
+        });
+        return;
+    };
+    ui.horizontal(|ui| {
+        widgets::section_title(ui, "Wormhole subway");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                widgets::numeric_text(format!("{} verified hops", connectors.len()))
+                    .color(TOKENS.text_muted),
+            );
+        });
+    });
+    let connector_width = TOKENS.typography.small;
+    let card_margin = egui::Margin::symmetric(6, 6);
+    let card_stroke = egui::Stroke::new(TOKENS.starmap_border_stroke, TOKENS.stroke_hairline);
+    let join_width = connector_width + 2.0 * TOKENS.strip_connector_width;
+    let card_width = ((ui.available_width() - join_width * connectors.len() as f32)
+        / nodes.len() as f32
+        - card_margin.sum().x
+        - 2.0 * card_stroke.width)
+        .max(TOKENS.typography.small * 5.0);
     egui::ScrollArea::horizontal()
         .id_salt("starmap_subway")
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.strong("Wormhole subway");
-                ui.separator();
-                let Some((nodes, connectors)) = chain.filter(|(nodes, _)| !nodes.is_empty()) else {
-                    ui.colored_label(TOKENS.text_muted, "No charted chain");
-                    return;
-                };
+                ui.spacing_mut().item_spacing.x = TOKENS.strip_connector_width;
                 for (index, node) in nodes.iter().enumerate() {
                     if index > 0 {
                         let expiring = connectors.get(index - 1).is_some_and(|leg| leg.eol);
@@ -518,18 +543,51 @@ fn wormhole_strip(ui: &mut egui::Ui, state: &AppState) {
                         SecurityBand::Null => TOKENS.sec_null,
                         SecurityBand::Wormhole => TOKENS.sec_wh,
                     };
-                    ui.label(
-                        egui::RichText::new(&node.system_name)
-                            .font(TOKENS.typography.small_font())
-                            .color(TOKENS.text_primary),
-                    )
-                    .on_hover_text(format!("{} · {}", node.class_label, node.effect_label));
-                    let (dot, _) = ui.allocate_exact_size(
-                        egui::Vec2::splat(TOKENS.starmap_star_size_px),
-                        egui::Sense::hover(),
-                    );
-                    ui.painter()
-                        .circle_filled(dot.center(), dot.width() * 0.5, band);
+                    egui::Frame::new()
+                        .fill(TOKENS.bg_deck)
+                        .stroke(card_stroke)
+                        .corner_radius(TOKENS.radius_control)
+                        .inner_margin(card_margin)
+                        .show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(card_width);
+                                ui.label(egui::RichText::new(&node.system_name).strong());
+                                let class = if node.class_label == node.system_name {
+                                    "Hub"
+                                } else {
+                                    &node.class_label
+                                };
+                                ui.label(
+                                    egui::RichText::new(class)
+                                        .font(TOKENS.typography.small_font())
+                                        .color(band),
+                                );
+                                let detail = if node.eol {
+                                    "Under 4h"
+                                } else {
+                                    &node.effect_label
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(detail)
+                                            .font(TOKENS.typography.small_font())
+                                            .color(if node.eol {
+                                                TOKENS.warning
+                                            } else {
+                                                TOKENS.text_muted
+                                            }),
+                                    )
+                                    .truncate(),
+                                );
+                            })
+                        })
+                        .response
+                        .on_hover_text(format!(
+                            "{} · {}\nJump mass: {}",
+                            node.class_label,
+                            node.effect_label,
+                            node.mass.label()
+                        ));
                 }
             });
         });

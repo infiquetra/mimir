@@ -139,6 +139,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
         }
         egui::ScrollArea::vertical()
             .id_salt("intel_feed_scroll")
+            .max_height(ui.clip_rect().height() * 0.44)
             .show(ui, |ui| {
                 for entry in shown {
                     ui.separator();
@@ -146,6 +147,62 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
                 }
             });
     });
+    widgets::card(ui, |ui| campaign_pulse(ui, state, now_unix));
+}
+
+fn campaign_pulse(ui: &mut egui::Ui, state: &AppState, now_unix: i64) {
+    widgets::section_title(ui, "Campaign pulse");
+    let Some(snapshot) = &state.campaigns.snapshot else {
+        ui.label(if state.campaigns.last_error.is_some() {
+            "Campaign data unavailable"
+        } else {
+            "Awaiting campaign data"
+        });
+        return;
+    };
+    let graph = crate::starmap::UniverseGraph::shared_bundled();
+    let frontlines = snapshot.top_contested(3);
+    if frontlines.is_empty() {
+        ui.label("No contested systems");
+    }
+    for system in frontlines {
+        let name = graph
+            .as_ref()
+            .and_then(|g| g.index_of(system.solar_system_id).and_then(|i| g.node(i)))
+            .map_or("Unknown Location", |node| node.name.as_str());
+        let ratio = system.victory_ratio();
+        ui.horizontal(|ui| {
+            ui.strong(name);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    widgets::numeric_text(format!("{:.0}% contested", ratio * 100.0))
+                        .color(TOKENS.brass_sight),
+                );
+            });
+        });
+        ui.add(
+            egui::ProgressBar::new(ratio as f32)
+                .desired_width(ui.available_width())
+                .desired_height(TOKENS.strip_connector_width)
+                .fill(TOKENS.brass_sight),
+        )
+        .on_hover_text(crate::campaigns::faction_name(system.occupier_faction_id));
+    }
+    let count = snapshot.sov_campaigns.len();
+    ui.label(format!(
+        "{count} sovereignty {}",
+        if count == 1 { "campaign" } else { "campaigns" }
+    ));
+    let status = if state.campaigns.last_error.is_some() {
+        "Last refresh failed".to_owned()
+    } else {
+        crate::campaigns::staleness_label(now_unix, snapshot.fetched_at_unix)
+    };
+    ui.label(
+        egui::RichText::new(status)
+            .font(TOKENS.typography.small_font())
+            .color(TOKENS.text_muted),
+    );
 }
 
 fn feed_row(ui: &mut egui::Ui, entry: &FeedEntry, now_unix: i64) {

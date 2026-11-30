@@ -80,12 +80,52 @@ fn starmap_view_structural_contract_at_both_viewports() {
         );
 
         let labels = harness::painter_texts(&harness.output().shapes);
-        for name in ["Turnur", "Jita", "Wormhole subway", "Thera"] {
+        for name in [
+            "Turnur",
+            "Jita",
+            "Wormhole subway",
+            "Thera",
+            "6 verified hops",
+        ] {
             assert!(
                 labels.iter().any(|label| label == name),
                 "{name} missing at {size:?}"
             );
         }
+        let mut callouts = Vec::new();
+        for name in ["Amarr", "Ahbazon", "Tama", "Vard", "Turnur"] {
+            let bounds = harness
+                .output()
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text)
+                        if text.galley.text() == name && canvas.contains(text.pos) =>
+                    {
+                        Some(text.galley.rect.translate(text.pos.to_vec2()))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing map callout for {name} at {size:?}"));
+            assert!(
+                callouts
+                    .iter()
+                    .all(|prior| !bounds.expand(TOKENS.spacing_item_x).intersects(*prior)),
+                "crowded map callout for {name} at {size:?}"
+            );
+            callouts.push(bounds);
+        }
+        assert!(
+            harness
+                .output()
+                .shapes
+                .iter()
+                .any(|clipped| matches!(&clipped.shape,
+            egui::Shape::Path(path) if path.closed && path.points.len() >= 32
+                && path.stroke.color == egui::epaint::ColorMode::Solid(TOKENS.cyan_telemetry)
+                && canvas.contains_rect(egui::Rect::from_points(&path.points)))),
+            "missing visible jump range rim at {size:?}"
+        );
         let starmap = &harness.state().state.starmap;
         assert!(starmap.origin_system_id.is_none());
         assert_eq!(starmap.cached_spheres.len(), 1);

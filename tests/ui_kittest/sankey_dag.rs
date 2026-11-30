@@ -270,6 +270,9 @@ fn industry_view_structural_contract_at_both_viewports() {
                 "canvas readout {expected:?} not painted at {size:?} in {texts:?}"
             );
         }
+        assert!(texts
+            .iter()
+            .any(|text| text == "Self-Harmonizing Power Core"));
         assert!(texts.iter().any(|t| t == "Methodology"));
         assert!(!texts
             .iter()
@@ -294,25 +297,25 @@ fn industry_view_structural_contract_at_both_viewports() {
         };
         let pane_clip = text_clip("Industry jobs");
         text_clip("4 jobs loaded, 3 in progress.");
-        let ribbon_colors = [TOKENS.cyan_telemetry, TOKENS.negative]
-            .map(|color| color.gamma_multiply(TOKENS.sankey_ribbon_gamma));
-        let canvas_clip = shapes
+        let ribbon_colors = [TOKENS.positive, TOKENS.danger, TOKENS.brass_sight];
+        let ribbons: Vec<_> = shapes
             .iter()
-            .find_map(|shape| match &shape.shape {
-                egui::Shape::Mesh(mesh)
-                    if mesh
-                        .vertices
-                        .first()
-                        .is_some_and(|v| ribbon_colors.contains(&v.color)) =>
-                {
-                    Some(shape.clip_rect)
-                }
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Mesh(mesh) => mesh.vertices.first().and_then(|vertex| {
+                    ribbon_colors
+                        .contains(&vertex.color)
+                        .then_some((vertex.color, shape.clip_rect))
+                }),
                 _ => None,
             })
-            .expect("throughput ribbons are painted on the demo canvas");
+            .collect();
+        for color in ribbon_colors {
+            assert!(ribbons.iter().any(|ribbon| ribbon.0 == color));
+        }
+        let canvas_clip = ribbons[0].1;
         let share = canvas_clip.height() / pane_clip.height();
         assert!(
-            (0.65..=0.75).contains(&share),
+            (0.72..=0.77).contains(&share),
             "canvas takes {:.0}% of pane height at {size:?}",
             share * 100.0
         );

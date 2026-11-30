@@ -397,62 +397,86 @@ fn show_jobs_section(
     panel_shown: bool,
     now: chrono::DateTime<chrono::Utc>,
 ) {
-    ui.heading("Industry jobs");
     match jobs {
-        Err(error) => section_error_label(ui, "industry jobs", error, panel_shown),
+        Err(error) => {
+            ui.heading("Industry jobs");
+            section_error_label(ui, "industry jobs", error, panel_shown);
+        }
         Ok(data) => {
             let rows = industry_job_rows(&data.jobs, resolver);
             if rows.is_empty() {
+                ui.heading("Industry jobs");
                 ui.label("No industry jobs for this character.");
                 return;
             }
             let counts = job_counts(&rows);
-            ui.label(format!(
+            let summary = format!(
                 "{} jobs loaded, {} in progress.",
                 widgets::format_count(counts.total as i64),
                 widgets::format_count(counts.in_progress as i64)
-            ));
-            if data.truncated {
-                ui.label("Showing the first pages of jobs only; counts cover the jobs loaded.");
-            }
-            for row in &rows {
-                ui.separator();
-                ui.label(format!("{} \u{2014} {}", row.type_name, row.activity_label));
-                ui.label(format!("Status: {}", row.status_label));
-                match row.successful_runs {
-                    Some(successful) => ui.label(format!(
-                        "Runs: {} ({} successful)",
-                        widgets::format_count(row.runs),
-                        widgets::format_count(successful)
-                    )),
-                    None => ui.label(format!("Runs: {}", widgets::format_count(row.runs))),
-                };
-                ui.label(format!("Facility: {}", row.facility_name));
-                if row.in_progress {
-                    if !row.end_date.is_empty() {
-                        ui.label(format!(
-                            "Ends: {} ({})",
-                            widgets::format_date_short(&row.end_date),
-                            widgets::countdown_label(Some(&row.end_date), now)
-                        ));
-                        let span_known = widgets::parse_esi_date(&row.start_date).is_some()
-                            && widgets::parse_esi_date(&row.end_date).is_some();
-                        if span_known {
-                            let fraction = widgets::progress_fraction(
-                                Some(&row.start_date),
-                                Some(&row.end_date),
-                                now,
-                            );
-                            ui.add(egui::ProgressBar::new(fraction));
-                        }
-                    }
-                } else if !row.end_date.is_empty() {
-                    ui.label(format!(
-                        "Ended: {}",
-                        widgets::format_date_short(&row.end_date)
-                    ));
+            );
+            ui.horizontal_wrapped(|ui| {
+                let jobs = ui.menu_button("Industry jobs", |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(320.0)
+                        .show(ui, |ui| show_job_rows(ui, &rows, data.truncated, now));
+                });
+                if jobs.response.clicked() && jobs.inner.is_some() {
+                    tracing::debug!("[INDUSTRY] opened job details");
                 }
+                ui.label(summary);
+                if data.truncated {
+                    ui.label(egui::RichText::new("Partial list").color(TOKENS.warning))
+                        .on_hover_text("Counts cover the pages of jobs loaded so far.");
+                }
+            });
+        }
+    }
+}
+
+fn show_job_rows(
+    ui: &mut egui::Ui,
+    rows: &[IndustryJobRow],
+    truncated: bool,
+    now: chrono::DateTime<chrono::Utc>,
+) {
+    if truncated {
+        ui.label("Showing the first pages of jobs only; counts cover the jobs loaded.");
+    }
+    for row in rows {
+        ui.separator();
+        ui.label(format!("{} — {}", row.type_name, row.activity_label));
+        ui.label(format!("Status: {}", row.status_label));
+        match row.successful_runs {
+            Some(successful) => ui.label(format!(
+                "Runs: {} ({} successful)",
+                widgets::format_count(row.runs),
+                widgets::format_count(successful)
+            )),
+            None => ui.label(format!("Runs: {}", widgets::format_count(row.runs))),
+        };
+        ui.label(format!("Facility: {}", row.facility_name));
+        if row.end_date.is_empty() {
+            continue;
+        }
+        if row.in_progress {
+            ui.label(format!(
+                "Ends: {} ({})",
+                widgets::format_date_short(&row.end_date),
+                widgets::countdown_label(Some(&row.end_date), now)
+            ));
+            let span_known = widgets::parse_esi_date(&row.start_date).is_some()
+                && widgets::parse_esi_date(&row.end_date).is_some();
+            if span_known {
+                let fraction =
+                    widgets::progress_fraction(Some(&row.start_date), Some(&row.end_date), now);
+                ui.add(egui::ProgressBar::new(fraction));
             }
+        } else {
+            ui.label(format!(
+                "Ended: {}",
+                widgets::format_date_short(&row.end_date)
+            ));
         }
     }
 }
@@ -1332,7 +1356,8 @@ fn show_sankey_flow(
             Some(tree.type_id),
             &name_for,
         );
-        let height = ui.clip_rect().height() * 0.66;
+        let pane_height = ui.clip_rect().height();
+        let height = (pane_height * 0.66 + 80.0).min(pane_height * 0.77);
         sankey_dag::show_with_height(
             ui,
             &mut canvas,
@@ -1356,59 +1381,69 @@ fn show_sankey_flow(
         ui.label(PRODUCTION_CHAIN_NO_RESULT_GUIDANCE);
         return;
     };
-    ui.horizontal_wrapped(|ui| {
-        let net = match valued.valuation.net_profit_isk {
-            Some(net) => widgets::format_isk_signed(net),
-            None if sci_fraction.is_none() => "Cost index needed".into(),
-            None => "Quote needed".into(),
-        };
-        let (buy_label, buy_cost) = valued.valuation.buy_cost_isk.map_or_else(
-            || ("Priced subtotal", valued.valuation.priced_buy_subtotal_isk),
-            |cost| ("Buy cost", cost),
-        );
-        let stock = valued.coverage.as_ref().map_or_else(
-            || "Stock unavailable".into(),
-            |coverage| format!("{}%", sankey_dag::coverage_percent_display(coverage.ratio)),
-        );
-        let slots = valued.slot_hours.map_or_else(
-            || "Job time needed".into(),
-            |hours| format!("{} h", sankey_dag::format_slot_hours(hours)),
-        );
-        for (label, value) in [
-            ("Net profit", net),
-            (buy_label, widgets::format_isk(buy_cost)),
-            ("Pantry", stock),
-            ("Slots", slots),
-        ] {
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(label)
-                        .color(TOKENS.text_muted)
-                        .font(TOKENS.typography.small_font()),
+    // Keep cost readouts on the same instrument surface as their flow graph.
+    egui::Frame::new()
+        .fill(TOKENS.bg_abyss)
+        .corner_radius(TOKENS.radius_control)
+        .inner_margin(egui::Margin::symmetric(8, 3))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                let net = match valued.valuation.net_profit_isk {
+                    Some(net) => widgets::format_isk_signed(net),
+                    None if sci_fraction.is_none() => "Cost index needed".into(),
+                    None => "Quote needed".into(),
+                };
+                let (buy_label, buy_cost) = valued.valuation.buy_cost_isk.map_or_else(
+                    || ("Priced subtotal", valued.valuation.priced_buy_subtotal_isk),
+                    |cost| ("Buy cost", cost),
                 );
-                ui.label(widgets::numeric_text(value));
-                ui.add_space(TOKENS.spacing_item_x);
+                let stock = valued.coverage.as_ref().map_or_else(
+                    || "Stock unavailable".into(),
+                    |coverage| format!("{}%", sankey_dag::coverage_percent_display(coverage.ratio)),
+                );
+                let slots = valued.slot_hours.map_or_else(
+                    || "Job time needed".into(),
+                    |hours| format!("{} h", sankey_dag::format_slot_hours(hours)),
+                );
+                for (label, value) in [
+                    ("Net profit", net),
+                    (buy_label, widgets::format_isk(buy_cost)),
+                    ("Pantry", stock),
+                    ("Slots", slots),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(label)
+                                .color(TOKENS.text_muted)
+                                .font(TOKENS.typography.small_font()),
+                        );
+                        ui.label(widgets::numeric_text(value));
+                        ui.add_space(TOKENS.spacing_item_x);
+                    });
+                }
+                ui.menu_button("Cost details", |ui| {
+                    for line in sankey_dag::sankey_summary_lines(
+                        &valued.valuation,
+                        &valued.plan,
+                        valued.slot_hours,
+                        sci_fraction.is_some(),
+                        stock_loaded,
+                        valued.coverage.as_ref(),
+                    ) {
+                        ui.label(egui::RichText::new(line).font(TOKENS.typography.small_font()));
+                    }
+                    if let Some(coverage) = &valued.coverage {
+                        if coverage.unresolved_missing_count > 0
+                            || !coverage.multibuy_block.is_empty()
+                        {
+                            widgets::section_title(ui, sankey_dag::SANKEY_MULTIBUY_HEADING);
+                            show_multibuy(ui, coverage);
+                        }
+                    }
+                });
             });
-        }
-    });
-    egui::CollapsingHeader::new("Cost details and Multibuy").show(ui, |ui| {
-        for line in sankey_dag::sankey_summary_lines(
-            &valued.valuation,
-            &valued.plan,
-            valued.slot_hours,
-            sci_fraction.is_some(),
-            stock_loaded,
-            valued.coverage.as_ref(),
-        ) {
-            ui.label(egui::RichText::new(line).font(TOKENS.typography.small_font()));
-        }
-        if let Some(coverage) = &valued.coverage {
-            if coverage.unresolved_missing_count > 0 || !coverage.multibuy_block.is_empty() {
-                widgets::section_title(ui, sankey_dag::SANKEY_MULTIBUY_HEADING);
-                show_multibuy(ui, coverage);
-            }
-        }
-    });
+        });
     put_flow_cache(ui.ctx(), cache_id, cache);
     sankey_dag::put_canvas_state(ui.ctx(), canvas_id, canvas);
 }
@@ -1489,24 +1524,31 @@ fn show_production_chain_calculator(
                 }
             });
         }
+        let methodology = ui.button("Methodology");
+        egui::Popup::menu(&methodology)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_max_width(460.0);
+                    ui.label(SANKEY_DISCLOSURE);
+                    egui::CollapsingHeader::new(PRODUCTION_CHAIN_HEADING).show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(320.0)
+                            .show(ui, |ui| {
+                                for line in production_chain_calculator_lines(
+                                    state,
+                                    Some(industry_data),
+                                    Some(fitting_types),
+                                    resolver,
+                                ) {
+                                    ui.label(line);
+                                }
+                            });
+                    });
+                });
+            });
     });
     show_sankey_flow(ui, state, resolver, industry_data, fitting_types);
-    egui::CollapsingHeader::new("Methodology").show(ui, |ui| {
-        ui.vertical(|ui| {
-            ui.set_max_width(460.0);
-            ui.label(SANKEY_DISCLOSURE);
-            egui::CollapsingHeader::new(PRODUCTION_CHAIN_HEADING).show(ui, |ui| {
-                for line in production_chain_calculator_lines(
-                    state,
-                    Some(industry_data),
-                    Some(fitting_types),
-                    resolver,
-                ) {
-                    ui.label(line);
-                }
-            });
-        });
-    });
 }
 
 fn show_product_picker(

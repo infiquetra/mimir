@@ -61,6 +61,9 @@ fn intel_view_structural_at_both_viewports() {
             "Hykkota gate",
             "3 reported",
             "Gatecamp",
+            "Campaign pulse",
+            "80% contested",
+            "Heydieles",
             "Smartbomb",
             "Dictor",
         ] {
