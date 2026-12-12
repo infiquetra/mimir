@@ -216,14 +216,20 @@ impl SecretStore for KeyringSecretStore {
     }
 
     fn delete_key(&self) -> Result<(), String> {
-        // An explicit clear must not reveal a previously shadowed key.
+        tracing::debug!("[AI] clearing current and legacy provider keys");
+        let mut first_error = None;
         for service in [LEGACY_AI_KEYRING_SERVICE, AI_KEYRING_SERVICE] {
             match crate::auth::keyring_entry(service, AI_KEYRING_USER)
                 .and_then(|e| e.delete_credential())
             {
                 Ok(()) | Err(keyring::Error::NoEntry) => {}
-                Err(_) => return Err("keyring delete failed".to_owned()),
+                Err(_) => {
+                    first_error.get_or_insert("keyring delete failed");
+                }
             }
+        }
+        if let Some(error) = first_error {
+            return Err(error.to_owned());
         }
         tracing::info!("[AI] byok key removed present=false");
         Ok(())
@@ -1352,6 +1358,26 @@ mod tests {
             !all_text.contains(KEY),
             "key leaked into SQLite: {all_text}"
         );
+    }
+
+    #[test]
+    fn delete_key_clears_vardis_despite_legacy_keyring_error() {
+        let old = crate::auth::keyring_entry(LEGACY_AI_KEYRING_SERVICE, AI_KEYRING_USER).unwrap();
+        let active = crate::auth::keyring_entry(AI_KEYRING_SERVICE, AI_KEYRING_USER).unwrap();
+        old.set_password("legacy-fixture").unwrap();
+        let store = KeyringSecretStore;
+        store.set_key("active-fixture").unwrap();
+        old.get_credential()
+            .downcast_ref::<keyring::mock::MockCredential>()
+            .unwrap()
+            .set_error(keyring::Error::NoStorageAccess("denied".into()));
+
+        assert!(store.delete_key().is_err());
+        assert!(matches!(
+            active.get_password(),
+            Err(keyring::Error::NoEntry)
+        ));
+        assert!(old.get_password().is_ok());
     }
 
     #[test]

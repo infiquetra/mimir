@@ -339,8 +339,8 @@ impl TokenStore {
             .store_lock
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        // Delete only on explicit sign-out. Clear the old entry first so
-        // removing the primary cannot bring the old login back.
+        // Sign-out must try every copy, even if an earlier one is inaccessible.
+        let mut first_error = None;
         for (service, path) in [
             (
                 EveConfig::LEGACY_KEYRING_SERVICE,
@@ -352,15 +352,29 @@ impl TokenStore {
                 match entry.delete_credential() {
                     Ok(()) | Err(keyring::Error::NoEntry) => {}
                     Err(_) => {
-                        return Err(AppError::Message(
-                            "Could not remove keyring credentials".into(),
-                        ))
+                        first_error.get_or_insert_with(|| {
+                            AppError::Message("Could not remove keyring credentials".into())
+                        });
                     }
                 }
             }
             if let Some(path) = path {
-                Self::remove_from_file(path, character_id, service == Self::keyring_service())?;
+                let primary = service == Self::keyring_service();
+                match Self::remove_from_file(path, character_id, primary) {
+                    Ok(()) => {}
+                    Err(AppError::Json(_)) if !primary => {
+                        // Reads already ignore malformed data. Preserve the legacy file.
+                        tracing::debug!("[AUTH] leaving corrupt legacy token file untouched");
+                    }
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                    }
+                }
             }
+        }
+        if let Some(error) = first_error {
+            tracing::warn!("[AUTH] could not remove all stored credentials");
+            return Err(error);
         }
         Ok(())
     }
@@ -480,6 +494,72 @@ mod tests {
             refresh: RefreshToken("secret-refresh-value".to_string()),
             expires_at_unix: 4_000_000_000,
         }
+    }
+
+    #[test]
+    fn delete_clears_active_credentials_despite_corrupt_legacy_file() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("mimir");
+        let store = TokenStore::new(root.path().join("vardis")).with_legacy_dir(legacy.clone());
+        let old_path = legacy.join("tokens.json");
+        let corrupt = "{corrupt legacy json";
+        write_private_file(&old_path, corrupt).unwrap();
+        store.save(&sample(42)).unwrap();
+        let file = TokenStore::file_only(store.fallback_path.clone());
+        file.save(&sample(42)).unwrap();
+        let entry = store.entry(TokenStore::keyring_service(), 42).unwrap();
+        assert!(entry.get_password().is_ok());
+
+        let result = store.delete(42);
+        assert!(matches!(entry.get_password(), Err(keyring::Error::NoEntry)));
+        assert!(file.load(42).unwrap().is_none());
+        assert!(store.load(42).unwrap().is_none());
+        assert_eq!(std::fs::read_to_string(old_path).unwrap(), corrupt);
+        result.unwrap();
+    }
+
+    #[test]
+    fn delete_clears_active_file_despite_primary_keyring_error() {
+        let root = tempfile::tempdir().unwrap();
+        let store = TokenStore::new(root.path().join("vardis"));
+        let file = TokenStore::file_only(store.fallback_path.clone());
+        file.save(&sample(42)).unwrap();
+        file.save(&sample(43)).unwrap();
+        let entry = store.entry(TokenStore::keyring_service(), 42).unwrap();
+        entry
+            .get_credential()
+            .downcast_ref::<keyring::mock::MockCredential>()
+            .unwrap()
+            .set_error(keyring::Error::NoStorageAccess("denied".into()));
+
+        assert!(matches!(store.delete(42), Err(AppError::Message(_))));
+        assert!(file.load(42).unwrap().is_none());
+        assert_eq!(file.load(43).unwrap(), Some(sample(43)));
+    }
+
+    #[test]
+    fn delete_returns_first_error_after_attempting_all_locations() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("mimir");
+        let store = TokenStore::new(root.path().join("vardis")).with_legacy_dir(legacy.clone());
+        let old = store.entry(EveConfig::LEGACY_KEYRING_SERVICE, 42).unwrap();
+        old.get_credential()
+            .downcast_ref::<keyring::mock::MockCredential>()
+            .unwrap()
+            .set_error(keyring::Error::NoStorageAccess("denied".into()));
+        let old_file = TokenStore::file_only(legacy.join("tokens.json"));
+        old_file.save(&sample(42)).unwrap();
+        store.save(&sample(42)).unwrap();
+        // A directory in the primary file's place produces a second, distinct error.
+        std::fs::create_dir_all(&store.fallback_path).unwrap();
+
+        assert!(matches!(store.delete(42), Err(AppError::Message(_))));
+        assert!(old_file.load(42).unwrap().is_none());
+        let active = store.entry(TokenStore::keyring_service(), 42).unwrap();
+        assert!(matches!(
+            active.get_password(),
+            Err(keyring::Error::NoEntry)
+        ));
     }
 
     #[test]

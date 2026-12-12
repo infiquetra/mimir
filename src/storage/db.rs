@@ -95,6 +95,7 @@ fn connect(path: &Path, mode: OpenFlags) -> rusqlite::Result<Connection> {
 fn copy_legacy_database(legacy: &Path, primary: &Path) -> AppResult<()> {
     tracing::debug!("[DB] backing up legacy database for first live launch");
     let source = connect(legacy, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    source.busy_timeout(std::time::Duration::from_secs(5))?;
     let tmp = primary.with_file_name(format!(".vardis-{:032x}.tmp", rand::random::<u128>()));
     let file = create_private_file(&tmp)?;
     let result = (|| -> AppResult<()> {

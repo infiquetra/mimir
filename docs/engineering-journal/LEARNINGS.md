@@ -31,6 +31,16 @@
 
 ## 2026-12-12
 
+### Sign-out must try every credential copy (#705)
+
+**Evidence.** On the first version of [PR #713](https://github.com/infiquetra/mimir/pull/713), four regression tests in `src/auth/token_store.rs:500` and `src/ai/provider.rs:1364` reproduced skipped deletions using temporary files and mock keyring errors.
+
+**Mechanism.** Sign-in ignores malformed legacy token files. Sign-out used to stop on the same file before clearing Vardis credentials. A denied keyring deletion also skipped the remaining copies.
+
+**Fix and validation.** Both stores now return the first error after attempting every location. A corrupt legacy file stays untouched. All four tests passed after the change, including the case where two locations fail.
+
+**Generalizable rule.** When several stores can supply a credential, test cleanup with each store unavailable in turn.
+
 ### A successful keyring write can be temporary (#705)
 
 **Evidence.** At the start of [issue #705](https://github.com/infiquetra/mimir/issues/705), `Cargo.toml` selected keyring 3.6.3 without a storage feature. That version selects its mock backend on macOS without `apple-native`. The mock stores the value on the entry itself.
