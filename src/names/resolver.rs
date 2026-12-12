@@ -135,6 +135,9 @@ pub struct NameResolver {
     // Static names are swapped as one release. Never persist them into
     // the character and structure name cache or mix two releases.
     inventory: HashMap<i64, String>,
+    // None marks a normalized collision. No character or structure cache
+    // entries participate in clipboard recognition.
+    inventory_names: HashMap<String, Option<i64>>,
     locations: HashMap<i64, String>,
     cache: HashMap<i64, ResolvedName>,
     /// Ids ESI already failed to resolve this session; avoids re-asking
@@ -222,8 +225,39 @@ impl NameResolver {
             inventory.len(),
             locations.len()
         );
+        self.inventory_names.clear();
+        for (&id, name) in &inventory {
+            self.inventory_names
+                .entry(super::normalize_type_name(name))
+                .and_modify(|value| *value = None)
+                .or_insert(Some(id));
+        }
         self.inventory = inventory;
         self.locations = locations;
+    }
+
+    /// Only static inventory records may validate scan types, never cached
+    /// character, structure or location names.
+    pub(crate) fn static_inventory_name(&self, id: i64) -> Option<&str> {
+        self.inventory.get(&id).map(String::as_str)
+    }
+
+    /// Only exact, unambiguous catalogue names authorize inventory rows.
+    /// Never look up a pasted string on the network.
+    pub fn inventory_type(&self, name: &str, types: &super::FittingTypes) -> Option<(i64, String)> {
+        if !is_displayable_name(name) {
+            return None;
+        }
+        if let Some(id) = self.inventory_names.get(&super::normalize_type_name(name)) {
+            let id = (*id)?;
+            return Some((id, self.inventory.get(&id)?.clone()));
+        }
+        match types.lookup_quiet(name) {
+            super::NameLookup::Found(item) if !self.inventory.contains_key(&item.type_id) => {
+                Some((item.type_id, item.name.clone()))
+            }
+            _ => None,
+        }
     }
 
     /// ESI category of a cached id (`inventory_type`, `character`,
@@ -553,6 +587,35 @@ impl NameResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shopping_interchange_never_resolves_a_person_or_ambiguous_static_name() {
+        let mut resolver = NameResolver::new();
+        let types = crate::names::FittingTypes::from_json(
+            r#"{"types":[{"typeId":34,"typeName":"Tritanium","categoryId":4}]}"#,
+        )
+        .unwrap();
+        resolver.insert_with_category(1, "Pilot".into(), "character".into());
+        assert_eq!(resolver.inventory_type("Pilot", &types), None);
+        assert_eq!(
+            resolver.inventory_type(" tritanium ", &types),
+            Some((34, "Tritanium".into()))
+        );
+        resolver.install_static(
+            HashMap::from([
+                (34, "Mineral".into()),
+                (35, "mineral".into()),
+                (36, "New ore".into()),
+            ]),
+            HashMap::new(),
+        );
+        assert_eq!(resolver.inventory_type("mineral", &types), None);
+        assert_eq!(resolver.inventory_type("Tritanium", &types), None);
+        assert_eq!(
+            resolver.inventory_type("NEW ORE", &types),
+            Some((36, "New ore".into()))
+        );
+    }
     use crate::auth::token_store::{AccessToken, RefreshToken, StoredTokens, TokenStore};
     use crate::storage::db;
     use std::sync::{

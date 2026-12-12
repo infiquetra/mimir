@@ -897,6 +897,10 @@ impl FittingTypes {
     /// itself is user text and is never logged.
     pub fn lookup(&self, name: &str) -> NameLookup<'_> {
         tracing::debug!("[FITTING] lookup name_len={}", name.len());
+        self.lookup_quiet(name)
+    }
+
+    pub(crate) fn lookup_quiet(&self, name: &str) -> NameLookup<'_> {
         let key = normalize_type_name(name);
         let Some(rows) = self.by_normalized.get(&key) else {
             return NameLookup::Unknown;

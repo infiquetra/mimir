@@ -31,6 +31,22 @@
 
 ## 2026-12-12
 
+### Mixed directional scans need the full static inventory
+
+**Evidence.** The mixed scan regression in `src/daemon/clipboard.rs` failed on PR #716 when a gate appeared between two hulls. A second regression in `src/daemon/hotkey.rs` caught a zero process identifier.
+
+**Mechanism.** A fitting catalogue excludes ordinary nonship contacts. Checking the type name against the static inventory preserves the scan without accepting a cached pilot name. A single process target also has to be nonzero.
+
+**Generalizable rule.** Validate both the source and meaning of an identifier before counting a contact or dispatching an action.
+
+### Check the complete row before accepting a quantity (#700)
+
+**Evidence.** The regression in `src/daemon/shopping.rs` showed that an unquoted `Rifter,1,234` could be read as a one-unit order. The local file test in `src/app/shopping.rs` accepted 170 units, deducted 50 from the selected station and recovered 80 Tritanium and 40 Pyerite from both exported files. Cargo and 500 units elsewhere stayed excluded.
+
+**Mechanism.** A grouping character can also delimit columns. The importer checks the width of comma-separated rows against the header or mapped columns, then checks the chosen locale and merges positive whole quantities with overflow checks. Quoting alone also leaves spreadsheet formulas active. The exporter prefixes risky text with an apostrophe before quoting it.
+
+**Generalizable rule.** Validate the whole record before aggregating. Test the exported file through the same importer, including missing prices and excluded data.
+
 ### Remember which intermediates the plan actually builds (#703)
 
 **Evidence.** The missing-recipe fixture in `src/sde/impact/tests.rs` removes the recipe for Plate while Frame still consumes Plate. The production calculator treats a material without a recipe as a purchase. The regression compares a third release to catch the case where the prior purchase hides the lost job.
