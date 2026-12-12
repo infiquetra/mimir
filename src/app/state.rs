@@ -1585,6 +1585,9 @@ pub struct AppState {
     pub sde_checked_at: Option<i64>,
     pub sde_synced_tables: Vec<String>,
     pub sde_updated_tables: Vec<String>,
+    pub plan_impact: Option<crate::sde::impact::Report>,
+    pub impact_save: Option<crate::sde::impact::Production>,
+    pub impact_notice: Option<&'static str>,
     pub sde_sync_requested: bool,
     pub sde_sync_in_flight: bool,
     /// Set only when the URL field loses focus, Enter is pressed, or
@@ -1625,6 +1628,12 @@ pub struct AppState {
 pub const RECENT_LOG_EVENTS_CAP: usize = 100;
 
 impl AppState {
+    pub fn clear_plan_impact(&mut self) {
+        self.plan_impact = None;
+        self.impact_save = None;
+        self.impact_notice = None;
+    }
+
     pub fn new(demo: bool) -> Self {
         tracing::info!("[STARTUP] AppState::new demo={}", demo);
         Self {
@@ -1787,9 +1796,9 @@ impl AppState {
         tracing::info!("[CHAR] set active character_id={}", character_id);
         self.active_character_id = Some(character_id);
         if previous != Some(character_id) {
+            self.active_character_generation = self.active_character_generation.wrapping_add(1);
             self.fit_training = None;
             self.training_import = None;
-            self.active_character_generation = self.active_character_generation.wrapping_add(1);
         }
         for c in &mut self.characters {
             c.is_active = c.character_id == character_id;
@@ -1895,6 +1904,7 @@ impl AppState {
                     character_id
                 );
                 self.fittings = LoadState::Loading;
+                self.clear_plan_impact();
                 self.fittings_selected_fitting_id = None;
                 // The imported fitting is per-character working state; never
                 // carry it, its error, its owner, or its paste text across a
@@ -2042,10 +2052,10 @@ impl AppState {
     /// removed one was active. Persistence/token cleanup is the
     /// integrator's job via `delete_requested_id`.
     pub fn remove_character(&mut self, character_id: i64) {
-        self.fit_training = None;
-        self.training_import = None;
         tracing::info!("[CHAR] remove character_id={}", character_id);
         self.characters.retain(|c| c.character_id != character_id);
+        self.fit_training = None;
+        self.training_import = None;
         self.summaries.remove(&character_id);
         // Pantry is cross-character: drop exactly the removed
         // character's holdings and step-up badge, keep the rest.
@@ -2202,6 +2212,7 @@ impl AppState {
             self.planetary_generation = self.planetary_generation.wrapping_add(1);
             tracing::debug!("[FITTING] clearing fittings of removed active character");
             self.fittings = LoadState::Loading;
+            self.clear_plan_impact();
             self.fittings_selected_fitting_id = None;
             // The removed character owned the import state; never show it
             // under the replacement active character.
@@ -2325,6 +2336,7 @@ impl AppState {
             self.planetary_detail_fetch_requested = false;
             self.planetary_generation = self.planetary_generation.wrapping_add(1);
             self.fittings = LoadState::Empty;
+            self.clear_plan_impact();
             self.fittings_selected_fitting_id = None;
             self.fittings_import_text.clear();
             self.fittings_imported = None;
@@ -2415,9 +2427,9 @@ impl AppState {
     /// character-independent static reference data (`exploration`,
     /// `skill_catalogue_type_ids`).
     pub fn reset_for_mode_switch(&mut self) {
+        tracing::debug!("[DEMO] reset_for_mode_switch");
         self.fit_training = None;
         self.training_import = None;
-        tracing::debug!("[DEMO] reset_for_mode_switch");
         self.auth = AuthState::Idle;
         self.characters.clear();
         self.active_character_id = None;
@@ -2455,6 +2467,7 @@ impl AppState {
         self.planetary_detail_fetch_requested = false;
         self.planetary_generation = self.planetary_generation.wrapping_add(1);
         self.fittings = LoadState::Empty;
+        self.clear_plan_impact();
         self.fittings_selected_fitting_id = None;
         self.fittings_import_text.clear();
         self.fittings_imported = None;

@@ -1203,16 +1203,20 @@ fn sankey_valued_plan(
 /// set and SCI draft for the valuation.
 #[derive(Clone, Default)]
 struct IndustryFlowCache {
-    chain: sankey_dag::Memo<(i64, String), Option<(ChainNode, DagGraph)>>,
+    chain: sankey_dag::Memo<ChainKey, Option<(ChainNode, DagGraph)>>,
     books: sankey_dag::Memo<Option<(i64, i64, u64)>, OrderBooks>,
     pantry: sankey_dag::Memo<Option<u64>, Option<BTreeMap<i64, i64>>>,
     profiles: sankey_dag::Memo<u64, BTreeMap<i64, EfficiencyProfile>>,
     valued: sankey_dag::Memo<IndustryValuedKey, Option<SankeyValued>>,
 }
 
+// The same product and quantity can have different recipes even when
+// release build numbers match.
+type ChainKey = (i64, String, String);
+
 #[derive(Clone, PartialEq)]
 struct IndustryValuedKey {
-    chain: (i64, String),
+    chain: ChainKey,
     buy_fingerprint: u64,
     books: Option<(i64, i64, u64)>,
     pantry: Option<u64>,
@@ -1277,7 +1281,7 @@ fn buy_set_fingerprint(buy_type_ids: &HashSet<i64>) -> u64 {
 /// books, coverage from the loaded Pantry snapshot.
 fn show_sankey_flow(
     ui: &mut egui::Ui,
-    state: &AppState,
+    state: &mut AppState,
     resolver: &NameResolver,
     industry_data: &IndustryRef,
     fitting_types: &FittingTypes,
@@ -1303,7 +1307,11 @@ fn show_sankey_flow(
     // Memoized inputs (P2-3): each rebuilds only on its own
     // input revision and logs only then (the builders' own
     // debug lines now fire per rebuild, never per frame).
-    let chain_key = (selected, state.industry_chain_quantity.clone());
+    let chain_key = (
+        selected,
+        state.industry_chain_quantity.clone(),
+        state.sde_release.clone(),
+    );
     let quantity_text = state.industry_chain_quantity.clone();
     let (_chain, chain_rebuilt) = cache.chain.ensure(chain_key.clone(), || {
         let tree = production_chain_result(industry_data, selected, &quantity_text)?;
@@ -1410,6 +1418,21 @@ fn show_sankey_flow(
         ui.label(PRODUCTION_CHAIN_NO_RESULT_GUIDANCE);
         return;
     };
+    if !state.demo && state.active_character_id.is_some() {
+        ui.horizontal_wrapped(|ui|{
+            if ui.button("Save plan for review").on_hover_text("Save this product, quantity and Build/Buy choices for patch checks. Replaces the saved plan for this product.").clicked(){
+                if let Some(quantity)=parse_quantity(&state.industry_chain_quantity){
+                    state.impact_save=Some(crate::sde::impact::Production{
+                        name:name_for(selected),product_type_id:selected,quantity,
+                        buy_type_ids:canvas.buy_type_ids.iter().copied().collect(),
+                    });
+                    state.impact_notice=Some("Saving plan…");
+                    tracing::debug!("[SDE] queued production plan for patch review");
+                }
+            }
+            if let Some(notice)=state.impact_notice {ui.label(notice);}
+        });
+    }
     // Keep cost readouts on the same instrument surface as their flow graph.
     egui::Frame::new()
         .fill(TOKENS.bg_abyss)

@@ -1418,6 +1418,7 @@ pub fn apply_character(state: &mut AppState, bundle: &DemoBundle, character_id: 
 /// first one active, per-character overview summaries with skill names
 /// already resolved through the bundled SDE (never raw skill IDs).
 pub fn seed_demo_state(state: &mut AppState) {
+    state.clear_plan_impact();
     tracing::info!("[DEMO] seed_demo_state entry");
     state.reset_for_mode_switch();
     state.demo = true;

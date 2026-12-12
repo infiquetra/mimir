@@ -87,6 +87,30 @@ On the first live launch, Vardis looks for `vardis.db` in its application data d
 
 Vardis looks for saved sign-ins and provider keys under the new names first. It reads older credentials when needed and saves changes under the new names. On hosts without a persistent keyring, sign-ins use an owner-only `tokens.json` file. Provider keys require a keyring. Explicitly removing a character or clearing a provider key also clears its legacy credential.
 
+### Review saved plans after a static data update
+
+Vardis checks the active pilot’s saved fittings after a successful fitting refresh. In Industry, choose **Save plan for review** to track the selected product, quantity and Build/Buy choices. Saving that product again replaces its inputs. **Dashboard → Saved plan review** shows calculated changes and lost eligibility. Open **Details** for earlier values, or **Rule sources** for the calculator revisions.
+
+The comparison uses base skills and excludes personal inventory, prices and facility bonuses. An unsupported rule stays **Unverified**. A partial mirror keeps the last full baseline. Opening the Dashboard never edits a fit or submits a job.
+
+The same calculation runs offline on macOS and Linux.
+
+```sh
+vardis --check-plans
+vardis --check-plans --dir ./plans --format json
+vardis --check-plans --dir ./plans --sde ./snapshot.json --format text
+```
+
+Omit `--dir` to read the active pilot’s saved report or compare their saved inputs with a new snapshot. With `--dir`, Vardis uses embedded rules unless you provide `--sde`. The command reads a single directory in filename order and accepts only UTF-8 fitting files (`.eft`, `.dna`) and production plans (`.json`). For example, this plan requests three units of a product from the test catalogue.
+
+```json
+{"name":"Frame build","product_type_id":802,"quantity":3,"buy_type_ids":[]}
+```
+
+Use an empty purchase list to build every available intermediate. Keep the snapshot outside the plan folder. The portable snapshot is a JSON object with a dated `release`, positive `buildNumber` and a `tables` object containing arrays of official records. Supply `types`, `groups`, `categories`, `dogmaAttributes`, `dogmaEffects` and `typeDogma` for fitting checks, and `types` and `blueprints` for production. A folder comparison can include an earlier snapshot as `previous` and a list of changed table names as `changes`. See [the paired example](tests/fixtures/impact.rs). An absent or incomplete index triggers full replay.
+
+Paths may not contain parent steps or symbolic links. Use real directory paths, including on macOS. The limits are 256 files, 256 kibibytes per plan, 16 mebibytes per batch and 32 mebibytes per snapshot. Broken, unverified or unreadable plans return a nonzero exit code. Reports contain local plan names. Review them before sharing.
+
 ### Running Tests
 
 ```bash

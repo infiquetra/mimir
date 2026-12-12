@@ -31,6 +31,14 @@
 
 ## 2026-12-12
 
+### Remember which intermediates the plan actually builds (#703)
+
+**Evidence.** The missing-recipe fixture in `src/sde/impact/tests.rs` removes the recipe for Plate while Frame still consumes Plate. The production calculator treats a material without a recipe as a purchase. The regression compares a third release to catch the case where the prior purchase hides the lost job.
+
+**Mechanism.** Keep the original build choices and the products previously made by each saved plan. Walk dependencies below built items, stopping at explicit purchases. If a previously built product becomes a purchase without a plan edit, show the lost recipe. Keep the prior measurements available offline.
+
+**Generalizable rule.** Preserve the reason for a calculation branch when the next data revision can silently select a different branch.
+
 ### Count the queue once and follow all prerequisite slots (#683)
 
 **Evidence.** The carrier test in `src/skills/prereqs.rs` needs skill edges beyond the third slot. The two-pilot test in `src/skills/training/fit.rs` checks the clock at noon on November 15, 2026, in Coordinated Universal Time.

@@ -242,6 +242,12 @@ enum BackendMsg {
         image: Result<Arc<image::DynamicImage>, PortraitError>,
     },
     SdeRestored(Box<ReferenceData>),
+    PlanImpactSaved {
+        character_id: i64,
+        generation: u64,
+        success: bool,
+        production: bool,
+    },
     SdeSynced {
         summary: Result<Box<SdeSyncSummary>, String>,
     },
@@ -1616,6 +1622,9 @@ fn load_cached_state(
     character_id: i64,
 ) {
     let queue_rows = repositories::list_skill_queue(conn, character_id).unwrap_or_default();
+    if !state.demo {
+        state.plan_impact = crate::sde::impact::load_report(conn, character_id).unwrap_or_default();
+    }
     let skill_rows = repositories::list_character_skills(conn, character_id).unwrap_or_default();
     if !queue_rows.is_empty() || !skill_rows.is_empty() {
         tracing::info!(
@@ -3090,6 +3099,9 @@ impl MimirApp {
                             );
                             self.state.fittings_selected_fitting_id = Some(fitting_id);
                         }
+                        if let Ok(fits) = &fittings_list {
+                            self.save_plan_inputs(Some(fits.clone()), None);
+                        }
                         self.state.fittings = LoadState::Ready(FittingsData {
                             fittings: fittings_list,
                         });
@@ -3811,6 +3823,25 @@ impl MimirApp {
                         review.loading = false;
                     }
                 }
+                BackendMsg::PlanImpactSaved {
+                    character_id,
+                    generation,
+                    success,
+                    production,
+                } => {
+                    if !self.state.demo
+                        && self.state.active_character_id == Some(character_id)
+                        && generation == self.state.active_character_generation
+                    {
+                        self.reload_plan_impact();
+                        if !success {
+                            tracing::warn!("[SDE] could not save plan inputs");
+                            self.state.impact_notice = Some("Could not save plans for review");
+                        } else if production {
+                            self.state.impact_notice = Some("Plan saved · Review on Dashboard");
+                        }
+                    }
+                }
                 BackendMsg::SdeRestored(data) => {
                     if !self.state.demo {
                         self.install_reference(*data);
@@ -3827,6 +3858,7 @@ impl MimirApp {
                                 self.install_reference(*data);
                             }
                             show_installed_sde(&mut self.state, summary.installed);
+                            self.reload_plan_impact();
                             self.state.sde_status = if summary.updated {
                                 "Sync complete".into()
                             } else {
@@ -4360,6 +4392,9 @@ impl MimirApp {
         }
         if self.state.sde_sync_requested {
             self.try_spawn_sde_sync();
+        }
+        if let Some(build) = self.state.impact_save.take() {
+            self.save_plan_inputs(None, Some(build));
         }
         self.drain_exploration_requests();
         self.drain_aar_ai_requests();
@@ -5089,6 +5124,59 @@ impl MimirApp {
                 tx.send(BackendMsg::ExplorationRouteResult { route, message });
             });
         }
+    }
+
+    fn reload_plan_impact(&mut self) {
+        if self.state.demo {
+            return;
+        }
+        if let (Some(b), Some(id)) = (&self.backends, self.state.active_character_id) {
+            if let Ok(conn) = b.db.lock() {
+                self.state.plan_impact =
+                    crate::sde::impact::load_report(&conn, id).unwrap_or_default();
+            }
+        }
+    }
+
+    fn save_plan_inputs(
+        &self,
+        fits: Option<Vec<crate::esi::models::CharacterFitting>>,
+        build: Option<crate::sde::impact::Production>,
+    ) {
+        if self.state.demo {
+            return;
+        }
+        let (Some(b), Some(runtime), Some(character_id)) = (
+            &self.backends,
+            &self.runtime,
+            self.state.active_character_id,
+        ) else {
+            return;
+        };
+        let Some(path) =
+            b.db.lock()
+                .ok()
+                .and_then(|c| c.path().filter(|p| !p.is_empty()).map(PathBuf::from))
+        else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let generation = self.state.active_character_generation;
+        let production = build.is_some();
+        runtime.spawn_blocking(move || {
+            let saved = db::connect(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+                .map_err(crate::error::AppError::from)
+                .and_then(|mut conn| {
+                    conn.pragma_update(None, "foreign_keys", "ON")?;
+                    crate::sde::impact::refresh(&mut conn, character_id, fits, build)
+                });
+            tx.send(BackendMsg::PlanImpactSaved {
+                character_id,
+                generation,
+                production,
+                success: saved.is_ok(),
+            });
+        });
     }
 
     fn install_reference(&mut self, data: ReferenceData) {
@@ -7809,6 +7897,7 @@ impl MimirApp {
             || self.state.mining_fetch_requested
             || self.state.fittings_write_requested.is_some()
             || self.state.sde_sync_requested
+            || self.state.impact_save.is_some()
             || self.state.skill_plan_action.is_some()
             || self
                 .state

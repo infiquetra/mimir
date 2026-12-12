@@ -26,6 +26,18 @@
 
 ## 2026-12-12
 
+### Compare saved plans inside the release transaction (#703)
+
+**Decision.** Store the active pilot’s saved inputs and calculated values with the release used for each calculator. Identify the bundled extracts by a content digest. Compare changed rows before replacing the installed tables, using both old and new blueprint outputs to find affected plans. Publish the report and release together. A missing index triggers full replay. A mirror without rule tables can update the notice but cannot establish that plans still work.
+
+**Rationale.** A build number can describe distinct releases. A recipe can disappear while its product remains available for purchase. Only a comparison with fixed Build/Buy choices, base skills and no prices or inventory can isolate that change.
+
+**Rejected alternatives.** Rechecking after startup could lose the old inputs. Reimplementing the calculations for batch use would introduce a second rounding policy. Both the desktop and the headless command consume the same report.
+
+**Revisit when.** Add versioned assumptions when supporting trained skills, facilities or priced comparisons. Keep those results distinct from rule changes.
+
+**Refs.** `src/sde/impact/`, `src/sde/http_sync/publish.rs`, `tests/saved_plan_impact.rs`.
+
 ### Keep the game queue fixed when comparing linked pilots (#683)
 
 **Decision.** Opening a fit comparison requests skills, the queue and attributes for each linked pilot. A comparison has its own selection and keeps its data in memory. Each pilot needs explicit confirmation that their clone can train and use the required levels. A refresh clears confirmations. A new comparison, character change or reference update invalidates outstanding results.

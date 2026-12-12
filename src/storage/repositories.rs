@@ -244,6 +244,7 @@ pub fn delete_character(conn: &rusqlite::Connection, character_id: i64) -> AppRe
     for table in [
         "character_assets",
         "skill_plan_entries",
+        "saved_plan_impact",
         "skill_plans",
         "skill_queue",
         "character_skills",

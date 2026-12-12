@@ -105,6 +105,11 @@ fn whole_runs(quantity: i64, batch: i64) -> Option<i64> {
     Some((quantity - 1) / batch + 1)
 }
 
+struct ChainBudget {
+    expansions: usize,
+    edges: usize,
+}
+
 /// Recursive walk for `build_chain`. `ancestors` holds the products from
 /// the root to the parent of `product`; `budget` counts the produced
 /// nodes still allowed for the whole tree. Returns `None` for any input
@@ -116,10 +121,20 @@ fn build_node(
     quantity: i64,
     depth: usize,
     ancestors: &[i64],
-    budget: &mut usize,
+    budget: &mut ChainBudget,
+    buy_type_ids: &HashSet<i64>,
 ) -> Option<ChainNode> {
     if product <= 0 || quantity < 1 {
         return None;
+    }
+    if buy_type_ids.contains(&product) {
+        return Some(ChainNode {
+            type_id: product,
+            quantity_required: quantity,
+            production_activity_id: None,
+            kind: ChainNodeKind::RawMaterial,
+            dependencies: Vec::new(),
+        });
     }
     if ancestors.contains(&product) {
         return Some(ChainNode {
@@ -176,7 +191,7 @@ fn build_node(
             return None;
         }
     }
-    if depth == MAX_CHAIN_DEPTH || *budget == 0 {
+    if depth == MAX_CHAIN_DEPTH || budget.expansions == 0 || budget.edges < materials.len() {
         return Some(ChainNode {
             type_id: product,
             quantity_required: quantity,
@@ -185,7 +200,10 @@ fn build_node(
             dependencies: Vec::new(),
         });
     }
-    *budget -= 1;
+    budget.expansions -= 1;
+    // A single produced node can fan out to thousands of raw leaves.
+    // Reserve its whole edge list before allocating the child vector.
+    budget.edges -= materials.len();
     let batch = product_row.quantity;
     let runs = whole_runs(quantity, batch)?;
     let mut child_ancestors: Vec<i64> = ancestors.to_vec();
@@ -200,6 +218,7 @@ fn build_node(
             depth + 1,
             &child_ancestors,
             budget,
+            buy_type_ids,
         )?;
         dependencies.push(child);
     }
@@ -221,7 +240,22 @@ pub fn build_chain(
     product_type_id: i64,
     quantity: i64,
 ) -> Option<ChainNode> {
-    let mut budget = MAX_CHAIN_EXPANSIONS;
+    build_chain_for_plan(industry_data, product_type_id, quantity, &HashSet::new())
+}
+
+/// Use the same whole-run traversal as `build_chain`, stopping at
+/// an explicit purchase before it can consume the expansion budget
+/// or fail on a recipe the saved plan does not use.
+pub(crate) fn build_chain_for_plan(
+    industry_data: &IndustryRef,
+    product_type_id: i64,
+    quantity: i64,
+    buy_type_ids: &HashSet<i64>,
+) -> Option<ChainNode> {
+    let mut budget = ChainBudget {
+        expansions: MAX_CHAIN_EXPANSIONS,
+        edges: 100_000,
+    };
     build_node(
         industry_data,
         product_type_id,
@@ -229,6 +263,7 @@ pub fn build_chain(
         0,
         &[],
         &mut budget,
+        buy_type_ids,
     )
 }
 
