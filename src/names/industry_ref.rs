@@ -1,13 +1,15 @@
-//! Bundled industry data (`assets/sde/industry.json`): manufacturing activity 1
+//! Industry data: manufacturing activity 1
 //! and reaction activity 11 rows, retained for the Production Chain and Reaction
 //! calculators (see `docs/production-chain-design.md` and
 //! `docs/industry-reaction-design.md`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
+use rusqlite::Connection;
 use serde::Deserialize;
 
 use crate::error::{AppError, AppResult};
+use crate::sde::catalogue::{catalogue_error, read_records, record_ids};
 
 pub const MANUFACTURING_ACTIVITY_ID: i64 = 1;
 pub const REACTION_ACTIVITY_ID: i64 = 11;
@@ -59,6 +61,145 @@ struct IndustryFile {
     products: Vec<IndustryProduct>,
     #[serde(default, deserialize_with = "de_tolerant_activities")]
     activities: Vec<IndustryActivity>,
+}
+
+#[derive(Deserialize)]
+struct SyncedBlueprint {
+    #[serde(rename = "blueprintTypeID")]
+    id: i64,
+    #[serde(rename = "maxProductionLimit")]
+    max_production_limit: i64,
+    activities: BTreeMap<String, SyncedActivity>,
+}
+
+#[derive(Deserialize)]
+struct SyncedActivity {
+    time: i64,
+    #[serde(default)]
+    materials: Vec<SyncedComponent>,
+    #[serde(default)]
+    products: Vec<SyncedComponent>,
+    #[serde(default)]
+    skills: Vec<SyncedSkill>,
+}
+
+#[derive(Deserialize)]
+struct SyncedComponent {
+    #[serde(rename = "typeID")]
+    type_id: i64,
+    quantity: i64,
+    probability: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct SyncedSkill {
+    #[serde(rename = "typeID")]
+    type_id: i64,
+    level: i64,
+}
+
+// Manufacturing links to unreleased structure rigs that CCP still publishes
+// on unpublished blueprints. Only these exact owner/product pairs may lack
+// a type row. The legacy Clones Blueprint material is handled the same way.
+const UNPUBLISHED_LEGACY_PRODUCTS: &[(i64, i64)] = &[
+    (37398, 37236),
+    (37399, 37237),
+    (37400, 37238),
+    (37401, 37239),
+    (37402, 37240),
+    (37403, 37241),
+    (37404, 37242),
+    (37405, 37243),
+    (37406, 37244),
+    (37407, 37245),
+    (37408, 37286),
+    (37409, 37247),
+    (37425, 37262),
+    (37426, 37263),
+    (37427, 37264),
+    (37428, 37265),
+    (37429, 37266),
+    (37430, 37267),
+    (37441, 37278),
+    (37442, 37279),
+];
+
+fn validate_synced_activity(
+    conn: &Connection,
+    blueprint_id: i64,
+    activity_name: &str,
+    activity: &SyncedActivity,
+    types: &HashSet<i64>,
+) -> AppResult<bool> {
+    if activity.time < 0 {
+        return Err(catalogue_error("blueprints", "negative activity time"));
+    }
+    let mut incomplete_legacy = false;
+    for (kind, components) in [
+        ("material", &activity.materials),
+        ("product", &activity.products),
+    ] {
+        let mut seen = HashSet::with_capacity(components.len());
+        for row in components {
+            if row.type_id <= 0
+                || row.quantity <= 0
+                || row
+                    .probability
+                    .is_some_and(|value| !(0.0..=1.0).contains(&value))
+                || !seen.insert(row.type_id)
+            {
+                return Err(catalogue_error(
+                    "blueprints",
+                    &format!("invalid or duplicate {kind} row"),
+                ));
+            }
+            if types.contains(&row.type_id) {
+                continue;
+            }
+            let pair = (blueprint_id, row.type_id);
+            let known_legacy_link = match kind {
+                "material" => pair == (3927, 3924),
+                _ => UNPUBLISHED_LEGACY_PRODUCTS.contains(&pair),
+            };
+            if activity_name != "manufacturing" || !known_legacy_link {
+                return Err(catalogue_error(
+                    "blueprints",
+                    &format!("unknown {kind} type reference"),
+                ));
+            }
+            incomplete_legacy = true;
+        }
+    }
+    for skill in &activity.skills {
+        if skill.type_id <= 0 || !types.contains(&skill.type_id) {
+            return Err(catalogue_error(
+                "blueprints",
+                "unknown skill type reference",
+            ));
+        }
+        if !(0..=5).contains(&skill.level) {
+            return Err(catalogue_error(
+                "blueprints",
+                "invalid required skill level",
+            ));
+        }
+    }
+    if incomplete_legacy {
+        let unpublished: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sde_records
+             WHERE table_name = 'types' AND record_id = ?1
+             AND json_type(data, '$.published') = 'false')",
+            [blueprint_id],
+            |row| row.get(0),
+        )?;
+        if !unpublished {
+            return Err(catalogue_error(
+                "blueprints",
+                "published activity has an unknown type reference",
+            ));
+        }
+    }
+    Ok(incomplete_legacy)
 }
 
 /// Tolerant activities-section parse: the loader's standing
@@ -127,6 +268,83 @@ impl IndustryRef {
         }
     }
 
+    /// Read and validate all blueprint activities. Keep manufacturing and
+    /// reactions in the production catalogue.
+    pub fn from_synced(conn: &Connection) -> AppResult<Self> {
+        let types = record_ids(conn, "types")?;
+        let mut materials = Vec::new();
+        let mut products = Vec::new();
+        let mut activity_times = HashMap::new();
+        let mut omitted_legacy_activities = 0;
+        read_records(
+            conn,
+            "blueprints",
+            |row: &SyncedBlueprint| row.id,
+            |row| {
+                let type_id = row.id;
+                if type_id <= 0 || !types.contains(&type_id) {
+                    return Err(catalogue_error(
+                        "blueprints",
+                        "unknown blueprint type reference",
+                    ));
+                }
+                if row.max_production_limit <= 0 {
+                    return Err(catalogue_error("blueprints", "invalid production limit"));
+                }
+                for (name, activity) in row.activities {
+                    if validate_synced_activity(conn, type_id, &name, &activity, &types)? {
+                        omitted_legacy_activities += 1;
+                        continue;
+                    }
+                    let activity_id = match name.as_str() {
+                        "manufacturing" => MANUFACTURING_ACTIVITY_ID,
+                        "reaction" => REACTION_ACTIVITY_ID,
+                        _ => continue,
+                    };
+                    if activity.time > 0 {
+                        activity_times.insert((type_id, activity_id), activity.time);
+                    }
+                    materials.extend(activity.materials.into_iter().map(|material| {
+                        IndustryMaterial {
+                            type_id,
+                            activity_id,
+                            material_type_id: material.type_id,
+                            quantity: material.quantity,
+                        }
+                    }));
+                    products.extend(
+                        activity
+                            .products
+                            .into_iter()
+                            .map(|product| IndustryProduct {
+                                type_id,
+                                activity_id,
+                                product_type_id: product.type_id,
+                                quantity: product.quantity,
+                            }),
+                    );
+                }
+                Ok(())
+            },
+        )?;
+        let catalogue = Self::indexed(materials, products, activity_times);
+        if catalogue.buildable_product_type_ids.is_empty() {
+            return Err(catalogue_error(
+                "blueprints",
+                "no complete production activities",
+            ));
+        }
+        tracing::debug!(
+            "[SDE] synced industry data loaded materials={} products={} manufacturing={} reactions={} omitted_legacy_activities={}",
+            catalogue.material_count(),
+            catalogue.product_count(),
+            catalogue.manufacturing_blueprint_count(),
+            catalogue.reaction_blueprint_count(),
+            omitted_legacy_activities
+        );
+        Ok(catalogue)
+    }
+
     pub fn from_json(json: &str) -> AppResult<Self> {
         let file: IndustryFile = serde_json::from_str(json)?;
         let mut materials = Vec::new();
@@ -188,6 +406,28 @@ impl IndustryRef {
                 .or_insert(row.time);
         }
 
+        let catalogue = Self::indexed(materials, products, activity_times);
+        tracing::info!(
+            "[INDUSTRY] industry data loaded materials={} products={} manufacturing={} reactions={} skipped={}",
+            catalogue.material_count(),
+            catalogue.product_count(),
+            catalogue.manufacturing_blueprint_count(),
+            catalogue.reaction_blueprint_count(),
+            skipped
+        );
+        if catalogue.buildable_product_type_ids.is_empty() {
+            return Err(AppError::Message(
+                "[INDUSTRY] industry catalogue is empty".to_string(),
+            ));
+        }
+        Ok(catalogue)
+    }
+
+    fn indexed(
+        materials: Vec<IndustryMaterial>,
+        products: Vec<IndustryProduct>,
+        activity_times: HashMap<(i64, i64), i64>,
+    ) -> Self {
         let mut manufacturing_material_types: HashSet<i64> = HashSet::new();
         let mut reaction_material_types: HashSet<i64> = HashSet::new();
         for row in &materials {
@@ -277,22 +517,7 @@ impl IndustryRef {
             reverse_blueprint_index.keys().copied().collect();
         buildable_product_type_ids.sort_unstable();
 
-        tracing::info!(
-            "[INDUSTRY] industry data loaded materials={} products={} manufacturing={} reactions={} skipped={}",
-            materials.len(),
-            products.len(),
-            manufacturing_blueprints.len(),
-            reaction_blueprints.len(),
-            skipped
-        );
-
-        if manufacturing_blueprints.is_empty() && reaction_blueprints.is_empty() {
-            return Err(AppError::Message(
-                "[INDUSTRY] industry catalogue is empty".to_string(),
-            ));
-        }
-
-        Ok(Self {
+        Self {
             materials,
             products,
             activity_times,
@@ -302,7 +527,7 @@ impl IndustryRef {
             manufacturing_blueprints,
             reverse_blueprint_index,
             buildable_product_type_ids,
-        })
+        }
     }
 
     /// Base seconds per run for one blueprint at one production
@@ -470,6 +695,41 @@ impl IndustryRef {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sde::catalogue::test_records;
+
+    #[test]
+    fn same_build_release_loads_blueprint_activities_and_checks_type_links() {
+        let conn = test_records(&[
+            ("types", 681, r#"{"typeID":681}"#),
+            ("types", 38, r#"{"typeID":38}"#),
+            ("types", 165, r#"{"typeID":165}"#),
+            (
+                "blueprints",
+                681,
+                r#"{"blueprintTypeID":681,"maxProductionLimit":300,"activities":{"copying":{"time":0},"manufacturing":{"time":600,"materials":[{"typeID":38,"quantity":86}],"products":[{"typeID":165,"quantity":1}]}}}"#,
+            ),
+        ]);
+        let catalogue = IndustryRef::from_synced(&conn).unwrap();
+        assert_eq!(
+            catalogue.activity_time_secs(681, MANUFACTURING_ACTIVITY_ID),
+            Some(600)
+        );
+        assert_eq!(
+            catalogue.manufacturing_materials(681).unwrap()[0].quantity,
+            86
+        );
+        assert_eq!(catalogue.blueprints_producing(165), &[681]);
+        assert_eq!(catalogue.activity_time_secs(681, 5), None);
+        conn.execute(
+            "DELETE FROM sde_records WHERE table_name = 'types' AND record_id = 38",
+            [],
+        )
+        .unwrap();
+        let err = IndustryRef::from_synced(&conn).unwrap_err().to_string();
+        assert!(err.contains("blueprints"));
+        assert!(err.contains("material"));
+        assert!(!err.contains("38"));
+    }
 
     #[test]
     fn bundled_catalogue_pins() {
