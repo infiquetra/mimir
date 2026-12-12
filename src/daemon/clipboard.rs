@@ -1,19 +1,8 @@
-//! SDE-validated clipboard classification for EFT fits, DNA links,
-//! and survey scans.
-//!
-//! The classifier never reads the OS clipboard; `arboard` polling is
-//! shell wiring behind an opt-in guard. Classification is validated
-//! against the bundled [`FittingTypes`] catalogue: a paste is only
-//! recognized when the repo's real importers
-//! ([`crate::fitting::eft::parse_eft`] /
-//! [`crate::fitting::dna::parse_dna`]) resolve its hull to a known
-//! ship (category 6), or when every survey row names a known
-//! asteroid (category 25). Shape-only guesses are never recognized,
-//! so everyday text (times, JSON arrays, spreadsheet rows) is
-//! `Ignored`, dropped in memory, and never logged beyond its variant,
-//! never persisted, and never displayed. Recognized kinds carry only
-//! the catalogue-resolved hull name (never the user's fit name or any
-//! other clipboard substring) or a survey row count.
+//! Clipboard read policy and in-memory classification of EVE text.
+
+use super::clipboard_triage::{directional_scan, probe_scan, DirectionalScan, ProbeScan};
+pub use super::clipboard_triage::{LocalPilotDelta, LocalPilotState};
+use crate::exploration::notebook::{MAX_PASTE_BYTES, MAX_PASTE_ROWS};
 
 use crate::fitting::dna::parse_dna;
 use crate::fitting::eft::{parse_eft, EftImportOutcome, ImportFormat, ImportedFitting};
@@ -22,17 +11,16 @@ use crate::names::fitting_types::{FittingTypes, NameLookup};
 /// EVE asteroid/ore category in the bundled catalogue (the survey
 /// scanner's first column must resolve to a row in this category).
 const CATEGORY_ASTEROID: i64 = 25;
-/// EVE ship category; importers already enforce it for hulls.
-const CATEGORY_SHIP: i64 = 6;
-
-/// Recognized clipboard payloads. Only catalogue-resolved hull names
-/// and counts are carried, so nothing copied from the clipboard can
-/// be echoed back on screen. `Ignored` carries nothing.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A validated suggestion. Private names, fit names, and arbitrary copied text
+/// stay out of the payload. `Ignored` carries nothing.
+#[derive(Debug, Clone, PartialEq)]
 pub enum ClipboardKind {
     EftFit { ship: String },
     ShipDna { ship: String },
     SurveyScan { rows: usize },
+    DirectionalScan(DirectionalScan),
+    LocalPilots(LocalPilotDelta),
+    ProbeScan(ProbeScan),
     Ignored,
 }
 
@@ -42,6 +30,9 @@ impl ClipboardKind {
             Self::EftFit { .. } => "EftFit",
             Self::ShipDna { .. } => "ShipDna",
             Self::SurveyScan { .. } => "SurveyScan",
+            Self::DirectionalScan(_) => "DirectionalScan",
+            Self::LocalPilots(_) => "LocalPilots",
+            Self::ProbeScan(_) => "ProbeScan",
             Self::Ignored => "Ignored",
         }
     }
@@ -56,7 +47,14 @@ pub fn clipboard_text_hash(text: &str) -> u64 {
     hasher.finish()
 }
 
-/// Pure demo / opt-in guard for the clipboard poller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerSource {
+    PassivePoll,
+    OnDemandHotkey,
+    ExplicitIntelPaste,
+}
+
+/// Pure policy for reading the operating system clipboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClipboardGuard {
     pub demo: bool,
@@ -65,7 +63,16 @@ pub struct ClipboardGuard {
 
 impl ClipboardGuard {
     pub fn may_poll(self) -> bool {
-        !self.demo && self.clipboard_opt_in
+        self.may_read(TriggerSource::PassivePoll)
+    }
+
+    pub fn may_read(self, trigger: TriggerSource) -> bool {
+        !self.demo
+            && match trigger {
+                TriggerSource::PassivePoll => self.clipboard_opt_in,
+                TriggerSource::OnDemandHotkey => true,
+                TriggerSource::ExplicitIntelPaste => false,
+            }
     }
 }
 
@@ -81,19 +88,44 @@ pub fn poll_clipboard_once(
     types: &FittingTypes,
     read: impl FnOnce() -> Option<String>,
 ) -> Option<ClipboardKind> {
-    if !guard.may_poll() {
+    read_clipboard_once(
+        guard,
+        TriggerSource::PassivePoll,
+        types,
+        &mut LocalPilotState::default(),
+        read,
+    )
+}
+
+/// The hotkey may perform one read while polling is disabled. A paste already
+/// supplies its text and goes directly to `classify_triggered`.
+pub fn read_clipboard_once(
+    guard: ClipboardGuard,
+    trigger: TriggerSource,
+    types: &FittingTypes,
+    local: &mut LocalPilotState,
+    read: impl FnOnce() -> Option<String>,
+) -> Option<ClipboardKind> {
+    if !guard.may_read(trigger) {
         tracing::debug!(
-            "[DAEMON] clipboard poll skipped demo={} opt_in={}",
+            trigger = ?trigger,
+            "[DAEMON] clipboard read skipped demo={} opt_in={}",
             guard.demo,
             guard.clipboard_opt_in
         );
         return None;
     }
     let text = read()?;
-    match classify_validated(&text, types) {
+    match classify_triggered(&text, trigger, types, local) {
         ClipboardKind::Ignored => None,
         kind => Some(kind),
     }
+}
+
+/// Check the byte limit first, then count at most one row beyond the cap.
+/// This check allocates nothing and includes blank rows in the limit.
+pub fn within_limits(text: &str) -> bool {
+    text.len() <= MAX_PASTE_BYTES && text.lines().take(MAX_PASTE_ROWS + 1).count() <= MAX_PASTE_ROWS
 }
 
 fn is_survey_number(field: &str) -> bool {
@@ -158,27 +190,55 @@ fn kind_from_import(fitting: &ImportedFitting) -> ClipboardKind {
     }
 }
 
-/// Classify one clipboard string in memory against the bundled
-/// catalogue. No OS access; the text itself is never logged (the
-/// variant only, never its length or any substring).
+/// Classify passive clipboard text without tracking Local pilots.
 pub fn classify_validated(text: &str, types: &FittingTypes) -> ClipboardKind {
-    let trimmed = text.trim();
-    let kind = classify_validated_inner(trimmed, types);
+    classify_triggered(
+        text,
+        TriggerSource::PassivePoll,
+        types,
+        &mut LocalPilotState::default(),
+    )
+}
+
+/// Classify a single input against the catalogue and update the Local baseline
+/// only for a recognized pilot list from an explicit trigger.
+pub fn classify_triggered(
+    text: &str,
+    trigger: TriggerSource,
+    types: &FittingTypes,
+    local: &mut LocalPilotState,
+) -> ClipboardKind {
+    let kind = if within_limits(text) {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        classify_validated_inner(text, trigger, types, local)
+    } else {
+        ClipboardKind::Ignored
+    };
     tracing::debug!(
+        trigger = ?trigger,
         "[DAEMON] clipboard classify variant={}",
         kind.variant_name()
     );
     kind
 }
 
-fn classify_validated_inner(trimmed: &str, types: &FittingTypes) -> ClipboardKind {
+fn classify_validated_inner(
+    text: &str,
+    trigger: TriggerSource,
+    types: &FittingTypes,
+    local: &mut LocalPilotState,
+) -> ClipboardKind {
+    let trimmed = text.trim();
     if trimmed.is_empty() {
         return ClipboardKind::Ignored;
     }
-    // Survey scans are tab-separated and cannot be fits; validate
-    // strictly first so tabbed everyday rows are decided by the
-    // asteroid catalogue, not by fit shape.
-    if trimmed.contains('\t') {
+    if text.contains('\t') {
+        if let Some(scan) = directional_scan(text, types) {
+            return ClipboardKind::DirectionalScan(scan);
+        }
+        if let Some(scan) = probe_scan(text) {
+            return ClipboardKind::ProbeScan(scan);
+        }
         if let Some(rows) = classify_survey_validated(trimmed, types) {
             return ClipboardKind::SurveyScan { rows };
         }
@@ -187,7 +247,6 @@ fn classify_validated_inner(trimmed: &str, types: &FittingTypes) -> ClipboardKin
     // EFT: first non-blank line starts with '['. Accept only when
     // the real EFT importer resolves the hull to a known ship.
     let first = trimmed.lines().next().unwrap_or("").trim();
-    let _ = CATEGORY_SHIP; // hull category enforced inside the importers
     if first.starts_with('[') {
         return match parse_eft(trimmed, types) {
             // An EFT header with no fit name is not a recognized fit.
@@ -200,17 +259,23 @@ fn classify_validated_inner(trimmed: &str, types: &FittingTypes) -> ClipboardKin
     // DNA: optional `fitting:` prefix, then the real DNA importer.
     // Accept only when it resolves the ship type id to a known ship.
     let dna_text = trimmed.strip_prefix("fitting:").unwrap_or(trimmed);
-    match parse_dna(dna_text, types) {
+    if dna_text.contains(':') {
         // Strict for a suggestion: every segment must resolve (no
         // issues) and at least one fitted item must be present, so
         // colon-separated everyday strings cannot validate on the
         // hull alone while their other segments fail.
-        EftImportOutcome::Imported(fitting)
-            if fitting.report.issues.is_empty() && fitting.report.imported_lines > 0 =>
-        {
-            kind_from_import(&fitting)
+        if let EftImportOutcome::Imported(fitting) = parse_dna(dna_text, types) {
+            if fitting.report.issues.is_empty() && fitting.report.imported_lines > 0 {
+                return kind_from_import(&fitting);
+            }
         }
-        _ => ClipboardKind::Ignored,
+        return ClipboardKind::Ignored;
+    }
+    match trigger {
+        TriggerSource::PassivePoll => ClipboardKind::Ignored,
+        TriggerSource::OnDemandHotkey | TriggerSource::ExplicitIntelPaste => local
+            .update(trimmed, trigger == TriggerSource::ExplicitIntelPaste)
+            .map_or(ClipboardKind::Ignored, ClipboardKind::LocalPilots),
     }
 }
 
@@ -229,6 +294,33 @@ mod tests {
                 {"typeId":1224,"typeName":"Pyroxeres","categoryId":25,"slotEffects":[]}]}"#,
         )
         .expect("fixture catalogue")
+    }
+
+    #[test]
+    fn shopping_interchange_recognizes_valid_scan_tables() {
+        let types = fixture_types();
+        assert_eq!(
+            classify_validated("587\tPrivate Ship Name\tRifter\t1 km", &types).variant_name(),
+            "DirectionalScan"
+        );
+        assert_eq!(
+            classify_validated("abc-123\tCosmic Signature\tWormhole", &types).variant_name(),
+            "ProbeScan"
+        );
+    }
+
+    #[test]
+    fn shopping_interchange_ignores_oversized_fits() {
+        let types = fixture_types();
+        assert!(within_limits(&"\n".repeat(MAX_PASTE_ROWS)));
+        assert!(!within_limits(&"\n".repeat(MAX_PASTE_ROWS + 1)));
+        assert!(within_limits(&"é".repeat(MAX_PASTE_BYTES / 2)));
+        assert!(!within_limits(&"é".repeat(MAX_PASTE_BYTES / 2 + 1)));
+        let too_many_rows = format!("[Rifter, Fit]\n{}", "\n".repeat(5_000));
+        let too_many_bytes = format!("[Rifter, Fit]\n{}", " ".repeat(512 * 1024));
+        for paste in [too_many_rows, too_many_bytes] {
+            assert_eq!(classify_validated(&paste, &types), ClipboardKind::Ignored);
+        }
     }
 
     #[test]
