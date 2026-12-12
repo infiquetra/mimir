@@ -1,0 +1,1 @@
+//! Multibox module scaffold.

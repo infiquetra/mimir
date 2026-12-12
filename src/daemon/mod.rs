@@ -11,6 +11,7 @@
 
 pub mod clipboard;
 pub mod fsevents_logs;
+pub mod hotkey;
 pub mod utf16_chatlog;
 
 pub use clipboard::{
