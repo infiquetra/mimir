@@ -11,6 +11,9 @@
 //! the pure mutation vocabulary the demo applier consumes, so state
 //! depends on skills and never the reverse.
 
+use crate::esi::models::{CharacterSkills, SkillQueueItem};
+use crate::names::sde::Sde;
+
 /// One entry in a skill plan: a skill and the level the user wants.
 ///
 /// `target_level` is always `1..=5` after validation (invariant `I2`,
@@ -21,6 +24,128 @@
 pub struct SkillPlanEntry {
     pub skill_id: i64,
     pub target_level: i32,
+}
+
+// Bound clipboard work before parsing, including blank lines and duplicate targets.
+const MAX_TRAINING_BYTES: usize = 65_536;
+const MAX_TRAINING_LINES: usize = 1_000;
+
+fn check_training_size(text: &str) -> Result<(), &'static str> {
+    if text.len() > MAX_TRAINING_BYTES || text.lines().count() > MAX_TRAINING_LINES {
+        return Err("Training list is too large");
+    }
+    Ok(())
+}
+
+/// Keep the first occurrence's position and the highest requested level.
+fn unique_targets(entries: impl IntoIterator<Item = SkillPlanEntry>) -> Vec<SkillPlanEntry> {
+    let mut positions = std::collections::BTreeMap::new();
+    let mut targets: Vec<SkillPlanEntry> = Vec::new();
+    for entry in entries {
+        let index = *positions.entry(entry.skill_id).or_insert(targets.len());
+        if let Some(previous) = targets.get_mut(index) {
+            previous.target_level = previous.target_level.max(entry.target_level);
+        } else {
+            targets.push(entry);
+        }
+    }
+    targets
+}
+
+fn training_skill_id(sde: &Sde, name: &str) -> Result<i64, &'static str> {
+    if name.trim() != name || name.contains(char::is_control) || !name.contains(char::is_alphabetic)
+    {
+        return Err("Invalid skill name in training list");
+    }
+    let mut matches = sde
+        .types
+        .iter()
+        .filter(|skill| skill.type_name.eq_ignore_ascii_case(name));
+    let skill = matches.next().ok_or("Unknown skill in training list")?;
+    if matches.next().is_some() {
+        return Err("Ambiguous skill name in training list");
+    }
+    Ok(skill.type_id)
+}
+
+/// Copy a prerequisite-first list as one skill name and numeric target per line.
+pub fn export_training(sde: &Sde, entries: &[SkillPlanEntry]) -> Result<String, &'static str> {
+    if entries.is_empty() {
+        return Err("No training levels to copy");
+    }
+    if entries
+        .iter()
+        .any(|entry| !(1..=5).contains(&entry.target_level))
+    {
+        return Err("Skill levels must be between 1 and 5");
+    }
+    let mut lines = Vec::new();
+    for entry in unique_targets(entries.iter().cloned()) {
+        let name = sde.skill_name_quiet(entry.skill_id);
+        if training_skill_id(sde, &name)? != entry.skill_id {
+            return Err("Cannot copy an unresolved skill");
+        }
+        lines.push(format!("{name} {}", entry.target_level));
+    }
+    let text = lines.join("\n");
+    check_training_size(&text)?;
+    tracing::debug!("[SKILLS] exported training targets={}", lines.len());
+    Ok(text)
+}
+
+/// Parse the entire clipboard before returning any targets. Accept level-by-level
+/// lists from other planners as well as the compact form from [`export_training`].
+pub fn import_training(sde: &Sde, text: &str) -> Result<Vec<SkillPlanEntry>, &'static str> {
+    check_training_size(text)?;
+    let mut entries = Vec::new();
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let (name, level) = line
+            .rsplit_once(char::is_whitespace)
+            .ok_or("Each line needs a skill name and level")?;
+        let target_level = match level.to_ascii_uppercase().as_str() {
+            "1" | "I" => 1,
+            "2" | "II" => 2,
+            "3" | "III" => 3,
+            "4" | "IV" => 4,
+            "5" | "V" => 5,
+            _ => return Err("Skill levels must be between 1 and 5"),
+        };
+        entries.push(SkillPlanEntry {
+            skill_id: training_skill_id(sde, name.trim_end())?,
+            target_level,
+        });
+    }
+    if entries.is_empty() {
+        return Err("Paste at least one skill and level");
+    }
+    let targets = unique_targets(entries);
+    tracing::debug!("[SKILLS] parsed training targets={}", targets.len());
+    Ok(targets)
+}
+
+/// Preserve the local plan and add only work beyond the pilot's existing queue.
+/// Partial points affect time, but only a trained or queued level covers a target.
+pub fn merge_training(
+    existing: &[SkillPlanEntry],
+    incoming: &[SkillPlanEntry],
+    skills: &CharacterSkills,
+    queue: &[SkillQueueItem],
+) -> Vec<SkillPlanEntry> {
+    let missing = incoming.iter().filter(|target| {
+        !skills.skills.iter().any(|skill| {
+            skill.skill_id == target.skill_id && skill.trained_skill_level >= target.target_level
+        }) && !queue.iter().any(|item| {
+            item.skill_id == target.skill_id && item.finished_level >= target.target_level
+        })
+    });
+    let merged = unique_targets(existing.iter().chain(missing).cloned());
+    tracing::debug!(
+        "[SKILLS] merged training existing={} incoming={} targets={}",
+        existing.len(),
+        incoming.len(),
+        merged.len()
+    );
+    merged
 }
 
 /// A named skill plan owned by exactly one character forever (`I6`).
@@ -316,6 +441,113 @@ fn err_message(err: &PlanValidationError) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::esi::models::Skill;
+
+    fn target(skill_id: i64, target_level: i32) -> SkillPlanEntry {
+        SkillPlanEntry {
+            skill_id,
+            target_level,
+        }
+    }
+
+    #[test]
+    fn fit_training_gap_copy_and_reimport_preserve_order_and_highest_level() {
+        let sde = Sde::load_bundled().unwrap();
+        let entries = vec![target(3300, 4), target(3301, 3)];
+        let text = export_training(&sde, &entries).unwrap();
+        assert_eq!(text, "Gunnery 4\nSmall Hybrid Turret 3");
+        assert_eq!(import_training(&sde, &text).unwrap(), entries);
+        let repeated = "gunnery II\r\n Small Hybrid Turret\tIII \r\n\r\nGunnery IV\nGunnery 1";
+        let imported = import_training(&sde, repeated).unwrap();
+        assert_eq!(imported, entries);
+        assert_eq!(export_training(&sde, &imported).unwrap(), text);
+    }
+
+    #[test]
+    fn fit_training_gap_each_bundled_skill_round_trips_without_name_collisions() {
+        let sde = Sde::load_bundled().unwrap();
+        let entries: Vec<_> = sde
+            .types
+            .iter()
+            .zip((1..=5).cycle())
+            .map(|(skill, level)| target(skill.type_id, level))
+            .collect();
+        let text = export_training(&sde, &entries).unwrap();
+        assert_eq!(import_training(&sde, &text).unwrap(), entries);
+    }
+
+    #[test]
+    fn fit_training_gap_merge_credits_trained_and_queued_levels_but_keeps_partial_work() {
+        let skills = CharacterSkills {
+            skills: vec![
+                Skill {
+                    skill_id: 3300,
+                    trained_skill_level: 4,
+                    active_skill_level: 3,
+                    ..Default::default()
+                },
+                Skill {
+                    skill_id: 3301,
+                    trained_skill_level: 2,
+                    skillpoints_in_skill: 7_999,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let queue = [SkillQueueItem {
+            skill_id: 3302,
+            finished_level: 3,
+            ..Default::default()
+        }];
+        let existing = [target(3305, 2), target(3304, 5)];
+        let incoming = [
+            target(3300, 4),
+            target(3302, 3),
+            target(3301, 3),
+            target(3305, 4),
+            target(3304, 2),
+            target(3301, 2),
+        ];
+        let merged = merge_training(&existing, &incoming, &skills, &queue);
+        assert_eq!(merged, [target(3305, 4), target(3304, 5), target(3301, 3)]);
+        assert_eq!(merge_training(&merged, &incoming, &skills, &queue), merged);
+        assert_eq!(
+            merge_training(&[], &[target(3302, 4)], &skills, &queue),
+            [target(3302, 4)]
+        );
+    }
+
+    #[test]
+    fn fit_training_gap_rejects_invalid_lists_without_partial_import_or_numeric_fallback() {
+        let sde = Sde::load_bundled().unwrap();
+        for text in [
+            "  ",
+            "Gunnery 2\nUnknown skill 3",
+            "3300 4",
+            "Gunnery",
+            "Gunnery 0",
+            "Gunnery 6",
+            "Gunnery VI",
+        ] {
+            assert!(import_training(&sde, text).is_err());
+        }
+        assert!(import_training(&sde, &"Gunnery 2\n".repeat(1_001)).is_err());
+        assert!(import_training(&sde, &format!("{}Gunnery 2", " ".repeat(65_536))).is_err());
+        assert!(export_training(&sde, &[]).is_err());
+        assert!(export_training(&sde, &[target(-1, 3)]).is_err());
+        assert!(export_training(&sde, &[target(3300, 6)]).is_err());
+
+        let invalid = Sde::from_json(
+            r#"{"types":[{"typeId":1,"typeName":"1"},{"typeId":2,"typeName":"Gunnery"},
+                         {"typeId":3,"typeName":"GUNNERY"}]}"#,
+        )
+        .unwrap();
+        assert!(import_training(&invalid, "Gunnery 1").is_err());
+        assert!(import_training(&invalid, "1 1").is_err());
+        assert!(export_training(&invalid, &[target(2, 1)]).is_err());
+        assert!(export_training(&invalid, &[target(1, 1)]).is_err());
+    }
 
     // T10: plan_validation_enforces_invariants (design section 12).
     #[test]
