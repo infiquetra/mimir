@@ -121,7 +121,7 @@ impl HotkeyRegistry {
             || self.bindings.values().any(|existing| existing == &action)
             || (bare && reserved_function)
             || reserved_space
-            || matches!(&action, HotkeyAction::ActivateClients(pids) if pids.len() != 1)
+            || matches!(&action, HotkeyAction::ActivateClients(pids) if pids.len() != 1 || pids[0] == 0)
         {
             tracing::debug!("[DAEMON] rejected global hotkey binding by policy");
             return Err(HotkeyBindError::PolicyViolation);
@@ -256,6 +256,10 @@ mod tests {
     fn shopping_interchange_hotkey_policy_rejects_reserved_and_duplicate_bindings() {
         let mut registry = HotkeyRegistry::new(Box::new(NoOpHotkeyBackend));
         let chord = HotkeyChord::clipboard_triage();
+        assert_eq!(
+            registry.bind(chord, HotkeyAction::ActivateClients(vec![0])),
+            Err(HotkeyBindError::PolicyViolation)
+        );
         assert!(registry.bind(chord, HotkeyAction::ClipboardTriage).is_ok());
         assert_eq!(
             registry.bind(chord, HotkeyAction::ClipboardTriage),

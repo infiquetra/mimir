@@ -236,6 +236,12 @@ impl NameResolver {
         self.locations = locations;
     }
 
+    /// Only static inventory records may validate scan types, never cached
+    /// character, structure or location names.
+    pub(crate) fn static_inventory_name(&self, id: i64) -> Option<&str> {
+        self.inventory.get(&id).map(String::as_str)
+    }
+
     /// Only exact, unambiguous catalogue names authorize inventory rows.
     /// Never look up a pasted string on the network.
     pub fn inventory_type(&self, name: &str, types: &super::FittingTypes) -> Option<(i64, String)> {

@@ -31,6 +31,14 @@
 
 ## 2026-12-12
 
+### Mixed directional scans need the full static inventory
+
+**Evidence.** The mixed scan regression in `src/daemon/clipboard.rs` failed on PR #716 when a gate appeared between two hulls. A second regression in `src/daemon/hotkey.rs` caught a zero process identifier.
+
+**Mechanism.** A fitting catalogue excludes ordinary nonship contacts. Checking the type name against the static inventory preserves the scan without accepting a cached pilot name. A single process target also has to be nonzero.
+
+**Generalizable rule.** Validate both the source and meaning of an identifier before counting a contact or dispatching an action.
+
 ### Check the complete row before accepting a quantity (#700)
 
 **Evidence.** The regression in `src/daemon/shopping.rs` showed that an unquoted `Rifter,1,234` could be read as a one-unit order. The local file test in `src/app/shopping.rs` accepted 170 units, deducted 50 from the selected station and recovered 80 Tritanium and 40 Pyerite from both exported files. Cargo and 500 units elsewhere stayed excluded.

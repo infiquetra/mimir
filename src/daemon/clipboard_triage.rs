@@ -7,6 +7,7 @@ use std::hash::BuildHasher;
 use crate::exploration::notebook::{parse_probe_scan, ParsedScanRow, SignatureType};
 use crate::mining::survey_scanner::{distance_to_km, parse_localized_number};
 use crate::names::fitting_types::{normalize_type_name, FittingType, FittingTypes};
+use crate::names::NameResolver;
 
 const CATEGORY_SHIP: i64 = 6;
 const ON_GRID_KM: f64 = 10_000.0;
@@ -109,7 +110,11 @@ fn valid_grouped_number(number: &str) -> bool {
         && groups.all(|group| digits(group) && group.len() == 3)
 }
 
-pub(super) fn directional_scan(text: &str, types: &FittingTypes) -> Option<DirectionalScan> {
+pub(super) fn directional_scan(
+    text: &str,
+    types: &FittingTypes,
+    resolver: &NameResolver,
+) -> Option<DirectionalScan> {
     let mut hulls = BTreeMap::new();
     let mut on_grid = 0;
     let mut off_grid = 0;
@@ -124,14 +129,17 @@ pub(super) fn directional_scan(text: &str, types: &FittingTypes) -> Option<Direc
         if display_name.is_empty() || cells.next().is_some() {
             return None;
         }
-        let row = types.lookup_by_id(type_id)?;
-        if normalize_type_name(type_name) != normalize_type_name(&row.name) {
+        let row = types.lookup_by_id(type_id);
+        let expected = row
+            .map(|r| r.name.as_str())
+            .or_else(|| resolver.static_inventory_name(type_id))?;
+        if normalize_type_name(type_name) != normalize_type_name(expected) {
             return None;
         }
-        if row.category_id != CATEGORY_SHIP {
+        let Some(row) = row.filter(|r| r.category_id == CATEGORY_SHIP) else {
             other_contacts += 1;
             continue;
-        }
+        };
         let hull = hulls.entry(&row.name).or_insert_with(|| DirectionalHull {
             name: row.name.clone(),
             class: hull_class(row),
@@ -324,7 +332,8 @@ mod tests {
             "23757\tprivate name\tArchon\t-\n",
             "486\tprivate name\t200mm AutoCannon I\t-\n",
         );
-        let scan = directional_scan(text, &types).expect("valid static-data-backed scan");
+        let scan = directional_scan(text, &types, &NameResolver::new())
+            .expect("valid static-data-backed scan");
         assert_eq!(
             (scan.on_grid, scan.off_grid, scan.other_contacts),
             (2, 4, 1)

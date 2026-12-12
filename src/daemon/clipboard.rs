@@ -248,7 +248,7 @@ fn classify_validated_inner(
         return ClipboardKind::Ignored;
     }
     if trimmed.contains('\t') {
-        if let Some(scan) = directional_scan(text, types) {
+        if let Some(scan) = directional_scan(text, types, resolver) {
             return ClipboardKind::DirectionalScan(scan);
         }
         if let Some(scan) = probe_scan(text) {
@@ -363,6 +363,45 @@ mod tests {
             classify_validated("Vexor\t5\nUnknown\t4", &types),
             ClipboardKind::Ignored
         );
+    }
+
+    #[test]
+    fn shopping_interchange_mixed_scan_validates_nonships_only_against_static_inventory() {
+        let types = fixture_types();
+        let mut resolver = NameResolver::new();
+        resolver.install_static(
+            [
+                (41, "Stargate"),
+                (42, "Station"),
+                (43, "Wormhole"),
+                (44, "Wreck"),
+            ]
+            .map(|(id, name)| (id, name.to_owned()))
+            .into(),
+            Default::default(),
+        );
+        resolver.insert_with_category(45, "Pilot".into(), "character".into());
+        let classify = |text| {
+            classify_with_resolver(
+                text,
+                TriggerSource::PassivePoll,
+                &types,
+                &mut LocalPilotState::default(),
+                &resolver,
+            )
+        };
+        let mixed = "587\tScout\tRifter\t2 km\n41\tGate\tSTARGATE\t5 AU\n42\tDock\tStation\t-\n43\tHole\tWormhole\t100 m\n44\tDebris\tWreck\t2 km\n626\tWing\tVexor\t1 AU";
+        let ClipboardKind::DirectionalScan(scan) = classify(mixed) else {
+            panic!("expected a mixed directional scan");
+        };
+        assert_eq!(
+            (scan.on_grid, scan.off_grid, scan.other_contacts),
+            (1, 1, 4)
+        );
+        assert_eq!(scan.hulls.len(), 2);
+        for invalid in ["41\tGate\tWreck\t1 km", "45\tShip\tPilot\t1 km"] {
+            assert_eq!(classify(invalid), ClipboardKind::Ignored);
+        }
     }
 
     #[test]
