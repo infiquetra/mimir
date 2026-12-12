@@ -26,6 +26,22 @@
 
 ## 2026-12-12
 
+### Bind visual review captures to the executable that ran (#706)
+
+**Decision.** Embed the full Git revision in the Vardis version string. Check it
+before sending a bundle and again on the guest. Record the guest executable's
+SHA-256 digest and revision beside each capture. Keep the review build in a
+temporary directory and check all images for duplicates before evaluation.
+
+**Rationale.** A shared Cargo target can contain an older executable. A revision
+copied from the checkout alone cannot identify that executable. Running an old
+binary with `--version` on the host could open a window if it ignores the flag.
+Reading the embedded stamp avoids that risk. Archiving the entire application
+with every review would duplicate large binaries.
+
+**Revisit when.** Reconsider retaining bundles if a review must support replay
+without a rebuild. The digest identifies the executable but cannot reconstruct it.
+
 ### Keep a rollback copy when Vardis first opens local data (#705)
 
 **Decision.** Keep the `mimir` Rust library and both repository names. Use `vardis` for the executable and new application data. On first live launch, open the old database read-only, use SQLite's online backup into a private sibling file, migrate that copy and publish it with a hard link. An existing destination wins. Demo mode bypasses all file checks.

@@ -111,6 +111,7 @@ fn validation_error_for(depth: Option<wgpu::TextureFormat>) -> Option<String> {
                 top,
                 StarMapFrame {
                     graph: &graph,
+                    fixed_pulse_seconds: None,
                     camera: &mut camera,
                     selected: Some(0),
                     stars: Arc::clone(&stars),

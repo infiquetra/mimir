@@ -83,6 +83,14 @@ fn select_and_center(state: &mut AppState, graph: &UniverseGraph, index: u32) {
     state.starmap.camera.set_goal_target(node.position_ly());
 }
 
+// The shader runs at 0.45 cycles/s, so 20 seconds is exactly nine cycles.
+// Reduce before converting to f32 to preserve subsecond precision.
+fn demo_pulse_seconds(state: &AppState) -> Option<f32> {
+    state
+        .demo
+        .then(|| state.now_utc().timestamp_millis().rem_euclid(20_000) as f32 / 1000.0)
+}
+
 pub fn show(ui: &mut egui::Ui, state: &mut AppState, data: Option<StarMapData<'_>>) {
     let Some(data) = data else {
         ui.heading("Star Map");
@@ -105,6 +113,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, data: Option<StarMapData<'_
         );
     }
 
+    let fixed_pulse_seconds = demo_pulse_seconds(state);
     let now_unix = state.now_utc().timestamp();
     let threats = state.intel.threat_map(now_unix);
     toolbar(ui, state, graph, data.location_link, threats.len());
@@ -223,7 +232,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, data: Option<StarMapData<'_
         state.starmap.instance_stamp = state.starmap.instance_stamp.wrapping_add(1);
         state.starmap.cache_key = Some(key);
         tracing::debug!(
-            "[STARMAP] instance layers rebuilt stamp={}",
+            "[STARMAP] instance layers rebuilt stamp={} fixed_pulse_seconds={fixed_pulse_seconds:?}",
             state.starmap.instance_stamp
         );
     }
@@ -241,6 +250,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, data: Option<StarMapData<'_
         canvas_rect,
         StarMapFrame {
             graph,
+            fixed_pulse_seconds,
             camera: &mut state.starmap.camera,
             selected: node_index(graph, state.starmap.selected_system_id),
             stars: Arc::clone(&state.starmap.cached_stars),
@@ -1223,6 +1233,14 @@ fn route_table(
 mod tests {
     use super::*;
     use waypoint_guard::LocationLink;
+
+    #[test]
+    fn demo_pulse_uses_the_fixture_clock_across_frames() {
+        let state = AppState::new(true);
+        let expected = (state.now_utc().timestamp_millis() % 20_000) as f32 / 1000.0;
+        assert_eq!(demo_pulse_seconds(&state), Some(expected));
+        assert_eq!(demo_pulse_seconds(&AppState::new(false)), None);
+    }
 
     #[test]
     fn location_pill_offers_stepup_before_character_details_load() {
