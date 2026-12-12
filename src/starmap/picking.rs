@@ -329,7 +329,11 @@ impl Camera3d {
             0.0
         };
         let alpha = 1.0 - (-CAMERA_STIFFNESS * dt).exp();
-        self.target = self.target.lerp(self.goal_target, alpha);
+        // Weighted interpolation can round even equal endpoints differently
+        // as frame intervals vary. Keep a resting camera bit-for-bit still.
+        if self.target != self.goal_target {
+            self.target = self.target.lerp(self.goal_target, alpha);
+        }
         // Yaw follows the shortest angular path.
         let mut yaw_delta = self.goal_yaw_rad - self.yaw_rad;
         while yaw_delta > std::f32::consts::PI {

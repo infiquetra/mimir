@@ -106,6 +106,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, data: Option<StarMapData<'_
     if !state.starmap.camera_seeded {
         state.starmap.camera = star_map_wgpu::workspace_camera(graph);
         state.starmap.camera_seeded = true;
+        tracing::debug!(
+            "[STARMAP] initial camera target {:?}",
+            state.starmap.camera.target
+        );
         tracing::info!(
             "[STARMAP] camera seeded systems={} gates={}",
             graph.nodes().len(),
@@ -1240,6 +1244,17 @@ mod tests {
         let expected = (state.now_utc().timestamp_millis() % 20_000) as f32 / 1000.0;
         assert_eq!(demo_pulse_seconds(&state), Some(expected));
         assert_eq!(demo_pulse_seconds(&AppState::new(false)), None);
+    }
+
+    #[test]
+    fn resting_workspace_camera_is_exact_across_frame_intervals() {
+        let graph = UniverseGraph::shared_bundled().unwrap();
+        let initial = star_map_wgpu::workspace_camera(&graph);
+        let mut camera = initial;
+        for millis in 1..=100 {
+            camera.update(millis as f32 / 1000.0);
+            assert_eq!(camera.target, initial.target, "idle drift at {millis} ms");
+        }
     }
 
     #[test]

@@ -55,21 +55,29 @@ bounds, window-only captures and repeated images.
 **Generalizable rule.** Check a widget inside the requested pane after the native
 accessibility adapter has supplied its first full update.
 
-### Include shader animation in the demo clock (#706)
+### Check both the shader clock and the resting camera for repeatable Star Map captures (#706)
 
 **Evidence.** `src/ui/starmap.rs` already computed threat scores against
 `AppState::now_utc()`. The paint callback in `src/ui/canvases/star_map_wgpu.rs`
-still passed elapsed frame time to the pulse shader.
+still passed elapsed frame time to the pulse shader. After fixing the shader
+clock, two fresh guest launches still differed at 175 canvas pixels. The
+regression test in `src/ui/starmap.rs` reproduced a change in the idle camera
+target at a five millisecond frame interval.
 
 **Mechanism and fix.** The ring completes nine cycles every 20 seconds. Reduce
 the demo clock modulo 20 seconds before converting it to a shader float.
-Live pulses keep their frame clock and repaint timer.
+Live pulses keep their frame clock and repaint timer. The camera also used
+weighted interpolation between equal positions. Rounding could shift the
+target as frame intervals varied. Skip that step when the target is already
+at its goal. Moving cameras keep their existing smoothing.
 
 **Validation.** `demo_threat_pulses_render_identical_consecutive_frames` checks
 that threatened stars exist and compares every pixel across two rendered frames.
+`resting_workspace_camera_is_exact_across_frame_intervals` checks the opening
+camera at every whole millisecond from 1 through 100.
 
-**Generalizable rule.** Check both the data clock and the animation clock when
-making a rendered fixture reproducible.
+**Generalizable rule.** Vary frame intervals in addition to freezing the data
+and animation clocks. A resting camera must preserve its projection exactly.
 
 ### Sign-out must try every credential copy (#705)
 
