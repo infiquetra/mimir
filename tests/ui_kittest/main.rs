@@ -22,4 +22,5 @@ mod popouts;
 mod radial_fit;
 mod sankey_dag;
 mod sde_settings;
+mod shopping;
 mod starmap;

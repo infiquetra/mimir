@@ -553,6 +553,21 @@ impl NameResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shopping_interchange_never_resolves_a_person_or_ambiguous_static_name() {
+        let mut resolver = NameResolver::new();
+        let types = crate::names::FittingTypes::from_json(
+            r#"{"types":[{"typeId":34,"typeName":"Tritanium","categoryId":4}]}"#,
+        ).unwrap();
+        resolver.insert_with_category(1, "Pilot".into(), "character".into());
+        assert_eq!(resolver.inventory_type("Pilot", &types), None);
+        assert_eq!(resolver.inventory_type(" tritanium ", &types), Some((34,"Tritanium".into())));
+        resolver.install_static(HashMap::from([(34,"Mineral".into()),(35,"mineral".into()),(36,"New ore".into())]),HashMap::new());
+        assert_eq!(resolver.inventory_type("mineral", &types), None);
+        assert_eq!(resolver.inventory_type("Tritanium", &types), None);
+        assert_eq!(resolver.inventory_type("NEW ORE", &types), Some((36,"New ore".into())));
+    }
     use crate::auth::token_store::{AccessToken, RefreshToken, StoredTokens, TokenStore};
     use crate::storage::db;
     use std::sync::{

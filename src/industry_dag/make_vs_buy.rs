@@ -592,6 +592,28 @@ mod tests {
         BookLevel { price, volume }
     }
 
+    #[test]
+    fn shopping_interchange_only_prices_executable_station_depth() {
+        let order = |location_id, price, volume_remain, min_volume, is_buy_order| RegionalOrder {
+            location_id, type_id: 34, price, volume_remain, min_volume, is_buy_order,
+            ..Default::default()
+        };
+        let orders = [
+            order(1, 2.0, 7, 1, false),
+            order(1, 1.0, 2, 1, false),
+            order(2, 0.1, 200, 1, false),
+            order(1, 0.5, 4, 1, true),
+            order(1, 0.7, 20, 8, true),
+            order(1, f64::NAN, 1, 1, true),
+        ];
+        let buy = station_fill(&orders, 1, 34, 6, false);
+        assert!(buy.complete);
+        assert_eq!(buy.total_cost, 10.0);
+        let sell = station_fill(&orders, 1, 34, 6, true);
+        assert_eq!((sell.filled, sell.total_cost, sell.complete), (4, 2.0, false));
+        assert_eq!(station_fill(&orders, 1, 35, 6, false).filled, 0);
+    }
+
     fn approx(actual: f64, expected: f64) -> bool {
         (actual - expected).abs() < 1e-6
     }
