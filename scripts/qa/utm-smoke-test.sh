@@ -13,6 +13,9 @@ smoke="$fixture/qa/utm-smoke.sh"
 export UTM_MOCK_LOG="$fixture/transport.log"
 export PATH="$fixture/bin:$PATH"
 export ALIDADE_HEIMDALL_LOCK_PATH="$fixture/heimdall.lock"
+UTM_MOCK_SHA="$(git rev-parse HEAD)"
+UTM_MOCK_DIGEST="$(printf 'a%.0s' {1..64})"
+export UTM_MOCK_SHA UTM_MOCK_DIGEST
 
 cat >"$fixture/bin/ssh" <<'MOCK'
 #!/usr/bin/env bash
@@ -25,7 +28,7 @@ if [ "${UTM_MOCK_WRONG_HOST:-0}" -eq 1 ]; then
 fi
 case "$(cat)" in
     *'mktemp -d'*) printf '/tmp/vardis-utm-smoke.Abc123\n' ;;
-    *screencapture*) printf '%s' "${UTM_MOCK_BOUNDS:-}" ;;
+    *screencapture*) printf '%s' "$UTM_MOCK_DIGEST" ;;
     *'rm -rf'*) echo cleanup >>"$UTM_MOCK_LOG" ;;
     *) exit 1 ;;
 esac
@@ -54,8 +57,14 @@ for src in (arg for arg in sys.argv[1:-1] if arg.startswith("macos-test-03.local
         target.write_text("AXWindow: Vardis\n  AXButton: Dashboard\n")
     elif target.name == "window.json":
         target.write_text(json.dumps(dict(wid=12, pid=34, width=1440, height=900, backing_scale=2)))
-    elif target.name == "dashboard-bounds.json":
-        target.write_text(json.dumps(dict(viewport=dict(width=1440, height=900), elements=["AXButton"])))
+    elif target.name.endswith("-bounds.json"):
+        if os.environ.get("UTM_MOCK_NO_BOUNDS"):
+            continue
+        count = int(os.environ.get("UTM_MOCK_COUNT", "16"))
+        label = os.environ.get("UTM_MOCK_LABEL", "Dashboard")
+        elements = [dict(id=label, role="button", bounds=dict(x=i, y=5, width=20, height=10))
+                    for i in range(count)]
+        target.write_text(json.dumps(dict(viewport=dict(width=1440, height=900), elements=elements)))
     else:
         sys.exit(f"unexpected mock transfer: {src}")
 PY
@@ -78,7 +87,7 @@ for fragment in macos-test-03.local Vardis.app/Contents/MacOS/vardis vardis-ax-c
     /tmp/alidade-visual-qa.lock \
     '--window-size 1440x900' 'screencapture -x -o -l' \
     dashboard-1440x900.capture.json dashboard-accessibility.txt dashboard-bounds.json \
-    'axcli windows --app Vardis' 'axcli windows --app Vardis --json' 'axcli tree --app Vardis'; do
+    'axcli windows --app Vardis --json' 'vardis-ax-capture tree --app Vardis'; do
     [[ "$out" == *"$fragment"* ]] || fail "dry-run is missing $fragment"
 done
 python3 - "$out" <<'PY'
@@ -134,15 +143,15 @@ PY
 [ ! -e "$UTM_MOCK_LOG" ] || fail "a local guard or dry-run invoked transport"
 
 output="$fixture/out"
-expect_exit 2 env UTM_MOCK_WRONG_HOST=1 "$smoke" --out-dir "$output"
+expect_exit 2 env UTM_MOCK_WRONG_HOST=1 "$smoke" --out-dir "$output" --git-sha "$UTM_MOCK_SHA"
 [ "$(cat "$UTM_MOCK_LOG")" = ssh ] || fail "unexpected remote hostname allowed staging or copying"
 
 app="$fixture/custom bundle.app"
 mkdir -p "$app/Contents/MacOS"
 touch "$app/Contents/MacOS/vardis"
 chmod +x "$app/Contents/MacOS/vardis"
-capture=("$smoke" --out-dir "$output" --git-sha manual-sha --git-branch manual-branch --app "$app")
-expect_exit 0 env UTM_MOCK_BOUNDS=bounds "${capture[@]}"
+capture=("$smoke" --out-dir "$output" --git-sha "$UTM_MOCK_SHA" --git-branch manual-branch --app "$app")
+expect_exit 0 "${capture[@]}"
 png="$output/dashboard-1440x900.png"
 sidecar="$output/dashboard-1440x900.capture.json"
 tree="$output/dashboard-accessibility.txt"
@@ -152,27 +161,65 @@ if [[ ! -s "$png" || ! -s "$tree" || ! -s "$bounds" ]]; then
 fi
 python3 - "$sidecar" <<'PY'
 import json
+import os
 from pathlib import Path
 import sys
 
 data = json.loads(Path(sys.argv[1]).read_text())
 expected = dict(scope="window", app="Vardis", isolated=True, window_id=12, pixel_width=2880,
-                pixel_height=1800, backing_scale=2, git_sha="manual-sha", git_branch="manual-branch")
+                pixel_height=1800, backing_scale=2, git_sha=os.environ["UTM_MOCK_SHA"],
+                binary_sha256=os.environ["UTM_MOCK_DIGEST"], git_branch="manual-branch")
 assert {key: data[key] for key in expected} == expected, data
 PY
 
 touch "$png.capture.json"
-expect_exit 0 "${capture[@]}"
+expect_exit 1 env UTM_MOCK_NO_BOUNDS=1 "${capture[@]}"
 if [[ -e "$bounds" || -e "$png.capture.json" ]]; then
     fail "rerun retained stale bounds or sidecar"
 fi
 
+expect_exit 1 env UTM_MOCK_COUNT=3 "${capture[@]}"
+expect_exit 1 env UTM_MOCK_COUNT=15 "${capture[@]}"
+expect_exit 1 env UTM_MOCK_LABEL=Unrelated "${capture[@]}"
+expect_exit 2 env UTM_MOCK_DIGEST=invalid "${capture[@]}"
 expect_exit 1 env UTM_MOCK_BAD_PIXELS=1 "${capture[@]}"
 for path in "$png" "$sidecar" "$tree" "$bounds" "$output/.dashboard.lock"; do
     [ ! -e "$path" ] || fail "failed capture retained $path"
 done
 cleanup_count="$(grep -c '^cleanup$' "$UTM_MOCK_LOG")"
-[ "$cleanup_count" -eq 3 ] ||
+[ "$cleanup_count" -eq 7 ] ||
     fail "capture paths omitted guest staging cleanup"
+
+# Exercise the real suite with mocked transport. No provider or browser may
+# run before stale binaries, changed digests and duplicate views are rejected.
+mkdir -p "$fixture/scripts/qa"
+cp scripts/qa/{utm-smoke.sh,visual-review-suite.sh,vardis-ax-capture.swift} "$fixture/scripts/qa/"
+suite="$fixture/scripts/qa/visual-review-suite.sh"
+export CLAUDE_PLUGIN_ROOT="$fixture"
+touch "$fixture/scripts/visual_review.py"
+cat >"$fixture/bin/git" <<'MOCK'
+#!/usr/bin/env bash
+case "${!#}" in
+    --git-common-dir) echo "$CLAUDE_PLUGIN_ROOT/.git" ;;
+    HEAD) echo "$UTM_MOCK_SHA" ;;
+    *) exit 1 ;;
+esac
+MOCK
+chmod +x "$fixture/bin/git"
+binary="$app/Contents/MacOS/vardis"
+printf 'Vardis 0.1.0 (git %040d)\n' 0 >"$binary"
+: >"$UTM_MOCK_LOG"
+expect_exit 2 "$suite" --app "$app"
+grep -q 'unstamped or stale' "$fixture/last-run.log" || fail "missed stale build"
+[ ! -s "$UTM_MOCK_LOG" ] || fail "stale binary reached transport"
+printf 'Vardis 0.1.0 (git %s)\n' "$UTM_MOCK_SHA" >"$binary"
+expect_exit 2 "$suite" --app "$app" --view skills
+grep -q 'Invalid binary or revision' "$fixture/last-run.log" || fail "missed changed binary"
+digest="$(shasum -a 256 "$binary")"
+export UTM_MOCK_DIGEST="${digest%% *}"
+expect_exit 0 "$suite" --app "$app" --view skills
+expect_exit 2 "$suite" --app "$app"
+grep -q 'Identical captures for dashboard and characters' "$fixture/last-run.log" ||
+    fail "missed duplicate captures"
 
 echo "utm-smoke-test: ok"
