@@ -1,11 +1,11 @@
 ---
-name: alidade-wgpu-viz
-description: "Architect and implement 120 fps GPU-accelerated 2D/3D visualizations in Alidade on egui 0.37 + eframe wgpu (Metal): petgraph + dagre + egui-snarl + kurbo/lyon Sankey-DAG pipelines, instanced 8,000-system 3D star maps with kiddo spatial picking, radial fitting wheels, and WGSL polar application shaders."
+name: vardis-wgpu-viz
+description: "Architect and implement 120 fps GPU-accelerated 2D/3D visualizations in Vardis on egui 0.37 + eframe wgpu (Metal): petgraph + dagre + egui-snarl + kurbo/lyon Sankey-DAG pipelines, instanced 8,000-system 3D star maps with kiddo spatial picking, radial fitting wheels, and WGSL polar application shaders."
 ---
 
-# Alidade `wgpu` Spatial, Flow & Polar Visualizations
+# Vardis `wgpu` Spatial, Flow & Polar Visualizations
 
-Alidade runs on **`egui 0.37` + `eframe` (`wgpu` Metal backend)** specifically because `egui_wgpu::CallbackTrait` shares the native `wgpu::Device`, `Queue`, and `RenderPass` directly for zero-copy 120 fps 2D/3D viewports alongside `epaint::Mesh` vector tessellation. Follow these exact patterns when building visual canvases.
+Vardis runs on **`egui 0.37` + `eframe` (`wgpu` Metal backend)** specifically because `egui_wgpu::CallbackTrait` shares the native `wgpu::Device`, `Queue`, and `RenderPass` directly for zero-copy 120 fps 2D/3D viewports alongside `epaint::Mesh` vector tessellation. Follow these exact patterns when building visual canvases.
 
 ## 1. Industry, Reactions & Planetary Industry (Sankey-DAG Pipelines)
 

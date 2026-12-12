@@ -2,13 +2,13 @@
 # Exercise Tier 2 contracts with local fixtures and stubbed transport.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-unset ALIDADE_UTM_HOST UTM_HOST
+unset VARDIS_UTM_HOST ALIDADE_UTM_HOST UTM_HOST
 
 fixture="$(mktemp -d)"
 trap 'rm -rf -- "$fixture"' EXIT
 mkdir "$fixture/bin" "$fixture/qa"
 cp scripts/qa/utm-smoke.sh "$fixture/qa/"
-touch "$fixture/qa/alidade-ax-capture.swift"
+cp scripts/qa/vardis-ax-capture.swift "$fixture/qa/"
 smoke="$fixture/qa/utm-smoke.sh"
 export UTM_MOCK_LOG="$fixture/transport.log"
 export PATH="$fixture/bin:$PATH"
@@ -24,7 +24,7 @@ if [ "${UTM_MOCK_WRONG_HOST:-0}" -eq 1 ]; then
     exec bash -c "${!#}"
 fi
 case "$(cat)" in
-    *'mktemp -d'*) printf '/tmp/alidade-utm-smoke.Abc123\n' ;;
+    *'mktemp -d'*) printf '/tmp/vardis-utm-smoke.Abc123\n' ;;
     *screencapture*) printf '%s' "${UTM_MOCK_BOUNDS:-}" ;;
     *'rm -rf'*) echo cleanup >>"$UTM_MOCK_LOG" ;;
     *) exit 1 ;;
@@ -35,7 +35,7 @@ cat >"$fixture/bin/scp" <<'MOCK'
 set -euo pipefail
 echo scp >>"$UTM_MOCK_LOG"
 case "${!#}" in
-    macos-test-03.local:/tmp/alidade-utm-smoke.Abc123/*) exit 0 ;;
+    macos-test-03.local:/tmp/vardis-utm-smoke.Abc123/*) exit 0 ;;
 esac
 python3 - "$@" <<'PY'
 import json
@@ -51,7 +51,7 @@ for src in (arg for arg in sys.argv[1:-1] if arg.startswith("macos-test-03.local
         width = 1440 if os.environ.get("UTM_MOCK_BAD_PIXELS") else 2880
         target.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + struct.pack(">II", width, 1800))
     elif target.suffix == ".txt":
-        target.write_text("AXWindow: Alidade\n  AXButton: Dashboard\n")
+        target.write_text("AXWindow: Vardis\n  AXButton: Dashboard\n")
     elif target.name == "window.json":
         target.write_text(json.dumps(dict(wid=12, pid=34, width=1440, height=900, backing_scale=2)))
     elif target.name == "dashboard-bounds.json":
@@ -74,10 +74,11 @@ expect_exit() {
 }
 
 out="$("$smoke" --dry-run --out-dir "$fixture/no-output")"
-for fragment in macos-test-03.local Contents/MacOS/mimir alidade-ax-capture \
+for fragment in macos-test-03.local Vardis.app/Contents/MacOS/vardis vardis-ax-capture \
+    /tmp/alidade-visual-qa.lock \
     '--window-size 1440x900' 'screencapture -x -o -l' \
     dashboard-1440x900.capture.json dashboard-accessibility.txt dashboard-bounds.json \
-    'axcli windows --app Alidade' 'axcli windows --app Alidade --json' 'axcli tree --app Alidade'; do
+    'axcli windows --app Vardis' 'axcli windows --app Vardis --json' 'axcli tree --app Vardis'; do
     [[ "$out" == *"$fragment"* ]] || fail "dry-run is missing $fragment"
 done
 python3 - "$out" <<'PY'
@@ -86,6 +87,7 @@ import sys
 
 data = json.loads(sys.argv[1].splitlines()[-1])
 assert data["dry_run"] and data["isolated"] and data["window_size"] == "1440x900", data
+assert data["app"] == "Vardis", data
 assert all(data[key] is None for key in ("window_id", "pixel_width", "pixel_height", "backing_scale")), data
 assert data["git_sha"] and data["git_branch"], data
 PY
@@ -99,6 +101,8 @@ done
 
 expect_exit 2 env UTM_HOST=localhost "$smoke" --dry-run
 expect_exit 2 env ALIDADE_UTM_HOST=127.0.0.1 "$smoke" --dry-run
+expect_exit 2 env VARDIS_UTM_HOST=127.0.0.1 "$smoke" --dry-run
+expect_exit 0 env VARDIS_UTM_HOST=macos-test-03 ALIDADE_UTM_HOST=localhost "$smoke" --dry-run
 for target in localhost 127.0.0.1 127.1.2.3 ::1 "$(uname -n)" some-other-mac macos-test-03.local; do
     expect_exit 2 "$smoke" --host "$target" --dry-run
 done
@@ -135,8 +139,8 @@ expect_exit 2 env UTM_MOCK_WRONG_HOST=1 "$smoke" --out-dir "$output"
 
 app="$fixture/custom bundle.app"
 mkdir -p "$app/Contents/MacOS"
-touch "$app/Contents/MacOS/mimir"
-chmod +x "$app/Contents/MacOS/mimir"
+touch "$app/Contents/MacOS/vardis"
+chmod +x "$app/Contents/MacOS/vardis"
 capture=("$smoke" --out-dir "$output" --git-sha manual-sha --git-branch manual-branch --app "$app")
 expect_exit 0 env UTM_MOCK_BOUNDS=bounds "${capture[@]}"
 png="$output/dashboard-1440x900.png"
@@ -150,7 +154,7 @@ from pathlib import Path
 import sys
 
 data = json.loads(Path(sys.argv[1]).read_text())
-expected = dict(scope="window", app="Alidade", isolated=True, window_id=12, pixel_width=2880,
+expected = dict(scope="window", app="Vardis", isolated=True, window_id=12, pixel_width=2880,
                 pixel_height=1800, backing_scale=2, git_sha="manual-sha", git_branch="manual-branch")
 assert {key: data[key] for key in expected} == expected, data
 PY

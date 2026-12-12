@@ -1,11 +1,11 @@
 ---
-name: alidade-ui-design
-description: Design and build studio-grade native Rust desktop interfaces for Alidade (egui 0.37 + wgpu Metal + egui_tiles) using astrometric dark DesignTokens, HTML/Canvas prototype gates, strict 3-size typography, and visual-first density. Trigger whenever redesigning or editing src/ui/, src/app/shell.rs, theme tokens, or UI prototypes.
+name: vardis-ui-design
+description: Design and build studio-grade native Rust desktop interfaces for Vardis (egui 0.37 + wgpu Metal + egui_tiles) using astrometric dark DesignTokens, HTML/Canvas prototype gates, strict 3-size typography, and visual-first density. Trigger whenever redesigning or editing src/ui/, src/app/shell.rs, theme tokens, or UI prototypes.
 ---
 
-# Alidade UI Design System (Astrometric Instrument Craft)
+# Vardis UI Design System (Astrometric Instrument Craft)
 
-Stock immediate-mode `egui` looks like a programmer debug inspector when built with default borders, uniform gray surfaces, and walls of `.label(...)` prose. **Alidade** commits to an unmistakable point of view: **a precision astrometric instrument for New Eden**—modeled on Rerun's `re_ui` token architecture and Google Frontend Design's typographic and anti-clutter discipline, where **spatial canvases, flow diagrams, proportion, color conviction, and tabular numerals** carry the experience rather than text walls.
+Stock immediate-mode `egui` looks like a programmer debug inspector when built with default borders, uniform gray surfaces, and walls of `.label(...)` prose. **Vardis** commits to an unmistakable point of view: **a precision astrometric instrument for New Eden**—modeled on Rerun's `re_ui` token architecture and Google Frontend Design's typographic and anti-clutter discipline, where **spatial canvases, flow diagrams, proportion, color conviction, and tabular numerals** carry the experience rather than text walls.
 
 ## 1. Directional Aesthetic Reference (Baseline Floor, Never a Pixel Cage)
 
@@ -22,7 +22,7 @@ Centralize all colors in one `DesignTokens` struct (`src/ui/tokens.rs` / `src/ui
 - **Recessed Instrument Slate (`#101722`)**: Primary panel surface; `#16202F` elevated interactive surface on hover/selection.
 - **High-Contrast Text (`>= 7:1` primary, `>= 4.5:1` muted)**: `#E6EDF7` primary ink, `#94A3B8` secondary telemetry labels, `#64748B` disabled/axis ticks.
 - **Deliberate Semantic Accents (Never Rainbow Clutter)**:
-  - **Alidade Brass (`#D9A441`)**: Primary bearing accent, active view indicator, and ISK/wealth focal numerals.
+  - **Astrometric Brass (`#D9A441`)**: Primary bearing accent, active view indicator, and ISK/wealth focal numerals.
   - **Astrometric Cyan (`#38BDF8`)**: Active selection vector, capacitor/shield arcs, and route lines.
   - **Semantic Status**: `#2DD4BF` emerald/teal (`Ready` / `In Stock` / `Cap Stable`), `#F59E0B` amber (`Build/React` / `Step-Up Needed` / `Warning`), `#F43F5E` coral (`Bottleneck` / `Depletes` / `Alert`).
 

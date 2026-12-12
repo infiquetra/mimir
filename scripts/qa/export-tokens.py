@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export Alidade's Astrometric Rust colors as a visual-review palette."""
+"""Export Vardis's Astrometric Rust colors as a visual-review palette."""
 
 import argparse
 import json

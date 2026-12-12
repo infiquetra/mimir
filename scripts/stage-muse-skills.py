@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage and optionally install Alidade's repo-local skills into Muse (`muse` CLI).
+"""Stage and optionally install Vardis's repo-local skills into Muse (`muse` CLI).
 
 Codex, OpenCode, Hermes, and Antigravity/Gemini read `.agents/skills/` directly,
 and Claude Code / Cursor read `.claude/skills/` and `.cursor/skills/` symlinks.
@@ -25,9 +25,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS_SRC = ROOT / ".agents" / "skills"
 STAGING_DEFAULT = ROOT / "build" / "muse-marketplace"
-MARKETPLACE_ALIAS = "alidade-local"
-PLUGIN_NAME = "alidade-skills"
-EXPECTED_SKILLS = ("alidade-ui-design", "alidade-wgpu-viz", "alidade-visual-qa")
+MARKETPLACE_ALIAS = "vardis-local"
+PLUGIN_NAME = "vardis-skills"
+EXPECTED_SKILLS = ("vardis-ui-design", "vardis-wgpu-viz", "vardis-visual-qa")
 
 
 def validate_frontmatter(rel: str, text: str, expected_name: str) -> list[str]:
@@ -109,7 +109,7 @@ def stage_marketplace(staging_dir: Path) -> Path:
     plugin_manifest = {
         "name": PLUGIN_NAME,
         "version": "0.1.0",
-        "description": "Alidade UI design tokens, wgpu 2D/3D visualization patterns, and two-tier UTM visual QA skills.",
+        "description": "Vardis UI design tokens, wgpu 2D/3D visualization patterns, and two-tier UTM visual QA skills.",
         "skills": ["./skills"],
     }
     manifest_path = plugin_dir / ".claude-plugin" / "plugin.json"
@@ -180,7 +180,7 @@ def main() -> int:
         if args.install:
             return install_into_muse(staged)
     else:
-        print(f"OK: {len(EXPECTED_SKILLS)} canonical Alidade skills and agent symlinks verified.")
+        print(f"OK: {len(EXPECTED_SKILLS)} canonical Vardis skills and agent symlinks verified.")
     return 0
 
 

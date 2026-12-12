@@ -5,16 +5,17 @@ set -euo pipefail
 
 usage() {
     echo "usage: $0 [--host macos-test-02|macos-test-03] [--dry-run] [--view NAME] [--window-size WxH] [--app LOCAL_BUNDLE] [--out-dir DIR] [--git-sha SHA] [--git-branch BRANCH]" >&2
+    echo 'Guest selection defaults to $VARDIS_UTM_HOST, then $ALIDADE_UTM_HOST, then $UTM_HOST, then macos-test-03.' >&2
 }
 
 refuse() { echo "[UTM-SMOKE] refusing $*" >&2; exit 2; }
 
-host="${ALIDADE_UTM_HOST:-${UTM_HOST:-macos-test-03}}"
+host="${VARDIS_UTM_HOST:-${ALIDADE_UTM_HOST:-${UTM_HOST:-macos-test-03}}}"
 dry_run=0
 view=dashboard
 window_size=1440x900
 app_path=""
-out_dir=/tmp/alidade-utm-smoke
+out_dir=/tmp/vardis-utm-smoke
 git_sha=""
 git_branch=""
 while [ "$#" -gt 0 ]; do
@@ -82,20 +83,21 @@ guest="$host.local"
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 git_sha="${git_sha:-$(git -C "$script_dir" rev-parse HEAD 2>/dev/null || printf unknown)}"
 git_branch="${git_branch:-$(git -C "$script_dir" rev-parse --abbrev-ref HEAD 2>/dev/null || printf unknown)}"
+# Share the guest lock with older checkouts that still run captures.
 guest_lock=/tmp/alidade-visual-qa.lock
-app_cmd=/tmp/alidade-utm-app/Alidade.app/Contents/MacOS/mimir
+app_cmd=/tmp/vardis-utm-app/Vardis.app/Contents/MacOS/vardis
 candidate="$view-$window_size"
 if [ "$dry_run" -eq 1 ]; then
     printf 'ssh -4 -o BatchMode=yes %s: verify guest hostname, create a temporary staging directory\n' "$guest"
     if [ -n "$app_path" ]; then
-        printf 'scp -4 -r %q %s:<stage>/Alidade.app\n' "$app_path" "$guest"
-        app_cmd='<stage>/Alidade.app/Contents/MacOS/mimir'
+        printf 'scp -4 -r %q %s:<stage>/Vardis.app\n' "$app_path" "$guest"
+        app_cmd='<stage>/Vardis.app/Contents/MacOS/vardis'
     fi
     printf 'ssh -4 -o BatchMode=yes %s: acquire %s and launch %s --demo --view %s --window-size %s\n' "$guest" "$guest_lock" "$app_cmd" "$view" "$window_size"
-    printf 'alidade-ax-capture windows --app Alidade --json --pid <pid>\n'
-    printf 'alidade-ax-capture tree --app Alidade --bounds-out %s-bounds.json --pid <pid>\n' "$view"
-    printf 'prefer axcli windows --app Alidade --json when it identifies the launched window and supplies geometry\n'
-    printf 'if axcli windows --app Alidade matches the measured window ID, use axcli tree --app Alidade\n'
+    printf 'vardis-ax-capture windows --app Vardis --json --pid <pid>\n'
+    printf 'vardis-ax-capture tree --app Vardis --bounds-out %s-bounds.json --pid <pid>\n' "$view"
+    printf 'prefer axcli windows --app Vardis --json when it identifies the launched window and supplies geometry\n'
+    printf 'if axcli windows --app Vardis matches the measured window ID, use axcli tree --app Vardis\n'
     printf 'screencapture -x -o -l <window-id> %s.png\n' "$candidate"
     printf 'scp -4 %s:<stage>/{%s.png,%s-accessibility.txt,%s-bounds.json} %q\n' "$guest" "$candidate" "$view" "$view" "$out_dir"
     printf 'write %q (dry-run example, null fields require guest measurement)\n' "$out_dir/$candidate.capture.json"
@@ -105,7 +107,7 @@ import sys
 
 view, size, sha, branch, guest = sys.argv[1:]
 print(json.dumps({
-    "scope": "window", "app": "Alidade", "isolated": True, "dry_run": True,
+    "scope": "window", "app": "Vardis", "isolated": True, "dry_run": True,
     "view": view, "window_size": size, "host": guest, "window_id": None,
     "pixel_width": None, "pixel_height": None, "backing_scale": None,
     "git_sha": sha, "git_branch": branch,
@@ -116,9 +118,9 @@ fi
 
 if [ -n "$app_path" ]; then
     [[ "$app_path" = /* ]] || app_path="$PWD/$app_path"
-    [ -x "$app_path/Contents/MacOS/mimir" ] || refuse "app '$app_path': expected an Alidade.app bundle"
+    [ -x "$app_path/Contents/MacOS/vardis" ] || refuse "app '$app_path': expected an Vardis.app bundle"
 fi
-helper="$script_dir/alidade-ax-capture.swift"
+helper="$script_dir/vardis-ax-capture.swift"
 [ -f "$helper" ] || { echo "[UTM-SMOKE] missing Swift capture helper $helper" >&2; exit 1; }
 
 # Recheck the target in each guest shell, including cleanup. The remote login
@@ -182,15 +184,15 @@ rm -f -- "$out_dir/$candidate.png" "$out_dir/$candidate.capture.json" \
 
 stage_reply="$(run_on_guest <<'GUEST'
 umask 077
-mktemp -d /tmp/alidade-utm-smoke.XXXXXX
+mktemp -d /tmp/vardis-utm-smoke.XXXXXX
 GUEST
 )"
-[[ "$stage_reply" =~ ^/tmp/alidade-utm-smoke\.[a-zA-Z0-9]{6}$ ]] || refuse "unexpected guest staging path"
+[[ "$stage_reply" =~ ^/tmp/vardis-utm-smoke\.[a-zA-Z0-9]{6}$ ]] || refuse "unexpected guest staging path"
 remote_stage="$stage_reply"
 scp "${transport_options[@]}" "$helper" "$guest:$remote_stage/"
 if [ -n "$app_path" ]; then
-    scp "${transport_options[@]}" -r "$app_path" "$guest:$remote_stage/Alidade.app"
-    app_cmd="$remote_stage/Alidade.app/Contents/MacOS/mimir"
+    scp "${transport_options[@]}" -r "$app_path" "$guest:$remote_stage/Vardis.app"
+    app_cmd="$remote_stage/Vardis.app/Contents/MacOS/vardis"
 fi
 
 bounds_status="$(run_on_guest "$remote_stage" "$guest_lock" "$app_cmd" "$view" "$window_size" "$candidate" <<'GUEST'
@@ -228,7 +230,7 @@ if [ ! -x "$app" ]; then
     echo "[UTM-SMOKE] app is missing or is not executable: $app" >&2
     exit 1
 fi
-RUST_LOG=info,mimir=debug "$app" --demo --view "$view" --window-size "$window_size" \
+RUST_LOG=info,mimir=debug,vardis=debug "$app" --demo --view "$view" --window-size "$window_size" \
     >app.log 2>&1 </dev/null &
 app_pid=$!
 
@@ -236,9 +238,9 @@ measure_window() {
     local output="$1" id owner field kind value
     local measures=()
     if [ "$window_source" = axcli ]; then
-        axcli windows --app Alidade --json >"$output" || return 1
+        axcli windows --app Vardis --json >"$output" || return 1
     else
-        "$tool" windows --app Alidade --json --pid "$app_pid" >"$output" || return 1
+        "$tool" windows --app Vardis --json --pid "$app_pid" >"$output" || return 1
     fi
     id="$(plutil -extract wid raw -expect integer -o - "$output")" || return 1
     owner="$(plutil -extract pid raw -expect integer -o - "$output")" || return 1
@@ -263,7 +265,7 @@ if command -v axcli >/dev/null; then
             break
         fi
         # A text-only window ID can be used once Swift measures its geometry.
-        if [[ "$(axcli windows --app Alidade 2>/dev/null)" =~ ^[1-9][0-9]*$ ]]; then
+        if [[ "$(axcli windows --app Vardis 2>/dev/null)" =~ ^[1-9][0-9]*$ ]]; then
             # The window may have opened between the structured and text queries.
             measurement="$(measure_window window.json 2>/dev/null)" || true
             break
@@ -273,13 +275,13 @@ if command -v axcli >/dev/null; then
 fi
 if [ -z "$measurement" ]; then
     window_source=native
-    source_sha="$(shasum -a 256 alidade-ax-capture.swift)"
-    tool_dir="$HOME/Library/Caches/alidade-visual-qa/${source_sha%% *}"
+    source_sha="$(shasum -a 256 vardis-ax-capture.swift)"
+    tool_dir="$HOME/Library/Caches/vardis-visual-qa/${source_sha%% *}"
     mkdir -p -- "$tool_dir"
-    tool="$tool_dir/alidade-ax-capture"
+    tool="$tool_dir/vardis-ax-capture"
     if [ ! -x "$tool" ]; then
-        xcrun swiftc alidade-ax-capture.swift -o alidade-ax-capture
-        mv -f -- alidade-ax-capture "$tool"
+        xcrun swiftc vardis-ax-capture.swift -o vardis-ax-capture
+        mv -f -- vardis-ax-capture "$tool"
     fi
     for attempt in {1..15}; do
         kill -0 "$app_pid" 2>/dev/null || break
@@ -292,7 +294,7 @@ if [ -z "$measurement" ]; then
         if [ -s window-error.log ]; then
             cat window-error.log >&2
         fi
-        echo "[UTM-SMOKE] Alidade did not open a capturable window" >&2
+        echo "[UTM-SMOKE] Vardis did not open a capturable window" >&2
         exit 1
     fi
 fi
@@ -306,22 +308,22 @@ wid="${measurement%% *}"
 # Existing axcli installations can provide the tree if they report the same
 # unique window ID before and after querying by app name.
 if [ "$window_source" = axcli ]; then
-    axcli tree --app Alidade >"$view-accessibility.txt"
+    axcli tree --app Vardis >"$view-accessibility.txt"
 elif command -v axcli >/dev/null &&
-    [ "$(axcli windows --app Alidade 2>/dev/null)" = "$wid" ] &&
-    axcli tree --app Alidade >"$view-accessibility.txt" &&
-    [ "$(axcli windows --app Alidade 2>/dev/null)" = "$wid" ] &&
+    [ "$(axcli windows --app Vardis 2>/dev/null)" = "$wid" ] &&
+    axcli tree --app Vardis >"$view-accessibility.txt" &&
+    [ "$(axcli windows --app Vardis 2>/dev/null)" = "$wid" ] &&
     [ -s "$view-accessibility.txt" ]; then
-    "$tool" tree --app Alidade --pid "$app_pid" --bounds-out "$view-bounds.json" >/dev/null 2>/dev/null ||
+    "$tool" tree --app Vardis --pid "$app_pid" --bounds-out "$view-bounds.json" >/dev/null 2>/dev/null ||
         rm -f -- "$view-bounds.json"
 else
-    "$tool" tree --app Alidade --pid "$app_pid" --bounds-out "$view-bounds.json" >"$view-accessibility.txt"
+    "$tool" tree --app Vardis --pid "$app_pid" --bounds-out "$view-bounds.json" >"$view-accessibility.txt"
 fi
 test -s "$view-accessibility.txt"
 verify_window() {
     local current
     current="$(measure_window window-after.json)" && [ "$current" = "$measurement" ] ||
-        { echo "[UTM-SMOKE] Alidade window changed during capture" >&2; exit 1; }
+        { echo "[UTM-SMOKE] Vardis window changed during capture" >&2; exit 1; }
 }
 verify_window
 /usr/sbin/screencapture -x -o -l "$wid" "$candidate.png"
@@ -386,7 +388,7 @@ except (KeyError, OSError, TypeError, ValueError) as exc:
     sys.exit(f"[UTM-SMOKE] invalid capture: {exc}")
 
 sidecar = {
-    "scope": "window", "app": "Alidade", "isolated": True,
+    "scope": "window", "app": "Vardis", "isolated": True,
     "view": view, "window_size": size, "host": guest, "window_id": window_id,
     "pixel_width": pixels[0], "pixel_height": pixels[1], "backing_scale": scale,
     "git_sha": sha, "git_branch": branch,

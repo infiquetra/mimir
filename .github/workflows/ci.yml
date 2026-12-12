@@ -116,12 +116,20 @@ jobs:
         run: cargo test
 
       - name: Build (macOS)
-        run: cargo build
+        run: cargo build --locked --bin vardis
 
       - name: Package macOS .app bundle
         run: ./scripts/bundle-macos.sh --profile debug --skip-build --no-install --zip
 
       - name: Verify macOS .app bundle identity
         run: |
-          test "$(plutil -extract CFBundleDisplayName raw target/debug/bundle/Alidade.app/Contents/Info.plist)" = "Alidade"
-          codesign --verify --deep --strict target/debug/bundle/Alidade.app
+          bundle=target/debug/bundle/Vardis.app
+          plist="$bundle/Contents/Info.plist"
+          test -x "$bundle/Contents/MacOS/vardis"
+          test "$(plutil -extract CFBundleDisplayName raw "$plist")" = "Vardis"
+          test "$(plutil -extract CFBundleName raw "$plist")" = "Vardis"
+          test "$(plutil -extract CFBundleExecutable raw "$plist")" = "vardis"
+          test "$(plutil -extract CFBundleIdentifier raw "$plist")" = "com.infiquetra.vardis"
+          test "$(plutil -extract LSMinimumSystemVersion raw "$plist")" = "13.0"
+          test -f "target/debug/bundle/Vardis-macos-$(uname -m).zip"
+          codesign --verify --deep --strict "$bundle"
