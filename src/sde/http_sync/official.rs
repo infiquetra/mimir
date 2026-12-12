@@ -71,6 +71,7 @@ struct SchemaChange {
 #[derive(Debug)]
 pub(super) struct Release {
     pub id: String,
+    pub has_change_index: bool,
     pub versions: BTreeMap<String, String>,
     pub files: BTreeMap<&'static str, Body>,
 }
@@ -226,6 +227,7 @@ impl SdeSync {
             source: self.source_key(),
             official: Some(Release {
                 id: index.release,
+                has_change_index: changes.is_some(),
                 versions,
                 files,
             }),

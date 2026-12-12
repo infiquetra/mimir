@@ -154,13 +154,24 @@ pub(super) fn evaluate(fit: &CharacterFitting, data: &Rules<'_>) -> Evaluation {
     }
     for &id in &owners {
         result.depend(Dependency::Type(id));
+        if known_type(id) {
+            let kind = if id == fit.ship_type_id {
+                "Hull"
+            } else {
+                "Fitted item"
+            };
+            result.metric(format!("owner:{id}"), kind.into(), data.name(id), "");
+        }
     }
 
     let Some(dogma) = data.dogma else {
         result.unverified("Fitting rules are unavailable for this revision");
         return result;
     };
-    track_dogma(dogma, &owners, &mut result);
+    if !track_dogma(dogma, &owners, &mut result) {
+        result.unverified("Fitting dependencies exceed replay limits");
+        return result;
+    }
     let Some(hull) = dogma.type_by_id(fit.ship_type_id) else {
         result.unverified("The hull has no Dogma data in this revision");
         return result;
@@ -176,10 +187,14 @@ pub(super) fn evaluate(fit: &CharacterFitting, data: &Rules<'_>) -> Evaluation {
             .map(|slot| (slot.attribute, slot.label, "slots")),
     );
     let mut uncovered = HashSet::new();
-    for owner in std::iter::once(hull).chain(fit.items.iter().filter_map(|item| {
+    // Repeating a module can multiply the number of modifiers the ship
+    // evaluator allocates. Check the complete expansion before constructing it.
+    let mut remaining = 16_384usize;
+    let mut sources = std::collections::BTreeMap::<i64, std::collections::BTreeSet<String>>::new();
+    for (owner, quantity) in std::iter::once((hull, 1)).chain(fit.items.iter().filter_map(|item| {
         let row = dogma.type_by_id(item.type_id)?;
         (SLOTS.iter().any(|slot| item.flag.starts_with(slot.prefix)) || row.category_id == 20)
-            .then_some(row)
+            .then_some((row, item.quantity.clamp(1, 100) as usize))
     })) {
         for &effect in &owner.effect_ids {
             let Some((name, modifiers)) = dogma.effect_definition(effect) else {
@@ -187,6 +202,12 @@ pub(super) fn evaluate(fit: &CharacterFitting, data: &Rules<'_>) -> Evaluation {
                 uncovered.extend([CPU_NEED, POWER_NEED, CALIBRATION_NEED]);
                 continue;
             };
+            let cost = quantity.saturating_mul(modifiers.len() + 1);
+            if cost > remaining {
+                result.unverified("Fitting effects exceed replay limits");
+                return result;
+            }
+            remaining -= cost;
             if name.starts_with("overload") {
                 continue;
             }
@@ -196,6 +217,15 @@ pub(super) fn evaluate(fit: &CharacterFitting, data: &Rules<'_>) -> Evaluation {
                         "Some fitting effects target items outside the supported replay",
                     );
                     uncovered.insert(modifier.modified_attribute_id);
+                } else {
+                    sources
+                        .entry(modifier.modified_attribute_id)
+                        .or_default()
+                        .insert(format!(
+                            "{} · {}",
+                            data.name(owner.type_id),
+                            super::label(name, "Fitting effect")
+                        ));
                 }
             }
         }
@@ -244,14 +274,22 @@ pub(super) fn evaluate(fit: &CharacterFitting, data: &Rules<'_>) -> Evaluation {
         .collect();
     for (id, label, unit) in ship_attributes {
         if let Some(value) = values.get(&id) {
-            result.metric(format!("ship:{id}"), label.to_string(), value, unit);
+            let mut description = label.to_string();
+            if let Some(items) = sources.get(&id) {
+                for source in items.iter().take(3) {
+                    description.push_str(" · ");
+                    description.push_str(source);
+                }
+            }
+            result.metric(format!("ship:{id}"), description, value, unit);
         }
     }
     verify_eligibility(fit, data, dogma, &values, &uncovered, &mut result);
     result
 }
 
-fn track_dogma(dogma: &DogmaCatalogue, owners: &[i64], result: &mut Evaluation) {
+fn track_dogma(dogma: &DogmaCatalogue, owners: &[i64], result: &mut Evaluation) -> bool {
+    let mut remaining = 16_384usize;
     let mut pending = owners.to_vec();
     let mut visited = HashSet::new();
     while let Some(id) = pending.pop() {
@@ -262,6 +300,10 @@ fn track_dogma(dogma: &DogmaCatalogue, owners: &[i64], result: &mut Evaluation) 
         let Some(row) = dogma.type_by_id(id) else {
             continue;
         };
+        if row.attributes.len() + row.effect_ids.len() > remaining {
+            return false;
+        }
+        remaining -= row.attributes.len() + row.effect_ids.len();
         for &attribute in row.attributes.keys() {
             result.depend(Dependency::Attribute(attribute));
         }
@@ -276,6 +318,10 @@ fn track_dogma(dogma: &DogmaCatalogue, owners: &[i64], result: &mut Evaluation) 
                 result.unverified("A fitting effect definition is unavailable for this revision");
                 continue;
             };
+            if modifiers.len() > remaining {
+                return false;
+            }
+            remaining -= modifiers.len();
             for modifier in modifiers {
                 result.depend(Dependency::Attribute(modifier.modified_attribute_id));
                 result.depend(Dependency::Attribute(modifier.modifying_attribute_id));
@@ -283,6 +329,7 @@ fn track_dogma(dogma: &DogmaCatalogue, owners: &[i64], result: &mut Evaluation) 
             }
         }
     }
+    true
 }
 
 fn verify_eligibility(

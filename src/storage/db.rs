@@ -66,7 +66,7 @@ fn open_for_paths(demo: bool, primary: &Path, legacy: &Path) -> AppResult<Connec
     open_db(primary)
 }
 
-fn database_exists(path: &Path) -> io::Result<bool> {
+pub(crate) fn database_exists(path: &Path) -> io::Result<bool> {
     let exists = private_file_exists(path)?;
     for suffix in ["-wal", "-shm", "-journal"] {
         let mut sidecar = path.as_os_str().to_owned();

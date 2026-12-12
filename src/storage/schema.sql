@@ -136,6 +136,14 @@ CREATE TABLE IF NOT EXISTS sde_meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL DEFAULT ''
 );
+-- Fixed plan inputs and evaluated metrics, owned by the active pilot.
+-- An incomplete mirror only replaces the display report.
+CREATE TABLE IF NOT EXISTS saved_plan_impact (
+    character_id INTEGER PRIMARY KEY REFERENCES characters(character_id) ON DELETE CASCADE,
+    baseline TEXT NOT NULL,
+    previous TEXT,
+    report TEXT NOT NULL
+);
 -- Keep the original records by logical table and typed key. A delta can
 -- replace one table and validate its joins against the retained tables.
 CREATE TABLE IF NOT EXISTS sde_records (

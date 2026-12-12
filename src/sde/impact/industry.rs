@@ -68,7 +68,7 @@ fn resolved_path(data: &Rules<'_>, path: &[i64]) -> String {
     path.iter()
         .map(|&type_id| data.name(type_id))
         .collect::<Vec<_>>()
-        .join(" → ")
+        .join(" / ")
 }
 
 fn inspect_chain(
@@ -327,7 +327,7 @@ mod tests {
         assert_eq!(after.metrics["material:200:300"].value, "27");
         assert_eq!(
             after.metrics["material:200:300"].label,
-            "Alloy for Widget → Component"
+            "Alloy for Widget / Component"
         );
         assert_eq!(before.metrics["purchase:300"].value, "44");
         assert_eq!(after.metrics["purchase:300"].value, "57");
@@ -378,7 +378,7 @@ mod tests {
         let incomplete = replay(&plan, Some(&catalogue(10, -1, 25)));
         assert_eq!(
             incomplete.broken.as_deref(),
-            Some("Incomplete production recipe for Widget → Component")
+            Some("Incomplete production recipe for Widget / Component")
         );
         assert!(incomplete.metrics.is_empty());
         assert!(incomplete
