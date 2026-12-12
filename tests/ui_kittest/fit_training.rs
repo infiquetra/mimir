@@ -76,7 +76,6 @@ fn panel(incomplete: bool, size: (f32, f32)) -> Harness<'static, AppState> {
                     willpower: 20,
                     ..Default::default()
                 }),
-                ..Default::default()
             },
         );
         review.eligible.insert(id);
