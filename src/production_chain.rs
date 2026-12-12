@@ -117,9 +117,19 @@ fn build_node(
     depth: usize,
     ancestors: &[i64],
     budget: &mut usize,
+    buy_type_ids: &HashSet<i64>,
 ) -> Option<ChainNode> {
     if product <= 0 || quantity < 1 {
         return None;
+    }
+    if buy_type_ids.contains(&product) {
+        return Some(ChainNode {
+            type_id: product,
+            quantity_required: quantity,
+            production_activity_id: None,
+            kind: ChainNodeKind::RawMaterial,
+            dependencies: Vec::new(),
+        });
     }
     if ancestors.contains(&product) {
         return Some(ChainNode {
@@ -200,6 +210,7 @@ fn build_node(
             depth + 1,
             &child_ancestors,
             budget,
+            buy_type_ids,
         )?;
         dependencies.push(child);
     }
@@ -221,6 +232,18 @@ pub fn build_chain(
     product_type_id: i64,
     quantity: i64,
 ) -> Option<ChainNode> {
+    build_chain_for_plan(industry_data, product_type_id, quantity, &HashSet::new())
+}
+
+/// Use the same whole-run traversal as `build_chain`, stopping at
+/// an explicit purchase before it can consume the expansion budget
+/// or fail on a recipe the saved plan does not use.
+pub(crate) fn build_chain_for_plan(
+    industry_data: &IndustryRef,
+    product_type_id: i64,
+    quantity: i64,
+    buy_type_ids: &HashSet<i64>,
+) -> Option<ChainNode> {
     let mut budget = MAX_CHAIN_EXPANSIONS;
     build_node(
         industry_data,
@@ -229,6 +252,7 @@ pub fn build_chain(
         0,
         &[],
         &mut budget,
+        buy_type_ids,
     )
 }
 
