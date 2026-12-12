@@ -147,7 +147,9 @@ png="$output/dashboard-1440x900.png"
 sidecar="$output/dashboard-1440x900.capture.json"
 tree="$output/dashboard-accessibility.txt"
 bounds="$output/dashboard-bounds.json"
-[ -s "$png" ] && [ -s "$tree" ] && [ -s "$bounds" ] || fail "capture missing required files"
+if [[ ! -s "$png" || ! -s "$tree" || ! -s "$bounds" ]]; then
+    fail "capture missing required files"
+fi
 python3 - "$sidecar" <<'PY'
 import json
 from pathlib import Path
@@ -161,7 +163,9 @@ PY
 
 touch "$png.capture.json"
 expect_exit 0 "${capture[@]}"
-[ ! -e "$bounds" ] && [ ! -e "$png.capture.json" ] || fail "rerun retained stale bounds or sidecar"
+if [[ -e "$bounds" || -e "$png.capture.json" ]]; then
+    fail "rerun retained stale bounds or sidecar"
+fi
 
 expect_exit 1 env UTM_MOCK_BAD_PIXELS=1 "${capture[@]}"
 for path in "$png" "$sidecar" "$tree" "$bounds" "$output/.dashboard.lock"; do

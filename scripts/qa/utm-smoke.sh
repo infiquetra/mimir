@@ -5,7 +5,7 @@ set -euo pipefail
 
 usage() {
     echo "usage: $0 [--host macos-test-02|macos-test-03] [--dry-run] [--view NAME] [--window-size WxH] [--app LOCAL_BUNDLE] [--out-dir DIR] [--git-sha SHA] [--git-branch BRANCH]" >&2
-    echo 'Guest selection defaults to $VARDIS_UTM_HOST, then $ALIDADE_UTM_HOST, then $UTM_HOST, then macos-test-03.' >&2
+    echo 'Guest selection checks VARDIS_UTM_HOST, ALIDADE_UTM_HOST and UTM_HOST in order, then uses macos-test-03.' >&2
 }
 
 refuse() { echo "[UTM-SMOKE] refusing $*" >&2; exit 2; }
@@ -118,7 +118,7 @@ fi
 
 if [ -n "$app_path" ]; then
     [[ "$app_path" = /* ]] || app_path="$PWD/$app_path"
-    [ -x "$app_path/Contents/MacOS/vardis" ] || refuse "app '$app_path': expected an Vardis.app bundle"
+    [ -x "$app_path/Contents/MacOS/vardis" ] || refuse "app '$app_path': expected a Vardis.app bundle"
 fi
 helper="$script_dir/vardis-ax-capture.swift"
 [ -f "$helper" ] || { echo "[UTM-SMOKE] missing Swift capture helper $helper" >&2; exit 1; }
