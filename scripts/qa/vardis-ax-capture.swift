@@ -143,30 +143,54 @@ func designRole(_ role: String) -> String {
 func tree(_ window: Window, boundsOut: String?) {
     guard AXIsProcessTrusted() else { fail("Accessibility permission is required") }
     let app = AXUIElementCreateApplication(window.pid)
-    guard let windows = attribute(app, kAXWindowsAttribute) as? [AXUIElement] else {
-        fail("cannot read accessibility windows")
+    // AppKit may ignore either hint. The first children query activates
+    // AccessKit asynchronously and can still return only window controls.
+    for name in ["AXEnhancedUserInterface", "AXManualAccessibility"] {
+        _ = AXUIElementSetAttributeValue(app, name as CFString, kCFBooleanTrue)
     }
-    let matches = windows.filter { frame($0).map { sameFrame($0, window.rect) } ?? false }
-    guard matches.count == 1, let root = matches.first else { fail("cannot uniquely match accessibility window to captured window") }
+    func matchedWindow() -> AXUIElement? {
+        let windows = attribute(app, kAXWindowsAttribute) as? [AXUIElement] ?? []
+        let matches = windows.filter { frame($0).map { sameFrame($0, window.rect) } ?? false }
+        return matches.count == 1 ? matches.first : nil
+    }
+    if let root = matchedWindow() { _ = attribute(root, kAXChildrenAttribute) }
+    _ = attribute(app, kAXFocusedUIElementAttribute)
     var lines: [String] = []
     var elements: [[String: Any]] = []
     var visited: [AXUIElement] = []
+    var hasWidgetLabel = false
     func visit(_ node: AXUIElement, _ depth: Int) {
         guard depth <= 100, lines.count < 10000, !visited.contains(where: { CFEqual($0, node) }) else { return }
         visited.append(node)
         let role = attribute(node, kAXRoleAttribute) as? String ?? "AXUnknown"
-        let label = (attribute(node, kAXTitleAttribute) as? String) ?? (attribute(node, kAXDescriptionAttribute) as? String) ?? (attribute(node, kAXValueAttribute) as? String) ?? ""
+        let label = [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute].lazy
+            .compactMap { attribute(node, $0) as? String }
+            .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? ""
         let clean = label.replacingOccurrences(of: "\n", with: " ")
         lines.append(String(repeating: "  ", count: depth) + role + (clean.isEmpty ? "" : ": \(clean)"))
-        if let rect = frame(node), rect.width > 0, rect.height > 0, rect.intersects(window.rect) {
+        let subrole = attribute(node, kAXSubroleAttribute) as? String ?? ""
+        let chrome = ["AXCloseButton", "AXMinimizeButton", "AXZoomButton", "AXFullScreenButton"]
+        if depth > 0, !chrome.contains(subrole), let rect = frame(node),
+           rect.width > 0, rect.height > 0, rect.intersects(window.rect) {
+            if !clean.isEmpty && !designRole(role).hasPrefix("AX") { hasWidgetLabel = true }
             let relative = rect.intersection(window.rect).offsetBy(dx: -window.rect.minX, dy: -window.rect.minY)
             elements.append(["id": clean.isEmpty ? "element-\(lines.count)" : clean, "role": designRole(role),
                              "bounds": ["x": relative.minX, "y": relative.minY, "width": relative.width, "height": relative.height]])
         }
         for child in (attribute(node, kAXChildrenAttribute) as? [AXUIElement] ?? []) { visit(child, depth + 1) }
     }
-    visit(root, 0)
-    guard lines.count > 1, !elements.isEmpty else { fail("accessibility tree is empty") }
+    for _ in 0..<12 {
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.25))
+        lines.removeAll()
+        elements.removeAll()
+        visited.removeAll()
+        hasWidgetLabel = false
+        if let root = matchedWindow() { visit(root, 0) }
+        if elements.count > 15 && hasWidgetLabel { break }
+    }
+    guard elements.count > 15 && hasWidgetLabel else {
+        fail("expected labeled app content and >15 bounded elements, got \(elements.count)")
+    }
     if let path = boundsOut {
         let output: [String: Any] = ["viewport": ["width": window.rect.width, "height": window.rect.height], "elements": elements]
         do {

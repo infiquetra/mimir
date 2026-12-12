@@ -97,7 +97,6 @@ if [ "$dry_run" -eq 1 ]; then
     printf 'vardis-ax-capture windows --app Vardis --json --pid <pid>\n'
     printf 'vardis-ax-capture tree --app Vardis --bounds-out %s-bounds.json --pid <pid>\n' "$view"
     printf 'prefer axcli windows --app Vardis --json when it identifies the launched window and supplies geometry\n'
-    printf 'if axcli windows --app Vardis matches the measured window ID, use axcli tree --app Vardis\n'
     printf 'screencapture -x -o -l <window-id> %s.png\n' "$candidate"
     printf 'scp -4 %s:<stage>/{%s.png,%s-accessibility.txt,%s-bounds.json} %q\n' "$guest" "$candidate" "$view" "$view" "$out_dir"
     printf 'write %q (dry-run example, null fields require guest measurement)\n' "$out_dir/$candidate.capture.json"
@@ -110,12 +109,13 @@ print(json.dumps({
     "scope": "window", "app": "Vardis", "isolated": True, "dry_run": True,
     "view": view, "window_size": size, "host": guest, "window_id": None,
     "pixel_width": None, "pixel_height": None, "backing_scale": None,
-    "git_sha": sha, "git_branch": branch,
+    "git_sha": sha, "git_branch": branch, "binary_sha256": None,
 }))
 PY
     exit 0
 fi
 
+[[ "$git_sha" =~ ^[0-9a-f]{40}$ ]] || refuse "expected a full Git revision"
 if [ -n "$app_path" ]; then
     [[ "$app_path" = /* ]] || app_path="$PWD/$app_path"
     [ -x "$app_path/Contents/MacOS/vardis" ] || refuse "app '$app_path': expected a Vardis.app bundle"
@@ -195,7 +195,7 @@ if [ -n "$app_path" ]; then
     app_cmd="$remote_stage/Vardis.app/Contents/MacOS/vardis"
 fi
 
-bounds_status="$(run_on_guest "$remote_stage" "$guest_lock" "$app_cmd" "$view" "$window_size" "$candidate" <<'GUEST'
+binary_sha256="$(run_on_guest "$remote_stage" "$guest_lock" "$app_cmd" "$view" "$window_size" "$candidate" "$git_sha" <<'GUEST'
 set -euo pipefail
 umask 077
 cd -- "$1"
@@ -204,6 +204,7 @@ app="$3"
 view="$4"
 window_size="$5"
 candidate="$6"
+expected_sha="$7"
 if ! mkdir -- "$lock"; then
     echo "[UTM-SMOKE] guest lock is unavailable: $lock" >&2
     exit 1
@@ -230,6 +231,11 @@ if [ ! -x "$app" ]; then
     echo "[UTM-SMOKE] app is missing or is not executable: $app" >&2
     exit 1
 fi
+if ! LC_ALL=C grep -aFq "(git $expected_sha)" "$app"; then
+    echo "[UTM-SMOKE] guest binary is unstamped or does not match $expected_sha" >&2
+    exit 2
+fi
+digest="$(shasum -a 256 "$app")"
 RUST_LOG=info,mimir=debug,vardis=debug "$app" --demo --view "$view" --window-size "$window_size" \
     >app.log 2>&1 </dev/null &
 app_pid=$!
@@ -256,6 +262,14 @@ measure_window() {
     printf '%s %s %s %s %s\n' "$id" "$owner" "${measures[@]}"
 }
 
+source_sha="$(shasum -a 256 vardis-ax-capture.swift)"
+tool_dir="$HOME/Library/Caches/vardis-visual-qa/${source_sha%% *}"
+mkdir -p -- "$tool_dir"
+tool="$tool_dir/vardis-ax-capture"
+if [ ! -x "$tool" ]; then
+    xcrun swiftc vardis-ax-capture.swift -o vardis-ax-capture
+    mv -f -- vardis-ax-capture "$tool"
+fi
 window_source=axcli
 measurement=""
 if command -v axcli >/dev/null; then
@@ -275,14 +289,6 @@ if command -v axcli >/dev/null; then
 fi
 if [ -z "$measurement" ]; then
     window_source=native
-    source_sha="$(shasum -a 256 vardis-ax-capture.swift)"
-    tool_dir="$HOME/Library/Caches/vardis-visual-qa/${source_sha%% *}"
-    mkdir -p -- "$tool_dir"
-    tool="$tool_dir/vardis-ax-capture"
-    if [ ! -x "$tool" ]; then
-        xcrun swiftc vardis-ax-capture.swift -o vardis-ax-capture
-        mv -f -- vardis-ax-capture "$tool"
-    fi
     for attempt in {1..15}; do
         kill -0 "$app_pid" 2>/dev/null || break
         if measurement="$(measure_window window.json 2>window-error.log)"; then
@@ -305,21 +311,10 @@ measurement="$(measure_window window.json)" ||
     { echo "[UTM-SMOKE] refusing window without verified app ownership" >&2; exit 2; }
 wid="${measurement%% *}"
 
-# Existing axcli installations can provide the tree if they report the same
-# unique window ID before and after querying by app name.
-if [ "$window_source" = axcli ]; then
-    axcli tree --app Vardis >"$view-accessibility.txt"
-elif command -v axcli >/dev/null &&
-    [ "$(axcli windows --app Vardis 2>/dev/null)" = "$wid" ] &&
-    axcli tree --app Vardis >"$view-accessibility.txt" &&
-    [ "$(axcli windows --app Vardis 2>/dev/null)" = "$wid" ] &&
-    [ -s "$view-accessibility.txt" ]; then
-    "$tool" tree --app Vardis --pid "$app_pid" --bounds-out "$view-bounds.json" >/dev/null 2>/dev/null ||
-        rm -f -- "$view-bounds.json"
-else
-    "$tool" tree --app Vardis --pid "$app_pid" --bounds-out "$view-bounds.json" >"$view-accessibility.txt"
-fi
+# Collect labels and bounds from the same settled, process-specific tree.
+"$tool" tree --app Vardis --pid "$app_pid" --bounds-out "$view-bounds.json" >"$view-accessibility.txt"
 test -s "$view-accessibility.txt"
+test -s "$view-bounds.json"
 verify_window() {
     local current
     current="$(measure_window window-after.json)" && [ "$current" = "$measurement" ] ||
@@ -328,32 +323,26 @@ verify_window() {
 verify_window
 /usr/sbin/screencapture -x -o -l "$wid" "$candidate.png"
 verify_window
-if [ -s "$view-bounds.json" ]; then
-    printf 'bounds'
-fi
+printf '%s' "${digest%% *}"
 GUEST
 )"
 
-files=("$candidate.png" "$view-accessibility.txt" window.json)
-case "$bounds_status" in
-    bounds) files+=("$view-bounds.json") ;;
-    "") ;;
-    *) refuse "unexpected guest capture response" ;;
-esac
+[[ "$binary_sha256" =~ ^[0-9a-f]{64}$ ]] || refuse "invalid guest binary digest"
+files=("$candidate.png" "$view-accessibility.txt" "$view-bounds.json" window.json)
 sources=()
 for file in "${files[@]}"; do
     sources+=("$guest:$remote_stage/$file")
 done
 scp "${transport_options[@]}" "${sources[@]}" "$local_stage/"
 
-python3 - "$local_stage" "$view" "$window_size" "$git_sha" "$git_branch" "$guest" <<'PY'
+python3 - "$local_stage" "$view" "$window_size" "$git_sha" "$git_branch" "$guest" "$binary_sha256" <<'PY'
 import json
 import math
 from pathlib import Path
 import struct
 import sys
 
-stage, view, size, sha, branch, guest = sys.argv[1:]
+stage, view, size, sha, branch, guest, digest = sys.argv[1:]
 stage = Path(stage)
 candidate = f"{view}-{size}"
 width, height = map(int, size.split("x"))
@@ -376,14 +365,17 @@ try:
     pixels = struct.unpack(">II", header[16:])
     if pixels != expected:
         raise ValueError(f"captured pixels {pixels}, expected {expected} at backing scale {scale}")
-    if not (stage / f"{view}-accessibility.txt").read_text().strip():
-        raise ValueError("accessibility tree is empty")
-    bounds_file = stage / f"{view}-bounds.json"
-    if bounds_file.exists():
-        bounds = json.loads(bounds_file.read_text())
-        viewport = bounds["viewport"]
-        if (viewport["width"], viewport["height"]) != measured or not bounds["elements"]:
-            raise ValueError("accessibility bounds do not match the captured window")
+    tree = (stage / f"{view}-accessibility.txt").read_text()
+    bounds = json.loads((stage / f"{view}-bounds.json").read_text())
+    viewport = bounds["viewport"]
+    if (viewport["width"], viewport["height"]) != measured:
+        raise ValueError("accessibility bounds do not match the captured window")
+    elements = bounds["elements"]
+    if not isinstance(elements, list) or len(elements) <= 15 or not any(
+        element["role"] in {"button", "statictext", "textinput", "checkbox", "tab"}
+        and element["id"].strip() and f': {element["id"]}\n' in tree for element in elements
+    ):
+        raise ValueError("expected >15 bounded app elements and matching widget labels")
 except (KeyError, OSError, TypeError, ValueError) as exc:
     sys.exit(f"[UTM-SMOKE] invalid capture: {exc}")
 
@@ -391,14 +383,12 @@ sidecar = {
     "scope": "window", "app": "Vardis", "isolated": True,
     "view": view, "window_size": size, "host": guest, "window_id": window_id,
     "pixel_width": pixels[0], "pixel_height": pixels[1], "backing_scale": scale,
-    "git_sha": sha, "git_branch": branch,
+    "git_sha": sha, "git_branch": branch, "binary_sha256": digest,
 }
 (stage / f"{candidate}.capture.json").write_text(json.dumps(sidecar, indent=2) + "\n")
 PY
 
-if [ "$bounds_status" = bounds ]; then
-    mv -f -- "$local_stage/$view-bounds.json" "$out_dir/"
-fi
+mv -f -- "$local_stage/$view-bounds.json" "$out_dir/"
 mv -f -- "$local_stage/$view-accessibility.txt" "$local_stage/$candidate.png" "$out_dir/"
 mv -f -- "$local_stage/$candidate.capture.json" "$out_dir/"
 echo "[UTM-SMOKE] captured $out_dir/$candidate.png from $guest"

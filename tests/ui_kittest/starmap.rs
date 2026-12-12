@@ -211,6 +211,7 @@ fn parity_render(gpu_format: Option<GpuFormats>) -> image::RgbaImage {
                     rect,
                     StarMapFrame {
                         graph: &graph,
+                        fixed_pulse_seconds: None,
                         camera,
                         selected: Some(0),
                         stars: Arc::clone(&stars),
@@ -230,6 +231,58 @@ fn parity_render(gpu_format: Option<GpuFormats>) -> image::RgbaImage {
         );
     harness.run_steps(3);
     harness.render().expect("star map parity render")
+}
+
+#[test]
+fn demo_threat_pulses_render_identical_consecutive_frames() {
+    if !harness::adapter_available_or_skip("Star Map demo pulses") {
+        return;
+    }
+    let graph = UniverseGraph::shared_bundled().unwrap();
+    let picker = mimir::starmap::picking::StarPicker::shared_bundled().unwrap();
+    let mut state = mimir::app::state::AppState::new(true);
+    state.intel.seed_demo(state.now_utc().timestamp());
+    let mut map = Harness::builder()
+        .with_size(egui::vec2(1280.0, 800.0))
+        .with_step_dt(0.25)
+        .with_context_setup(mimir::ui::theme::apply)
+        .build_ui_state(
+            |ui, state| {
+                mimir::ui::starmap::show(
+                    ui,
+                    state,
+                    Some(mimir::ui::starmap::StarMapData {
+                        graph: &graph,
+                        picker: &picker,
+                        gpu_formats: Some(GpuFormats {
+                            color: wgpu::TextureFormat::Rgba8Unorm,
+                            depth: None,
+                        }),
+                        location_link: mimir::starmap::waypoint_guard::LocationLink::Demo,
+                    }),
+                );
+            },
+            state,
+        );
+    map.run_steps(3);
+    assert!(map
+        .state()
+        .starmap
+        .cached_stars
+        .iter()
+        .any(|star| star.threat > 0.01));
+    let first = map.render().expect("first demo frame");
+    map.run_steps(1);
+    let second = map.render().expect("second demo frame");
+    assert_eq!(first.dimensions(), second.dimensions());
+    assert_eq!(
+        first
+            .pixels()
+            .zip(second.pixels())
+            .filter(|(a, b)| a != b)
+            .count(),
+        0
+    );
 }
 
 fn pixel(img: &image::RgbaImage, x: u32, y: u32) -> [i32; 3] {

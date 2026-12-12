@@ -109,7 +109,7 @@ pub struct StarMapUniforms {
     /// 1 when the render target encodes sRGB on write;
     /// 0 = gamma framebuffer (Unorm) needing manual encode.
     pub target_is_srgb: u32,
-    /// Shader clock in seconds (egui input time) for the
+    /// Shader clock in seconds for the
     /// expanding intel pulse rings (#647).
     pub time_secs: f32,
     pub _pad: [u32; 2],
@@ -807,6 +807,8 @@ pub struct CanvasOutcome {
 /// the view's call site stays readable.
 pub struct StarMapFrame<'a> {
     pub graph: &'a UniverseGraph,
+    /// Demo uses the fixture clock. Live rings follow egui's frame time.
+    pub fixed_pulse_seconds: Option<f32>,
     pub camera: &'a mut Camera3d,
     pub selected: Option<u32>,
     pub stars: Arc<Vec<StarInstance>>,
@@ -899,7 +901,9 @@ pub fn show_star_map(
         response.hovered() && ui.input(|input| input.pointer.delta() != egui::Vec2::ZERO);
     if response.dragged() || frame.camera.is_animating() || pointer_moved {
         ui.ctx().request_repaint();
-    } else if frame.stars.iter().any(|star| star.threat > 0.01) {
+    } else if frame.fixed_pulse_seconds.is_none()
+        && frame.stars.iter().any(|star| star.threat > 0.01)
+    {
         // Threat pulses animate on a slow tick (#647):
         // enough for the expanding ring, never a busy loop.
         ui.ctx()
@@ -981,7 +985,9 @@ pub fn show_star_map(
                 pixels_per_point: ui.ctx().pixels_per_point(),
                 sphere_alpha: TOKENS.starmap_sphere_alpha,
                 target_is_srgb: u32::from(target_format.is_srgb()),
-                time_secs: ui.input(|input| input.time) as f32,
+                time_secs: frame
+                    .fixed_pulse_seconds
+                    .unwrap_or_else(|| ui.input(|input| input.time) as f32),
                 _pad: [0; 2],
             };
             let callback = egui_wgpu::Callback::new_paint_callback(

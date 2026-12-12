@@ -199,11 +199,24 @@ fn load_app_icon() -> Option<Arc<egui::IconData>> {
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|arg| arg == "--version") {
+        // Keep the stamp contiguous so review scripts can check even old
+        // binaries without risking a native window on the host.
+        println!(concat!(
+            "Vardis ",
+            env!("CARGO_PKG_VERSION"),
+            " (git ",
+            env!("VARDIS_GIT_SHA"),
+            ")"
+        ));
+        return Ok(());
+    }
     let demo =
         mimir::demo::data::is_demo_requested(&args, std::env::var("MIMIR_DEMO").ok().as_deref());
     let initial_view = parse_view_arg(&args);
     let log_buffer: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     init_tracing(log_buffer.clone());
+    tracing::debug!("[STARTUP] revision {}", env!("VARDIS_GIT_SHA"));
     tracing::info!(
         "[STARTUP] Vardis starting demo={} initial_view={:?}",
         demo,

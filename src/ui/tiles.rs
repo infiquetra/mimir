@@ -19,7 +19,6 @@
 //! parse or shape error so corrupted or older state
 //! falls back cleanly to the default presets. Demo mode
 //! never reads or writes layouts ([`should_persist_layout`]).
-//! Logs nothing itself; the shell logs restores at debug.
 
 use egui_tiles::{Linear, LinearDir, Tile, Tiles, Tree};
 use serde::{Deserialize, Serialize};
@@ -144,6 +143,19 @@ pub fn default_tree(workspace: Workspace) -> Tree<View> {
         tiles.insert_container(Linear::new_binary(dir, [tabs, rail], fraction))
     };
     Tree::new(egui::Id::unique(workspace.id_stem()), root, tiles)
+}
+
+/// Give the requested demo startup pane the full dock area while leaving
+/// all panes in that workspace available as tabs.
+pub(crate) fn demo_startup_tree(workspace: Workspace) -> Tree<View> {
+    tracing::debug!(
+        "[UI] building tabbed demo startup workspace {}",
+        workspace.label()
+    );
+    Tree::new_tabs(
+        egui::Id::unique(("demo_startup", workspace.id_stem())),
+        workspace.preset_views().to_vec(),
+    )
 }
 
 /// All pane views currently in a tree (any order).

@@ -79,7 +79,7 @@ pub fn show_view(harness: &mut Harness<'_, MimirApp>, view: View) {
 /// paint assertions are complete on the first frame after
 /// a switch, and 90 full-shell frames dominated suite time.
 pub fn show_view_steps(harness: &mut Harness<'_, MimirApp>, view: View, steps: usize) {
-    harness.state_mut().apply_initial_view(view);
+    harness.state_mut().activate_view(view);
     harness.run_steps(steps.max(1));
 }
 

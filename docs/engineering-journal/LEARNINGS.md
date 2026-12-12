@@ -31,6 +31,54 @@
 
 ## 2026-12-12
 
+### Check the requested pane and its widgets after the first accessibility query (#706)
+
+**Evidence.** The headless startup test in `tests/ui_kittest/demo_startup.rs` initially
+found the Intel pane alongside Skills. The guest captures reported in
+[issue #706](https://github.com/infiquetra/mimir/issues/706) contained only window controls.
+
+**Mechanism.** Selecting a tab in one region of an `egui_tiles` split leaves its
+sibling region visible. A pane in a single-tab side region was already selected,
+so requesting it could leave the entire window unchanged. Separately, the first
+macOS query for children activates AccessKit. The adapter can return a placeholder
+while eframe processes the initial tree request and repaints.
+
+**Fix and validation.** Explicit demo startup puts the workspace panes in one tab
+group and selects the requested view. The headless test checks a visible widget
+inside each requested pane at both standard window sizes. In
+`scripts/qa/vardis-ax-capture.swift`, request accessibility for the launched
+process, read the window children, allow a repaint, then reacquire the matching
+window. Publish labels and bounds together only after finding a labeled widget
+and more than 15 bounded application elements. The shell tests reject missing
+bounds, window-only captures and repeated images.
+
+**Generalizable rule.** Check a widget inside the requested pane after the native
+accessibility adapter has supplied its first full update.
+
+### Check both the shader clock and the resting camera for repeatable Star Map captures (#706)
+
+**Evidence.** `src/ui/starmap.rs` already computed threat scores against
+`AppState::now_utc()`. The paint callback in `src/ui/canvases/star_map_wgpu.rs`
+still passed elapsed frame time to the pulse shader. After fixing the shader
+clock, two fresh guest launches still differed at 175 canvas pixels. The
+regression test in `src/ui/starmap.rs` reproduced a change in the idle camera
+target at a five millisecond frame interval.
+
+**Mechanism and fix.** The ring completes nine cycles every 20 seconds. Reduce
+the demo clock modulo 20 seconds before converting it to a shader float.
+Live pulses keep their frame clock and repaint timer. The camera also used
+weighted interpolation between equal positions. Rounding could shift the
+target as frame intervals varied. Skip that step when the target is already
+at its goal. Moving cameras keep their existing smoothing.
+
+**Validation.** `demo_threat_pulses_render_identical_consecutive_frames` checks
+that threatened stars exist and compares every pixel across two rendered frames.
+`resting_workspace_camera_is_exact_across_frame_intervals` checks the opening
+camera at every whole millisecond from 1 through 100.
+
+**Generalizable rule.** Vary frame intervals in addition to freezing the data
+and animation clocks. A resting camera must preserve its projection exactly.
+
 ### Sign-out must try every credential copy (#705)
 
 **Evidence.** On the first version of [PR #713](https://github.com/infiquetra/mimir/pull/713), four regression tests in `src/auth/token_store.rs:500` and `src/ai/provider.rs:1364` reproduced skipped deletions using temporary files and mock keyring errors.
