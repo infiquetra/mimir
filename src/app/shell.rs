@@ -748,6 +748,7 @@ pub struct MimirApp {
     /// restored layout JSON (live mode only).
     tiles_trees: [Option<egui_tiles::Tree<View>>; 4],
     active_workspace: ui::tiles::Workspace,
+    demo_startup_workspace: Option<ui::tiles::Workspace>,
     persisted_tiles_layout: Option<String>,
     /// Debounce state for layout writes: when a change was
     /// first seen settled, and whether the pointer was down
@@ -1962,6 +1963,7 @@ impl MimirApp {
             persisted_startup_view,
             tiles_trees,
             active_workspace,
+            demo_startup_workspace: None,
             persisted_tiles_layout,
             tiles_persist_pending_since: None,
             tiles_last_pointer_down: false,
@@ -2031,6 +2033,11 @@ impl MimirApp {
             "[STARTUP] CLI --view override applied view={}",
             view.label()
         );
+        if self.state.demo {
+            let workspace = ui::tiles::Workspace::for_view(view);
+            self.tiles_trees[workspace.index()] = Some(ui::tiles::demo_startup_tree(workspace));
+            self.demo_startup_workspace = Some(workspace);
+        }
         self.activate_view(view);
     }
 
@@ -2064,7 +2071,7 @@ impl MimirApp {
     /// current view. A restored layout missing the view
     /// resets that workspace to its preset (documented
     /// fallback; tabs are not closable in-session).
-    fn activate_view(&mut self, view: View) {
+    pub fn activate_view(&mut self, view: View) {
         let workspace = ui::tiles::Workspace::for_view(view);
         self.active_workspace = workspace;
         self.ensure_tree(workspace);
@@ -4038,6 +4045,15 @@ impl MimirApp {
             self.demo_mode = self.state.demo;
             if exiting_demo {
                 self.state.clear_for_demo_exit();
+                // Discard the startup-only arrangement even if live storage
+                // is unavailable and cannot restore the saved layouts below.
+                if let Some(workspace) = self.demo_startup_workspace.take() {
+                    self.tiles_trees[workspace.index()] = None;
+                    if ui::tiles::Workspace::for_view(self.state.view) == workspace {
+                        self.activate_view(self.state.view);
+                    }
+                    tracing::debug!("[UI] reset demo startup workspace {}", workspace.label());
+                }
                 if self.demo_in_memory_backends {
                     self.backends = Backends::open_live();
                     self.demo_in_memory_backends = false;
@@ -12604,6 +12620,45 @@ mod tests {
                 matches!(tree.tiles.get(id), Some(egui_tiles::Tile::Pane(pane)) if *pane == view)
             }));
         }
+    }
+
+    #[test]
+    fn live_initial_view_preserves_the_workspace_layout() {
+        use ui::tiles::Workspace;
+
+        // Exercise the live routing branch without opening live backends or the keyring.
+        let mut app = MimirApp::new(true, Arc::new(Mutex::new(Vec::new())), None, None);
+        app.state.demo = false;
+        let workspace = Workspace::FittingHangar;
+        let saved_tree = egui_tiles::Tree::new_horizontal(
+            egui::Id::unique("test_custom_fitting_layout"),
+            vec![View::CombatAar, View::Fittings],
+        );
+        app.tiles_trees[workspace.index()] = Some(saved_tree.clone());
+
+        app.apply_initial_view(View::CombatAar);
+
+        assert_eq!(app.active_workspace, workspace);
+        assert_eq!(app.state.view, View::CombatAar);
+        assert_eq!(app.tiles_trees[workspace.index()], Some(saved_tree));
+    }
+
+    #[test]
+    fn demo_exit_restores_the_startup_workspace_preset_without_live_storage() {
+        use ui::tiles::{default_tree, Workspace};
+
+        let mut app = MimirApp::new(true, Arc::new(Mutex::new(Vec::new())), None, None);
+        app.apply_initial_view(View::CombatAar);
+        app.state.daemon_logs_enabled = false;
+        let workspace = Workspace::FittingHangar;
+        let preset = default_tree(workspace);
+        assert_ne!(app.tiles_trees[workspace.index()].as_ref(), Some(&preset));
+
+        app.state.demo = false;
+        app.drain_requests();
+
+        assert_eq!(app.tiles_trees[workspace.index()], Some(preset));
+        assert_eq!(app.state.view, View::CombatAar);
     }
 
     #[test]
