@@ -18,7 +18,7 @@ use serde::Deserialize;
 use crate::error::{AppError, AppResult};
 
 /// One published inventory type in the bundled extract.
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 pub struct FittingType {
     #[serde(rename = "typeId")]
     pub type_id: i64,
@@ -833,6 +833,34 @@ impl FittingTypes {
         }
         tracing::debug!("[SDE] refreshing fitting lookup names and volumes");
         Ok(Self::index(rows, packaged))
+    }
+
+    /// Resolve import names and slot flags using the same release as the impact replay.
+    pub(crate) fn for_impact(
+        dogma: &crate::fitting::DogmaCatalogue,
+        names: &HashMap<i64, String>,
+    ) -> Self {
+        let rows = names
+            .iter()
+            .filter_map(|(&type_id, name)| {
+                if type_id <= 0 || name.trim().is_empty() {
+                    return None;
+                }
+                let row = dogma.type_by_id(type_id)?;
+                Some(FittingType {
+                    type_id,
+                    name: name.clone(),
+                    category_id: row.category_id,
+                    slot_effects: row.effect_ids.clone(),
+                    ..FittingType::default()
+                })
+            })
+            .collect::<Vec<_>>();
+        tracing::debug!(
+            types = rows.len(),
+            "[SDE] indexed fitting imports for release"
+        );
+        Self::index(rows, HashMap::new())
     }
 
     /// Hauling uses packaged volume. Fitting and bay calculations continue

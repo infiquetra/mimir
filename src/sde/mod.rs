@@ -11,6 +11,7 @@
 pub(crate) mod catalogue;
 pub mod derived;
 pub mod http_sync;
+pub mod impact;
 pub(crate) mod reference;
 
 #[cfg(test)]

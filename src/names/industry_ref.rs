@@ -233,6 +233,8 @@ pub struct IndustryRef {
     reaction_blueprints: Vec<i64>,
     manufacturing_blueprints: Vec<i64>,
     reverse_blueprint_index: HashMap<i64, Vec<i64>>,
+    unusable_recipe_index: HashMap<i64, Vec<i64>>,
+    ambiguous_products: HashSet<i64>,
     buildable_product_type_ids: Vec<i64>,
 }
 
@@ -275,6 +277,7 @@ impl IndustryRef {
         let mut materials = Vec::new();
         let mut products = Vec::new();
         let mut activity_times = HashMap::new();
+        let mut unusable_recipes: HashMap<i64, Vec<i64>> = HashMap::new();
         let mut omitted_legacy_activities = 0;
         read_records(
             conn,
@@ -293,6 +296,12 @@ impl IndustryRef {
                 }
                 for (name, activity) in row.activities {
                     if validate_synced_activity(conn, type_id, &name, &activity, &types)? {
+                        for product in activity.products {
+                            unusable_recipes
+                                .entry(product.type_id)
+                                .or_default()
+                                .push(type_id);
+                        }
                         omitted_legacy_activities += 1;
                         continue;
                     }
@@ -327,7 +336,13 @@ impl IndustryRef {
                 Ok(())
             },
         )?;
-        let catalogue = Self::indexed(materials, products, activity_times);
+        let catalogue = Self::indexed(
+            materials,
+            products,
+            activity_times,
+            unusable_recipes,
+            &HashSet::new(),
+        );
         if catalogue.buildable_product_type_ids.is_empty() {
             return Err(catalogue_error(
                 "blueprints",
@@ -352,6 +367,8 @@ impl IndustryRef {
         let mut skipped: usize = 0;
         let mut seen_materials: HashSet<(i64, i64, i64)> = HashSet::new();
         let mut seen_products: HashSet<(i64, i64, i64)> = HashSet::new();
+        let mut invalid_activities = HashSet::new();
+        let mut unusable_recipes: HashMap<i64, Vec<i64>> = HashMap::new();
 
         for row in file.materials {
             if row.activity_id != MANUFACTURING_ACTIVITY_ID
@@ -359,11 +376,12 @@ impl IndustryRef {
             {
                 continue;
             }
-            if row.type_id <= 0 || row.material_type_id <= 0 || row.quantity <= 0 {
-                skipped = skipped.saturating_add(1);
-                continue;
-            }
-            if !seen_materials.insert((row.type_id, row.activity_id, row.material_type_id)) {
+            if row.type_id <= 0
+                || row.material_type_id <= 0
+                || row.quantity <= 0
+                || !seen_materials.insert((row.type_id, row.activity_id, row.material_type_id))
+            {
+                invalid_activities.insert((row.type_id, row.activity_id));
                 skipped = skipped.saturating_add(1);
                 continue;
             }
@@ -376,11 +394,18 @@ impl IndustryRef {
             {
                 continue;
             }
-            if row.type_id <= 0 || row.product_type_id <= 0 || row.quantity <= 0 {
-                skipped = skipped.saturating_add(1);
-                continue;
-            }
-            if !seen_products.insert((row.type_id, row.activity_id, row.product_type_id)) {
+            if row.type_id <= 0
+                || row.product_type_id <= 0
+                || row.quantity <= 0
+                || !seen_products.insert((row.type_id, row.activity_id, row.product_type_id))
+            {
+                if row.type_id > 0 && row.product_type_id > 0 {
+                    unusable_recipes
+                        .entry(row.product_type_id)
+                        .or_default()
+                        .push(row.type_id);
+                }
+                invalid_activities.insert((row.type_id, row.activity_id));
                 skipped = skipped.saturating_add(1);
                 continue;
             }
@@ -406,7 +431,13 @@ impl IndustryRef {
                 .or_insert(row.time);
         }
 
-        let catalogue = Self::indexed(materials, products, activity_times);
+        let catalogue = Self::indexed(
+            materials,
+            products,
+            activity_times,
+            unusable_recipes,
+            &invalid_activities,
+        );
         tracing::info!(
             "[INDUSTRY] industry data loaded materials={} products={} manufacturing={} reactions={} skipped={}",
             catalogue.material_count(),
@@ -427,6 +458,8 @@ impl IndustryRef {
         materials: Vec<IndustryMaterial>,
         products: Vec<IndustryProduct>,
         activity_times: HashMap<(i64, i64), i64>,
+        mut unusable_recipe_index: HashMap<i64, Vec<i64>>,
+        invalid_activities: &HashSet<(i64, i64)>,
     ) -> Self {
         let mut manufacturing_material_types: HashSet<i64> = HashSet::new();
         let mut reaction_material_types: HashSet<i64> = HashSet::new();
@@ -492,16 +525,31 @@ impl IndustryRef {
         };
         let mut reverse_with_activity: HashMap<i64, Vec<(i64, i64)>> = HashMap::new();
         for row in &products {
-            if buildable_at(row.activity_id, row.type_id) {
+            let buildable = buildable_at(row.activity_id, row.type_id);
+            if buildable {
                 reverse_with_activity
                     .entry(row.product_type_id)
                     .or_default()
                     .push((row.activity_id, row.type_id));
             }
+            if !buildable || invalid_activities.contains(&(row.type_id, row.activity_id)) {
+                unusable_recipe_index
+                    .entry(row.product_type_id)
+                    .or_default()
+                    .push(row.type_id);
+            }
+        }
+        for blueprint_ids in unusable_recipe_index.values_mut() {
+            blueprint_ids.sort_unstable();
+            blueprint_ids.dedup();
         }
         let mut reverse_blueprint_index: HashMap<i64, Vec<i64>> = HashMap::new();
+        let mut ambiguous_products = HashSet::new();
         for (product_type_id, mut candidates) in reverse_with_activity {
             candidates.sort_unstable();
+            if candidates.len() > 1 {
+                ambiguous_products.insert(product_type_id);
+            }
             // Sorted by activity then blueprint, so a blueprint
             // making the product at both activities appears
             // consecutively and dedups to one candidate;
@@ -526,6 +574,8 @@ impl IndustryRef {
             reaction_blueprints,
             manufacturing_blueprints,
             reverse_blueprint_index,
+            unusable_recipe_index,
+            ambiguous_products,
             buildable_product_type_ids,
         }
     }
@@ -590,6 +640,20 @@ impl IndustryRef {
             .get(&product_type_id)
             .map(Vec::as_slice)
             .unwrap_or(&[])
+    }
+
+    /// Product rows with missing or invalid inputs can disappear from the
+    /// buildable index. Keep their blueprint identities for impact replays.
+    pub(crate) fn unusable_production_blueprints(&self, product_type_id: i64) -> &[i64] {
+        self.unusable_recipe_index
+            .get(&product_type_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Count alternate activities even if they share a blueprint identity.
+    pub(crate) fn has_multiple_production_recipes(&self, product_type_id: i64) -> bool {
+        self.ambiguous_products.contains(&product_type_id)
     }
 
     pub fn product_row_for(

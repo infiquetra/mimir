@@ -36,6 +36,18 @@
 
 **Revisit when.** If public depth becomes available for several items in one request, reconsider the session cache and keep any network action explicit. Revisit shortcut ownership when the window switcher adds another action.
 
+### Compare saved plans inside the release transaction (#703)
+
+**Decision.** Store the active pilot’s saved inputs and calculated values with the release used for each calculator. Identify the bundled extracts by a content digest. Compare changed rows before replacing the installed tables, using both old and new blueprint outputs to find affected plans. Publish the report and release together. A missing index triggers full replay. A mirror without rule tables can update the notice but cannot establish that plans still work.
+
+**Rationale.** A build number can describe distinct releases. A recipe can disappear while its product remains available for purchase. Only a comparison with fixed Build/Buy choices, base skills and no prices or inventory can isolate that change.
+
+**Rejected alternatives.** Rechecking after startup could lose the old inputs. Reimplementing the calculations for batch use would introduce a second rounding policy. Both the desktop and the headless command consume the same report.
+
+**Revisit when.** Add versioned assumptions when supporting trained skills, facilities or priced comparisons. Keep those results distinct from rule changes.
+
+**Refs.** `src/sde/impact/`, `src/sde/http_sync/publish.rs`, `tests/saved_plan_impact.rs`.
+
 ### Publish one complete Static Data Export release at a time (#680)
 
 **Decision.** With no mirror configured, resolve the [official index](https://sde.evetech.net/tranquility/latest/) once. Store the source, dated release, build and table versions separately. Use `_changes` for the installed release and `_schemaChangelog` to select entire tables to refresh. Also fetch any table whose version changed. A missing comparison triggers a full download. A legacy manifest owns only items, solar systems and stargates.

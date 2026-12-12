@@ -1584,6 +1584,9 @@ pub struct AppState {
     pub sde_checked_at: Option<i64>,
     pub sde_synced_tables: Vec<String>,
     pub sde_updated_tables: Vec<String>,
+    pub plan_impact: Option<crate::sde::impact::Report>,
+    pub impact_save: Option<crate::sde::impact::Production>,
+    pub impact_notice: Option<&'static str>,
     pub sde_sync_requested: bool,
     pub sde_sync_in_flight: bool,
     /// Set only when the URL field loses focus, Enter is pressed, or
@@ -1627,6 +1630,12 @@ pub struct AppState {
 pub const RECENT_LOG_EVENTS_CAP: usize = 100;
 
 impl AppState {
+    pub fn clear_plan_impact(&mut self) {
+        self.plan_impact = None;
+        self.impact_save = None;
+        self.impact_notice = None;
+    }
+
     pub fn new(demo: bool) -> Self {
         tracing::info!("[STARTUP] AppState::new demo={}", demo);
         Self {
@@ -1897,6 +1906,7 @@ impl AppState {
                     character_id
                 );
                 self.fittings = LoadState::Loading;
+                self.clear_plan_impact();
                 self.fittings_selected_fitting_id = None;
                 // The imported fitting is per-character working state; never
                 // carry it, its error, its owner, or its paste text across a
@@ -2203,6 +2213,7 @@ impl AppState {
             self.planetary_generation = self.planetary_generation.wrapping_add(1);
             tracing::debug!("[FITTING] clearing fittings of removed active character");
             self.fittings = LoadState::Loading;
+            self.clear_plan_impact();
             self.fittings_selected_fitting_id = None;
             // The removed character owned the import state; never show it
             // under the replacement active character.
@@ -2326,6 +2337,7 @@ impl AppState {
             self.planetary_detail_fetch_requested = false;
             self.planetary_generation = self.planetary_generation.wrapping_add(1);
             self.fittings = LoadState::Empty;
+            self.clear_plan_impact();
             self.fittings_selected_fitting_id = None;
             self.fittings_import_text.clear();
             self.fittings_imported = None;
@@ -2455,6 +2467,7 @@ impl AppState {
         self.planetary_detail_fetch_requested = false;
         self.planetary_generation = self.planetary_generation.wrapping_add(1);
         self.fittings = LoadState::Empty;
+        self.clear_plan_impact();
         self.fittings_selected_fitting_id = None;
         self.fittings_import_text.clear();
         self.fittings_imported = None;

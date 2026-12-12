@@ -381,6 +381,110 @@ pub fn combined_wallet_balance(
 const THREE_CARD_MIN_WIDTH: f32 = 860.0;
 const SPLIT_MIN_WIDTH: f32 = 690.0;
 
+/// Show the very same report the headless command serializes. No network
+/// requests or recalculation when opening the dashboard or its disclosures.
+pub fn show_plan_impact(ui: &mut egui::Ui, report: &crate::sde::impact::Report) {
+    use super::tokens::TOKENS;
+    use crate::sde::impact::{Replay, Status};
+    widgets::card(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            widgets::section_title(ui, "Saved plan review");
+            if let Some(old) = &report.previous {
+                ui.label(widgets::numeric_text(format!("{} to", old.release)));
+            }
+            let revision = &report.revision;
+            if let Some(url) = revision.link() {
+                ui.hyperlink_to(&revision.release, url)
+                    .on_hover_text("Open this release in the official data index");
+            } else {
+                ui.label(&revision.release);
+            }
+            let mode = match report.replay {
+                Replay::Baseline => "Baseline",
+                Replay::Targeted => "Affected plans",
+                Replay::Full => "Full replay",
+                Replay::Unverified => "Incomplete coverage",
+            };
+            ui.colored_label(
+                TOKENS.text_muted,
+                format!("{mode} · {} rerun", report.rerun),
+            );
+            ui.menu_button("Rule sources", |ui| {
+                ui.label(format!("Build {}", revision.build_number));
+                ui.label(format!("Fitting · {}", revision.fitting));
+                ui.label(format!("Industry · {}", revision.industry));
+                ui.label(&report.assumptions);
+            });
+            if ui
+                .button("Copy report")
+                .on_hover_text("Copy the local JSON report, including plan names")
+                .clicked()
+            {
+                ui.ctx().copy_text(report.json());
+            }
+        });
+        ui.separator();
+        egui::ScrollArea::vertical()
+            .id_salt("impact_plans")
+            .max_height(204.)
+            .show(ui, |ui| {
+                for (i, plan) in report.plans.iter().enumerate() {
+                    ui.push_id(i, |ui| {
+                        let (word, color) = match plan.status {
+                            Status::Valid => ("Valid", TOKENS.positive),
+                            Status::Unchanged => ("Unchanged", TOKENS.positive),
+                            Status::Broken => ("Broken", TOKENS.danger),
+                            Status::Changed => ("Changed", TOKENS.brass_sight),
+                            Status::Unverified => ("Unverified", TOKENS.warning),
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.allocate_ui(egui::vec2(88., 24.), |ui| {
+                                ui.colored_label(color, word);
+                            });
+                            ui.allocate_ui(egui::vec2(162., 24.), |ui| {
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(&plan.name).strong())
+                                        .truncate(),
+                                )
+                                .on_hover_text(&plan.name);
+                            });
+                            if let Some(reason) = &plan.reason {
+                                ui.label(reason);
+                            } else if let Some(v) = plan.values.iter().find(|v| v.before != v.after)
+                            {
+                                ui.colored_label(TOKENS.text_muted, &v.label);
+                                ui.label(widgets::numeric_text(format!(
+                                    "{} to {} {}",
+                                    v.before.as_deref().unwrap_or("—"),
+                                    v.after.as_deref().unwrap_or("—"),
+                                    v.unit
+                                )));
+                            }
+                            if !plan.values.is_empty() {
+                                ui.menu_button("Details", |ui| {
+                                    ui.set_max_width(480.);
+                                    egui::ScrollArea::vertical()
+                                        .max_height(280.)
+                                        .show(ui, |ui| {
+                                            for v in &plan.values {
+                                                ui.label(&v.label);
+                                                ui.label(widgets::numeric_text(format!(
+                                                    "{} to {} {}",
+                                                    v.before.as_deref().unwrap_or("—"),
+                                                    v.after.as_deref().unwrap_or("—"),
+                                                    v.unit
+                                                )));
+                                            }
+                                        });
+                                });
+                            }
+                        });
+                    });
+                }
+            });
+    });
+}
+
 pub fn show(
     ui: &mut egui::Ui,
     state: &mut AppState,
@@ -423,6 +527,11 @@ pub fn show(
 
     let now = state.now_utc();
     let mut actions = DashboardActions::default();
+    if !state.demo {
+        if let Some(report) = state.plan_impact.as_ref() {
+            show_plan_impact(ui, report);
+        }
+    }
     let gap = ui.spacing().item_spacing.x;
     let column = (ui.available_width() - 2.0 * gap) / 3.0;
     if ui.available_width() >= THREE_CARD_MIN_WIDTH {
