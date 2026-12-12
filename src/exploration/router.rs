@@ -774,7 +774,7 @@ mod tests {
         let map = crate::starmap::UniverseGraph::shared_bundled().unwrap();
         let edges = stargate_edges(&map);
         assert_eq!(edges.len(), map.gates().len() * 2);
-        for pair in edges.chunks_exact(2) {
+        for pair in edges.as_chunks::<2>().0 {
             assert_eq!(pair[0].to_id, pair[1].from_id);
             assert_eq!(pair[0].from_id, pair[1].to_id);
             for e in pair {
