@@ -1240,7 +1240,7 @@ impl SnarlViewer<SankeyNode> for SankeyViewer<'_> {
         // that container's AccessKit bounds once, at creation,
         // from the placeholder `Rect::NOTHING`, producing a
         // non-finite GenericContainer (reproduced with a bare
-        // two-node snarl and no Alidade code). Until upstream
+        // two-node snarl and no Vardis code). Until upstream
         // fixes it, replace that node's bounds with the true
         // union of node card rects (graph space, matching the
         // node bounds egui emits for this transformed layer) —

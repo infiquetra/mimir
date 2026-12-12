@@ -1,4 +1,4 @@
-//! Alidade entry point: tracing init, tokio runtime, database open, egui.
+//! Vardis entry point: tracing init, tokio runtime, database open, egui.
 //! Access and refresh tokens are never logged.
 
 use std::io::Write;
@@ -11,14 +11,12 @@ use mimir::portraits::PortraitService;
 use mimir::storage::db;
 use mimir::EsiClient;
 
-/// User-facing desktop application name. The crate, binary, and
-/// repository slug stay `mimir`; only window chrome and `.app`
-/// packaging carry the Alidade brand.
-const APP_DISPLAY_NAME: &str = "Alidade";
+/// The executable is `vardis`. The library and repository remain `mimir`.
+const APP_DISPLAY_NAME: &str = "Vardis";
 
 /// Native window title shown in desktop chrome.
 fn window_title() -> &'static str {
-    "Alidade — EVE Online Companion"
+    "Vardis — EVE Online Companion"
 }
 
 /// Apply platform window-chrome settings to the root viewport:
@@ -57,7 +55,7 @@ fn native_options(
     if explicit_size {
         // eframe reads saved geometry even when persist_window is false.
         // Sized runs share a separate app ID that never saves window geometry.
-        viewport = viewport.with_app_id("Alidade-sized");
+        viewport = viewport.with_app_id("Vardis-sized");
     }
     let mut options = eframe::NativeOptions {
         viewport,
@@ -170,7 +168,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BufferMakeWriter {
 
 fn init_tracing(log_buffer: Arc<Mutex<Vec<String>>>) {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("mimir=debug,info"));
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("mimir=debug,vardis=debug,info"));
     // Console layer plus in-app buffer. `try_init` keeps repeat calls safe.
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
@@ -207,7 +205,7 @@ fn main() -> eframe::Result<()> {
     let log_buffer: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     init_tracing(log_buffer.clone());
     tracing::info!(
-        "[STARTUP] Alidade starting demo={} initial_view={:?}",
+        "[STARTUP] Vardis starting demo={} initial_view={:?}",
         demo,
         initial_view.map(|v| v.label())
     );
@@ -226,10 +224,10 @@ fn main() -> eframe::Result<()> {
     // Token values are never logged.
     let backends = if demo {
         tracing::info!("[DEMO] using in-memory database; live database path untouched");
-        match db::open_in_memory() {
+        match db::open_for_mode(demo) {
             Ok(conn) => {
                 let token_store = Arc::new(TokenStore::file_only(
-                    std::env::temp_dir().join("mimir-demo-unused-tokens.json"),
+                    std::env::temp_dir().join("vardis-demo-unused-tokens.json"),
                 ));
                 let portraits = Arc::new(PortraitService::new(db::app_cache_dir()));
                 let esi = match EsiClient::new() {
@@ -294,7 +292,7 @@ mod tests {
             (vec!["--demo", "--window-size=640X480"], [640.0, 480.0]),
             (vec!["--window-size=3840x2160"], [3840.0, 2160.0]),
         ] {
-            let args = std::iter::once("mimir")
+            let args = std::iter::once("vardis")
                 .chain(flags)
                 .map(String::from)
                 .collect::<Vec<_>>();
@@ -322,7 +320,7 @@ mod tests {
             vec!["--window-size=+1440x900"],
             vec!["--window-size=640x480.5"],
         ] {
-            let args = std::iter::once("mimir")
+            let args = std::iter::once("vardis")
                 .chain(flags)
                 .map(String::from)
                 .collect::<Vec<_>>();
@@ -338,20 +336,20 @@ mod tests {
     fn parse_view_arg_supports_space_and_equals_forms() {
         let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
         assert_eq!(
-            parse_view_arg(&s(&["mimir", "--demo", "--view", "fittings"])),
+            parse_view_arg(&s(&["vardis", "--demo", "--view", "fittings"])),
             Some(View::Fittings)
         );
         assert_eq!(
-            parse_view_arg(&s(&["mimir", "--view=Planets"])),
+            parse_view_arg(&s(&["vardis", "--view=Planets"])),
             Some(View::Planets)
         );
         assert_eq!(
-            parse_view_arg(&s(&["mimir", "--view", "PI"])),
+            parse_view_arg(&s(&["vardis", "--view", "PI"])),
             Some(View::Planets)
         );
-        assert_eq!(parse_view_arg(&s(&["mimir", "--view", "unknown"])), None);
-        assert_eq!(parse_view_arg(&s(&["mimir", "--view"])), None);
-        assert_eq!(parse_view_arg(&s(&["mimir"])), None);
+        assert_eq!(parse_view_arg(&s(&["vardis", "--view", "unknown"])), None);
+        assert_eq!(parse_view_arg(&s(&["vardis", "--view"])), None);
+        assert_eq!(parse_view_arg(&s(&["vardis"])), None);
     }
 
     #[test]
@@ -363,9 +361,9 @@ mod tests {
     }
 
     #[test]
-    fn alidade_window_title_and_display_name() {
-        assert_eq!(APP_DISPLAY_NAME, "Alidade");
-        assert_eq!(window_title(), "Alidade — EVE Online Companion");
+    fn vardis_window_title_and_display_name() {
+        assert_eq!(APP_DISPLAY_NAME, "Vardis");
+        assert_eq!(window_title(), "Vardis — EVE Online Companion");
         let viewport =
             apply_platform_chrome(egui::ViewportBuilder::default().with_title(window_title()));
         assert_eq!(viewport.title.as_deref(), Some(window_title()));
@@ -398,7 +396,7 @@ mod tests {
         assert!(live_options.viewport.app_id.is_none());
         for demo in [true, false] {
             let sized = native_options(egui::ViewportBuilder::default(), demo, true);
-            assert_eq!(sized.viewport.app_id.as_deref(), Some("Alidade-sized"));
+            assert_eq!(sized.viewport.app_id.as_deref(), Some("Vardis-sized"));
             assert!(!sized.persist_window);
         }
     }
@@ -406,9 +404,9 @@ mod tests {
     #[test]
     fn parse_view_arg_ignores_macos_finder_psn_argument() {
         let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
-        assert_eq!(parse_view_arg(&s(&["mimir", "-psn_0_123456"])), None);
+        assert_eq!(parse_view_arg(&s(&["vardis", "-psn_0_123456"])), None);
         assert_eq!(
-            parse_view_arg(&s(&["mimir", "-psn_0_123456", "--view", "market"])),
+            parse_view_arg(&s(&["vardis", "-psn_0_123456", "--view", "market"])),
             Some(View::Market)
         );
     }

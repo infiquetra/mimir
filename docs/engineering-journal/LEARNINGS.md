@@ -29,6 +29,20 @@
 
 ---
 
+## 2026-12-12
+
+### A successful keyring write can be temporary (#705)
+
+**Evidence.** At the start of [issue #705](https://github.com/infiquetra/mimir/issues/705), `Cargo.toml` selected keyring 3.6.3 without a storage feature. That version selects its mock backend on macOS without `apple-native`. The mock stores the value on the entry itself.
+
+**Mechanism.** The token store creates a new entry for each operation. A write to a mock can report success and cause the store to remove its file fallback. Dropping that entry then discards the new credential.
+
+**Fix.** Enable the existing crate's Apple backend. In `src/auth/mod.rs`, treat a production mock as unavailable so sign-ins use the private fallback and provider keys stay off disk. Tests use isolated entries keyed by service and account.
+
+**Validation.** The locked Cargo feature tree for `aarch64-apple-darwin` includes `apple-native`. The credential tests in `src/auth/token_store.rs` and `src/ai/provider.rs` exercise legacy reads, primary writes and explicit removal without accessing a user's keychain. An isolated Linux run of `Backends::open_live` loaded two legacy sign-ins, refreshed one, and recovered both after reopening. The old database, write-ahead log and token file remained byte-identical.
+
+**Generalizable rule.** Verify persistence across separately opened entries before relying on a credential backend or deleting a fallback.
+
 ## 2026-11-30
 
 ### Shared `CARGO_TARGET_DIR` across git worktrees can silently reuse another worktree's newer binary (#675)

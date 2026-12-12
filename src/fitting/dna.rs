@@ -856,7 +856,7 @@ mod tests {
         );
         assert_eq!(
             ImportIssueKind::UnknownTypeId.reason(),
-            "Mimir's bundled data has no item for this segment"
+            "Vardis's bundled data has no item for this segment"
         );
         assert_eq!(
             ImportIssueKind::InvalidSegmentQuantity.reason(),
@@ -868,7 +868,7 @@ mod tests {
         );
         assert_eq!(
             ImportIssueKind::NoSlotForModule.reason(),
-            "Mimir's bundled data does not say which slot this module fits"
+            "Vardis's bundled data does not say which slot this module fits"
         );
         assert_eq!(
             ImportFatal::DnaMalformed.message(),
@@ -876,11 +876,11 @@ mod tests {
         );
         assert_eq!(
             ImportFatal::DnaShipUnknown.message(),
-            "Could not import: Mimir's bundled data has no ship for this DNA link. Nothing was imported."
+            "Could not import: Vardis's bundled data has no ship for this DNA link. Nothing was imported."
         );
         assert_eq!(
             ImportFatal::DnaShipNotShip.message(),
-            "Could not import: this DNA link does not start with a ship in Mimir's bundled data. Nothing was imported."
+            "Could not import: this DNA link does not start with a ship in Vardis's bundled data. Nothing was imported."
         );
         assert_eq!(
             ImportFatal::DnaTooManySegments.message(),

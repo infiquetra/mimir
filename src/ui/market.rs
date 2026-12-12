@@ -38,7 +38,7 @@ pub const TRADE_CALCULATOR_INPUT_LABELS: [&str; 4] = [
 pub const TRADE_CALCULATOR_INPUT_GUIDANCE: &str =
     "Enter a buy price and a sell price above 0 ISK, and fee percents from 0 to 100, to see the result.";
 pub const TRADE_CALCULATOR_NO_RESULT_GUIDANCE: &str = "No result: the broker fee and sales tax together must be below 100%, and the prices must be small enough to calculate with.";
-pub const TRADE_CALCULATOR_DISCLOSURE: &str = "Per-unit estimate using only the prices and percents you entered. The broker fee is charged on both the buy and sell orders; sales tax is charged on the sell order only. The starting percents (broker fee 1.0%, sales tax 2.0%) are starting values to replace with your own rates: Mimir does not read them from your character's skills, standings, or the station or structure, and they may not be the rates you actually pay. Relist fees and any quantity total are not included. Figures are rounded only for display, so these numbers can differ from EVE.";
+pub const TRADE_CALCULATOR_DISCLOSURE: &str = "Per-unit estimate using only the prices and percents you entered. The broker fee is charged on both the buy and sell orders; sales tax is charged on the sell order only. The starting percents (broker fee 1.0%, sales tax 2.0%) are starting values to replace with your own rates: Vardis does not read them from your character's skills, standings, or the station or structure, and they may not be the rates you actually pay. Relist fees and any quantity total are not included. Figures are rounded only for display, so these numbers can differ from EVE.";
 
 #[derive(Debug, Clone, Default)]
 pub struct OrderBookSummary {
@@ -594,14 +594,14 @@ fn market_reauthorize_panel(ui: &mut egui::Ui, state: &mut AppState) {
     ui.heading("Your open orders need one more EVE permission.");
     ui.label(format!(
         "This character has not granted {}, the EVE SSO scope that lets \
-         Mimir read the character's own open orders. The public orders \
+         Vardis read the character's own open orders. The public orders \
          and history above need no permission and are unaffected.",
         EveConfig::MARKET_SCOPES.join(" ")
     ));
     let active_id = state.active_character_id;
     if let Some(name) = state.active_character().map(|c| c.name.clone()) {
         ui.label(format!(
-            "Choose Re-authorize and Mimir opens EVE SSO in your browser for {name}, \
+            "Choose Re-authorize and Vardis opens EVE SSO in your browser for {name}, \
              asking for the permissions already granted plus this one. Sign in as \
              {name}: approving as a different character is rejected and nothing \
              is saved."
@@ -1170,7 +1170,7 @@ mod tests {
             "Per-unit estimate using only the prices and percents you entered. \
              The broker fee is charged on both the buy and sell orders; sales tax is charged on the sell order only. \
              The starting percents (broker fee 1.0%, sales tax 2.0%) are starting values to replace with your own rates: \
-             Mimir does not read them from your character's skills, standings, or the station or structure, and they may not be the rates you actually pay. \
+             Vardis does not read them from your character's skills, standings, or the station or structure, and they may not be the rates you actually pay. \
              Relist fees and any quantity total are not included. \
              Figures are rounded only for display, so these numbers can differ from EVE."
         );

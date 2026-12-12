@@ -102,15 +102,15 @@ impl CallbackServer {
 
     /// Success HTML served to the browser after the redirect lands.
     pub fn success_html() -> &'static str {
-        "<!DOCTYPE html><html><head><title>Authorization Successful - Mimir</title></head>\
-         <body><h1>Authenticated with Mimir Successfully</h1>\
+        "<!DOCTYPE html><html><head><title>Authorization Successful - Vardis</title></head>\
+         <body><h1>Authenticated with Vardis Successfully</h1>\
          <p>You can now close this page.</p></body></html>"
     }
 
     pub fn failure_html() -> &'static str {
-        "<!DOCTYPE html><html><head><title>Authorization Failed - Mimir</title></head>\
+        "<!DOCTYPE html><html><head><title>Authorization Failed - Vardis</title></head>\
          <body><h1>Authorization Failed</h1>\
-         <p>Return to Mimir and try again.</p></body></html>"
+         <p>Return to Vardis and try again.</p></body></html>"
     }
 
     /// Bind the listener synchronously inside a Tokio runtime handle so port
@@ -325,7 +325,7 @@ mod tests {
             .text()
             .await
             .expect("page body");
-        assert!(body.contains("Authenticated with Mimir"));
+        assert!(body.contains("Authenticated with Vardis"));
         let params = waiting.await.expect("task").expect("callback");
         assert_eq!(params.code, "testcode");
         assert_eq!(params.into_result("teststate").expect("code"), "testcode");
@@ -367,7 +367,7 @@ mod tests {
             .text()
             .await
             .expect("page body");
-        assert!(body.contains("Authenticated with Mimir"));
+        assert!(body.contains("Authenticated with Vardis"));
         let params = waiting.await.expect("task").expect("callback");
         assert_eq!(params.into_result("s1").expect("code"), "recovered");
     }

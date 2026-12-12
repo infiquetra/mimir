@@ -76,13 +76,13 @@ pub fn is_popout_view(view: View) -> bool {
 /// Stable deferred-viewport id for one pop-out view.
 /// Distinct per view by construction (test-pinned).
 pub fn viewport_id(view: View) -> egui::ViewportId {
-    egui::ViewportId::from_hash_of(("alidade-popout", view.label()))
+    egui::ViewportId::from_hash_of(("vardis-popout", view.label()))
 }
 
 /// OS window title for one pop-out (resolved view label,
 /// never an identifier).
 pub fn window_title(view: View) -> String {
-    format!("Alidade - {}", view.label())
+    format!("Vardis - {}", view.label())
 }
 
 /// One pop-out window rectangle, persisted as
@@ -602,7 +602,7 @@ impl ViewportState {
 
     /// The demo gate in one pure function: demo mode
     /// produces no JSON at all, so a demo session can
-    /// never write geometry into live `mimir.db`.
+    /// never write geometry into live `vardis.db`.
     pub fn persisted_json_for(&self, demo: bool) -> Option<String> {
         if !should_persist(demo) {
             return None;
@@ -1001,7 +1001,11 @@ mod tests {
     fn settings_key_and_titles_carry_no_raw_ids() {
         assert_eq!(SETTINGS_KEY, "viewport_popouts");
         for view in POPOUT_VIEWS {
-            assert_eq!(window_title(view), format!("Alidade - {}", view.label()));
+            assert_eq!(window_title(view), format!("Vardis - {}", view.label()));
+            assert_eq!(
+                viewport_id(view),
+                egui::ViewportId::from_hash_of(("vardis-popout", view.label()))
+            );
         }
     }
 }

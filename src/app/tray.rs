@@ -7,7 +7,7 @@
 //! `[target.'cfg(target_os = "macos")'.dependencies]`,
 //! so Linux builds never pull GTK or libappindicator)
 //! and is gated behind an explicit opt-out check
-//! (`ALIDADE_DISABLE_TRAY`, plus `cfg!(test)`) so
+//! (`VARDIS_DISABLE_TRAY`, plus `cfg!(test)`) so
 //! `cargo test` never needs a WindowServer session.
 //! That check is an env/test opt-out, NOT a
 //! WindowServer probe: registration only ever starts
@@ -101,14 +101,14 @@ fn display_name(raw: &str) -> String {
 }
 
 /// Pure one-line tray status, e.g.
-/// `Alidade - Amara Lin - Heavy Missiles 2d 4h 0m - 3 alerts`.
+/// `Vardis - Amara Lin - Heavy Missiles 2d 4h 0m - 3 alerts`.
 /// Missing segments are omitted rather than guessed.
 pub fn format_tray_status(
     character_name: Option<&str>,
     training_label: Option<&str>,
     alert_count: usize,
 ) -> String {
-    let mut parts: Vec<String> = vec!["Alidade".to_string()];
+    let mut parts: Vec<String> = vec!["Vardis".to_string()];
     match character_name {
         Some(name) => parts.push(display_name(name)),
         None => parts.push("no character".to_string()),
@@ -150,7 +150,7 @@ pub fn backend_for(target_is_macos: bool, headless: bool) -> TrayBackend {
 /// happens to export `CI=true` must not silently lose
 /// the tray (#656 repair P3). Automation that runs
 /// the real binary headlessly sets
-/// `ALIDADE_DISABLE_TRAY=1` instead.
+/// `VARDIS_DISABLE_TRAY=1` instead.
 pub fn headless_from_env(opt_out: Option<&str>, is_test: bool) -> bool {
     is_test || opt_out.is_some_and(|v| !v.trim().is_empty())
 }
@@ -158,14 +158,18 @@ pub fn headless_from_env(opt_out: Option<&str>, is_test: bool) -> bool {
 /// Runtime opt-out check used before any OS tray
 /// registration. This is an env/test opt-out, not a
 /// WindowServer probe: test binaries (`cfg!(test)`)
-/// and explicit `ALIDADE_DISABLE_TRAY=1` sessions
+/// and explicit `VARDIS_DISABLE_TRAY=1` sessions
 /// never touch the OS, and every other caller only
 /// reaches registration from a real eframe frame.
 pub fn runtime_headless() -> bool {
     headless_from_env(
-        std::env::var("ALIDADE_DISABLE_TRAY").ok().as_deref(),
+        tray_opt_out(|key| std::env::var(key).ok()).as_deref(),
         cfg!(test),
     )
+}
+
+fn tray_opt_out(get: impl Fn(&str) -> Option<String>) -> Option<String> {
+    get("VARDIS_DISABLE_TRAY").or_else(|| get("ALIDADE_DISABLE_TRAY"))
 }
 
 /// The app may only ever hide behind a live tray icon.
@@ -264,7 +268,7 @@ impl TrayHandle {
             }
         };
         let status_item = MenuItem::new(self.status_line.clone(), false, None);
-        let quit_item = MenuItem::with_id("alidade-quit", "Quit Alidade", true, None);
+        let quit_item = MenuItem::with_id("vardis-quit", "Quit Vardis", true, None);
         let quit_id = quit_item.id().clone();
         let separator = PredefinedMenuItem::separator();
         let menu = match Menu::with_items(&[&status_item, &separator, &quit_item]) {
@@ -347,7 +351,7 @@ impl TrayHandle {
     }
 
     /// Drain pending tray menu events; `true` when the
-    /// operator picked Quit Alidade. Always `false`
+    /// operator picked Quit Vardis. Always `false`
     /// without a live menu (headless/no-op fallback).
     pub fn poll_quit_requested(&mut self) -> bool {
         #[cfg(target_os = "macos")]
@@ -355,7 +359,7 @@ impl TrayHandle {
             if let Some(quit_id) = &self.quit_id {
                 while let Ok(event) = tray_icon::menu::MenuEvent::receiver().try_recv() {
                     if event.id() == quit_id {
-                        tracing::info!("[UI] tray Quit Alidade selected");
+                        tracing::info!("[UI] tray Quit Vardis selected");
                         return true;
                     }
                 }
@@ -389,15 +393,15 @@ mod tests {
     fn formats_character_training_and_alerts() {
         assert_eq!(
             format_tray_status(Some("Amara Lin"), Some("Heavy Missiles 2d 4h 0m"), 3),
-            "Alidade - Amara Lin - Heavy Missiles 2d 4h 0m - 3 alerts"
+            "Vardis - Amara Lin - Heavy Missiles 2d 4h 0m - 3 alerts"
         );
         assert_eq!(
             format_tray_status(Some("Amara Lin"), None, 1),
-            "Alidade - Amara Lin - 1 alert"
+            "Vardis - Amara Lin - 1 alert"
         );
         assert_eq!(
             format_tray_status(None, None, 0),
-            "Alidade - no character - no alerts"
+            "Vardis - no character - no alerts"
         );
     }
 
@@ -434,14 +438,14 @@ mod tests {
         assert_eq!(status.alert_count, 0);
         assert_eq!(
             status.line(),
-            "Alidade - Amara Lin - Heavy Missiles 1d 2h 0m - no alerts"
+            "Vardis - Amara Lin - Heavy Missiles 1d 2h 0m - no alerts"
         );
     }
 
     #[test]
     fn empty_state_formats_cleanly() {
         let status = TrayStatus::from_state(&AppState::new(false));
-        assert_eq!(status.line(), "Alidade - no character - no alerts");
+        assert_eq!(status.line(), "Vardis - no character - no alerts");
     }
 
     #[test]
@@ -450,6 +454,16 @@ mod tests {
         assert_eq!(backend_for(true, true), TrayBackend::NoOp);
         assert_eq!(backend_for(false, false), TrayBackend::NoOp);
         assert_eq!(backend_for(false, true), TrayBackend::NoOp);
+    }
+
+    #[test]
+    fn vardis_disable_tray_takes_precedence_over_legacy_opt_out() {
+        for name in ["VARDIS_DISABLE_TRAY", "ALIDADE_DISABLE_TRAY"] {
+            let opt_out = tray_opt_out(|key| (key == name).then(|| "1".into()));
+            assert!(headless_from_env(opt_out.as_deref(), false));
+        }
+        let both = tray_opt_out(|key| Some(key.to_owned()));
+        assert_eq!(both.as_deref(), Some("VARDIS_DISABLE_TRAY"));
     }
 
     #[test]
@@ -483,7 +497,7 @@ mod tests {
         state.characters.push(character("Amara Lin"));
         state.active_character_id = Some(900000001);
         let line = handle.update(&state).to_string();
-        assert_eq!(line, "Alidade - Amara Lin - no alerts");
+        assert_eq!(line, "Vardis - Amara Lin - no alerts");
         assert_eq!(handle.status_line(), line);
     }
 

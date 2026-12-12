@@ -2,7 +2,7 @@
 //! deterministic candidate validation (#641).
 //!
 //! Privacy contract: BYOK keys live only in the OS
-//! keyring under service `com.infiquetra.alidade.ai`
+//! keyring under service `com.infiquetra.vardis.ai`
 //! (the `src/auth/token_store.rs` pattern) — never in
 //! SQLite, never in `~/.codex/auth.json`, never in logs
 //! or `Debug`. The transport sits behind [`ChatTransport`]
@@ -24,7 +24,8 @@ use crate::fitting::slot_layout::slot_layout;
 use crate::names::fitting_types::FittingTypes;
 
 /// OS keyring service for BYOK secrets (ADR-012).
-pub const AI_KEYRING_SERVICE: &str = "com.infiquetra.alidade.ai";
+pub const AI_KEYRING_SERVICE: &str = "com.infiquetra.vardis.ai";
+const LEGACY_AI_KEYRING_SERVICE: &str = "com.infiquetra.alidade.ai";
 /// Keyring account holding the single BYOK key slot.
 pub const AI_KEYRING_USER: &str = "byok-openai-compatible";
 /// Default local OpenAI-compatible base URL (Ollama shape).
@@ -171,19 +172,11 @@ pub trait SecretStore: Send + Sync {
     fn delete_key(&self) -> Result<(), String>;
 }
 
-/// OS-keyring secret store (service
-/// `com.infiquetra.alidade.ai`). No file fallback: a host
+/// OS-keyring secret store. No file fallback: a host
 /// without a keyring reports "no key" rather than writing
 /// a secret to disk.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct KeyringSecretStore;
-
-impl KeyringSecretStore {
-    fn entry() -> Result<keyring::Entry, String> {
-        keyring::Entry::new(AI_KEYRING_SERVICE, AI_KEYRING_USER)
-            .map_err(|error| format!("keyring unavailable: {error}"))
-    }
-}
 
 impl SecretStore for KeyringSecretStore {
     fn has_key(&self) -> bool {
@@ -191,11 +184,22 @@ impl SecretStore for KeyringSecretStore {
     }
 
     fn get_key(&self) -> Option<String> {
-        let entry = Self::entry().ok()?;
-        match entry.get_password() {
-            Ok(value) if !value.is_empty() => Some(value),
-            _ => None,
+        for service in [AI_KEYRING_SERVICE, LEGACY_AI_KEYRING_SERVICE] {
+            match crate::auth::keyring_entry(service, AI_KEYRING_USER)
+                .and_then(|e| e.get_password())
+            {
+                Ok(value) if !value.is_empty() => {
+                    tracing::debug!(
+                        "[AI] provider key found legacy={}",
+                        service == LEGACY_AI_KEYRING_SERVICE
+                    );
+                    return Some(value);
+                }
+                Ok(_) | Err(keyring::Error::NoEntry) => continue,
+                Err(_) => return None,
+            }
         }
+        None
     }
 
     fn set_key(&self, key: &str) -> Result<(), String> {
@@ -203,21 +207,26 @@ impl SecretStore for KeyringSecretStore {
         if trimmed.is_empty() {
             return Err("key is empty".to_string());
         }
-        Self::entry()?
+        crate::auth::keyring_entry(AI_KEYRING_SERVICE, AI_KEYRING_USER)
+            .map_err(|_| "keyring unavailable".to_owned())?
             .set_password(trimmed)
-            .map_err(|error| format!("keyring save failed: {error}"))?;
+            .map_err(|_| "keyring save failed".to_owned())?;
         tracing::info!("[AI] byok key saved to keyring present=true");
         Ok(())
     }
 
     fn delete_key(&self) -> Result<(), String> {
-        match Self::entry()?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => {
-                tracing::info!("[AI] byok key removed present=false");
-                Ok(())
+        // An explicit clear must not reveal a previously shadowed key.
+        for service in [LEGACY_AI_KEYRING_SERVICE, AI_KEYRING_SERVICE] {
+            match crate::auth::keyring_entry(service, AI_KEYRING_USER)
+                .and_then(|e| e.delete_credential())
+            {
+                Ok(()) | Err(keyring::Error::NoEntry) => {}
+                Err(_) => return Err("keyring delete failed".to_owned()),
             }
-            Err(error) => Err(format!("keyring delete failed: {error}")),
         }
+        tracing::info!("[AI] byok key removed present=false");
+        Ok(())
     }
 }
 
@@ -306,7 +315,7 @@ impl ChatTransport for ReqwestTransport {
     async fn post_chat(&self, request: ChatRequest) -> Result<String, AiError> {
         let client = reqwest::Client::builder()
             .timeout(request.timeout)
-            .user_agent(concat!("Alidade/", env!("CARGO_PKG_VERSION")))
+            .user_agent(crate::config::EveConfig::USER_AGENT)
             .build()
             .map_err(|error| AiError::Transport(error.to_string()))?;
         let mut builder = client
@@ -1346,6 +1355,23 @@ mod tests {
     }
 
     #[test]
+    fn byok_reads_legacy_alidade_service_and_writes_vardis_service() {
+        let old = crate::auth::keyring_entry("com.infiquetra.alidade.ai", AI_KEYRING_USER).unwrap();
+        let new = crate::auth::keyring_entry("com.infiquetra.vardis.ai", AI_KEYRING_USER).unwrap();
+        old.set_password("legacy-fixture").unwrap();
+        let store = KeyringSecretStore;
+        assert!(store.has_key());
+        assert_eq!(store.get_key().as_deref(), Some("legacy-fixture"));
+        assert!(matches!(new.get_password(), Err(keyring::Error::NoEntry)));
+        store.set_key("updated-fixture").unwrap();
+        assert_eq!(new.get_password().unwrap(), "updated-fixture");
+        assert_eq!(old.get_password().unwrap(), "legacy-fixture");
+        assert_eq!(store.get_key().as_deref(), Some("updated-fixture"));
+        store.delete_key().unwrap();
+        assert!(!store.has_key());
+    }
+
+    #[test]
     fn default_config_targets_local_endpoint() {
         let config = AiConfig::default();
         assert_eq!(config.base_url, "http://localhost:11434/v1");
@@ -1354,6 +1380,6 @@ mod tests {
             "http://localhost:11434/v1/chat/completions"
         );
         assert_eq!(config.mode, AiMode::Local);
-        assert_eq!(AI_KEYRING_SERVICE, "com.infiquetra.alidade.ai");
+        assert_eq!(AI_KEYRING_SERVICE, "com.infiquetra.vardis.ai");
     }
 }

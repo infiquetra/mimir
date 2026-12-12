@@ -39,7 +39,7 @@ pub fn show(
     ui.label(format!("Sign-in: {}", state.auth.label()));
     if state.auth.is_busy() {
         ui.spinner();
-        ui.label("Complete the EVE login in your browser; Mimir is waiting on 127.0.0.1:54321.");
+        ui.label("Complete the EVE login in your browser; Vardis is waiting on 127.0.0.1:54321.");
     }
     ui.horizontal(|ui| {
         let add_enabled = !state.auth.is_busy();
@@ -551,7 +551,7 @@ fn detail_reauthorize_panel(ui: &mut egui::Ui, state: &mut AppState) {
     let active_id = state.active_character_id;
     if let Some(name) = state.active_character().map(|c| c.name.clone()) {
         ui.label(format!(
-            "Choose Re-authorize and Mimir opens EVE SSO in your browser for {name}, \
+            "Choose Re-authorize and Vardis opens EVE SSO in your browser for {name}, \
              asking for the permissions already granted plus these. Sign in as \
              {name}: approving as a different character is rejected and nothing \
              is saved."

@@ -352,13 +352,13 @@ fn reauthorize_panel(ui: &mut egui::Ui, state: &mut AppState) {
     ui.heading("Assets need one more EVE permission.");
     ui.label(
         "This character has not granted esi-assets.read_assets.v1, the EVE SSO \
-         scope that lets Mimir read the character asset list. No asset data was \
+         scope that lets Vardis read the character asset list. No asset data was \
          loaded, and your other views are unaffected.",
     );
     let active_id = state.active_character_id;
     if let Some(name) = state.active_character().map(|c| c.name.clone()) {
         ui.label(format!(
-            "Choose Re-authorize and Mimir opens EVE SSO in your browser for {name}, \
+            "Choose Re-authorize and Vardis opens EVE SSO in your browser for {name}, \
              asking for the permissions already granted plus this one. Sign in as \
              {name}: approving as a different character is rejected and nothing \
              is saved."
@@ -393,14 +393,14 @@ fn structures_stepup_banner(ui: &mut egui::Ui, state: &mut AppState) {
     ui.heading("Some location names need one more EVE permission.");
     ui.label(
         "This character has not granted esi-universe.read_structures.v1, the EVE SSO \
-         scope that lets Mimir look up player-built structure names. Locations inside \
+         scope that lets Vardis look up player-built structure names. Locations inside \
          player structures show as Unknown Location until it is granted; everything \
          else is unaffected.",
     );
     let active_id = state.active_character_id;
     if let Some(name) = state.active_character().map(|c| c.name.clone()) {
         ui.label(format!(
-            "Choose Re-authorize and Mimir opens EVE SSO in your browser for {name}, \
+            "Choose Re-authorize and Vardis opens EVE SSO in your browser for {name}, \
              asking for the permissions already granted plus this one. Sign in as \
              {name}: approving as a different character is rejected and nothing \
              is saved."

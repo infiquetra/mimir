@@ -2,6 +2,11 @@
 name = "mimir"
 version = "0.1.0"
 edition = "2021"
+default-run = "vardis"
+
+[[bin]]
+name = "vardis"
+path = "src/main.rs"
 
 [dependencies]
 # `wgpu_no_default_features` instead of `wgpu`: eframe's `wgpu` feature
@@ -17,8 +22,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
-keyring = "3"
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+keyring = { version = "3", features = ["apple-native"] }
 oauth2 = "4"
 sha2 = "0.10"
 base64 = "0.22"

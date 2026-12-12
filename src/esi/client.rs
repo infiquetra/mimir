@@ -960,7 +960,7 @@ mod tests {
 
     #[tokio::test]
     async fn every_request_carries_compatibility_date_and_user_agent() {
-        let expected_ua = concat!("Alidade/", env!("CARGO_PKG_VERSION"));
+        let expected_ua = concat!("Vardis/", env!("CARGO_PKG_VERSION"));
         // GET path.
         let (base, captured) = mock_server(200, "", r#"{"name":"Fixture"}"#).await;
         let client = EsiClient::with_http(reqwest::Client::new(), base);

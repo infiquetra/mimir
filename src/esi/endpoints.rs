@@ -2129,7 +2129,7 @@ mod tests {
     fn sample_save_request() -> SaveFittingRequest {
         SaveFittingRequest {
             name: "My Rifter".to_string(),
-            description: "Saved from Mimir".to_string(),
+            description: "Saved from Vardis".to_string(),
             ship_type_id: 587,
             items: vec![
                 FittingItem {
@@ -2172,7 +2172,7 @@ mod tests {
         let body = request.split("\r\n\r\n").nth(1).expect("body present");
         assert_eq!(
             body,
-            r#"{"name":"My Rifter","description":"Saved from Mimir","ship_type_id":587,"items":[{"flag":"LoSlot0","quantity":1,"type_id":2048},{"flag":"DroneBay","quantity":5,"type_id":2456}]}"#
+            r#"{"name":"My Rifter","description":"Saved from Vardis","ship_type_id":587,"items":[{"flag":"LoSlot0","quantity":1,"type_id":2048},{"flag":"DroneBay","quantity":5,"type_id":2456}]}"#
         );
     }
 
