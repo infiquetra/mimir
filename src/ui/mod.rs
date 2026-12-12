@@ -7,6 +7,7 @@ pub mod corporation;
 pub mod dashboard;
 pub mod exploration;
 pub mod fittings;
+pub mod hud_pill;
 pub mod industry;
 pub mod intel;
 pub mod market;

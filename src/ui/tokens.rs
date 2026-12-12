@@ -257,6 +257,14 @@ pub struct DesignTokens {
     // Campaigns geometry (#650): Command Deck progress
     // bar width resolves through this field.
     pub campaigns_bar_width: f32,
+    // Floating tactical HUD geometry, shared with the native panel.
+    pub hud_width: f32,
+    pub hud_min_width: f32,
+    pub hud_height: f32,
+    pub hud_padding_x: f32,
+    pub hud_row_height: f32,
+    pub hud_border_width: f32,
+    pub hud_radius: u8,
 }
 
 impl DesignTokens {
@@ -264,6 +272,13 @@ impl DesignTokens {
     /// crate where `Color32::from_rgb` literals may exist.
     pub const fn astrometric() -> Self {
         Self {
+            hud_width: 360.0,
+            hud_min_width: 260.0,
+            hud_height: 56.0,
+            hud_padding_x: 12.0,
+            hud_row_height: 20.0,
+            hud_border_width: 1.0,
+            hud_radius: 8,
             bg_abyss: Color32::from_rgb(0x07, 0x0A, 0x10),
             bg_deck: Color32::from_rgb(0x0D, 0x12, 0x1B),
             bg_panel: Color32::from_rgb(0x12, 0x19, 0x26),
