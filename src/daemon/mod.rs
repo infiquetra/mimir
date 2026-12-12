@@ -10,11 +10,16 @@
 //! counts and enum variants only.
 
 pub mod clipboard;
+pub mod clipboard_triage;
 pub mod fsevents_logs;
+pub mod hotkey;
+pub mod shopping;
 pub mod utf16_chatlog;
 
 pub use clipboard::{
-    classify_validated, clipboard_text_hash, poll_clipboard_once, ClipboardGuard, ClipboardKind,
+    classify_triggered, classify_validated, clipboard_text_hash, poll_clipboard_once,
+    read_clipboard_once, within_limits, ClipboardGuard, ClipboardKind, LocalPilotDelta,
+    LocalPilotState, TriggerSource,
 };
 pub use fsevents_logs::{
     default_eve_logs_dir, DaemonStatus, LogEvent, LogEventKind, LogSource, LogTailer, LogWatcher,
@@ -23,8 +28,13 @@ pub use fsevents_logs::{
 #[cfg(test)]
 mod privacy_and_demo {
     use std::cell::Cell;
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex};
 
-    use super::clipboard::{poll_clipboard_once, ClipboardGuard, ClipboardKind};
+    use super::clipboard::{
+        classify_triggered, poll_clipboard_once, read_clipboard_once, ClipboardGuard,
+        ClipboardKind, LocalPilotState, TriggerSource,
+    };
     use crate::names::fitting_types::FittingTypes;
 
     fn fixture_types() -> FittingTypes {
@@ -111,5 +121,94 @@ mod privacy_and_demo {
             clipboard_opt_in: true
         }
         .may_poll());
+    }
+
+    #[test]
+    fn shopping_interchange_clipboard_reads_require_live_mode_and_permission_or_hotkey() {
+        let types = fixture_types();
+        let mut local = LocalPilotState::default();
+        for demo in [true, false] {
+            for clipboard_opt_in in [true, false] {
+                let guard = ClipboardGuard {
+                    demo,
+                    clipboard_opt_in,
+                };
+                for (trigger, allowed) in [
+                    (TriggerSource::PassivePoll, !demo && clipboard_opt_in),
+                    (TriggerSource::OnDemandHotkey, !demo),
+                    (TriggerSource::ExplicitIntelPaste, false),
+                ] {
+                    let reads = Cell::new(0);
+                    let result = read_clipboard_once(guard, trigger, &types, &mut local, || {
+                        reads.set(reads.get() + 1);
+                        Some("[Rifter, Fit]".into())
+                    });
+                    assert_eq!(reads.get(), u8::from(allowed));
+                    assert_eq!(result.is_some(), allowed);
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct ClipboardLogs(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for ClipboardLogs {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn shopping_interchange_private_clipboard_text_is_ignored_and_unlogged() {
+        let types = fixture_types();
+        let mut local = LocalPilotState::default();
+        let logs = ClipboardLogs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer({
+                let logs = logs.clone();
+                move || logs.clone()
+            })
+            .finish();
+        let payloads = [
+            "Bearer secret-canary-key",
+            "https://example.test/private-canary",
+            "{\"private-json\": true}",
+            "this is private prose\nthat should stay private",
+            "ABC-123\tprivate group",
+        ];
+        tracing::subscriber::with_default(subscriber, || {
+            for trigger in [
+                TriggerSource::PassivePoll,
+                TriggerSource::OnDemandHotkey,
+                TriggerSource::ExplicitIntelPaste,
+            ] {
+                for payload in payloads {
+                    assert_eq!(
+                        classify_triggered(payload, trigger, &types, &mut local),
+                        ClipboardKind::Ignored
+                    );
+                }
+            }
+        });
+        let captured = logs.0.lock().unwrap();
+        let captured = std::str::from_utf8(&captured).unwrap();
+        assert!(captured.contains("variant=Ignored"));
+        for private in [
+            "secret-canary-key",
+            "private-canary",
+            "private-json",
+            "private prose",
+            "ABC-123",
+            "private group",
+        ] {
+            assert!(!captured.contains(private));
+        }
     }
 }

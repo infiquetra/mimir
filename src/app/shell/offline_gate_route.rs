@@ -221,6 +221,7 @@ fn offline_gate_route_only_active_pilot_can_use_verified_notebook_shortcut() {
     };
     let delayed_load = BackendMsg::ExplorationUpdated {
         character_id: 7,
+        clipboard: false,
         generation: app.state.active_character_generation,
         edges: app.state.exploration_chain_edges.clone(),
         signatures: Vec::new(),

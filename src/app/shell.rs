@@ -25,9 +25,10 @@ use crate::corporation::authority::{self as corp_authority, AccessDecision};
 use crate::corporation::{
     reduce_wallet_balances, CorpCapability, CorpPanelState, CorpWorkspaceData, PanelPayload,
 };
-use crate::daemon::{
-    clipboard_text_hash, poll_clipboard_once, ClipboardGuard, ClipboardKind, LogEvent, LogWatcher,
-};
+use crate::daemon::hotkey::{platform_backend, HotkeyAction, HotkeyRegistry};
+#[cfg(test)]
+use crate::daemon::{clipboard_text_hash, poll_clipboard_once, ClipboardGuard};
+use crate::daemon::{ClipboardKind, LogEvent, LogWatcher, TriggerSource};
 use crate::demo::data::DemoBundle;
 use crate::esi::endpoints::{self, WriteFailureClass};
 use crate::esi::models::{
@@ -259,6 +260,7 @@ enum BackendMsg {
     ExplorationUpdated {
         character_id: i64,
         generation: u64,
+        clipboard: bool,
         edges: Vec<crate::exploration::router::RouterEdge>,
         signatures: Vec<crate::exploration::notebook::TrackedSignature>,
         signatures_system_id: Option<i64>,
@@ -763,6 +765,8 @@ fn dismiss_clipboard_suggestion(state: &mut AppState) {
         tracing::debug!("[DAEMON] clipboard suggestion dismissed");
     }
     state.clipboard_suggestion = None;
+    state.triage.message = None;
+    state.triage.on_demand = false;
 }
 
 /// Fixed lookup outcome lines (design section 6.1): the submitted text
@@ -855,6 +859,8 @@ pub struct MimirApp {
     /// Lazily created OS clipboard handle: constructed only when
     /// the clipboard guard may poll (live + opt-in), never in demo.
     clipboard: Option<arboard::Clipboard>,
+    hotkeys: Option<HotkeyRegistry>,
+    bound_shortcut: Option<super::triage::ClipboardShortcut>,
     last_clipboard_poll: Option<Instant>,
     /// Handle to an in-flight EVE SSO login or step-up callback task so demo
     /// entry can abort it promptly and release `127.0.0.1:54321`.
@@ -2051,6 +2057,8 @@ impl MimirApp {
             log_worker: None,
             committed_eve_logs_dir: None,
             clipboard: None,
+            hotkeys: None,
+            bound_shortcut: None,
             last_clipboard_poll: None,
             auth_task: None,
             corp_fetch_in_flight: false,
@@ -3557,6 +3565,7 @@ impl MimirApp {
                     // or partially merge it.
                     if market_result_matches(&self.state, generation, &data.selection) {
                         tracing::info!("[MARKET] market bundle applied");
+                        self.state.shopping.record_book(&data, self.state.now_utc());
                         self.state.market = LoadState::Ready(*data);
                         self.schedule_name_resolution();
                     } else {
@@ -3863,6 +3872,7 @@ impl MimirApp {
                 BackendMsg::ExplorationUpdated {
                     character_id,
                     generation,
+                    clipboard,
                     edges,
                     signatures,
                     signatures_system_id,
@@ -3874,6 +3884,14 @@ impl MimirApp {
                     {
                         tracing::debug!("[EXPLORE] dropping stale notebook update");
                         continue;
+                    }
+                    if clipboard
+                        && matches!(
+                            self.state.clipboard_suggestion,
+                            Some(ClipboardKind::ProbeScan(_))
+                        )
+                    {
+                        self.state.triage.message = Some(status.clone());
                     }
                     tracing::info!(
                         "[EXPLORE] exploration updated edges={} signatures={}",
@@ -4910,6 +4928,7 @@ impl MimirApp {
         }
         let has_work = self.state.exploration_load_requested
             || self.state.exploration_pending_import.is_some()
+            || self.state.triage.pending_scan.is_some()
             || self.state.exploration_confirm_request.is_some();
         if !has_work {
             return;
@@ -4917,12 +4936,14 @@ impl MimirApp {
         if self.state.demo {
             self.state.exploration_load_requested = false;
             self.state.exploration_pending_import = None;
+            self.state.triage.pending_scan = None;
             self.state.exploration_confirm_request = None;
             return;
         }
         let Some(character_id) = self.state.active_character_id else {
             self.state.exploration_load_requested = false;
             self.state.exploration_pending_import = None;
+            self.state.triage.pending_scan = None;
             self.state.exploration_confirm_request = None;
             self.state.exploration_status =
                 Some("Select a character to track signatures".to_string());
@@ -4932,6 +4953,7 @@ impl MimirApp {
         else {
             self.state.exploration_load_requested = false;
             self.state.exploration_pending_import = None;
+            self.state.triage.pending_scan = None;
             self.state.exploration_confirm_request = None;
             self.state.exploration_status =
                 Some("Exploration storage unavailable (no backend)".to_string());
@@ -4961,6 +4983,7 @@ impl MimirApp {
                 tx.send(BackendMsg::ExplorationUpdated {
                     character_id,
                     generation,
+                    clipboard: false,
                     edges,
                     signatures: Vec::new(),
                     signatures_system_id: None,
@@ -4969,21 +4992,27 @@ impl MimirApp {
             });
             return;
         }
-        if let Some((system_id, rows)) = self.state.exploration_pending_import.take() {
+        let clipboard = self.state.triage.pending_scan.is_some();
+        if let Some((system_id, rows)) = self
+            .state
+            .triage
+            .pending_scan
+            .take()
+            .or_else(|| self.state.exploration_pending_import.take())
+        {
             let db = backends.db.clone();
             let tx = self.tx.clone();
             tracing::debug!("[EXPLORE] background scan import spawned");
             runtime.spawn_blocking(move || {
                 let result = (|| -> Result<_, String> {
                     let conn = db.lock().map_err(|e| e.to_string())?;
-                    crate::exploration::notebook::import_scan(
-                        &conn,
-                        character_id,
-                        system_id,
-                        &rows,
-                        now,
-                    )
-                    .map_err(|e| e.to_string())?;
+                    let import = if clipboard {
+                        crate::exploration::notebook::import_clipboard_scan
+                    } else {
+                        crate::exploration::notebook::import_scan
+                    };
+                    import(&conn, character_id, system_id, &rows, now)
+                        .map_err(|e| e.to_string())?;
                     let signatures = crate::exploration::notebook::list_signatures(
                         &conn,
                         character_id,
@@ -4997,11 +5026,15 @@ impl MimirApp {
                 })();
                 let (signatures, edges, status) = match result {
                     Ok((signatures, edges)) => (signatures, edges, "Scan imported".to_string()),
+                    Err(_) if clipboard => {
+                        (Vec::new(), Vec::new(), "Notebook sync failed".to_string())
+                    }
                     Err(message) => (Vec::new(), Vec::new(), message),
                 };
                 tx.send(BackendMsg::ExplorationUpdated {
                     character_id,
                     generation,
+                    clipboard,
                     edges,
                     signatures,
                     signatures_system_id: Some(system_id),
@@ -5051,6 +5084,7 @@ impl MimirApp {
                 tx.send(BackendMsg::ExplorationUpdated {
                     character_id,
                     generation,
+                    clipboard: false,
                     edges,
                     signatures,
                     signatures_system_id: Some(request.from_system_id),
@@ -5198,6 +5232,9 @@ impl MimirApp {
 
     fn install_reference(&mut self, data: ReferenceData) {
         tracing::debug!("[SDE] installing a consistent reference snapshot");
+        self.state.shopping.invalidate();
+        self.state.clipboard_suggestion = None;
+        self.state.clipboard_last_hash = 0;
         self.resolver.install_static(data.items, data.locations);
         self.sde = data.skills;
         self.fitting_types = Some(data.fittings);
@@ -5502,6 +5539,9 @@ impl MimirApp {
     /// worker stopped and joined, handle dropped, suggestion cleared.
     fn sync_daemon_state(&mut self) {
         if self.state.demo {
+            self.hotkeys = None;
+            self.bound_shortcut = None;
+            self.state.triage = Default::default();
             if self.log_worker.is_some() {
                 tracing::info!("[DAEMON] log watcher stopped: demo mode");
                 self.stop_log_worker();
@@ -5514,7 +5554,9 @@ impl MimirApp {
         }
         if !self.state.clipboard_opt_in {
             self.clipboard = None;
-            self.state.clipboard_suggestion = None;
+            if !self.state.triage.on_demand {
+                self.state.clipboard_suggestion = None;
+            }
         }
         // Committed directory: updated only on the Settings
         // edit-finished signal (lost_focus/Enter, persisted like the
@@ -5550,54 +5592,66 @@ impl MimirApp {
             self.stop_log_worker();
             self.state.daemon_status = "Log watcher off.".to_string();
         }
-        let guard = ClipboardGuard {
-            demo: false,
-            clipboard_opt_in: self.state.clipboard_opt_in,
-        };
-        if guard.may_poll() {
-            // Catalogue for validated classification: already loaded
-            // at startup; load bundled once lazily if it failed then.
+        self.state.scope_local_pilots();
+        let invoked = self
+            .hotkeys
+            .as_mut()
+            .is_some_and(|keys| keys.poll_pressed().contains(&HotkeyAction::ClipboardTriage));
+        let due = self.state.clipboard_opt_in
+            && self
+                .last_clipboard_poll
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(250));
+        if invoked || due {
+            self.last_clipboard_poll = Some(Instant::now());
+            let source = if invoked {
+                TriggerSource::OnDemandHotkey
+            } else {
+                TriggerSource::PassivePoll
+            };
             if self.fitting_types.is_none() {
                 tracing::debug!("[DAEMON] loading bundled fitting types for clipboard");
                 self.fitting_types = fitting_types_load(FittingTypes::load_bundled());
             }
-            if self.clipboard.is_none() {
-                self.clipboard = arboard::Clipboard::new().ok();
-            }
-            let due = self
-                .last_clipboard_poll
-                .map(|t| t.elapsed() >= Duration::from_millis(250))
-                .unwrap_or(true);
-            if due {
-                self.last_clipboard_poll = Some(Instant::now());
-                if let (Some(clipboard), Some(types)) =
-                    (&mut self.clipboard, self.fitting_types.clone())
-                {
-                    let last_hash = self.state.clipboard_last_hash;
-                    let mut new_hash: Option<u64> = None;
-                    let kind = poll_clipboard_once(guard, &types, || {
-                        let text = clipboard.get_text().ok()?;
-                        let hash = clipboard_text_hash(&text);
-                        if hash == last_hash {
-                            return None;
+            if let Some(types) = self.fitting_types.as_deref() {
+                let handle = &mut self.clipboard;
+                self.state
+                    .triage_clipboard(source, &self.resolver, types, || {
+                        if handle.is_none() {
+                            *handle = arboard::Clipboard::new().ok();
                         }
-                        new_hash = Some(hash);
-                        Some(text)
+                        handle.as_mut()?.get_text().ok()
                     });
-                    if let Some(hash) = new_hash {
-                        self.state.clipboard_last_hash = hash;
-                    }
-                    if let Some(kind) = kind {
-                        tracing::debug!(
-                            "[DAEMON] clipboard suggestion variant={}",
-                            kind.variant_name()
-                        );
-                        self.state.clipboard_suggestion = Some(kind);
-                    }
-                }
             }
-        } else {
-            self.clipboard = None;
+            if !self.state.clipboard_opt_in {
+                self.clipboard = None;
+            }
+        }
+    }
+
+    fn sync_clipboard_shortcut(&mut self) {
+        let selection = self.state.clipboard_shortcut;
+        if self.bound_shortcut == Some(selection) {
+            return;
+        }
+        self.hotkeys = None;
+        self.bound_shortcut = Some(selection);
+        self.state.shortcut_unavailable = false;
+        if !cfg!(target_os = "macos") || self.state.demo || super::tray::runtime_headless() {
+            return;
+        }
+        let Some(chord) = selection.chord() else {
+            return;
+        };
+        match platform_backend(self.state.demo).and_then(|backend| {
+            let mut registry = HotkeyRegistry::new(backend);
+            registry.bind(chord, HotkeyAction::ClipboardTriage)?;
+            Ok(registry)
+        }) {
+            Ok(keys) => self.hotkeys = Some(keys),
+            Err(_) => {
+                tracing::warn!("[DAEMON] clipboard shortcut unavailable");
+                self.state.shortcut_unavailable = true;
+            }
         }
     }
 
@@ -8518,9 +8572,9 @@ impl MimirApp {
         if self.needs_tick() {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
-        // Clipboard polling cadence only: the log worker wakes the
-        // UI itself via BackendSender, so there is no watcher tick.
-        if !self.state.demo && self.state.clipboard_opt_in {
+        // The native hotkey queue can wake a one-shot check without
+        // enabling clipboard monitoring.
+        if !self.state.demo && (self.state.clipboard_opt_in || self.hotkeys.is_some()) {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
 
@@ -8538,8 +8592,8 @@ impl MimirApp {
             .show_separator_line(false)
             .show(ui, |ui| self.show_instrument_bar(ui));
 
-        if let Some(suggestion) = self.state.clipboard_suggestion.clone() {
-            let text = match &suggestion {
+        if let Some(suggestion) = self.state.clipboard_suggestion.as_ref() {
+            let text = match suggestion {
                 ClipboardKind::EftFit { ship } => {
                     format!("Clipboard: EFT fit recognized - {ship}.")
                 }
@@ -8549,15 +8603,67 @@ impl MimirApp {
                 ClipboardKind::SurveyScan { rows } => {
                     format!("Clipboard: survey scan recognized ({rows} rows).")
                 }
+                ClipboardKind::DirectionalScan(scan) => {
+                    let mass = scan.estimated_mass_kg.map_or_else(
+                        || "Mass unknown".to_string(),
+                        |m| format!("{:.1} kt", m / 1_000_000.0),
+                    );
+                    let mut classes = std::collections::BTreeMap::new();
+                    for hull in &scan.hulls {
+                        *classes.entry(format!("{:?}", hull.class)).or_insert(0) +=
+                            hull.on_grid + hull.off_grid;
+                    }
+                    let breakdown = classes
+                        .iter()
+                        .map(|(kind, n)| format!("{n} {kind}"))
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    format!("Directional scan · {} on grid · {} off grid · {} other · {mass} · {breakdown}",scan.on_grid,scan.off_grid,scan.other_contacts)
+                }
+                ClipboardKind::LocalPilots(delta) => format!(
+                    "Local · {} pilots · +{} new / -{} left",
+                    delta.pilots, delta.joined, delta.left
+                ),
+                ClipboardKind::ProbeScan(scan) => {
+                    format!("Probe scanner · {} signatures", scan.rows().len())
+                }
+                ClipboardKind::Inventory(items) => format!("Inventory · Items {}", items.len()),
                 ClipboardKind::Ignored => String::new(),
             };
             if !text.is_empty() {
                 egui::Panel::top("clipboard_suggestion")
                     .frame(bar_frame)
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(text);
-                            ui.label("Suggestion only - nothing was imported.");
+                            if let Some(message) = &self.state.triage.message {
+                                ui.label(message);
+                            } else {
+                                ui.label("Suggestion only - nothing was imported.");
+                            }
+                            if let (Some(ClipboardKind::Inventory(items)), Some(types)) = (
+                                &self.state.clipboard_suggestion,
+                                self.fitting_types.as_deref(),
+                            ) {
+                                if ui
+                                    .add_enabled(
+                                        self.state.shopping.draft.is_empty(),
+                                        egui::Button::new("Review items"),
+                                    )
+                                    .on_disabled_hover_text(
+                                        "Clear the current shopping draft in Market first.",
+                                    )
+                                    .clicked()
+                                {
+                                    self.state.shopping.review_inventory(
+                                        items,
+                                        &self.resolver,
+                                        types,
+                                    );
+                                    self.activate_view(View::Market);
+                                    dismiss_clipboard_suggestion(&mut self.state);
+                                }
+                            }
                             if ui.button("Dismiss").clicked() {
                                 dismiss_clipboard_suggestion(&mut self.state);
                             }
@@ -8969,6 +9075,7 @@ impl MimirApp {
                 &mut self.state,
                 &self.resolver,
                 &mut self.portrait_textures,
+                self.fitting_types.as_deref(),
             ),
             View::Industry => ui::industry::show(
                 ui,
@@ -9259,6 +9366,12 @@ impl eframe::App for MimirApp {
         // harnesses drive `show_shell` directly and keep
         // the no-op backend.
         self.tray.ensure_started();
+        // Like the tray, only register from a native main-thread frame.
+        // Deferred windows can leave a placeholder in self.state.
+        if cfg!(target_os = "macos") {
+            self.reclaim_popout_state();
+            self.sync_clipboard_shortcut();
+        }
         self.show_shell(ui);
     }
 

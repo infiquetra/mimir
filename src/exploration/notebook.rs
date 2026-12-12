@@ -3,7 +3,7 @@
 //! create traversable edges; scan data never leaves the device
 //! (no network types in this module at all).
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::error::AppResult;
 use crate::exploration::router::{EdgeKind, RouterEdge};
@@ -195,8 +195,36 @@ pub fn import_scan(
     rows: &[ParsedScanRow],
     now: i64,
 ) -> AppResult<usize> {
+    import_scan_rows(conn, character_id, system_id, rows, now, false)
+}
+
+/// Import a validated clipboard suggestion. A partial rescan preserves a known
+/// signature type, and sanitized clipboard rows preserve existing names when
+/// the signature type stays the same.
+pub fn import_clipboard_scan(
+    conn: &Connection,
+    character_id: i64,
+    system_id: i64,
+    rows: &[ParsedScanRow],
+    now: i64,
+) -> AppResult<usize> {
+    import_scan_rows(conn, character_id, system_id, rows, now, true)
+}
+
+fn import_scan_rows(
+    conn: &Connection,
+    character_id: i64,
+    system_id: i64,
+    rows: &[ParsedScanRow],
+    now: i64,
+    preserve_known_details: bool,
+) -> AppResult<usize> {
     ensure_notebook_tables(conn)?;
-    tracing::debug!("[EXPLORE] importing scan rows={}", rows.len());
+    tracing::info!(
+        rows = rows.len(),
+        clipboard = preserve_known_details,
+        "[EXPLORE] importing probe scan"
+    );
     let tx = conn.unchecked_transaction()?;
     let mut written = 0;
     for row in rows {
@@ -209,40 +237,48 @@ pub fn import_scan(
                 params![character_id, system_id, row.signature_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .ok();
-        if let Some((prev_label, prev_dest)) = &previous {
-            if type_from_label(prev_label) == SignatureType::Wormhole
-                && row.signature_type != SignatureType::Wormhole
-            {
-                if let Some(dest) = prev_dest {
-                    tx.execute(
-                        "DELETE FROM exploration_connections \
-                         WHERE character_id=?1 AND from_system_id=?2 AND to_system_id=?3",
-                        params![character_id, system_id, dest],
-                    )?;
-                    tracing::debug!("[EXPLORE] retired connection on rescan");
-                }
-            }
+            .optional()?;
+        let previous_type = previous.as_ref().map(|(label, _)| type_from_label(label));
+        let signature_type =
+            if preserve_known_details && row.signature_type == SignatureType::Unknown {
+                previous_type.unwrap_or(row.signature_type)
+            } else {
+                row.signature_type
+            };
+        let preserve_name =
+            preserve_known_details && row.name.is_none() && previous_type == Some(signature_type);
+        let retire_connection = previous_type == Some(SignatureType::Wormhole)
+            && signature_type != SignatureType::Wormhole;
+        if let Some(dest) = previous
+            .and_then(|(_, dest)| dest)
+            .filter(|_| retire_connection)
+        {
+            tx.execute(
+                "DELETE FROM exploration_connections \
+                 WHERE character_id=?1 AND from_system_id=?2 AND to_system_id=?3",
+                params![character_id, system_id, dest],
+            )?;
+            tracing::info!("[EXPLORE] retired connection on rescan");
         }
         tx.execute(
             "INSERT INTO exploration_signatures \
              (character_id, system_id, signature_id, signature_type, name, destination_system_id, verified, observed_at) \
              VALUES (?1,?2,?3,?4,?5,NULL,0,?6) \
              ON CONFLICT(character_id, system_id, signature_id) DO UPDATE SET \
-             signature_type=excluded.signature_type, name=excluded.name, observed_at=excluded.observed_at",
+             signature_type=excluded.signature_type, \
+             name=CASE WHEN ?7 THEN exploration_signatures.name ELSE excluded.name END, \
+             observed_at=excluded.observed_at",
             params![
                 character_id,
                 system_id,
                 row.signature_id,
-                type_label(row.signature_type),
+                type_label(signature_type),
                 row.name,
-                now
+                now,
+                preserve_name,
             ],
         )?;
-        if previous.as_ref().is_some_and(|(prev_label, _)| {
-            type_from_label(prev_label) == SignatureType::Wormhole
-                && row.signature_type != SignatureType::Wormhole
-        }) {
+        if retire_connection {
             tx.execute(
                 "UPDATE exploration_signatures SET destination_system_id=NULL, verified=0 \
                  WHERE character_id=?1 AND system_id=?2 AND signature_id=?3",
@@ -561,6 +597,39 @@ mod tests {
         let relic = parse_probe_scan("ABC-123\tCosmic Signature\tRelic Site").unwrap();
         import_scan(&conn, 7, 100, &relic.rows, 2_000).unwrap();
         assert!(traversable_edges(&conn, 7, 2_000).unwrap().is_empty());
+    }
+
+    #[test]
+    fn shopping_interchange_probe_sync_preserves_verified_details_on_partial_scan() {
+        use crate::daemon::{classify_validated, ClipboardKind};
+        use crate::names::fitting_types::FittingTypes;
+
+        let conn = mem();
+        let wormhole =
+            parse_probe_scan("ABC-123\tCosmic Signature\tWormhole\tWormhole ABC-123").unwrap();
+        import_scan(&conn, 7, 100, &wormhole.rows, 1_000).unwrap();
+        confirm_connection(&conn, &confirm_req("B274", None, 1_000)).unwrap();
+
+        let types = FittingTypes::default();
+        let ClipboardKind::ProbeScan(scan) = classify_validated(
+            "ABC-123\tCosmic Signature\nDEF-456\tCosmic Signature\tData Site\tprivate name",
+            &types,
+        ) else {
+            panic!("valid partial scan did not classify");
+        };
+        assert_eq!(
+            import_clipboard_scan(&conn, 7, 100, scan.rows(), 2_000).unwrap(),
+            2
+        );
+        let rows = list_signatures(&conn, 7, 100).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].signature_type, SignatureType::Wormhole);
+        assert_eq!(rows[0].name.as_deref(), Some("Wormhole ABC-123"));
+        assert!(rows[0].verified);
+        assert_eq!(rows[0].observed_at, 2_000);
+        assert_eq!(rows[1].signature_type, SignatureType::Data);
+        assert!(rows[1].name.is_none());
+        assert_eq!(traversable_edges(&conn, 7, 2_000).unwrap().len(), 2);
     }
 
     #[test]
