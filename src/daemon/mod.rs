@@ -184,11 +184,17 @@ mod privacy_and_demo {
             "ABC-123\tprivate group",
         ];
         tracing::subscriber::with_default(subscriber, || {
-            for payload in payloads {
-                assert_eq!(
-                    classify_triggered(payload, TriggerSource::OnDemandHotkey, &types, &mut local),
-                    ClipboardKind::Ignored
-                );
+            for trigger in [
+                TriggerSource::PassivePoll,
+                TriggerSource::OnDemandHotkey,
+                TriggerSource::ExplicitIntelPaste,
+            ] {
+                for payload in payloads {
+                    assert_eq!(
+                        classify_triggered(payload, trigger, &types, &mut local),
+                        ClipboardKind::Ignored
+                    );
+                }
             }
         });
         let captured = logs.0.lock().unwrap();

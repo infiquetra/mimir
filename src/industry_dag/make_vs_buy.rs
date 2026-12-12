@@ -205,6 +205,59 @@ pub fn walk_book(levels: &[BookLevel], volume: i64) -> VwapFill {
     }
 }
 
+/// Executable depth at a single station. Selling consumes bids, buying
+/// consumes asks. Check minimum lots against the *remaining* quantity.
+pub fn station_fill(
+    orders: &[RegionalOrder],
+    station: i64,
+    type_id: i64,
+    quantity: i64,
+    selling: bool,
+) -> VwapFill {
+    let mut matching: Vec<_> = orders
+        .iter()
+        .filter(|o| {
+            station > 0
+                && type_id > 0
+                && o.location_id == station
+                && o.type_id == type_id
+                && o.is_buy_order == selling
+                && o.volume_remain > 0
+                && o.min_volume >= 0
+                && o.price.is_finite()
+                && o.price > 0.0
+        })
+        .collect();
+    matching.sort_by(|a, b| {
+        let price = a.price.total_cmp(&b.price);
+        (if selling { price.reverse() } else { price })
+            .then_with(|| a.issued.cmp(&b.issued))
+            .then(a.order_id.cmp(&b.order_id))
+    });
+    let mut remaining = quantity.max(0);
+    let mut levels = Vec::new();
+    for order in matching {
+        if remaining == 0 {
+            break;
+        }
+        let volume = remaining.min(order.volume_remain);
+        if volume < order.min_volume.min(order.volume_remain) {
+            continue;
+        }
+        levels.push(BookLevel {
+            price: order.price,
+            volume,
+        });
+        remaining -= volume;
+    }
+    let fill = walk_book(&levels, quantity);
+    if fill.total_cost.is_finite() {
+        fill
+    } else {
+        walk_book(&[], quantity)
+    }
+}
+
 /// A batch quote: either a complete fill or an honest badge.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BatchQuote {
@@ -595,7 +648,12 @@ mod tests {
     #[test]
     fn shopping_interchange_only_prices_executable_station_depth() {
         let order = |location_id, price, volume_remain, min_volume, is_buy_order| RegionalOrder {
-            location_id, type_id: 34, price, volume_remain, min_volume, is_buy_order,
+            location_id,
+            type_id: 34,
+            price,
+            volume_remain,
+            min_volume,
+            is_buy_order,
             ..Default::default()
         };
         let orders = [
@@ -610,7 +668,10 @@ mod tests {
         assert!(buy.complete);
         assert_eq!(buy.total_cost, 10.0);
         let sell = station_fill(&orders, 1, 34, 6, true);
-        assert_eq!((sell.filled, sell.total_cost, sell.complete), (4, 2.0, false));
+        assert_eq!(
+            (sell.filled, sell.total_cost, sell.complete),
+            (4, 2.0, false)
+        );
         assert_eq!(station_fill(&orders, 1, 35, 6, false).filled, 0);
     }
 

@@ -185,7 +185,7 @@ impl LocalPilotState {
         *self = Self::default();
     }
 
-    pub(super) fn update(&mut self, text: &str, explicit_paste: bool) -> Option<LocalPilotDelta> {
+    pub(crate) fn update(&mut self, text: &str, explicit_paste: bool) -> Option<LocalPilotDelta> {
         let mut pilots = HashSet::new();
         for line in nonblank_lines(text) {
             let name = line.trim();
@@ -211,6 +211,9 @@ impl LocalPilotState {
 fn pilot_name(name: &str, explicit_paste: bool) -> bool {
     (3..=37).contains(&name.len())
         && name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && !name
+            .split_once(' ')
+            .is_some_and(|(first, _)| first.eq_ignore_ascii_case("Bearer"))
         && name.matches(' ').count() <= 2
         && name.split(' ').all(|word| {
             word.starts_with(|c: char| {

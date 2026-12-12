@@ -4,9 +4,11 @@ use super::clipboard_triage::{directional_scan, probe_scan, DirectionalScan, Pro
 pub use super::clipboard_triage::{LocalPilotDelta, LocalPilotState};
 use crate::exploration::notebook::{MAX_PASTE_BYTES, MAX_PASTE_ROWS};
 
+use super::shopping::{parse_shopping, recognized_header, RowStatus, ShoppingItem, TableFormat};
 use crate::fitting::dna::parse_dna;
 use crate::fitting::eft::{parse_eft, EftImportOutcome, ImportFormat, ImportedFitting};
 use crate::names::fitting_types::{FittingTypes, NameLookup};
+use crate::names::NameResolver;
 
 /// EVE asteroid/ore category in the bundled catalogue (the survey
 /// scanner's first column must resolve to a row in this category).
@@ -21,6 +23,7 @@ pub enum ClipboardKind {
     DirectionalScan(DirectionalScan),
     LocalPilots(LocalPilotDelta),
     ProbeScan(ProbeScan),
+    Inventory(Vec<ShoppingItem>),
     Ignored,
 }
 
@@ -33,6 +36,7 @@ impl ClipboardKind {
             Self::DirectionalScan(_) => "DirectionalScan",
             Self::LocalPilots(_) => "LocalPilots",
             Self::ProbeScan(_) => "ProbeScan",
+            Self::Inventory(_) => "Inventory",
             Self::Ignored => "Ignored",
         }
     }
@@ -160,7 +164,7 @@ fn classify_survey_validated(text: &str, types: &FittingTypes) -> Option<usize> 
         }
         // First column must be a known asteroid/ore (category 25)
         // resolved from bundled data via FittingTypes.
-        match types.lookup(name) {
+        match types.lookup_quiet(name) {
             NameLookup::Found(row) if row.category_id == CATEGORY_ASTEROID => {}
             _ => return None,
         }
@@ -208,9 +212,19 @@ pub fn classify_triggered(
     types: &FittingTypes,
     local: &mut LocalPilotState,
 ) -> ClipboardKind {
+    classify_with_resolver(text, trigger, types, local, &NameResolver::default())
+}
+
+pub fn classify_with_resolver(
+    text: &str,
+    trigger: TriggerSource,
+    types: &FittingTypes,
+    local: &mut LocalPilotState,
+    resolver: &NameResolver,
+) -> ClipboardKind {
     let kind = if within_limits(text) {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-        classify_validated_inner(text, trigger, types, local)
+        classify_validated_inner(text, trigger, types, local, resolver)
     } else {
         ClipboardKind::Ignored
     };
@@ -227,12 +241,13 @@ fn classify_validated_inner(
     trigger: TriggerSource,
     types: &FittingTypes,
     local: &mut LocalPilotState,
+    resolver: &NameResolver,
 ) -> ClipboardKind {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return ClipboardKind::Ignored;
     }
-    if text.contains('\t') {
+    if trimmed.contains('\t') {
         if let Some(scan) = directional_scan(text, types) {
             return ClipboardKind::DirectionalScan(scan);
         }
@@ -242,7 +257,7 @@ fn classify_validated_inner(
         if let Some(rows) = classify_survey_validated(trimmed, types) {
             return ClipboardKind::SurveyScan { rows };
         }
-        return ClipboardKind::Ignored;
+        return inventory(text, TableFormat::Tsv, types, resolver);
     }
     // EFT: first non-blank line starts with '['. Accept only when
     // the real EFT importer resolves the hull to a known ship.
@@ -255,6 +270,12 @@ fn classify_validated_inner(
             }
             _ => ClipboardKind::Ignored,
         };
+    }
+    if text.contains(',') {
+        return inventory(text, TableFormat::Csv, types, resolver);
+    }
+    if text.contains(" x") {
+        return inventory(text, TableFormat::Multibuy, types, resolver);
     }
     // DNA: optional `fitting:` prefix, then the real DNA importer.
     // Accept only when it resolves the ship type id to a known ship.
@@ -279,6 +300,32 @@ fn classify_validated_inner(
     }
 }
 
+/// Unlike an explicit preview, a suggestion must account for the entire
+/// input without retaining original lines, names of pilots, or locations.
+fn inventory(
+    text: &str,
+    format: TableFormat,
+    types: &FittingTypes,
+    resolver: &NameResolver,
+) -> ClipboardKind {
+    let mapping = recognized_header(text, format).unwrap_or_default();
+    let Ok(preview) = parse_shopping(text, format, mapping, |name| {
+        resolver.inventory_type(name, types)
+    }) else {
+        return ClipboardKind::Ignored;
+    };
+    if preview.items.is_empty()
+        || preview.rows.iter().any(|row| match row.status {
+            RowStatus::Unresolved => true,
+            RowStatus::Ignored(reason) => !reason.is_blank_or_recognized_header(),
+            _ => false,
+        })
+    {
+        return ClipboardKind::Ignored;
+    }
+    ClipboardKind::Inventory(preview.items)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,6 +341,28 @@ mod tests {
                 {"typeId":1224,"typeName":"Pyroxeres","categoryId":25,"slotEffects":[]}]}"#,
         )
         .expect("fixture catalogue")
+    }
+
+    #[test]
+    fn shopping_interchange_inventory_discards_private_columns_and_rejects_mixed_text() {
+        let types = fixture_types();
+        for input in [
+            "Vexor\t5\tPrivate Pilot\nVexor\t4",
+            "Quantity,Item\n9,Vexor",
+            "Vexor x9",
+        ] {
+            let result = classify_validated(input, &types);
+            assert!(!format!("{result:?}").contains("Private Pilot"));
+            let ClipboardKind::Inventory(items) = result else {
+                panic!("expected inventory");
+            };
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].quantity, 9);
+        }
+        assert_eq!(
+            classify_validated("Vexor\t5\nUnknown\t4", &types),
+            ClipboardKind::Ignored
+        );
     }
 
     #[test]
@@ -337,6 +406,12 @@ mod tests {
                 "[Vexor, Drone Boat]\n",
                 ClipboardKind::EftFit {
                     ship: "Vexor".into(),
+                },
+            ),
+            (
+                "\t[Rifter, Brawl]\t\n",
+                ClipboardKind::EftFit {
+                    ship: "Rifter".into(),
                 },
             ),
             (

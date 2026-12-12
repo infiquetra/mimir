@@ -7,8 +7,9 @@ use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::fmt::{self, Write};
 
-pub const MAX_INPUT_BYTES: usize = 512 * 1024;
-pub const MAX_INPUT_LINES: usize = 5_000;
+pub use crate::exploration::notebook::{
+    MAX_PASTE_BYTES as MAX_INPUT_BYTES, MAX_PASTE_ROWS as MAX_INPUT_LINES,
+};
 const MAX_RECORD_BYTES: usize = 16 * 1024;
 pub const MAX_COLUMNS: usize = 128;
 // Spreadsheet numeric cells can lose precision above 15 decimal digits.
@@ -716,6 +717,14 @@ fn write_spreadsheet_text(text: &mut String, value: &str) {
     text.push('"');
 }
 
+pub(crate) fn safe_multibuy_name(name: &str) -> bool {
+    !name.trim().is_empty()
+        && !formula_prefix(name)
+        && !name
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+}
+
 /// Produce one EVE-compatible `Name xQuantity` line per positive shortage.
 /// An unsafe name cannot be represented by changing its spelling, so report
 /// that omission for the caller to surface alongside the export.
@@ -723,13 +732,7 @@ pub fn export_multibuy(rows: &[ExportRow]) -> MultibuyExport {
     let mut export = MultibuyExport::default();
     for row in rows.iter().filter(|row| row.shortage_quantity > 0) {
         let name = row.name.trim();
-        if name.is_empty()
-            || formula_prefix(name)
-            || row
-                .name
-                .chars()
-                .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
-        {
+        if !safe_multibuy_name(&row.name) {
             export.excluded_rows += 1;
             continue;
         }

@@ -488,15 +488,25 @@ fn show_telemetry_and_logs(ui: &mut egui::Ui, state: &mut AppState) {
                 state.clipboard_suggestion = None;
             }
         }
-        ui.label(
-            egui::RichText::new(
-                "Privacy: clipboard text is classified in memory only. It is never \
-                 logged, never saved, and only a recognized fit/scan shows as a \
-                 dismissible suggestion - it never overwrites an open fitting. \
-                 The Watch EVE logs choice is saved; clipboard opt-in is session-only.",
-            )
-            .color(super::theme::TEXT_SECONDARY),
-        );
+        if cfg!(target_os = "macos") && !state.demo {
+            use crate::app::triage::ClipboardShortcut;
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Check clipboard once");
+                for (key, label) in [
+                    (ClipboardShortcut::Off, "Off"),
+                    (ClipboardShortcut::Control, "Control + Option + C"),
+                    (ClipboardShortcut::Command, "Command + Option + C"),
+                ] {
+                    ui.selectable_value(&mut state.clipboard_shortcut, key, label);
+                }
+            });
+            if state.shortcut_unavailable {
+                ui.label("Shortcut unavailable. Select another key combination.");
+            }
+            ui.label("The shortcut works with monitoring off. It syncs validated probe scans to the current system’s notebook.");
+        }
+        ui.colored_label(super::theme::TEXT_SECONDARY,
+            "Monitoring is session-only. It keeps recognized summaries in memory and skips Local pilot lists. Watch EVE logs is saved.");
     });
 
     // --- Keyboard help ---

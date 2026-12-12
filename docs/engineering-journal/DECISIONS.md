@@ -26,6 +26,16 @@
 
 ## 2026-12-12
 
+### Separate clipboard suggestions from shopping approval (#700)
+
+**Decision.** The daemon accepts one action per shortcut and one process per activation. The macOS shortcut can read once while monitoring is off. Passive checks skip Local lists. Only a deliberate shortcut can queue a validated probe scan for the active character and known system. The notebook keeps existing details on a partial rescan. Intel compares session-only hashes of pilot names.
+
+**Rationale.** A clipboard can contain unrelated private text. Suggestions keep only resolved items, counters and validated scan fields. The explicit Market preview alone keeps source rows for correction. Pricing uses previously loaded public orders at the selected station. Export starts from approved catalogue names and shortages, with no source rows, character names or locations.
+
+**Rejected alternatives.** Automatically querying pasted names would disclose private text. Guessing quantity separators or combining orders across stations could change the order. A missing price leaves a blank cell and a partial fill remains a subtotal.
+
+**Revisit when.** If public depth becomes available for several items in one request, reconsider the session cache and keep any network action explicit. Revisit shortcut ownership when the window switcher adds another action.
+
 ### Publish one complete Static Data Export release at a time (#680)
 
 **Decision.** With no mirror configured, resolve the [official index](https://sde.evetech.net/tranquility/latest/) once. Store the source, dated release, build and table versions separately. Use `_changes` for the installed release and `_schemaChangelog` to select entire tables to refresh. Also fetch any table whose version changed. A missing comparison triggers a full download. A legacy manifest owns only items, solar systems and stargates.

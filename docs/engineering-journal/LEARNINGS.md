@@ -31,6 +31,14 @@
 
 ## 2026-12-12
 
+### Check the complete row before accepting a quantity (#700)
+
+**Evidence.** The regression in `src/daemon/shopping.rs` showed that an unquoted `Rifter,1,234` could be read as a one-unit order. The local file test in `src/app/shopping.rs` accepted 170 units, deducted 50 from the selected station and recovered 80 Tritanium and 40 Pyerite from both exported files. Cargo and 500 units elsewhere stayed excluded.
+
+**Mechanism.** A grouping character can also delimit columns. The importer checks the width of comma-separated rows against the header or mapped columns, then checks the chosen locale and merges positive whole quantities with overflow checks. Quoting alone also leaves spreadsheet formulas active. The exporter prefixes risky text with an apostrophe before quoting it.
+
+**Generalizable rule.** Validate the whole record before aggregating. Test the exported file through the same importer, including missing prices and excluded data.
+
 ### Dated table links can redirect to a versioned file (#680)
 
 **Evidence.** A live check of the public Static Data Export release `20261211T110725Z` initially stopped at the table redirect. After the redirect rule changed, an isolated database reopened with 584,813 records in 17 tables and 6,991 unique gate connections. The next check reported no change.

@@ -1320,6 +1320,9 @@ pub fn apply_character(state: &mut AppState, bundle: &DemoBundle, character_id: 
                     truncated: fixture.character_orders_truncated,
                 }),
             });
+            if let Some(data) = state.market.as_ready() {
+                state.shopping.record_book(data, state.now_utc());
+            }
         }
         None => {
             state.market = LoadState::Empty;
