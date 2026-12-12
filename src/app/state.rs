@@ -1675,7 +1675,7 @@ impl AppState {
             sde_status: if demo {
                 "Demo mode: SDE sync disabled (embedded baseline only, no network).".to_string()
             } else {
-                "Embedded baseline; ready to check the official source.".to_string()
+                "Embedded baseline ready".to_string()
             },
             // Demo seeding lives in `seed_demo_state`
             // (after its mode reset), like intel.

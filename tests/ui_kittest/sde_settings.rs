@@ -13,13 +13,27 @@ fn settings(state: AppState, size: (f32, f32)) -> Harness<'static, AppState> {
 fn release_state() -> AppState {
     AppState {
         sde_source: "Official CCP".into(),
-        sde_release: "2026-12-01".into(),
-        sde_build_number: 42,
-        sde_checked_at: Some(1_764_547_200),
+        sde_release: "20261210T120000Z".into(),
+        sde_build_number: 77,
+        sde_checked_at: Some(1_796_904_900),
         sde_synced_tables: vec![
             "types".into(),
             "mapSolarSystems".into(),
             "mapStargates".into(),
+            "groups".into(),
+            "categories".into(),
+            "mapMoons".into(),
+            "mapStars".into(),
+            "mapPlanets".into(),
+            "mapAsteroidBelts".into(),
+            "npcCorporations".into(),
+            "npcStations".into(),
+            "stationOperations".into(),
+            "dogmaAttributes".into(),
+            "dogmaEffects".into(),
+            "typeDogma".into(),
+            "blueprints".into(),
+            "planetSchematics".into(),
         ],
         sde_updated_tables: vec!["mapStargates".into()],
         sde_status: "Sync complete".into(),
@@ -33,10 +47,10 @@ fn same_build_release_settings_labels() {
     h.run_steps(2);
     for label in [
         "Source: Official CCP",
-        "Release: 2026-12-01",
-        "Checked: 2025-12-01 00:00 UTC",
+        "Release: 20261210T120000Z",
+        "Checked: 2026-12-10 12:15 UTC",
         "Updated: Stargates",
-        "Fitting: embedded",
+        "Fitting: synced (Dogma attributes, Dogma effects, Type dogma)",
     ] {
         h.get_by_label(label);
     }
@@ -45,17 +59,26 @@ fn same_build_release_settings_labels() {
 #[test]
 fn same_build_release_incomplete_settings_labels() {
     let mut state = release_state();
-    state.sde_status = "SDE sync failed: missing stargates".into();
-    state.sde_updated_tables.clear();
+    incomplete(&mut state);
     let mut h = settings(state, (1280.0, 800.0));
     h.run_steps(2);
     for label in [
         "Status: SDE sync failed: missing stargates",
-        "Release: 2026-12-01",
+        "Source: Custom mirror",
+        "Release: Build only",
+        "Fitting: embedded",
         "Updated: none",
     ] {
         h.get_by_label(label);
     }
+}
+
+fn incomplete(state: &mut AppState) {
+    state.sde_source = "Custom mirror".into();
+    state.sde_release.clear();
+    state.sde_synced_tables.truncate(3);
+    state.sde_status = "SDE sync failed: missing stargates".into();
+    state.sde_updated_tables.clear();
 }
 
 #[cfg(target_os = "linux")]
@@ -69,8 +92,7 @@ fn same_build_release_settings_snapshots() {
         for size in harness::VIEWPORTS {
             let mut state = release_state();
             if failed {
-                state.sde_status = "SDE sync failed: missing stargates".into();
-                state.sde_updated_tables.clear();
+                incomplete(&mut state);
             }
             let mut h = settings(state, size);
             h.run_steps(2);
