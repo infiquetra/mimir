@@ -1801,14 +1801,14 @@ impl AppState {
             return;
         }
         let previous = self.active_character_id;
+        if previous.is_none() {
+            self.invalidate_gate_route();
+        }
         tracing::info!("[CHAR] set active character_id={}", character_id);
         self.active_character_id = Some(character_id);
         if previous != Some(character_id) {
             self.clear_private_drafts();
             self.active_character_generation = self.active_character_generation.wrapping_add(1);
-            if previous.is_none() {
-                self.invalidate_gate_route();
-            }
         }
         for c in &mut self.characters {
             c.is_active = c.character_id == character_id;

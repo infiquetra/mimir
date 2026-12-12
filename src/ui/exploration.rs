@@ -1372,7 +1372,7 @@ pub(super) fn gate_route(
                 let input = ui
                     .add(
                         egui::TextEdit::singleline(value)
-                            .desired_width(128.)
+                            .desired_width(104.)
                             .hint_text("System name"),
                     )
                     .labelled_by(caption.id);

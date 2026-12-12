@@ -98,7 +98,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, data: Option<StarMapData<'_
         return;
     };
     let graph = data.graph;
-    let pane_height = ui.available_height().min(ui.clip_rect().height());
+    let mut pane_height = ui.available_height().min(ui.clip_rect().height());
     // Seed the camera framed on known space once
     // (#645 repair, P1-1: the whole-universe centroid
     // sits in empty space between New Eden and the
@@ -121,7 +121,6 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, data: Option<StarMapData<'_
     let now_unix = state.now_utc().timestamp();
     let threats = state.intel.threat_map(now_unix);
     toolbar(ui, state, graph, data.location_link, threats.len());
-    let mut pane_height = pane_height;
     if state.show_gate_route {
         let top = ui.cursor().top();
         super::exploration::gate_route(ui, state, graph);
@@ -376,10 +375,20 @@ fn toolbar(
         }
         ui.separator();
         map_find(ui, state, graph, compact_pane);
-        ui.toggle_value(&mut state.show_gate_route, "Gate route");
-        if !state.show_gate_route {
-            ui.colored_label(TOKENS.text_muted, graph.source_label());
-        }
+        let caption = if graph.release().is_some() {
+            "Gate route · Synced"
+        } else {
+            "Gate route · Bundled"
+        };
+        let button = ui
+            .toggle_value(
+                &mut state.show_gate_route,
+                egui::RichText::new(caption).font(TOKENS.typography.small_font()),
+            )
+            .on_hover_text(graph.source_label());
+        let _ = ui
+            .ctx()
+            .accesskit_node_builder(button.id, |node| node.set_label("Gate route"));
         let location = location_status(state, graph, location_link);
         let (status, color) = match location {
             LocationPill::Demo => ("Demo", TOKENS.text_muted),

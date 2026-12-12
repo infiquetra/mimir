@@ -323,6 +323,10 @@ impl UniverseGraph {
         Ok(Some(std::sync::Arc::new(graph)))
     }
 
+    pub fn release(&self) -> Option<&str> {
+        self.release.as_deref()
+    }
+
     pub fn source_label(&self) -> String {
         match &self.release {
             Some(id) => format!("Synced gates · {id}"),
