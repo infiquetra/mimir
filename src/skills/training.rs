@@ -43,6 +43,9 @@ use crate::names::sde::Sde;
 
 use super::plans::SkillPlan;
 
+mod fit;
+pub use fit::{fit_timeline, FitTimeline, PilotTraining, TrainingRow, TrainingState};
+
 /// One trained skill's loaded facts, for estimate inputs.
 ///
 /// Mirrors the `Skill` model (`trained_skill_level` /
