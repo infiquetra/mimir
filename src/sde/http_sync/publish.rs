@@ -261,6 +261,21 @@ fn publish(
             None,
         ));
     }
+    // Replay while the old and staged records are still available together.
+    // The report and reference tables commit or roll back together.
+    crate::sde::impact::publish(
+        &tx,
+        &current,
+        &data,
+        build.official.as_ref().map(|r| r.id.as_str()),
+        build.build_number,
+        &build.source,
+        build
+            .official
+            .as_ref()
+            .filter(|r| r.has_change_index)
+            .map(|_| changed),
+    )?;
     tx.execute("DELETE FROM sde_meta", [])?;
     if let Some(release) = &build.official {
         for name in changed {

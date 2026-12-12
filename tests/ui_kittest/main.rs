@@ -21,5 +21,6 @@ mod pantry;
 mod popouts;
 mod radial_fit;
 mod sankey_dag;
+mod saved_plan_impact;
 mod sde_settings;
 mod starmap;

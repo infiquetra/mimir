@@ -31,6 +31,14 @@
 
 ## 2026-12-12
 
+### Remember which intermediates the plan actually builds (#703)
+
+**Evidence.** The missing-recipe fixture in `src/sde/impact/tests.rs` removes the recipe for Plate while Frame still consumes Plate. The production calculator treats a material without a recipe as a purchase. The regression compares a third release to catch the case where the prior purchase hides the lost job.
+
+**Mechanism.** Keep the original build choices and the products previously made by each saved plan. Walk dependencies below built items, stopping at explicit purchases. If a previously built product becomes a purchase without a plan edit, show the lost recipe. Keep the prior measurements available offline.
+
+**Generalizable rule.** Preserve the reason for a calculation branch when the next data revision can silently select a different branch.
+
 ### Dated table links can redirect to a versioned file (#680)
 
 **Evidence.** A live check of the public Static Data Export release `20261211T110725Z` initially stopped at the table redirect. After the redirect rule changed, an isolated database reopened with 584,813 records in 17 tables and 6,991 unique gate connections. The next check reported no change.

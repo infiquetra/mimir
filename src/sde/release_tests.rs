@@ -284,6 +284,67 @@ fn same_build_release_official_default() {
 }
 
 #[tokio::test]
+async fn saved_plan_impact_publication_is_atomic_persistent_and_scoped_to_pilot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pilot.db");
+    let (client, state) = fixture().await;
+    let mut conn = db::open_db(&path).unwrap();
+    sync(&client, &mut conn).await.unwrap();
+    conn.execute_batch("INSERT INTO characters(character_id) VALUES(1),(2)")
+        .unwrap();
+    impact::refresh(
+        &mut conn,
+        1,
+        None,
+        Some(impact::Production {
+            name: "Plate job".into(),
+            product_type_id: 2,
+            quantity: 3,
+            buy_type_ids: Default::default(),
+        }),
+    )
+    .unwrap();
+    let report = |db: &rusqlite::Connection| impact::load_report(db, 1).unwrap().unwrap();
+    let old = report(&conn);
+    assert_eq!(old.revision.industry, FIRST);
+    assert_eq!(old.plans[0].status, impact::Status::Valid);
+    state.lock().unwrap().second = true;
+    // Fail after impact evaluation, before release publication completes.
+    conn.execute_batch(
+        "CREATE TEMP TRIGGER abort_publication BEFORE DELETE ON sde_meta
+        BEGIN SELECT RAISE(ABORT,'test rollback'); END;",
+    )
+    .unwrap();
+    assert!(sync(&client, &mut conn).await.is_err());
+    assert_eq!(report(&conn), old);
+    check_release(&conn, FIRST, "Ore", "East");
+    conn.execute_batch("DROP TRIGGER abort_publication")
+        .unwrap();
+    sync(&client, &mut conn).await.unwrap();
+    let compared = report(&conn);
+    assert_eq!(compared.previous.as_ref().unwrap().industry, FIRST);
+    assert_eq!(compared.revision.industry, SECOND);
+    assert_eq!(compared.rerun, 1);
+    assert_eq!(compared.replay, impact::Replay::Targeted);
+    assert!(conn
+        .query_row(
+            "SELECT previous IS NOT NULL FROM saved_plan_impact",
+            [],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap());
+    let writes = conn.total_changes();
+    sync(&client, &mut conn).await.unwrap();
+    assert_eq!(conn.total_changes(), writes);
+    drop(conn);
+    let conn = db::open_db(&path).unwrap();
+    assert_eq!(report(&conn), compared);
+    assert!(impact::load_report(&conn, 2).unwrap().is_none());
+    crate::storage::repositories::delete_character(&conn, 1).unwrap();
+    assert!(impact::load_report(&conn, 1).unwrap().is_none());
+}
+
+#[tokio::test]
 async fn same_build_release_changes_route_once_and_skips_unchanged_tables() {
     let (client, state) = fixture().await;
     let mut conn = db::open_in_memory().unwrap();
