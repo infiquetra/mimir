@@ -24,6 +24,20 @@
 
 ---
 
+## 2026-12-12
+
+### Keep a rollback copy when Vardis first opens local data (#705)
+
+**Decision.** Keep the `mimir` Rust library and both repository names. Use `vardis` for the executable and new application data. On first live launch, open the old database read-only, use SQLite's online backup into a private sibling file, migrate that copy and publish it with a hard link. An existing destination wins. Demo mode bypasses all file checks.
+
+**Rejected alternatives.** Renaming the old directory would remove the rollback copy. Copying only the main file could lose committed pages from the write-ahead log. A replacing rename could overwrite another launch's database.
+
+**Rationale.** An incomplete copy stays out of the live path. A failed backup leaves the original available for retry. Credentials use the current service first, then the old service. Saves and refreshes update Vardis only. Explicit sign-out or key removal clears both names so an older credential cannot reappear.
+
+**Revisit when.** Reconsider publication if supporting application data on filesystems without hard links. Retire legacy reads only after defining an upgrade cutoff.
+
+**Refs.** `src/storage/db.rs`, `src/auth/token_store.rs`, `src/ai/provider.rs`, [issue #705](https://github.com/infiquetra/mimir/issues/705).
+
 ## 2026-11-28
 
 ### Star Map universe data, kiddo/glam pins, and depth-buffered instanced rendering (#645)

@@ -5,19 +5,19 @@ usage() {
     cat <<'EOF'
 Usage: scripts/bundle-macos.sh [OPTIONS]
 
-Build and package Alidade as a native macOS Alidade.app bundle.
+Build and package Vardis as a native macOS Vardis.app bundle.
 
 Options:
   --profile <release|debug>  Cargo build profile to bundle (default: release)
   --skip-build               Reuse the existing binary in the Cargo target directory
-  --out-dir <DIR>            Package Alidade.app and optional zip here (default: <target>/<profile>/bundle)
-  --install                  Install Alidade.app into /Applications (or ~/Applications if not writable)
+  --out-dir <DIR>            Package Vardis.app and optional zip here (default: <target>/<profile>/bundle)
+  --install                  Install Vardis.app into /Applications (or ~/Applications if not writable)
   --no-install               Explicit no-op: package only, do not install (default)
-  --install-dir <DIR>        Install Alidade.app into a specific directory (implies --install)
-  --open                     Launch Alidade.app after bundling/installing
-  --demo                     With --open, launch Alidade.app with --args --demo
-  --zip                      Create target/<profile>/bundle/Alidade-macos-<arch>.zip
-  --sign <identity>          Codesign identity (default: $MIMIR_CODESIGN_IDENTITY or '-')
+  --install-dir <DIR>        Install Vardis.app into a specific directory (implies --install)
+  --open                     Launch Vardis.app after bundling/installing
+  --demo                     With --open, launch Vardis.app with --args --demo
+  --zip                      Create target/<profile>/bundle/Vardis-macos-<arch>.zip
+  --sign <identity>          Codesign identity (default: $VARDIS_CODESIGN_IDENTITY, then $MIMIR_CODESIGN_IDENTITY, then '-')
   -h, --help                 Show this help message
 EOF
 }
@@ -30,7 +30,7 @@ INSTALL_DIR=""
 DO_OPEN=0
 DO_DEMO=0
 DO_ZIP=0
-SIGN_IDENTITY="${MIMIR_CODESIGN_IDENTITY:--}"
+SIGN_IDENTITY="${VARDIS_CODESIGN_IDENTITY:-${MIMIR_CODESIGN_IDENTITY:--}}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -141,28 +141,28 @@ if [[ -z "$BUILD_NUMBER" ]]; then
 fi
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
-    echo "==> Building mimir ($PROFILE)..."
+    echo "==> Building vardis ($PROFILE)..."
     if [[ "$PROFILE" == "release" ]]; then
-        cargo build --release
+        cargo build --locked --bin vardis --release
     else
-        cargo build
+        cargo build --locked --bin vardis
     fi
 fi
 
 TARGET_DIR="${CARGO_TARGET_DIR:-target}"
-BIN_PATH="$TARGET_DIR/$PROFILE/mimir"
+BIN_PATH="$TARGET_DIR/$PROFILE/vardis"
 if [[ ! -x "$BIN_PATH" ]]; then
     echo "error: binary not found or not executable at $BIN_PATH" >&2
     exit 1
 fi
 
 BUNDLE_ROOT="${OUT_DIR:-$TARGET_DIR/$PROFILE/bundle}"
-APP_BUNDLE="$BUNDLE_ROOT/Alidade.app"
+APP_BUNDLE="$BUNDLE_ROOT/Vardis.app"
 rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 
-cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/mimir"
-chmod +x "$APP_BUNDLE/Contents/MacOS/mimir"
+cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/vardis"
+chmod +x "$APP_BUNDLE/Contents/MacOS/vardis"
 
 esc_version="$(printf '%s' "$VERSION" | sed 's/[&/|\\]/\\&/g')"
 esc_build="$(printf '%s' "$BUILD_NUMBER" | sed 's/[&/|\\]/\\&/g')"
@@ -208,7 +208,7 @@ echo "==> Packaged $APP_BUNDLE (v$VERSION build $BUILD_NUMBER)"
 
 if [[ "$DO_ZIP" -eq 1 ]]; then
     ARCH="$(uname -m)"
-    ZIP_PATH="$BUNDLE_ROOT/Alidade-macos-${ARCH}.zip"
+    ZIP_PATH="$BUNDLE_ROOT/Vardis-macos-${ARCH}.zip"
     rm -f "$ZIP_PATH"
     ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "$ZIP_PATH"
     echo "==> Created archive $ZIP_PATH"
@@ -224,22 +224,17 @@ if [[ "$DO_INSTALL" -eq 1 ]]; then
         fi
     fi
     mkdir -p "$INSTALL_DIR"
-    STAGED_APP="$INSTALL_DIR/.Alidade.app.new.$$"
+    STAGED_APP="$INSTALL_DIR/.Vardis.app.new.$$"
     rm -rf "$STAGED_APP"
     ditto "$APP_BUNDLE" "$STAGED_APP"
     xattr -dr com.apple.quarantine "$STAGED_APP" 2>/dev/null || true
-    DEST_APP="$INSTALL_DIR/Alidade.app"
+    DEST_APP="$INSTALL_DIR/Vardis.app"
     rm -rf "$DEST_APP"
     mv "$STAGED_APP" "$DEST_APP"
     STAGED_APP=""
     codesign --verify --deep --strict "$DEST_APP"
     OPEN_TARGET="$DEST_APP"
     echo "==> Installed $DEST_APP"
-    LEGACY_APP="$INSTALL_DIR/Mimir.app"
-    if [[ -e "$LEGACY_APP" ]]; then
-        rm -rf "$LEGACY_APP"
-        echo "==> Removed legacy $LEGACY_APP (same bundle identifier com.infiquetra.mimir) so Launch Services cannot resolve the stale bundle"
-    fi
 fi
 
 if [[ "$DO_OPEN" -eq 1 ]]; then

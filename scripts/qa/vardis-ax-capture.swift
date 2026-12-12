@@ -3,9 +3,9 @@ import ApplicationServices
 import CoreGraphics
 import Foundation
 
-// This helper only inspects a single, explicitly identified Alidade window.
+// This helper only inspects a single, explicitly identified Vardis window.
 func fail(_ message: String) -> Never {
-    fputs("alidade-ax-capture: \(message)\n", stderr)
+    fputs("vardis-ax-capture: \(message)\n", stderr)
     exit(1)
 }
 
@@ -19,7 +19,7 @@ struct Options {
 func options() -> Options {
     let args = Array(CommandLine.arguments.dropFirst())
     guard let command = args.first, command == "windows" || command == "tree" else {
-        fail("usage: windows|tree --app Alidade [--pid PID] [--json|--bounds-out PATH]")
+        fail("usage: windows|tree --app Vardis [--pid PID] [--json|--bounds-out PATH]")
     }
     var result = Options(command: command)
     var app: String?
@@ -43,7 +43,7 @@ func options() -> Options {
         } else { fail("invalid or incomplete argument: \(arg)") }
         index += 1
     }
-    guard app == "Alidade" else { fail("--app must be Alidade") }
+    guard app == "Vardis" else { fail("--app must be Vardis") }
     return result
 }
 
@@ -88,9 +88,10 @@ func targetWindow(_ selectedPID: pid_t?) -> Window {
         guard let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
               selectedPID == nil || selectedPID == pid,
               let app = NSRunningApplication(processIdentifier: pid),
-              app.executableURL?.lastPathComponent == "mimir",
+              app.executableURL?.lastPathComponent == "vardis",
               let bundleURL = app.bundleURL, let bundle = Bundle(url: bundleURL),
-              bundle.object(forInfoDictionaryKey: "CFBundleName") as? String == "Alidade",
+              bundle.bundleIdentifier == "com.infiquetra.vardis",
+              bundle.object(forInfoDictionaryKey: "CFBundleName") as? String == "Vardis",
               (info[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
               let id = (info[kCGWindowNumber as String] as? NSNumber)?.intValue,
               let bounds = info[kCGWindowBounds as String] as? [String: Any],
@@ -98,7 +99,7 @@ func targetWindow(_ selectedPID: pid_t?) -> Window {
         candidates.append((id, pid, rect))
     }
     guard candidates.count == 1, let (id, pid, rect) = candidates.first else {
-        fail("expected exactly one on-screen Alidade window, found \(candidates.count)")
+        fail("expected exactly one on-screen Vardis window, found \(candidates.count)")
     }
     return Window(id: id, pid: pid, rect: rect, scale: displayScale(rect))
 }

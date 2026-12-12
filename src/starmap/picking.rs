@@ -3,7 +3,7 @@
 //! light-year coordinates, ray and screen-space picking,
 //! and the smoothed 2D<->3D orbit camera.
 //!
-//! Design (per `alidade-wgpu-viz`): hover runs through
+//! Design (per `vardis-wgpu-viz`): hover runs through
 //! the KD-tree ray pick (exact, K-space-bounded) with
 //! screen-space projection as the documented fallback
 //! for flattened 2D-chart frames and far-zoom

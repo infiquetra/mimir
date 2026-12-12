@@ -54,7 +54,7 @@ pub struct SaveMapping {
 }
 
 const FALLBACK_NAME: &str = "Unnamed fit";
-const FALLBACK_DESCRIPTION: &str = "Saved from Mimir";
+const FALLBACK_DESCRIPTION: &str = "Saved from Vardis";
 const MAX_NAME_CHARS: usize = 50;
 const MAX_DESCRIPTION_CHARS: usize = 500;
 
@@ -438,17 +438,17 @@ mod tests {
     fn missing_and_empty_descriptions_fall_back() {
         let source = fitting("Rifter", 587, vec![item("LoSlot0", 1, 1)]);
         let mapping = build_save_request(&source);
-        assert_eq!(mapping.request.description, "Saved from Mimir");
+        assert_eq!(mapping.request.description, "Saved from Vardis");
 
         let mut source = fitting("Rifter", 587, vec![item("LoSlot0", 1, 1)]);
         source.description = Some(String::new());
         let mapping = build_save_request(&source);
-        assert_eq!(mapping.request.description, "Saved from Mimir");
+        assert_eq!(mapping.request.description, "Saved from Vardis");
 
         let mut source = fitting("Rifter", 587, vec![item("LoSlot0", 1, 1)]);
         source.description = Some("   ".to_string());
         let mapping = build_save_request(&source);
-        assert_eq!(mapping.request.description, "Saved from Mimir");
+        assert_eq!(mapping.request.description, "Saved from Vardis");
     }
 
     #[test]

@@ -32,7 +32,7 @@ pub const THREAT_HALF_LIFE_SECS: f64 = 450.0;
 pub const THREAT_WINDOW_SECS: i64 = 30 * 60;
 /// Minimum spacing between public kills lookups (issue
 /// rate-limit contract: >= 60 s, `User-Agent:
-/// Alidade/<version>` from [`EveConfig`]).
+/// Vardis/<version>` from [`EveConfig`]).
 pub const KILLS_MIN_INTERVAL_SECS: i64 = 60;
 /// Session cap on derived intel records (oldest dropped).
 pub const INTEL_REPORT_CAP: usize = 200;

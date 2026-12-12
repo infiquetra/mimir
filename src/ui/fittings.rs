@@ -635,7 +635,7 @@ fn fittings_reauthorize_panel(ui: &mut egui::Ui, state: &mut AppState) {
     let active_id = state.active_character_id;
     if let Some(name) = state.active_character().map(|c| c.name.clone()) {
         ui.label(format!(
-            "Choose Re-authorize and Mimir opens EVE SSO in your browser for {name}, asking for the permissions already granted plus these. Sign in as {name}: approving as a different character is rejected and nothing is saved."
+            "Choose Re-authorize and Vardis opens EVE SSO in your browser for {name}, asking for the permissions already granted plus these. Sign in as {name}: approving as a different character is rejected and nothing is saved."
         ));
     }
     let enabled = !state.demo && !state.auth.is_busy() && state.active_character_id.is_some();
@@ -674,13 +674,13 @@ fn fittings_write_reauthorize_panel(ui: &mut egui::Ui, state: &mut AppState) {
     }
     ui.heading("Saving fittings needs one more EVE permission.");
     ui.label(format!(
-        "Mimir cannot save or delete fittings for this character until this EVE SSO scope is granted: {}. Reading fittings and other views are unaffected.",
+        "Vardis cannot save or delete fittings for this character until this EVE SSO scope is granted: {}. Reading fittings and other views are unaffected.",
         EveConfig::FITTINGS_WRITE_SCOPES.join(" ")
     ));
     let active_id = state.active_character_id;
     if let Some(name) = state.active_character().map(|c| c.name.clone()) {
         ui.label(format!(
-            "Choose Re-authorize and Mimir opens EVE SSO in your browser for {name}, asking for the permissions already granted plus these. Sign in as {name}: approving as a different character is rejected and nothing is saved."
+            "Choose Re-authorize and Vardis opens EVE SSO in your browser for {name}, asking for the permissions already granted plus these. Sign in as {name}: approving as a different character is rejected and nothing is saved."
         ));
     }
     let enabled = !state.demo && !state.auth.is_busy() && state.active_character_id.is_some();
@@ -923,8 +923,8 @@ fn draft_label(format: ImportFormat) -> &'static str {
 /// stays as it is and that saving adds a new fitting.
 fn editor_note(format: ImportFormat) -> &'static str {
     match format {
-        ImportFormat::Created => "Edits change only this fitting in Mimir. Nothing is sent to EVE unless you save below. Removing a module also removes its loaded charge. Items can be added only when Mimir's bundled data proves which slot they fit. Set or clear a module's loaded charge on its item row below. A charge can be set only when Mimir's bundled data lists it as a kind that module can be loaded with; the charge's size is not checked.",
-        ImportFormat::Copied => "Edits change only this copy in Mimir. The saved fitting in EVE stays as it is. Nothing is sent to EVE unless you save below, and saving adds a new fitting. Removing a module also removes its loaded charge. Items can be added only when Mimir's bundled data proves which slot they fit. Set or clear a module's loaded charge on its item row below. A charge can be set only when Mimir's bundled data lists it as a kind that module can be loaded with; the charge's size is not checked.",
+        ImportFormat::Created => "Edits change only this fitting in Vardis. Nothing is sent to EVE unless you save below. Removing a module also removes its loaded charge. Items can be added only when Vardis's bundled data proves which slot they fit. Set or clear a module's loaded charge on its item row below. A charge can be set only when Vardis's bundled data lists it as a kind that module can be loaded with; the charge's size is not checked.",
+        ImportFormat::Copied => "Edits change only this copy in Vardis. The saved fitting in EVE stays as it is. Nothing is sent to EVE unless you save below, and saving adds a new fitting. Removing a module also removes its loaded charge. Items can be added only when Vardis's bundled data proves which slot they fit. Set or clear a module's loaded charge on its item row below. A charge can be set only when Vardis's bundled data lists it as a kind that module can be loaded with; the charge's size is not checked.",
         ImportFormat::Eft | ImportFormat::Dna => FITTINGS_EDITOR_NOTE,
     }
 }
@@ -1457,7 +1457,7 @@ const FITTINGS_EDITOR_HEADING: &str = "Edit this fitting";
 /// Standing editor note (design section 6.3, extended by
 /// charge-editing design section 8.2), shown while a draft
 /// is shown.
-const FITTINGS_EDITOR_NOTE: &str = "Edits change only this imported fitting in Mimir. Nothing is sent to EVE unless you save below. Removing a module also removes its loaded charge. Items can be added only when Mimir's bundled data proves which slot they fit. Set or clear a module's loaded charge on its item row below. A charge can be set only when Mimir's bundled data lists it as a kind that module can be loaded with; the charge's size is not checked.";
+const FITTINGS_EDITOR_NOTE: &str = "Edits change only this imported fitting in Vardis. Nothing is sent to EVE unless you save below. Removing a module also removes its loaded charge. Items can be added only when Vardis's bundled data proves which slot they fit. Set or clear a module's loaded charge on its item row below. A charge can be set only when Vardis's bundled data lists it as a kind that module can be loaded with; the charge's size is not checked.";
 
 /// Edited summary suffix (design section 6.3): honest parse
 /// history once the draft diverges from the paste.
@@ -1762,7 +1762,7 @@ const FITTINGS_SHIP_HEADING: &str = "Start a new fitting";
 /// Standing chooser note (design section 7.1), always
 /// rendered under the heading: it discloses the replacement
 /// and the memory-only contract in advance.
-const FITTINGS_SHIP_NOTE: &str = "Pick a ship to start an empty fitting in Mimir. Starting a new fitting replaces the fitting below, if there is one. Nothing is sent to EVE unless you save below, and the fitting is gone when you switch characters or close Mimir.";
+const FITTINGS_SHIP_NOTE: &str = "Pick a ship to start an empty fitting in Vardis. Starting a new fitting replaces the fitting below, if there is one. Nothing is sent to EVE unless you save below, and the fitting is gone when you switch characters or close Vardis.";
 
 /// Change-ship heading (change-ship design section 7.1),
 /// rendered inside the editor above the item controls.
@@ -1926,17 +1926,17 @@ const FITTINGS_RESOURCES_APPLIED_HEADING: &str =
 /// outputs include the fitted modules' and rigs' output
 /// bonuses, the needs are base values, and every fitted
 /// module counts as active.
-const FITTING_RESOURCES_DISCLOSURE: &str = "Ship outputs include the fitted modules' and rigs' output bonuses from Mimir's bundled item data, and module needs are base values. Every fitted module is counted as active, because the fitting data does not say which modules are on. Skills, implants, and bonuses or reductions from subsystems and the ship itself are not applied, so these numbers can differ from EVE.";
+const FITTING_RESOURCES_DISCLOSURE: &str = "Ship outputs include the fitted modules' and rigs' output bonuses from Vardis's bundled item data, and module needs are base values. Every fitted module is counted as active, because the fitting data does not say which modules are on. Skills, implants, and bonuses or reductions from subsystems and the ship itself are not applied, so these numbers can differ from EVE.";
 
 /// Locked applied disclosure (output bonuses design section
 /// 7): the outputs and needs include the skill bonuses and
 /// reductions above and the fitted modules' and rigs' output
 /// bonuses; every fitted module counts as active.
-const FITTING_RESOURCES_APPLIED_DISCLOSURE: &str = "Ship outputs and module needs include only the skill bonuses and reductions above and the fitted modules' and rigs' output bonuses, from Mimir's bundled item data and this character's trained skill levels. Every fitted module is counted as active, because the fitting data does not say which modules are on. Implants, and bonuses and reductions from subsystems and the ship itself are not applied, so these numbers can differ from EVE.";
+const FITTING_RESOURCES_APPLIED_DISCLOSURE: &str = "Ship outputs and module needs include only the skill bonuses and reductions above and the fitted modules' and rigs' output bonuses, from Vardis's bundled item data and this character's trained skill levels. Every fitted module is counted as active, because the fitting data does not say which modules are on. Implants, and bonuses and reductions from subsystems and the ship itself are not applied, so these numbers can differ from EVE.";
 
 const FITTING_RESOURCES_NO_CATALOGUE: &str =
-    "Fitting resources unavailable: Mimir's bundled item data failed to load.";
-const FITTING_RESOURCES_NO_SHIP_OUTPUT: &str = "Fitting resources unavailable: Mimir's bundled item data has no ship output data for this fitting's ship.";
+    "Fitting resources unavailable: Vardis's bundled item data failed to load.";
+const FITTING_RESOURCES_NO_SHIP_OUTPUT: &str = "Fitting resources unavailable: Vardis's bundled item data has no ship output data for this fitting's ship.";
 
 /// Locked heading for the ship base values block (ship base stats
 /// design section 6). The "(base values)" qualifier keeps every
@@ -1947,11 +1947,11 @@ const FITTINGS_SHIP_BASE_STATS_HEADING: &str = "Ship (base values)";
 /// never modified by anything fitted or trained (design section
 /// 6). This block's own sentence; the resources disclosure above
 /// names different applied and excluded sets.
-const FITTING_SHIP_BASE_STATS_DISCLOSURE: &str = "Base ship values from Mimir's bundled item data. Fitted modules, rigs, subsystems, skills, implants, and ship bonuses are not applied, so these numbers can differ from EVE.";
+const FITTING_SHIP_BASE_STATS_DISCLOSURE: &str = "Base ship values from Vardis's bundled item data. Fitted modules, rigs, subsystems, skills, implants, and ship bonuses are not applied, so these numbers can differ from EVE.";
 
 const FITTING_SHIP_BASE_STATS_NO_CATALOGUE: &str =
-    "Ship values unavailable: Mimir's bundled item data failed to load.";
-const FITTING_SHIP_BASE_STATS_NO_SHIP_DATA: &str = "Ship values unavailable: Mimir's bundled item data has no base ship data for this fitting's ship.";
+    "Ship values unavailable: Vardis's bundled item data failed to load.";
+const FITTING_SHIP_BASE_STATS_NO_SHIP_DATA: &str = "Ship values unavailable: Vardis's bundled item data has no base ship data for this fitting's ship.";
 
 /// Locked heading for the ship base resistances block (ship
 /// resistances design section 6). The "(base values)" qualifier
@@ -1962,11 +1962,11 @@ const FITTINGS_SHIP_RESISTANCES_HEADING: &str = "Ship resistances (base values)"
 /// resistances, never modified by anything fitted or trained
 /// (design section 6). This block's own sentence; the ship base
 /// values disclosure above names a different set.
-const FITTING_SHIP_RESISTANCES_DISCLOSURE: &str = "These are the bare hull's base resistances from Mimir's bundled item data. Fitted modules, rigs, subsystems, skills, implants, and ship bonuses are not applied, so these numbers can differ from EVE.";
+const FITTING_SHIP_RESISTANCES_DISCLOSURE: &str = "These are the bare hull's base resistances from Vardis's bundled item data. Fitted modules, rigs, subsystems, skills, implants, and ship bonuses are not applied, so these numbers can differ from EVE.";
 
 const FITTING_SHIP_RESISTANCES_NO_CATALOGUE: &str =
-    "Ship resistances unavailable: Mimir's bundled item data failed to load.";
-const FITTING_SHIP_RESISTANCES_NO_SHIP_DATA: &str = "Ship resistances unavailable: Mimir's bundled item data has no resistance data for this fitting's ship.";
+    "Ship resistances unavailable: Vardis's bundled item data failed to load.";
+const FITTING_SHIP_RESISTANCES_NO_SHIP_DATA: &str = "Ship resistances unavailable: Vardis's bundled item data has no resistance data for this fitting's ship.";
 
 /// Locked heading for the ship resistances with fitted module
 /// bonuses block (resistance bonuses design section 6). Its own
@@ -1981,11 +1981,11 @@ const FITTINGS_SHIP_RESISTANCES_WITH_BONUSES_HEADING: &str =
 /// below shown both from the base values and with these
 /// resistance bonuses and fitted hit point bonuses (hit point
 /// bonuses design section 7).
-const FITTING_SHIP_RESISTANCES_WITH_BONUSES_DISCLOSURE: &str = "These resistances add the fitted modules' and rigs' resistance bonuses from Mimir's bundled item data to the base values above, with stacking penalties where modules of the same kind pile up. Every fitted module is counted as active, because the fitting data does not say which modules are on. Ship bonuses, subsystems, skills, implants, and resistance changes from anything outside this ship are not applied, and the effective hit points below are shown both from the base values and with these resistance bonuses and fitted hit point bonuses, so these numbers can differ from EVE.";
+const FITTING_SHIP_RESISTANCES_WITH_BONUSES_DISCLOSURE: &str = "These resistances add the fitted modules' and rigs' resistance bonuses from Vardis's bundled item data to the base values above, with stacking penalties where modules of the same kind pile up. Every fitted module is counted as active, because the fitting data does not say which modules are on. Ship bonuses, subsystems, skills, implants, and resistance changes from anything outside this ship are not applied, and the effective hit points below are shown both from the base values and with these resistance bonuses and fitted hit point bonuses, so these numbers can differ from EVE.";
 
 const FITTING_SHIP_RESISTANCES_WITH_BONUSES_NO_CATALOGUE: &str =
-    "Ship resistances with fitted module bonuses unavailable: Mimir's bundled item data failed to load.";
-const FITTING_SHIP_RESISTANCES_WITH_BONUSES_NO_SHIP_DATA: &str = "Ship resistances with fitted module bonuses unavailable: Mimir's bundled item data has no resistance data for this fitting's ship.";
+    "Ship resistances with fitted module bonuses unavailable: Vardis's bundled item data failed to load.";
+const FITTING_SHIP_RESISTANCES_WITH_BONUSES_NO_SHIP_DATA: &str = "Ship resistances with fitted module bonuses unavailable: Vardis's bundled item data has no resistance data for this fitting's ship.";
 
 /// Locked heading for the ship base effective hit points block
 /// (ship base EHP design section 6). Both qualifiers are
@@ -2001,11 +2001,11 @@ const FITTINGS_SHIP_BASE_EHP_HEADING: &str =
 /// anything fitted or trained (design section 6). This block's
 /// own sentence; the ship base values and resistances
 /// disclosures above name different sets.
-const FITTING_SHIP_BASE_EHP_DISCLOSURE: &str = "These are the bare hull's base effective hit points (EHP) from Mimir's bundled item data, against omni damage: equal quarters (25% each) of EM, thermal, kinetic, and explosive damage. Fitted modules, rigs, subsystems, skills, implants, and ship bonuses are not applied, and a different damage mix would give different numbers, so these numbers can differ from EVE.";
+const FITTING_SHIP_BASE_EHP_DISCLOSURE: &str = "These are the bare hull's base effective hit points (EHP) from Vardis's bundled item data, against omni damage: equal quarters (25% each) of EM, thermal, kinetic, and explosive damage. Fitted modules, rigs, subsystems, skills, implants, and ship bonuses are not applied, and a different damage mix would give different numbers, so these numbers can differ from EVE.";
 
 const FITTING_SHIP_BASE_EHP_NO_CATALOGUE: &str =
-    "Ship effective hit points unavailable: Mimir's bundled item data failed to load.";
-const FITTING_SHIP_BASE_EHP_NO_SHIP_DATA: &str = "Ship effective hit points unavailable: Mimir's bundled item data has no complete base hit point and resistance data for this fitting's ship.";
+    "Ship effective hit points unavailable: Vardis's bundled item data failed to load.";
+const FITTING_SHIP_BASE_EHP_NO_SHIP_DATA: &str = "Ship effective hit points unavailable: Vardis's bundled item data has no complete base hit point and resistance data for this fitting's ship.";
 
 /// Locked heading for the ship effective hit points with
 /// fitted module resistance and hit point bonuses block (hit
@@ -2027,8 +2027,8 @@ const FITTINGS_SHIP_EHP_WITH_BONUSES_HEADING: &str =
 const FITTING_SHIP_EHP_WITH_BONUSES_DISCLOSURE: &str = "These effective hit points (EHP) use the hull's hit points with the fitted modules' and rigs' hit point bonuses applied, with the fitted modules' and rigs' resistance bonuses above, against omni damage: equal quarters (25% each) of EM, thermal, kinetic, and explosive damage. Every fitted module is counted as active, because the fitting data does not say which modules are on. Ship bonuses, subsystems, skills, implants, and resistance or hit point changes from anything outside this ship are not applied, and a different damage mix would give different numbers, so these numbers can differ from EVE.";
 
 const FITTING_SHIP_EHP_WITH_BONUSES_NO_CATALOGUE: &str =
-    "Ship effective hit points with fitted module resistance and hit point bonuses unavailable: Mimir's bundled item data failed to load.";
-const FITTING_SHIP_EHP_WITH_BONUSES_NO_SHIP_DATA: &str = "Ship effective hit points with fitted module resistance and hit point bonuses unavailable: Mimir's bundled item data has no complete hit point and resistance data for this fitting's ship.";
+    "Ship effective hit points with fitted module resistance and hit point bonuses unavailable: Vardis's bundled item data failed to load.";
+const FITTING_SHIP_EHP_WITH_BONUSES_NO_SHIP_DATA: &str = "Ship effective hit points with fitted module resistance and hit point bonuses unavailable: Vardis's bundled item data has no complete hit point and resistance data for this fitting's ship.";
 
 /// Locked heading for the ship navigation and targeting block
 /// (navigation and targeting design section 6). The "(base
@@ -2041,11 +2041,11 @@ const FITTINGS_SHIP_NAV_TARGETING_HEADING: &str = "Ship navigation and targeting
 /// anything fitted or trained (design section 6). This
 /// block's own sentence; the ship base values and
 /// resistances disclosures above name different sets.
-const FITTING_SHIP_NAV_TARGETING_DISCLOSURE: &str = "These are the bare hull's base navigation and targeting values from Mimir's bundled item data. Fitted modules, rigs, subsystems, skills, implants, and ship bonuses are not applied, so these numbers can differ from EVE.";
+const FITTING_SHIP_NAV_TARGETING_DISCLOSURE: &str = "These are the bare hull's base navigation and targeting values from Vardis's bundled item data. Fitted modules, rigs, subsystems, skills, implants, and ship bonuses are not applied, so these numbers can differ from EVE.";
 
 const FITTING_SHIP_NAV_TARGETING_NO_CATALOGUE: &str =
-    "Ship navigation and targeting unavailable: Mimir's bundled item data failed to load.";
-const FITTING_SHIP_NAV_TARGETING_NO_SHIP_DATA: &str = "Ship navigation and targeting unavailable: Mimir's bundled item data has no navigation or targeting data for this fitting's ship.";
+    "Ship navigation and targeting unavailable: Vardis's bundled item data failed to load.";
+const FITTING_SHIP_NAV_TARGETING_NO_SHIP_DATA: &str = "Ship navigation and targeting unavailable: Vardis's bundled item data has no navigation or targeting data for this fitting's ship.";
 
 /// Locked heading for the ship navigation and targeting block
 /// with fitted module bonuses (navigation and targeting
@@ -2062,11 +2062,11 @@ const FITTINGS_SHIP_NAV_TARGETING_WITH_BONUSES_HEADING: &str =
 /// active, with max speed excluded (navigation and targeting
 /// bonuses design section 7). This block's own sentence; the
 /// base block's disclosure names a different set.
-const FITTING_SHIP_NAV_TARGETING_WITH_BONUSES_DISCLOSURE: &str = "These navigation and targeting values add the fitted modules' and rigs' navigation and targeting bonuses from Mimir's bundled item data to the base values above. Align time follows from the bonused agility and mass. Every fitted module is counted as active, because the fitting data does not say which modules are on. Ship bonuses, subsystems, skills, implants, loaded scripts, and navigation or targeting changes from anything outside this ship are not applied, and max speed is not included: it is a base value in the Ship block above, and afterburner and microwarpdrive speed bonuses are not applied anywhere, so these numbers can differ from EVE.";
+const FITTING_SHIP_NAV_TARGETING_WITH_BONUSES_DISCLOSURE: &str = "These navigation and targeting values add the fitted modules' and rigs' navigation and targeting bonuses from Vardis's bundled item data to the base values above. Align time follows from the bonused agility and mass. Every fitted module is counted as active, because the fitting data does not say which modules are on. Ship bonuses, subsystems, skills, implants, loaded scripts, and navigation or targeting changes from anything outside this ship are not applied, and max speed is not included: it is a base value in the Ship block above, and afterburner and microwarpdrive speed bonuses are not applied anywhere, so these numbers can differ from EVE.";
 
 const FITTING_SHIP_NAV_TARGETING_WITH_BONUSES_NO_CATALOGUE: &str =
-    "Ship navigation and targeting with fitted module bonuses unavailable: Mimir's bundled item data failed to load.";
-const FITTING_SHIP_NAV_TARGETING_WITH_BONUSES_NO_SHIP_DATA: &str = "Ship navigation and targeting with fitted module bonuses unavailable: Mimir's bundled item data has no navigation or targeting data for this fitting's ship.";
+    "Ship navigation and targeting with fitted module bonuses unavailable: Vardis's bundled item data failed to load.";
+const FITTING_SHIP_NAV_TARGETING_WITH_BONUSES_NO_SHIP_DATA: &str = "Ship navigation and targeting with fitted module bonuses unavailable: Vardis's bundled item data has no navigation or targeting data for this fitting's ship.";
 
 /// One CPU or power grid line (design section 7): `left` with the
 /// room remaining, or `over` with the positive overage. Exactly at
@@ -2090,11 +2090,11 @@ fn cpu_excluded_line(excluded: usize) -> Option<String> {
         None
     } else if excluded == 1 {
         Some(
-            "CPU does not count 1 fitted module with no CPU data in Mimir's bundled item data."
+            "CPU does not count 1 fitted module with no CPU data in Vardis's bundled item data."
                 .to_string(),
         )
     } else {
-        Some(format!("CPU does not count {excluded} fitted modules with no CPU data in Mimir's bundled item data."))
+        Some(format!("CPU does not count {excluded} fitted modules with no CPU data in Vardis's bundled item data."))
     }
 }
 
@@ -2105,9 +2105,9 @@ fn bonused_resistances_excluded_line(excluded: usize) -> Option<String> {
     if excluded == 0 {
         None
     } else if excluded == 1 {
-        Some("1 fitted module is not in Mimir's bundled item data, so any resistance bonus from it is not counted.".to_string())
+        Some("1 fitted module is not in Vardis's bundled item data, so any resistance bonus from it is not counted.".to_string())
     } else {
-        Some(format!("{excluded} fitted modules are not in Mimir's bundled item data, so any resistance bonuses from them are not counted."))
+        Some(format!("{excluded} fitted modules are not in Vardis's bundled item data, so any resistance bonuses from them are not counted."))
     }
 }
 
@@ -2118,9 +2118,9 @@ fn bonused_resistances_unapplied_line(unapplied: usize) -> Option<String> {
     if unapplied == 0 {
         None
     } else if unapplied == 1 {
-        Some("1 fitted module has a resistance bonus Mimir's bundled item data cannot describe, so that bonus is not applied.".to_string())
+        Some("1 fitted module has a resistance bonus Vardis's bundled item data cannot describe, so that bonus is not applied.".to_string())
     } else {
-        Some(format!("{unapplied} fitted modules have resistance bonuses Mimir's bundled item data cannot describe, so those bonuses are not applied."))
+        Some(format!("{unapplied} fitted modules have resistance bonuses Vardis's bundled item data cannot describe, so those bonuses are not applied."))
     }
 }
 
@@ -2131,9 +2131,9 @@ fn bonused_ehp_excluded_line(excluded: usize) -> Option<String> {
     if excluded == 0 {
         None
     } else if excluded == 1 {
-        Some("1 fitted module is not in Mimir's bundled item data, so any resistance or hit point bonus from it is not counted.".to_string())
+        Some("1 fitted module is not in Vardis's bundled item data, so any resistance or hit point bonus from it is not counted.".to_string())
     } else {
-        Some(format!("{excluded} fitted modules are not in Mimir's bundled item data, so any resistance or hit point bonuses from them are not counted."))
+        Some(format!("{excluded} fitted modules are not in Vardis's bundled item data, so any resistance or hit point bonuses from them are not counted."))
     }
 }
 
@@ -2146,9 +2146,9 @@ fn bonused_ehp_hit_point_unapplied_line(unapplied: usize) -> Option<String> {
     if unapplied == 0 {
         None
     } else if unapplied == 1 {
-        Some("1 fitted module has a hit point bonus Mimir's bundled item data cannot describe, so that bonus is not applied.".to_string())
+        Some("1 fitted module has a hit point bonus Vardis's bundled item data cannot describe, so that bonus is not applied.".to_string())
     } else {
-        Some(format!("{unapplied} fitted modules have hit point bonuses Mimir's bundled item data cannot describe, so those bonuses are not applied."))
+        Some(format!("{unapplied} fitted modules have hit point bonuses Vardis's bundled item data cannot describe, so those bonuses are not applied."))
     }
 }
 
@@ -2158,10 +2158,10 @@ fn power_grid_excluded_line(excluded: usize) -> Option<String> {
     if excluded == 0 {
         None
     } else if excluded == 1 {
-        Some("Power grid does not count 1 fitted module with no power grid data in Mimir's bundled item data.".to_string())
+        Some("Power grid does not count 1 fitted module with no power grid data in Vardis's bundled item data.".to_string())
     } else {
         Some(format!(
-            "Power grid does not count {excluded} fitted modules with no power grid data in Mimir's bundled item data."
+            "Power grid does not count {excluded} fitted modules with no power grid data in Vardis's bundled item data."
         ))
     }
 }
@@ -2251,12 +2251,12 @@ fn cpu_unreduced_line(unreduced: usize) -> Option<String> {
         None
     } else if unreduced == 1 {
         Some(
-            "CPU counts 1 fitted module at full need: Mimir's bundled item data has no skill-reduction data for them."
+            "CPU counts 1 fitted module at full need: Vardis's bundled item data has no skill-reduction data for them."
                 .to_string(),
         )
     } else {
         Some(format!(
-            "CPU counts {unreduced} fitted modules at full need: Mimir's bundled item data has no skill-reduction data for them."
+            "CPU counts {unreduced} fitted modules at full need: Vardis's bundled item data has no skill-reduction data for them."
         ))
     }
 }
@@ -2269,12 +2269,12 @@ fn power_grid_unreduced_line(unreduced: usize) -> Option<String> {
         None
     } else if unreduced == 1 {
         Some(
-            "Power grid counts 1 fitted module at full need: Mimir's bundled item data has no skill-reduction data for them."
+            "Power grid counts 1 fitted module at full need: Vardis's bundled item data has no skill-reduction data for them."
                 .to_string(),
         )
     } else {
         Some(format!(
-            "Power grid counts {unreduced} fitted modules at full need: Mimir's bundled item data has no skill-reduction data for them."
+            "Power grid counts {unreduced} fitted modules at full need: Vardis's bundled item data has no skill-reduction data for them."
         ))
     }
 }
@@ -2287,12 +2287,12 @@ fn cpu_output_unapplied_line(unapplied: usize) -> Option<String> {
         None
     } else if unapplied == 1 {
         Some(
-            "1 fitted module has a CPU output bonus Mimir's bundled item data cannot describe, so that bonus is not applied."
+            "1 fitted module has a CPU output bonus Vardis's bundled item data cannot describe, so that bonus is not applied."
                 .to_string(),
         )
     } else {
         Some(format!(
-            "{unapplied} fitted modules have CPU output bonuses Mimir's bundled item data cannot describe, so those bonuses are not applied."
+            "{unapplied} fitted modules have CPU output bonuses Vardis's bundled item data cannot describe, so those bonuses are not applied."
         ))
     }
 }
@@ -2306,12 +2306,12 @@ fn power_grid_output_unapplied_line(unapplied: usize) -> Option<String> {
         None
     } else if unapplied == 1 {
         Some(
-            "1 fitted module has a power grid output bonus Mimir's bundled item data cannot describe, so that bonus is not applied."
+            "1 fitted module has a power grid output bonus Vardis's bundled item data cannot describe, so that bonus is not applied."
                 .to_string(),
         )
     } else {
         Some(format!(
-            "{unapplied} fitted modules have power grid output bonuses Mimir's bundled item data cannot describe, so those bonuses are not applied."
+            "{unapplied} fitted modules have power grid output bonuses Vardis's bundled item data cannot describe, so those bonuses are not applied."
         ))
     }
 }
@@ -2324,9 +2324,9 @@ fn bonused_nav_targeting_excluded_line(excluded: usize) -> Option<String> {
     if excluded == 0 {
         None
     } else if excluded == 1 {
-        Some("1 fitted module is not in Mimir's bundled item data, so any navigation or targeting bonus from it is not counted.".to_string())
+        Some("1 fitted module is not in Vardis's bundled item data, so any navigation or targeting bonus from it is not counted.".to_string())
     } else {
-        Some(format!("{excluded} fitted modules are not in Mimir's bundled item data, so any navigation or targeting bonuses from them are not counted."))
+        Some(format!("{excluded} fitted modules are not in Vardis's bundled item data, so any navigation or targeting bonuses from them are not counted."))
     }
 }
 
@@ -2345,11 +2345,11 @@ fn bonused_nav_targeting_unapplied_line(noun: &str, unapplied: usize) -> Option<
         None
     } else if unapplied == 1 {
         Some(format!(
-            "1 fitted module has a {noun} bonus Mimir's bundled item data cannot describe, so that bonus is not applied."
+            "1 fitted module has a {noun} bonus Vardis's bundled item data cannot describe, so that bonus is not applied."
         ))
     } else {
         Some(format!(
-            "{unapplied} fitted modules have {noun} bonuses Mimir's bundled item data cannot describe, so those bonuses are not applied."
+            "{unapplied} fitted modules have {noun} bonuses Vardis's bundled item data cannot describe, so those bonuses are not applied."
         ))
     }
 }
@@ -2583,11 +2583,11 @@ const FITTINGS_SHIELD_PEAK_RECHARGE_WITH_BONUSES_HEADING: &str =
 /// (shield recharge bonuses design section 7). This block's
 /// own sentence; the ship base values disclosure names a
 /// different applied and excluded set.
-const FITTING_SHIELD_PEAK_RECHARGE_WITH_BONUSES_DISCLOSURE: &str = "This number adds the fitted modules' and rigs' shield hit point and shield recharge bonuses from Mimir's bundled item data to the base values above. Every fitted module is counted as active, because the fitting data does not say which modules are on. This is the peak of passive shield recharge only: shield boosters and other repair are not included. Ship bonuses, subsystems, skills, implants, and shield changes from anything outside this ship are not applied, so this number can differ from EVE.";
+const FITTING_SHIELD_PEAK_RECHARGE_WITH_BONUSES_DISCLOSURE: &str = "This number adds the fitted modules' and rigs' shield hit point and shield recharge bonuses from Vardis's bundled item data to the base values above. Every fitted module is counted as active, because the fitting data does not say which modules are on. This is the peak of passive shield recharge only: shield boosters and other repair are not included. Ship bonuses, subsystems, skills, implants, and shield changes from anything outside this ship are not applied, so this number can differ from EVE.";
 
 const FITTING_SHIELD_PEAK_RECHARGE_WITH_BONUSES_NO_CATALOGUE: &str =
-    "Shield peak recharge with fitted module bonuses unavailable: Mimir's bundled item data failed to load.";
-const FITTING_SHIELD_PEAK_RECHARGE_WITH_BONUSES_NO_SHIP_DATA: &str = "Shield peak recharge with fitted module bonuses unavailable: Mimir's bundled item data has no complete shield hit point and shield recharge data for this fitting's ship.";
+    "Shield peak recharge with fitted module bonuses unavailable: Vardis's bundled item data failed to load.";
+const FITTING_SHIELD_PEAK_RECHARGE_WITH_BONUSES_NO_SHIP_DATA: &str = "Shield peak recharge with fitted module bonuses unavailable: Vardis's bundled item data has no complete shield hit point and shield recharge data for this fitting's ship.";
 
 /// Bonus-dimension excluded-module disclosure for the
 /// bonused shield peak recharge block, or `None` when
@@ -2597,9 +2597,9 @@ fn bonused_shield_peak_excluded_line(excluded: usize) -> Option<String> {
     if excluded == 0 {
         None
     } else if excluded == 1 {
-        Some("1 fitted module is not in Mimir's bundled item data, so any hit point or shield recharge bonus from it is not counted.".to_string())
+        Some("1 fitted module is not in Vardis's bundled item data, so any hit point or shield recharge bonus from it is not counted.".to_string())
     } else {
-        Some(format!("{excluded} fitted modules are not in Mimir's bundled item data, so any hit point or shield recharge bonuses from them are not counted."))
+        Some(format!("{excluded} fitted modules are not in Vardis's bundled item data, so any hit point or shield recharge bonuses from them are not counted."))
     }
 }
 
@@ -2615,9 +2615,9 @@ fn bonused_shield_recharge_unapplied_line(unapplied: usize) -> Option<String> {
     if unapplied == 0 {
         None
     } else if unapplied == 1 {
-        Some("1 fitted module has a shield recharge bonus Mimir's bundled item data cannot describe, so that bonus is not applied.".to_string())
+        Some("1 fitted module has a shield recharge bonus Vardis's bundled item data cannot describe, so that bonus is not applied.".to_string())
     } else {
-        Some(format!("{unapplied} fitted modules have shield recharge bonuses Mimir's bundled item data cannot describe, so those bonuses are not applied."))
+        Some(format!("{unapplied} fitted modules have shield recharge bonuses Vardis's bundled item data cannot describe, so those bonuses are not applied."))
     }
 }
 
@@ -3151,11 +3151,11 @@ const FITTINGS_CALIBRATION_HEADING: &str = "Rig calibration (base values)";
 /// section 6). This block's own sentence; it names skills,
 /// implants, and module/rig/subsystem/ship bonuses, which the
 /// resources disclosure does not cover in the same words.
-const FITTING_CALIBRATION_DISCLOSURE: &str = "Base rig calibration costs against the ship's base calibration, from Mimir's bundled item data. Skills, implants, and bonuses from modules, rigs, subsystems, and the ship itself are not applied, so these numbers can differ from EVE.";
+const FITTING_CALIBRATION_DISCLOSURE: &str = "Base rig calibration costs against the ship's base calibration, from Vardis's bundled item data. Skills, implants, and bonuses from modules, rigs, subsystems, and the ship itself are not applied, so these numbers can differ from EVE.";
 
 const FITTING_CALIBRATION_NO_CATALOGUE: &str =
-    "Rig calibration unavailable: Mimir's bundled item data failed to load.";
-const FITTING_CALIBRATION_NO_SHIP_DATA: &str = "Rig calibration unavailable: Mimir's bundled item data has no calibration data for this fitting's ship.";
+    "Rig calibration unavailable: Vardis's bundled item data failed to load.";
+const FITTING_CALIBRATION_NO_SHIP_DATA: &str = "Rig calibration unavailable: Vardis's bundled item data has no calibration data for this fitting's ship.";
 
 /// One rig calibration line (rig calibration design section
 /// 6.2): `left` with the room remaining, or `over` with the
@@ -3183,12 +3183,12 @@ fn calibration_excluded_line(excluded: usize) -> Option<String> {
         None
     } else if excluded == 1 {
         Some(
-            "Calibration does not count 1 fitted rig with no calibration cost data in Mimir's bundled item data."
+            "Calibration does not count 1 fitted rig with no calibration cost data in Vardis's bundled item data."
                 .to_string(),
         )
     } else {
         Some(format!(
-            "Calibration does not count {excluded} fitted rigs with no calibration cost data in Mimir's bundled item data."
+            "Calibration does not count {excluded} fitted rigs with no calibration cost data in Vardis's bundled item data."
         ))
     }
 }
@@ -3243,11 +3243,11 @@ const FITTINGS_BAYS_HEADING: &str = "Bays (base values)";
 /// item volumes (bay capacities design section 6). This block's
 /// own sentence; it names capacity bonuses and specialized holds,
 /// which the bare-hull ship disclosures above do not cover.
-const FITTING_BAYS_DISCLOSURE: &str = "Base bay capacities and plain item volumes from Mimir's bundled item data. Capacity bonuses from skills, modules (such as cargo expanders), rigs, subsystems, implants, and the ship itself are not applied, and specialized holds are not counted, so these numbers can differ from EVE.";
+const FITTING_BAYS_DISCLOSURE: &str = "Base bay capacities and plain item volumes from Vardis's bundled item data. Capacity bonuses from skills, modules (such as cargo expanders), rigs, subsystems, implants, and the ship itself are not applied, and specialized holds are not counted, so these numbers can differ from EVE.";
 
 const FITTING_BAYS_NO_CATALOGUE: &str =
-    "Bay usage unavailable: Mimir's bundled item data failed to load.";
-const FITTING_BAYS_NO_SHIP_DATA: &str = "Bay usage unavailable: Mimir's bundled item data has no bay capacity data for this fitting's ship.";
+    "Bay usage unavailable: Vardis's bundled item data failed to load.";
+const FITTING_BAYS_NO_SHIP_DATA: &str = "Bay usage unavailable: Vardis's bundled item data has no bay capacity data for this fitting's ship.";
 
 /// One bay line (bay capacities design section 6): `left` with
 /// the room remaining, or `over` with the positive overage.
@@ -3276,11 +3276,11 @@ fn bay_excluded_line(label: &str, excluded: usize, data_noun: &str) -> Option<St
         None
     } else if excluded == 1 {
         Some(format!(
-            "{label} does not count 1 item with no {data_noun} data in Mimir's bundled item data."
+            "{label} does not count 1 item with no {data_noun} data in Vardis's bundled item data."
         ))
     } else {
         Some(format!(
-            "{label} does not count {excluded} items with no {data_noun} data in Mimir's bundled item data."
+            "{label} does not count {excluded} items with no {data_noun} data in Vardis's bundled item data."
         ))
     }
 }
@@ -3376,11 +3376,11 @@ const FITTINGS_DPS_HEADING: &str = "Damage per second (base values)";
 /// the online/launched assumptions, and every unapplied term,
 /// which the bay and calibration disclosures above do not
 /// cover in the same words.
-const FITTING_DPS_DISCLOSURE: &str = "Base damage per second from Mimir's bundled item data: base charge, drone, and fighter damage per firing cycle, with no skill, implant, ship, module, rig, or subsystem bonuses applied. Turret and launcher damage counts only a loaded charge recorded with its module, listed after the module in imported EFT text or set on the module's item row in a fitting draft, counted exactly as recorded; saved fittings record no loaded charges, and no charge is assumed. Volley is the turret and launcher damage in one firing cycle from those same recorded charges; drone and fighter damage is not in the volley. Turret optimal and falloff ranges are averages of the fitted turrets' base ranges, weighted by each turret's share of the turret volley, and each is shown only when every counted turret has that range in the bundled data. Fitted weapons are treated as online, drones and fighters as launched up to the ship's base drone bandwidth and fighter tubes, and every shot is counted at full damage, with no tracking, missile application, reload time, or flight time applied. No combined damage-per-second total is shown, because any family's damage can be unknown while another's is counted.";
+const FITTING_DPS_DISCLOSURE: &str = "Base damage per second from Vardis's bundled item data: base charge, drone, and fighter damage per firing cycle, with no skill, implant, ship, module, rig, or subsystem bonuses applied. Turret and launcher damage counts only a loaded charge recorded with its module, listed after the module in imported EFT text or set on the module's item row in a fitting draft, counted exactly as recorded; saved fittings record no loaded charges, and no charge is assumed. Volley is the turret and launcher damage in one firing cycle from those same recorded charges; drone and fighter damage is not in the volley. Turret optimal and falloff ranges are averages of the fitted turrets' base ranges, weighted by each turret's share of the turret volley, and each is shown only when every counted turret has that range in the bundled data. Fitted weapons are treated as online, drones and fighters as launched up to the ship's base drone bandwidth and fighter tubes, and every shot is counted at full damage, with no tracking, missile application, reload time, or flight time applied. No combined damage-per-second total is shown, because any family's damage can be unknown while another's is counted.";
 
 const FITTING_DPS_NO_CATALOGUE: &str =
-    "Damage per second unavailable: Mimir's bundled item data failed to load.";
-const FITTING_DPS_NO_SHIP_DATA: &str = "Damage per second unavailable: Mimir's bundled item data has no damage data for this fitting's ship.";
+    "Damage per second unavailable: Vardis's bundled item data failed to load.";
+const FITTING_DPS_NO_SHIP_DATA: &str = "Damage per second unavailable: Vardis's bundled item data has no damage data for this fitting's ship.";
 
 fn dps_family_line(label: &str, family: &FamilyDps) -> String {
     let amount = widgets::format_fitting_amount(family.dps, "DPS");
@@ -3413,11 +3413,11 @@ fn dps_excluded_line(label: &str, excluded: usize) -> Option<String> {
         None
     } else if excluded == 1 {
         Some(format!(
-            "{label} DPS does not count 1 item with no damage data in Mimir's bundled item data."
+            "{label} DPS does not count 1 item with no damage data in Vardis's bundled item data."
         ))
     } else {
         Some(format!(
-            "{label} DPS does not count {excluded} items with no damage data in Mimir's bundled item data."
+            "{label} DPS does not count {excluded} items with no damage data in Vardis's bundled item data."
         ))
     }
 }
@@ -3528,12 +3528,12 @@ const FITTINGS_CAP_STABILITY_HEADING: &str = "Capacitor (base values)";
 /// named (capacitor stability design section 6). This block's
 /// own sentence; the ship base values disclosure names a
 /// different applied and excluded set.
-const FITTING_CAP_STABILITY_DISCLOSURE: &str = "Assumes every counted module keeps cycling continuously. Base values from Mimir's bundled item data. Fitted modules, rigs, subsystems, skills, implants, and ship bonuses are not applied to the capacitor, recharge, or module use. Capacitor boosters and effects on other ships (such as energy neutralizers and remote repairers) are not modelled, so these numbers can differ from EVE.";
+const FITTING_CAP_STABILITY_DISCLOSURE: &str = "Assumes every counted module keeps cycling continuously. Base values from Vardis's bundled item data. Fitted modules, rigs, subsystems, skills, implants, and ship bonuses are not applied to the capacitor, recharge, or module use. Capacitor boosters and effects on other ships (such as energy neutralizers and remote repairers) are not modelled, so these numbers can differ from EVE.";
 
 const FITTING_CAP_STABILITY_NO_CATALOGUE: &str =
-    "Capacitor unavailable: Mimir's bundled item data failed to load.";
+    "Capacitor unavailable: Vardis's bundled item data failed to load.";
 const FITTING_CAP_STABILITY_NO_SHIP_DATA: &str =
-    "No capacitor data is available for this ship in Mimir's bundled item data.";
+    "No capacitor data is available for this ship in Vardis's bundled item data.";
 
 fn cap_stability_use_line(total_use_per_sec: Option<f64>) -> Option<String> {
     ship_stat_line("Module capacitor use", total_use_per_sec, "GJ/s")
@@ -3573,12 +3573,12 @@ fn cap_stability_excluded_line(excluded: u64) -> Option<String> {
         None
     } else if excluded == 1 {
         Some(
-            "1 fitted module is not counted because its base capacitor use is not in Mimir's bundled item data."
+            "1 fitted module is not counted because its base capacitor use is not in Vardis's bundled item data."
                 .to_string(),
         )
     } else {
         Some(format!(
-            "{excluded} fitted modules are not counted because their base capacitor use is not in Mimir's bundled item data."
+            "{excluded} fitted modules are not counted because their base capacitor use is not in Vardis's bundled item data."
         ))
     }
 }
@@ -3660,12 +3660,12 @@ const FITTINGS_CAP_STABILITY_WITH_BONUSES_HEADING: &str = "Capacitor (with fitte
 /// blocks (capacitor bonuses design section 7). This block's
 /// own sentence; the base disclosure names a different
 /// applied and excluded set.
-const FITTING_CAP_STABILITY_WITH_BONUSES_DISCLOSURE: &str = "Assumes every counted module keeps cycling continuously. These numbers add the fitted modules' and rigs' capacitor capacity and recharge bonuses from Mimir's bundled item data to the base values above. Every fitted module is counted as active, because the fitting data does not say which modules are on. Module capacitor use stays at base values: bonuses to how much capacitor a module needs or how fast it cycles are not applied. Ship bonuses, subsystems, skills, implants, and capacitor changes from anything outside this ship are not applied. Capacitor boosters and effects on other ships (such as energy neutralizers and remote repairers) are not modelled, so these numbers can differ from EVE.";
+const FITTING_CAP_STABILITY_WITH_BONUSES_DISCLOSURE: &str = "Assumes every counted module keeps cycling continuously. These numbers add the fitted modules' and rigs' capacitor capacity and recharge bonuses from Vardis's bundled item data to the base values above. Every fitted module is counted as active, because the fitting data does not say which modules are on. Module capacitor use stays at base values: bonuses to how much capacitor a module needs or how fast it cycles are not applied. Ship bonuses, subsystems, skills, implants, and capacitor changes from anything outside this ship are not applied. Capacitor boosters and effects on other ships (such as energy neutralizers and remote repairers) are not modelled, so these numbers can differ from EVE.";
 
 const FITTING_CAP_STABILITY_WITH_BONUSES_NO_CATALOGUE: &str =
-    "Capacitor with fitted module bonuses unavailable: Mimir's bundled item data failed to load.";
+    "Capacitor with fitted module bonuses unavailable: Vardis's bundled item data failed to load.";
 const FITTING_CAP_STABILITY_WITH_BONUSES_NO_SHIP_DATA: &str =
-    "Capacitor with fitted module bonuses unavailable: Mimir's bundled item data has no capacitor data for this fitting's ship.";
+    "Capacitor with fitted module bonuses unavailable: Vardis's bundled item data has no capacitor data for this fitting's ship.";
 
 /// Bonus-dimension excluded-module disclosure for the bonused
 /// capacitor block, or `None` when every counted fitting row
@@ -3674,9 +3674,9 @@ fn bonused_capacitor_excluded_line(excluded: usize) -> Option<String> {
     if excluded == 0 {
         None
     } else if excluded == 1 {
-        Some("1 fitted module is not in Mimir's bundled item data, so any capacitor bonus from it is not counted.".to_string())
+        Some("1 fitted module is not in Vardis's bundled item data, so any capacitor bonus from it is not counted.".to_string())
     } else {
-        Some(format!("{excluded} fitted modules are not in Mimir's bundled item data, so any capacitor bonuses from them are not counted."))
+        Some(format!("{excluded} fitted modules are not in Vardis's bundled item data, so any capacitor bonuses from them are not counted."))
     }
 }
 
@@ -3688,9 +3688,9 @@ fn bonused_capacitor_capacity_unapplied_line(unapplied: usize) -> Option<String>
     if unapplied == 0 {
         None
     } else if unapplied == 1 {
-        Some("1 fitted module has a capacitor capacity bonus Mimir's bundled item data cannot describe, so that bonus is not applied.".to_string())
+        Some("1 fitted module has a capacitor capacity bonus Vardis's bundled item data cannot describe, so that bonus is not applied.".to_string())
     } else {
-        Some(format!("{unapplied} fitted modules have capacitor capacity bonuses Mimir's bundled item data cannot describe, so those bonuses are not applied."))
+        Some(format!("{unapplied} fitted modules have capacitor capacity bonuses Vardis's bundled item data cannot describe, so those bonuses are not applied."))
     }
 }
 
@@ -3705,9 +3705,9 @@ fn bonused_capacitor_recharge_unapplied_line(unapplied: usize) -> Option<String>
     if unapplied == 0 {
         None
     } else if unapplied == 1 {
-        Some("1 fitted module has a capacitor recharge bonus Mimir's bundled item data cannot describe, so that bonus is not applied.".to_string())
+        Some("1 fitted module has a capacitor recharge bonus Vardis's bundled item data cannot describe, so that bonus is not applied.".to_string())
     } else {
-        Some(format!("{unapplied} fitted modules have capacitor recharge bonuses Mimir's bundled item data cannot describe, so those bonuses are not applied."))
+        Some(format!("{unapplied} fitted modules have capacitor recharge bonuses Vardis's bundled item data cannot describe, so those bonuses are not applied."))
     }
 }
 
@@ -3806,10 +3806,10 @@ const FITTINGS_ACTIVE_REPAIR_HEADING: &str = "Active repair (base values)";
 /// named (sustained tank design section 6). This block's
 /// own sentence; the ship base values disclosure names a
 /// different applied and excluded set.
-const FITTING_ACTIVE_REPAIR_DISCLOSURE: &str = "Assumes every counted repair module keeps cycling continuously. Base values from Mimir's bundled item data: base hit points restored per cycle at base cycle times, with resistances, skills, implants, and bonuses from modules, rigs, subsystems, and the ship itself not applied — raw hit points per second, not effective hit points per second. Ancillary repair modules are counted at their unloaded repair amount: loaded charges (such as Nanite Repair Paste) and reload time are not modelled, so an ancillary module's rate is its rate while cycling, not a long-run average. Remote repairers, which repair other ships, are not counted. Repair modules' capacitor use is counted in the Capacitor block above; this block does not model whether the capacitor can sustain continuous cycling. Passive shield recharge is shown as shield peak recharge in the Ship block and is not included here, so these numbers can differ from EVE.";
+const FITTING_ACTIVE_REPAIR_DISCLOSURE: &str = "Assumes every counted repair module keeps cycling continuously. Base values from Vardis's bundled item data: base hit points restored per cycle at base cycle times, with resistances, skills, implants, and bonuses from modules, rigs, subsystems, and the ship itself not applied — raw hit points per second, not effective hit points per second. Ancillary repair modules are counted at their unloaded repair amount: loaded charges (such as Nanite Repair Paste) and reload time are not modelled, so an ancillary module's rate is its rate while cycling, not a long-run average. Remote repairers, which repair other ships, are not counted. Repair modules' capacitor use is counted in the Capacitor block above; this block does not model whether the capacitor can sustain continuous cycling. Passive shield recharge is shown as shield peak recharge in the Ship block and is not included here, so these numbers can differ from EVE.";
 
 const FITTING_ACTIVE_REPAIR_NO_CATALOGUE: &str =
-    "Active repair unavailable: Mimir's bundled item data failed to load.";
+    "Active repair unavailable: Vardis's bundled item data failed to load.";
 
 fn active_repair_shield_line(shield_hp_per_sec: Option<f64>) -> Option<String> {
     ship_stat_line("Shield boost", shield_hp_per_sec, "HP/s")
@@ -3833,12 +3833,12 @@ fn active_repair_excluded_line(excluded: u64) -> Option<String> {
         None
     } else if excluded == 1 {
         Some(
-            "1 fitted module is not counted because its base repair data is not in Mimir's bundled item data."
+            "1 fitted module is not counted because its base repair data is not in Vardis's bundled item data."
                 .to_string(),
         )
     } else {
         Some(format!(
-            "{excluded} fitted modules are not counted because their base repair data is not in Mimir's bundled item data."
+            "{excluded} fitted modules are not counted because their base repair data is not in Vardis's bundled item data."
         ))
     }
 }
@@ -3905,7 +3905,7 @@ const FITTINGS_SLOT_LAYOUT_HEADING: &str = "Slot layout (base values)";
 /// subsystem-granted slots plus skills, implants, and bonuses,
 /// which the bay and calibration disclosures above do not cover
 /// in the same words.
-const FITTING_SLOT_LAYOUT_DISCLOSURE: &str = "Base slot and hardpoint counts from Mimir's bundled item data. Slots and hardpoints granted by fitted subsystems are not applied, and no skill, implant, module, rig, or ship bonuses are applied, so these numbers can differ from EVE.";
+const FITTING_SLOT_LAYOUT_DISCLOSURE: &str = "Base slot and hardpoint counts from Vardis's bundled item data. Slots and hardpoints granted by fitted subsystems are not applied, and no skill, implant, module, rig, or ship bonuses are applied, so these numbers can differ from EVE.";
 
 /// Locked tech-3 note (slot layout design section 6.2): the
 /// five subsystem-dependent dimensions are suppressed on a
@@ -3914,8 +3914,8 @@ const FITTING_SLOT_LAYOUT_DISCLOSURE: &str = "Base slot and hardpoint counts fro
 const FITTING_SLOT_LAYOUT_TECH3_NOTE: &str = "This ship's high, medium, and low slots and its turret and launcher hardpoints are set by its fitted subsystems, which are not applied here, so those lines are not shown.";
 
 const FITTING_SLOT_LAYOUT_NO_CATALOGUE: &str =
-    "Slot layout unavailable: Mimir's bundled item data failed to load.";
-const FITTING_SLOT_LAYOUT_NO_SHIP_DATA: &str = "Slot layout unavailable: Mimir's bundled item data has no slot layout data for this fitting's ship.";
+    "Slot layout unavailable: Vardis's bundled item data failed to load.";
+const FITTING_SLOT_LAYOUT_NO_SHIP_DATA: &str = "Slot layout unavailable: Vardis's bundled item data has no slot layout data for this fitting's ship.";
 
 #[cfg(test)]
 fn slot_budget(used: usize, capacity: usize) -> SlotBudget {
@@ -3963,11 +3963,11 @@ fn hardpoint_excluded_line(label: &str, excluded: usize) -> Option<String> {
         None
     } else if excluded == 1 {
         Some(format!(
-            "{label} does not count 1 fitted module missing from Mimir's bundled item data."
+            "{label} does not count 1 fitted module missing from Vardis's bundled item data."
         ))
     } else {
         Some(format!(
-            "{label} does not count {excluded} fitted modules missing from Mimir's bundled item data."
+            "{label} does not count {excluded} fitted modules missing from Vardis's bundled item data."
         ))
     }
 }
@@ -4188,7 +4188,7 @@ fn show_fitting_envelope(
             // the process (OnceLock), so this is a terminal
             // error state, never eternal loading; a restart
             // is the only retry the pattern allows.
-            ui.label("Weapon application data failed to load. Restart Alidade to try again; the rest of this fitting still works without the envelope.");
+            ui.label("Weapon application data failed to load. Restart Vardis to try again; the rest of this fitting still works without the envelope.");
         } else {
             ui.label("Weapon application data is still loading.");
         }
@@ -4815,11 +4815,11 @@ fn fittings_import_controls_panel(
             widgets::provenance_popover(
                 ui,
                 "About imported fittings",
-                "Paste an EFT block (the [Ship, Fitting name] text format) or a DNA fitting link (the single line of separated numbers the EVE client copies). The imported fitting stays in Mimir on this device unless you save it to EVE below, and it is gone when you switch characters or close Mimir.",
+                "Paste an EFT block (the [Ship, Fitting name] text format) or a DNA fitting link (the single line of separated numbers the EVE client copies). The imported fitting stays in Vardis on this device unless you save it to EVE below, and it is gone when you switch characters or close Vardis.",
             );
         });
         let Some(catalogue) = fitting_types else {
-            ui.label("Could not import: Mimir's bundled item data failed to load. Restart Mimir and try again.");
+            ui.label("Could not import: Vardis's bundled item data failed to load. Restart Vardis and try again.");
             return;
         };
 
@@ -5098,7 +5098,7 @@ fn saved_fit_actions(
         }
     });
     if fitting_types.is_some() && state.active_character_id.is_some() {
-        if ui.button("Edit a copy in Mimir").clicked() {
+        if ui.button("Edit a copy in Vardis").clicked() {
             let outcome = convert_saved_fitting(selected, resolver);
             match outcome {
                 SavedCopyOutcome::Converted(draft) => install_copied_fitting(state, draft),
@@ -5108,7 +5108,7 @@ fn saved_fit_actions(
         widgets::provenance_popover(
             ui,
             "About editing a copy",
-            "Editing a copy changes only the copy in Mimir and replaces the fitting above, if there is one. The saved fitting in EVE stays as it is, and saving the copy adds a new fitting.",
+            "Editing a copy changes only the copy in Vardis and replaces the fitting above, if there is one. The saved fitting in EVE stays as it is, and saving the copy adds a new fitting.",
         );
     }
     if render_write_in_flight(ui, state) {
@@ -6014,7 +6014,7 @@ mod tests {
         };
         assert_eq!(
             format_import_issue(&issue, ImportFormat::Eft),
-            "Line 3: \"Nope\" - no item in Mimir's bundled data has this exact name."
+            "Line 3: \"Nope\" - no item in Vardis's bundled data has this exact name."
         );
     }
 
@@ -6392,7 +6392,7 @@ mod tests {
         };
         assert_eq!(
             format_import_issue(&issue, ImportFormat::Dna),
-            "Segment 1: \"unresolved item\" - Mimir's bundled data has no item for this segment."
+            "Segment 1: \"unresolved item\" - Vardis's bundled data has no item for this segment."
         );
         assert_eq!(
             import_issues_heading(1, ImportFormat::Dna),
@@ -6536,21 +6536,21 @@ mod tests {
         assert_eq!(
             cpu_excluded_line(1).as_deref(),
             Some(
-                "CPU does not count 1 fitted module with no CPU data in Mimir's bundled item data."
+                "CPU does not count 1 fitted module with no CPU data in Vardis's bundled item data."
             )
         );
         assert_eq!(
             cpu_excluded_line(2).as_deref(),
-            Some("CPU does not count 2 fitted modules with no CPU data in Mimir's bundled item data.")
+            Some("CPU does not count 2 fitted modules with no CPU data in Vardis's bundled item data.")
         );
         assert_eq!(power_grid_excluded_line(0), None);
         assert_eq!(
             power_grid_excluded_line(1).as_deref(),
-            Some("Power grid does not count 1 fitted module with no power grid data in Mimir's bundled item data.")
+            Some("Power grid does not count 1 fitted module with no power grid data in Vardis's bundled item data.")
         );
         assert_eq!(
             power_grid_excluded_line(2).as_deref(),
-            Some("Power grid does not count 2 fitted modules with no power grid data in Mimir's bundled item data.")
+            Some("Power grid does not count 2 fitted modules with no power grid data in Vardis's bundled item data.")
         );
     }
 
@@ -6560,23 +6560,23 @@ mod tests {
         assert_eq!(
             cpu_output_unapplied_line(1).as_deref(),
             Some(
-                "1 fitted module has a CPU output bonus Mimir's bundled item data cannot describe, so that bonus is not applied."
+                "1 fitted module has a CPU output bonus Vardis's bundled item data cannot describe, so that bonus is not applied."
             )
         );
         assert_eq!(
             cpu_output_unapplied_line(2).as_deref(),
-            Some("2 fitted modules have CPU output bonuses Mimir's bundled item data cannot describe, so those bonuses are not applied.")
+            Some("2 fitted modules have CPU output bonuses Vardis's bundled item data cannot describe, so those bonuses are not applied.")
         );
         assert_eq!(power_grid_output_unapplied_line(0), None);
         assert_eq!(
             power_grid_output_unapplied_line(1).as_deref(),
             Some(
-                "1 fitted module has a power grid output bonus Mimir's bundled item data cannot describe, so that bonus is not applied."
+                "1 fitted module has a power grid output bonus Vardis's bundled item data cannot describe, so that bonus is not applied."
             )
         );
         assert_eq!(
             power_grid_output_unapplied_line(2).as_deref(),
-            Some("2 fitted modules have power grid output bonuses Mimir's bundled item data cannot describe, so those bonuses are not applied.")
+            Some("2 fitted modules have power grid output bonuses Vardis's bundled item data cannot describe, so those bonuses are not applied.")
         );
     }
 
@@ -6630,15 +6630,15 @@ mod tests {
         );
         assert_eq!(
             FITTING_RESOURCES_NO_CATALOGUE,
-            "Fitting resources unavailable: Mimir's bundled item data failed to load."
+            "Fitting resources unavailable: Vardis's bundled item data failed to load."
         );
         assert_eq!(
             FITTING_RESOURCES_NO_SHIP_OUTPUT,
-            "Fitting resources unavailable: Mimir's bundled item data has no ship output data for this fitting's ship."
+            "Fitting resources unavailable: Vardis's bundled item data has no ship output data for this fitting's ship."
         );
         assert_eq!(
             FITTING_RESOURCES_DISCLOSURE,
-            "Ship outputs include the fitted modules' and rigs' output bonuses from Mimir's bundled item data, and module needs are base values. Every fitted module is counted as active, because the fitting data does not say which modules are on. Skills, implants, and bonuses or reductions from subsystems and the ship itself are not applied, so these numbers can differ from EVE."
+            "Ship outputs include the fitted modules' and rigs' output bonuses from Vardis's bundled item data, and module needs are base values. Every fitted module is counted as active, because the fitting data does not say which modules are on. Skills, implants, and bonuses or reductions from subsystems and the ship itself are not applied, so these numbers can differ from EVE."
         );
     }
 
@@ -6709,11 +6709,11 @@ mod tests {
         assert_eq!(brawler.1.output_unapplied_modules, 0);
         assert_eq!(
             cpu_excluded_line(brawler.0.excluded_modules).as_deref(),
-            Some("CPU does not count 3 fitted modules with no CPU data in Mimir's bundled item data.")
+            Some("CPU does not count 3 fitted modules with no CPU data in Vardis's bundled item data.")
         );
         assert_eq!(
             power_grid_excluded_line(brawler.1.excluded_modules).as_deref(),
-            Some("Power grid does not count 3 fitted modules with no power grid data in Mimir's bundled item data.")
+            Some("Power grid does not count 3 fitted modules with no power grid data in Vardis's bundled item data.")
         );
 
         // Mission Runner: one counted module, one excluded.
@@ -6774,7 +6774,7 @@ mod tests {
         );
         assert_eq!(
             FITTING_RESOURCES_APPLIED_DISCLOSURE,
-            "Ship outputs and module needs include only the skill bonuses and reductions above and the fitted modules' and rigs' output bonuses, from Mimir's bundled item data and this character's trained skill levels. Every fitted module is counted as active, because the fitting data does not say which modules are on. Implants, and bonuses and reductions from subsystems and the ship itself are not applied, so these numbers can differ from EVE."
+            "Ship outputs and module needs include only the skill bonuses and reductions above and the fitted modules' and rigs' output bonuses, from Vardis's bundled item data and this character's trained skill levels. Every fitted module is counted as active, because the fitting data does not say which modules are on. Implants, and bonuses and reductions from subsystems and the ship itself are not applied, so these numbers can differ from EVE."
         );
         // Names resolve through the real bundled SDE, never raw ids.
         let sde = Sde::load_bundled().expect("bundled SDE loads");
@@ -6907,21 +6907,21 @@ mod tests {
         assert_eq!(
             cpu_unreduced_line(1).as_deref(),
             Some(
-                "CPU counts 1 fitted module at full need: Mimir's bundled item data has no skill-reduction data for them."
+                "CPU counts 1 fitted module at full need: Vardis's bundled item data has no skill-reduction data for them."
             )
         );
         assert_eq!(
             cpu_unreduced_line(2).as_deref(),
-            Some("CPU counts 2 fitted modules at full need: Mimir's bundled item data has no skill-reduction data for them.")
+            Some("CPU counts 2 fitted modules at full need: Vardis's bundled item data has no skill-reduction data for them.")
         );
         assert_eq!(power_grid_unreduced_line(0), None);
         assert_eq!(
             power_grid_unreduced_line(1).as_deref(),
-            Some("Power grid counts 1 fitted module at full need: Mimir's bundled item data has no skill-reduction data for them.")
+            Some("Power grid counts 1 fitted module at full need: Vardis's bundled item data has no skill-reduction data for them.")
         );
         assert_eq!(
             power_grid_unreduced_line(2).as_deref(),
-            Some("Power grid counts 2 fitted modules at full need: Mimir's bundled item data has no skill-reduction data for them.")
+            Some("Power grid counts 2 fitted modules at full need: Vardis's bundled item data has no skill-reduction data for them.")
         );
     }
 
@@ -7025,19 +7025,19 @@ mod tests {
         assert_eq!(
             cpu_excluded_line(cpu.excluded_modules).as_deref(),
             Some(
-                "CPU does not count 1 fitted module with no CPU data in Mimir's bundled item data."
+                "CPU does not count 1 fitted module with no CPU data in Vardis's bundled item data."
             )
         );
         assert_eq!(
             cpu_unreduced_line(cpu.unreduced_modules).as_deref(),
             Some(
-                "CPU counts 1 fitted module at full need: Mimir's bundled item data has no skill-reduction data for them."
+                "CPU counts 1 fitted module at full need: Vardis's bundled item data has no skill-reduction data for them."
             )
         );
         assert_eq!(
             power_grid_unreduced_line(power.unreduced_modules).as_deref(),
             Some(
-                "Power grid counts 1 fitted module at full need: Mimir's bundled item data has no skill-reduction data for them."
+                "Power grid counts 1 fitted module at full need: Vardis's bundled item data has no skill-reduction data for them."
             )
         );
     }
@@ -7136,7 +7136,7 @@ mod tests {
         assert_eq!(
             power_grid_output_unapplied_line(power.output_unapplied_modules).as_deref(),
             Some(
-                "1 fitted module has a power grid output bonus Mimir's bundled item data cannot describe, so that bonus is not applied."
+                "1 fitted module has a power grid output bonus Vardis's bundled item data cannot describe, so that bonus is not applied."
             )
         );
     }
@@ -7709,15 +7709,15 @@ mod tests {
         assert_eq!(FITTINGS_SHIP_BASE_STATS_HEADING, "Ship (base values)");
         assert_eq!(
             FITTING_SHIP_BASE_STATS_NO_CATALOGUE,
-            "Ship values unavailable: Mimir's bundled item data failed to load."
+            "Ship values unavailable: Vardis's bundled item data failed to load."
         );
         assert_eq!(
             FITTING_SHIP_BASE_STATS_NO_SHIP_DATA,
-            "Ship values unavailable: Mimir's bundled item data has no base ship data for this fitting's ship."
+            "Ship values unavailable: Vardis's bundled item data has no base ship data for this fitting's ship."
         );
         assert_eq!(
             FITTING_SHIP_BASE_STATS_DISCLOSURE,
-            "Base ship values from Mimir's bundled item data. Fitted modules, rigs, subsystems, skills, implants, and ship bonuses are not applied, so these numbers can differ from EVE."
+            "Base ship values from Vardis's bundled item data. Fitted modules, rigs, subsystems, skills, implants, and ship bonuses are not applied, so these numbers can differ from EVE."
         );
     }
 
@@ -7808,15 +7808,15 @@ mod tests {
         );
         assert_eq!(
             FITTING_SHIELD_PEAK_RECHARGE_WITH_BONUSES_DISCLOSURE,
-            "This number adds the fitted modules' and rigs' shield hit point and shield recharge bonuses from Mimir's bundled item data to the base values above. Every fitted module is counted as active, because the fitting data does not say which modules are on. This is the peak of passive shield recharge only: shield boosters and other repair are not included. Ship bonuses, subsystems, skills, implants, and shield changes from anything outside this ship are not applied, so this number can differ from EVE."
+            "This number adds the fitted modules' and rigs' shield hit point and shield recharge bonuses from Vardis's bundled item data to the base values above. Every fitted module is counted as active, because the fitting data does not say which modules are on. This is the peak of passive shield recharge only: shield boosters and other repair are not included. Ship bonuses, subsystems, skills, implants, and shield changes from anything outside this ship are not applied, so this number can differ from EVE."
         );
         assert_eq!(
             FITTING_SHIELD_PEAK_RECHARGE_WITH_BONUSES_NO_CATALOGUE,
-            "Shield peak recharge with fitted module bonuses unavailable: Mimir's bundled item data failed to load."
+            "Shield peak recharge with fitted module bonuses unavailable: Vardis's bundled item data failed to load."
         );
         assert_eq!(
             FITTING_SHIELD_PEAK_RECHARGE_WITH_BONUSES_NO_SHIP_DATA,
-            "Shield peak recharge with fitted module bonuses unavailable: Mimir's bundled item data has no complete shield hit point and shield recharge data for this fitting's ship."
+            "Shield peak recharge with fitted module bonuses unavailable: Vardis's bundled item data has no complete shield hit point and shield recharge data for this fitting's ship."
         );
     }
 
@@ -7825,20 +7825,20 @@ mod tests {
         assert_eq!(bonused_shield_peak_excluded_line(0), None);
         assert_eq!(
             bonused_shield_peak_excluded_line(1).as_deref(),
-            Some("1 fitted module is not in Mimir's bundled item data, so any hit point or shield recharge bonus from it is not counted.")
+            Some("1 fitted module is not in Vardis's bundled item data, so any hit point or shield recharge bonus from it is not counted.")
         );
         assert_eq!(
             bonused_shield_peak_excluded_line(2).as_deref(),
-            Some("2 fitted modules are not in Mimir's bundled item data, so any hit point or shield recharge bonuses from them are not counted.")
+            Some("2 fitted modules are not in Vardis's bundled item data, so any hit point or shield recharge bonuses from them are not counted.")
         );
         assert_eq!(bonused_shield_recharge_unapplied_line(0), None);
         assert_eq!(
             bonused_shield_recharge_unapplied_line(1).as_deref(),
-            Some("1 fitted module has a shield recharge bonus Mimir's bundled item data cannot describe, so that bonus is not applied.")
+            Some("1 fitted module has a shield recharge bonus Vardis's bundled item data cannot describe, so that bonus is not applied.")
         );
         assert_eq!(
             bonused_shield_recharge_unapplied_line(2).as_deref(),
-            Some("2 fitted modules have shield recharge bonuses Mimir's bundled item data cannot describe, so those bonuses are not applied.")
+            Some("2 fitted modules have shield recharge bonuses Vardis's bundled item data cannot describe, so those bonuses are not applied.")
         );
     }
 
@@ -7858,9 +7858,9 @@ mod tests {
             ship_shield_peak_recharge_with_bonuses_lines(&full),
             [
                 "Shield peak recharge: 5.0 HP/s",
-                "2 fitted modules are not in Mimir's bundled item data, so any hit point or shield recharge bonuses from them are not counted.",
-                "1 fitted module has a hit point bonus Mimir's bundled item data cannot describe, so that bonus is not applied.",
-                "3 fitted modules have shield recharge bonuses Mimir's bundled item data cannot describe, so those bonuses are not applied.",
+                "2 fitted modules are not in Vardis's bundled item data, so any hit point or shield recharge bonuses from them are not counted.",
+                "1 fitted module has a hit point bonus Vardis's bundled item data cannot describe, so that bonus is not applied.",
+                "3 fitted modules have shield recharge bonuses Vardis's bundled item data cannot describe, so those bonuses are not applied.",
             ]
         );
         // Each zero count omits only its own line.
@@ -7882,7 +7882,7 @@ mod tests {
             ship_shield_peak_recharge_with_bonuses_lines(&partial),
             [
                 "Shield peak recharge: 5.0 HP/s",
-                "4 fitted modules have shield recharge bonuses Mimir's bundled item data cannot describe, so those bonuses are not applied.",
+                "4 fitted modules have shield recharge bonuses Vardis's bundled item data cannot describe, so those bonuses are not applied.",
             ]
         );
         // A real-zero peak renders like any other value.
@@ -7969,7 +7969,7 @@ mod tests {
             bonused_for(&find("Demo Brawler")),
             [
                 "Shield peak recharge: 1.8 HP/s",
-                "1 fitted module is not in Mimir's bundled item data, so any hit point or shield recharge bonus from it is not counted.",
+                "1 fitted module is not in Vardis's bundled item data, so any hit point or shield recharge bonus from it is not counted.",
             ],
             "bonused Brawler lines are the base peak plus exactly the excluded line"
         );
@@ -7990,15 +7990,15 @@ mod tests {
         assert_eq!(FITTINGS_CAP_STABILITY_HEADING, "Capacitor (base values)");
         assert_eq!(
             FITTING_CAP_STABILITY_DISCLOSURE,
-            "Assumes every counted module keeps cycling continuously. Base values from Mimir's bundled item data. Fitted modules, rigs, subsystems, skills, implants, and ship bonuses are not applied to the capacitor, recharge, or module use. Capacitor boosters and effects on other ships (such as energy neutralizers and remote repairers) are not modelled, so these numbers can differ from EVE."
+            "Assumes every counted module keeps cycling continuously. Base values from Vardis's bundled item data. Fitted modules, rigs, subsystems, skills, implants, and ship bonuses are not applied to the capacitor, recharge, or module use. Capacitor boosters and effects on other ships (such as energy neutralizers and remote repairers) are not modelled, so these numbers can differ from EVE."
         );
         assert_eq!(
             FITTING_CAP_STABILITY_NO_CATALOGUE,
-            "Capacitor unavailable: Mimir's bundled item data failed to load."
+            "Capacitor unavailable: Vardis's bundled item data failed to load."
         );
         assert_eq!(
             FITTING_CAP_STABILITY_NO_SHIP_DATA,
-            "No capacitor data is available for this ship in Mimir's bundled item data."
+            "No capacitor data is available for this ship in Vardis's bundled item data."
         );
     }
 
@@ -8007,11 +8007,11 @@ mod tests {
         assert_eq!(cap_stability_excluded_line(0), None);
         assert_eq!(
             cap_stability_excluded_line(1).as_deref(),
-            Some("1 fitted module is not counted because its base capacitor use is not in Mimir's bundled item data.")
+            Some("1 fitted module is not counted because its base capacitor use is not in Vardis's bundled item data.")
         );
         assert_eq!(
             cap_stability_excluded_line(2).as_deref(),
-            Some("2 fitted modules are not counted because their base capacitor use is not in Mimir's bundled item data.")
+            Some("2 fitted modules are not counted because their base capacitor use is not in Vardis's bundled item data.")
         );
     }
 
@@ -8031,7 +8031,7 @@ mod tests {
             cap_stability_lines(&bare),
             [
                 "Stable at 50%",
-                "3 fitted modules are not counted because their base capacitor use is not in Mimir's bundled item data.",
+                "3 fitted modules are not counted because their base capacitor use is not in Vardis's bundled item data.",
             ]
         );
         // `Unavailable` contributes no lines at all: the
@@ -8055,15 +8055,15 @@ mod tests {
         );
         assert_eq!(
             FITTING_CAP_STABILITY_WITH_BONUSES_DISCLOSURE,
-            "Assumes every counted module keeps cycling continuously. These numbers add the fitted modules' and rigs' capacitor capacity and recharge bonuses from Mimir's bundled item data to the base values above. Every fitted module is counted as active, because the fitting data does not say which modules are on. Module capacitor use stays at base values: bonuses to how much capacitor a module needs or how fast it cycles are not applied. Ship bonuses, subsystems, skills, implants, and capacitor changes from anything outside this ship are not applied. Capacitor boosters and effects on other ships (such as energy neutralizers and remote repairers) are not modelled, so these numbers can differ from EVE."
+            "Assumes every counted module keeps cycling continuously. These numbers add the fitted modules' and rigs' capacitor capacity and recharge bonuses from Vardis's bundled item data to the base values above. Every fitted module is counted as active, because the fitting data does not say which modules are on. Module capacitor use stays at base values: bonuses to how much capacitor a module needs or how fast it cycles are not applied. Ship bonuses, subsystems, skills, implants, and capacitor changes from anything outside this ship are not applied. Capacitor boosters and effects on other ships (such as energy neutralizers and remote repairers) are not modelled, so these numbers can differ from EVE."
         );
         assert_eq!(
             FITTING_CAP_STABILITY_WITH_BONUSES_NO_CATALOGUE,
-            "Capacitor with fitted module bonuses unavailable: Mimir's bundled item data failed to load."
+            "Capacitor with fitted module bonuses unavailable: Vardis's bundled item data failed to load."
         );
         assert_eq!(
             FITTING_CAP_STABILITY_WITH_BONUSES_NO_SHIP_DATA,
-            "Capacitor with fitted module bonuses unavailable: Mimir's bundled item data has no capacitor data for this fitting's ship."
+            "Capacitor with fitted module bonuses unavailable: Vardis's bundled item data has no capacitor data for this fitting's ship."
         );
     }
 
@@ -8072,29 +8072,29 @@ mod tests {
         assert_eq!(bonused_capacitor_excluded_line(0), None);
         assert_eq!(
             bonused_capacitor_excluded_line(1).as_deref(),
-            Some("1 fitted module is not in Mimir's bundled item data, so any capacitor bonus from it is not counted.")
+            Some("1 fitted module is not in Vardis's bundled item data, so any capacitor bonus from it is not counted.")
         );
         assert_eq!(
             bonused_capacitor_excluded_line(2).as_deref(),
-            Some("2 fitted modules are not in Mimir's bundled item data, so any capacitor bonuses from them are not counted.")
+            Some("2 fitted modules are not in Vardis's bundled item data, so any capacitor bonuses from them are not counted.")
         );
         assert_eq!(bonused_capacitor_capacity_unapplied_line(0), None);
         assert_eq!(
             bonused_capacitor_capacity_unapplied_line(1).as_deref(),
-            Some("1 fitted module has a capacitor capacity bonus Mimir's bundled item data cannot describe, so that bonus is not applied.")
+            Some("1 fitted module has a capacitor capacity bonus Vardis's bundled item data cannot describe, so that bonus is not applied.")
         );
         assert_eq!(
             bonused_capacitor_capacity_unapplied_line(2).as_deref(),
-            Some("2 fitted modules have capacitor capacity bonuses Mimir's bundled item data cannot describe, so those bonuses are not applied.")
+            Some("2 fitted modules have capacitor capacity bonuses Vardis's bundled item data cannot describe, so those bonuses are not applied.")
         );
         assert_eq!(bonused_capacitor_recharge_unapplied_line(0), None);
         assert_eq!(
             bonused_capacitor_recharge_unapplied_line(1).as_deref(),
-            Some("1 fitted module has a capacitor recharge bonus Mimir's bundled item data cannot describe, so that bonus is not applied.")
+            Some("1 fitted module has a capacitor recharge bonus Vardis's bundled item data cannot describe, so that bonus is not applied.")
         );
         assert_eq!(
             bonused_capacitor_recharge_unapplied_line(2).as_deref(),
-            Some("2 fitted modules have capacitor recharge bonuses Mimir's bundled item data cannot describe, so those bonuses are not applied.")
+            Some("2 fitted modules have capacitor recharge bonuses Vardis's bundled item data cannot describe, so those bonuses are not applied.")
         );
     }
 
@@ -8120,10 +8120,10 @@ mod tests {
                 "Module capacitor use: 2.5 GJ/s",
                 "Capacitor peak recharge: 5.0 GJ/s",
                 "Stable at 50%",
-                "3 fitted modules are not counted because their base capacitor use is not in Mimir's bundled item data.",
-                "1 fitted module is not in Mimir's bundled item data, so any capacitor bonus from it is not counted.",
-                "2 fitted modules have capacitor capacity bonuses Mimir's bundled item data cannot describe, so those bonuses are not applied.",
-                "1 fitted module has a capacitor recharge bonus Mimir's bundled item data cannot describe, so that bonus is not applied.",
+                "3 fitted modules are not counted because their base capacitor use is not in Vardis's bundled item data.",
+                "1 fitted module is not in Vardis's bundled item data, so any capacitor bonus from it is not counted.",
+                "2 fitted modules have capacitor capacity bonuses Vardis's bundled item data cannot describe, so those bonuses are not applied.",
+                "1 fitted module has a capacitor recharge bonus Vardis's bundled item data cannot describe, so that bonus is not applied.",
             ]
         );
         // Each zero count omits only its own line; a `None`
@@ -8147,7 +8147,7 @@ mod tests {
             cap_stability_with_bonuses_lines(&partial),
             [
                 "Stable at 50%",
-                "4 fitted modules have capacitor capacity bonuses Mimir's bundled item data cannot describe, so those bonuses are not applied.",
+                "4 fitted modules have capacitor capacity bonuses Vardis's bundled item data cannot describe, so those bonuses are not applied.",
             ]
         );
         // `Unavailable` contributes no lines at all: the
@@ -8209,8 +8209,8 @@ mod tests {
                 "Module capacitor use: 2.7 GJ/s",
                 "Capacitor peak recharge: 5.0 GJ/s",
                 "Stable at 70%",
-                "5 fitted modules are not counted because their base capacitor use is not in Mimir's bundled item data.",
-                "1 fitted module is not in Mimir's bundled item data, so any capacitor bonus from it is not counted.",
+                "5 fitted modules are not counted because their base capacitor use is not in Vardis's bundled item data.",
+                "1 fitted module is not in Vardis's bundled item data, so any capacitor bonus from it is not counted.",
             ],
             "bonused Brawler lines are the base lines plus exactly the bonus-excluded line"
         );
@@ -8269,7 +8269,7 @@ mod tests {
                 "Module capacitor use: 2.7 GJ/s",
                 "Capacitor peak recharge: 5.0 GJ/s",
                 "Stable at 70%",
-                "5 fitted modules are not counted because their base capacitor use is not in Mimir's bundled item data.",
+                "5 fitted modules are not counted because their base capacitor use is not in Vardis's bundled item data.",
             ]
         );
         // No counted drains: 0.0 GJ/s and stable at 100%;
@@ -8280,7 +8280,7 @@ mod tests {
                 "Module capacitor use: 0.0 GJ/s",
                 "Capacitor peak recharge: 5.0 GJ/s",
                 "Stable at 100%",
-                "2 fitted modules are not counted because their base capacitor use is not in Mimir's bundled item data.",
+                "2 fitted modules are not counted because their base capacitor use is not in Vardis's bundled item data.",
             ]
         );
         // 32.0 / 12.0 = 2.666... GJ/s against the 6.25 GJ/s
@@ -8292,7 +8292,7 @@ mod tests {
                 "Module capacitor use: 2.7 GJ/s",
                 "Capacitor peak recharge: 6.3 GJ/s",
                 "Stable at 77%",
-                "2 fitted modules are not counted because their base capacitor use is not in Mimir's bundled item data.",
+                "2 fitted modules are not counted because their base capacitor use is not in Vardis's bundled item data.",
             ]
         );
 
@@ -8332,7 +8332,7 @@ mod tests {
                 "Module capacitor use: 10.1 GJ/s",
                 "Capacitor peak recharge: 5.0 GJ/s",
                 "Depletes in about 36s",
-                "2 fitted modules are not counted because their base capacitor use is not in Mimir's bundled item data.",
+                "2 fitted modules are not counted because their base capacitor use is not in Vardis's bundled item data.",
             ]
         );
 
@@ -8357,11 +8357,11 @@ mod tests {
         );
         assert_eq!(
             FITTING_ACTIVE_REPAIR_DISCLOSURE,
-            "Assumes every counted repair module keeps cycling continuously. Base values from Mimir's bundled item data: base hit points restored per cycle at base cycle times, with resistances, skills, implants, and bonuses from modules, rigs, subsystems, and the ship itself not applied — raw hit points per second, not effective hit points per second. Ancillary repair modules are counted at their unloaded repair amount: loaded charges (such as Nanite Repair Paste) and reload time are not modelled, so an ancillary module's rate is its rate while cycling, not a long-run average. Remote repairers, which repair other ships, are not counted. Repair modules' capacitor use is counted in the Capacitor block above; this block does not model whether the capacitor can sustain continuous cycling. Passive shield recharge is shown as shield peak recharge in the Ship block and is not included here, so these numbers can differ from EVE."
+            "Assumes every counted repair module keeps cycling continuously. Base values from Vardis's bundled item data: base hit points restored per cycle at base cycle times, with resistances, skills, implants, and bonuses from modules, rigs, subsystems, and the ship itself not applied — raw hit points per second, not effective hit points per second. Ancillary repair modules are counted at their unloaded repair amount: loaded charges (such as Nanite Repair Paste) and reload time are not modelled, so an ancillary module's rate is its rate while cycling, not a long-run average. Remote repairers, which repair other ships, are not counted. Repair modules' capacitor use is counted in the Capacitor block above; this block does not model whether the capacitor can sustain continuous cycling. Passive shield recharge is shown as shield peak recharge in the Ship block and is not included here, so these numbers can differ from EVE."
         );
         assert_eq!(
             FITTING_ACTIVE_REPAIR_NO_CATALOGUE,
-            "Active repair unavailable: Mimir's bundled item data failed to load."
+            "Active repair unavailable: Vardis's bundled item data failed to load."
         );
     }
 
@@ -8370,11 +8370,11 @@ mod tests {
         assert_eq!(active_repair_excluded_line(0), None);
         assert_eq!(
             active_repair_excluded_line(1).as_deref(),
-            Some("1 fitted module is not counted because its base repair data is not in Mimir's bundled item data.")
+            Some("1 fitted module is not counted because its base repair data is not in Vardis's bundled item data.")
         );
         assert_eq!(
             active_repair_excluded_line(2).as_deref(),
-            Some("2 fitted modules are not counted because their base repair data is not in Mimir's bundled item data.")
+            Some("2 fitted modules are not counted because their base repair data is not in Vardis's bundled item data.")
         );
     }
 
@@ -8410,7 +8410,7 @@ mod tests {
                 "Shield boost: 0.0 HP/s",
                 "Armor repair: 0.0 HP/s",
                 "Hull repair: 0.0 HP/s",
-                "1 fitted module is not counted because its base repair data is not in Mimir's bundled item data.",
+                "1 fitted module is not counted because its base repair data is not in Vardis's bundled item data.",
             ]
         );
     }
@@ -8456,7 +8456,7 @@ mod tests {
                 "Shield boost: 0.0 HP/s",
                 "Armor repair: 0.0 HP/s",
                 "Hull repair: 0.0 HP/s",
-                "1 fitted module is not counted because its base repair data is not in Mimir's bundled item data.",
+                "1 fitted module is not counted because its base repair data is not in Vardis's bundled item data.",
             ]
         );
         // Mission Runner and Demo Runner carry only known
@@ -8560,7 +8560,7 @@ mod tests {
                 "Shield boost: 0.0 HP/s",
                 "Armor repair: 0.0 HP/s",
                 "Hull repair: 0.0 HP/s",
-                "2 fitted modules are not counted because their base repair data is not in Mimir's bundled item data.",
+                "2 fitted modules are not counted because their base repair data is not in Vardis's bundled item data.",
             ]
         );
         // An empty fitting still shows three stated zeros.
@@ -8803,15 +8803,15 @@ mod tests {
         );
         assert_eq!(
             FITTING_SHIP_RESISTANCES_NO_CATALOGUE,
-            "Ship resistances unavailable: Mimir's bundled item data failed to load."
+            "Ship resistances unavailable: Vardis's bundled item data failed to load."
         );
         assert_eq!(
             FITTING_SHIP_RESISTANCES_NO_SHIP_DATA,
-            "Ship resistances unavailable: Mimir's bundled item data has no resistance data for this fitting's ship."
+            "Ship resistances unavailable: Vardis's bundled item data has no resistance data for this fitting's ship."
         );
         assert_eq!(
             FITTING_SHIP_RESISTANCES_DISCLOSURE,
-            "These are the bare hull's base resistances from Mimir's bundled item data. Fitted modules, rigs, subsystems, skills, implants, and ship bonuses are not applied, so these numbers can differ from EVE."
+            "These are the bare hull's base resistances from Vardis's bundled item data. Fitted modules, rigs, subsystems, skills, implants, and ship bonuses are not applied, so these numbers can differ from EVE."
         );
     }
 
@@ -8823,33 +8823,33 @@ mod tests {
         );
         assert_eq!(
             FITTING_SHIP_RESISTANCES_WITH_BONUSES_NO_CATALOGUE,
-            "Ship resistances with fitted module bonuses unavailable: Mimir's bundled item data failed to load."
+            "Ship resistances with fitted module bonuses unavailable: Vardis's bundled item data failed to load."
         );
         assert_eq!(
             FITTING_SHIP_RESISTANCES_WITH_BONUSES_NO_SHIP_DATA,
-            "Ship resistances with fitted module bonuses unavailable: Mimir's bundled item data has no resistance data for this fitting's ship."
+            "Ship resistances with fitted module bonuses unavailable: Vardis's bundled item data has no resistance data for this fitting's ship."
         );
         assert_eq!(
             FITTING_SHIP_RESISTANCES_WITH_BONUSES_DISCLOSURE,
-            "These resistances add the fitted modules' and rigs' resistance bonuses from Mimir's bundled item data to the base values above, with stacking penalties where modules of the same kind pile up. Every fitted module is counted as active, because the fitting data does not say which modules are on. Ship bonuses, subsystems, skills, implants, and resistance changes from anything outside this ship are not applied, and the effective hit points below are shown both from the base values and with these resistance bonuses and fitted hit point bonuses, so these numbers can differ from EVE."
+            "These resistances add the fitted modules' and rigs' resistance bonuses from Vardis's bundled item data to the base values above, with stacking penalties where modules of the same kind pile up. Every fitted module is counted as active, because the fitting data does not say which modules are on. Ship bonuses, subsystems, skills, implants, and resistance changes from anything outside this ship are not applied, and the effective hit points below are shown both from the base values and with these resistance bonuses and fitted hit point bonuses, so these numbers can differ from EVE."
         );
         assert_eq!(bonused_resistances_excluded_line(0), None);
         assert_eq!(
             bonused_resistances_excluded_line(1).as_deref(),
-            Some("1 fitted module is not in Mimir's bundled item data, so any resistance bonus from it is not counted.")
+            Some("1 fitted module is not in Vardis's bundled item data, so any resistance bonus from it is not counted.")
         );
         assert_eq!(
             bonused_resistances_excluded_line(2).as_deref(),
-            Some("2 fitted modules are not in Mimir's bundled item data, so any resistance bonuses from them are not counted.")
+            Some("2 fitted modules are not in Vardis's bundled item data, so any resistance bonuses from them are not counted.")
         );
         assert_eq!(bonused_resistances_unapplied_line(0), None);
         assert_eq!(
             bonused_resistances_unapplied_line(1).as_deref(),
-            Some("1 fitted module has a resistance bonus Mimir's bundled item data cannot describe, so that bonus is not applied.")
+            Some("1 fitted module has a resistance bonus Vardis's bundled item data cannot describe, so that bonus is not applied.")
         );
         assert_eq!(
             bonused_resistances_unapplied_line(2).as_deref(),
-            Some("2 fitted modules have resistance bonuses Mimir's bundled item data cannot describe, so those bonuses are not applied.")
+            Some("2 fitted modules have resistance bonuses Vardis's bundled item data cannot describe, so those bonuses are not applied.")
         );
     }
 
@@ -8907,7 +8907,7 @@ mod tests {
         assert_eq!(brawler.unapplied_modules, 0);
         assert_eq!(
             bonused_resistances_excluded_line(brawler.excluded_modules).as_deref(),
-            Some("1 fitted module is not in Mimir's bundled item data, so any resistance bonus from it is not counted.")
+            Some("1 fitted module is not in Vardis's bundled item data, so any resistance bonus from it is not counted.")
         );
         assert_eq!(
             bonused_resistances_unapplied_line(brawler.unapplied_modules),
@@ -9208,15 +9208,15 @@ mod tests {
         );
         assert_eq!(
             FITTING_SHIP_BASE_EHP_NO_CATALOGUE,
-            "Ship effective hit points unavailable: Mimir's bundled item data failed to load."
+            "Ship effective hit points unavailable: Vardis's bundled item data failed to load."
         );
         assert_eq!(
             FITTING_SHIP_BASE_EHP_NO_SHIP_DATA,
-            "Ship effective hit points unavailable: Mimir's bundled item data has no complete base hit point and resistance data for this fitting's ship."
+            "Ship effective hit points unavailable: Vardis's bundled item data has no complete base hit point and resistance data for this fitting's ship."
         );
         assert_eq!(
             FITTING_SHIP_BASE_EHP_DISCLOSURE,
-            "These are the bare hull's base effective hit points (EHP) from Mimir's bundled item data, against omni damage: equal quarters (25% each) of EM, thermal, kinetic, and explosive damage. Fitted modules, rigs, subsystems, skills, implants, and ship bonuses are not applied, and a different damage mix would give different numbers, so these numbers can differ from EVE."
+            "These are the bare hull's base effective hit points (EHP) from Vardis's bundled item data, against omni damage: equal quarters (25% each) of EM, thermal, kinetic, and explosive damage. Fitted modules, rigs, subsystems, skills, implants, and ship bonuses are not applied, and a different damage mix would give different numbers, so these numbers can differ from EVE."
         );
     }
 
@@ -9304,11 +9304,11 @@ mod tests {
         );
         assert_eq!(
             FITTING_SHIP_EHP_WITH_BONUSES_NO_CATALOGUE,
-            "Ship effective hit points with fitted module resistance and hit point bonuses unavailable: Mimir's bundled item data failed to load."
+            "Ship effective hit points with fitted module resistance and hit point bonuses unavailable: Vardis's bundled item data failed to load."
         );
         assert_eq!(
             FITTING_SHIP_EHP_WITH_BONUSES_NO_SHIP_DATA,
-            "Ship effective hit points with fitted module resistance and hit point bonuses unavailable: Mimir's bundled item data has no complete hit point and resistance data for this fitting's ship."
+            "Ship effective hit points with fitted module resistance and hit point bonuses unavailable: Vardis's bundled item data has no complete hit point and resistance data for this fitting's ship."
         );
         assert_eq!(
             FITTING_SHIP_EHP_WITH_BONUSES_DISCLOSURE,
@@ -9397,38 +9397,38 @@ mod tests {
         assert_eq!(bonused_resistances_excluded_line(0), None);
         assert_eq!(
             bonused_resistances_excluded_line(1).as_deref(),
-            Some("1 fitted module is not in Mimir's bundled item data, so any resistance bonus from it is not counted.")
+            Some("1 fitted module is not in Vardis's bundled item data, so any resistance bonus from it is not counted.")
         );
         assert_eq!(
             bonused_resistances_excluded_line(2).as_deref(),
-            Some("2 fitted modules are not in Mimir's bundled item data, so any resistance bonuses from them are not counted.")
+            Some("2 fitted modules are not in Vardis's bundled item data, so any resistance bonuses from them are not counted.")
         );
         assert_eq!(bonused_resistances_unapplied_line(0), None);
         assert_eq!(
             bonused_resistances_unapplied_line(1).as_deref(),
-            Some("1 fitted module has a resistance bonus Mimir's bundled item data cannot describe, so that bonus is not applied.")
+            Some("1 fitted module has a resistance bonus Vardis's bundled item data cannot describe, so that bonus is not applied.")
         );
         assert_eq!(
             bonused_resistances_unapplied_line(2).as_deref(),
-            Some("2 fitted modules have resistance bonuses Mimir's bundled item data cannot describe, so those bonuses are not applied.")
+            Some("2 fitted modules have resistance bonuses Vardis's bundled item data cannot describe, so those bonuses are not applied.")
         );
         assert_eq!(bonused_ehp_excluded_line(0), None);
         assert_eq!(
             bonused_ehp_excluded_line(1).as_deref(),
-            Some("1 fitted module is not in Mimir's bundled item data, so any resistance or hit point bonus from it is not counted.")
+            Some("1 fitted module is not in Vardis's bundled item data, so any resistance or hit point bonus from it is not counted.")
         );
         assert_eq!(
             bonused_ehp_excluded_line(2).as_deref(),
-            Some("2 fitted modules are not in Mimir's bundled item data, so any resistance or hit point bonuses from them are not counted.")
+            Some("2 fitted modules are not in Vardis's bundled item data, so any resistance or hit point bonuses from them are not counted.")
         );
         assert_eq!(bonused_ehp_hit_point_unapplied_line(0), None);
         assert_eq!(
             bonused_ehp_hit_point_unapplied_line(1).as_deref(),
-            Some("1 fitted module has a hit point bonus Mimir's bundled item data cannot describe, so that bonus is not applied.")
+            Some("1 fitted module has a hit point bonus Vardis's bundled item data cannot describe, so that bonus is not applied.")
         );
         assert_eq!(
             bonused_ehp_hit_point_unapplied_line(2).as_deref(),
-            Some("2 fitted modules have hit point bonuses Mimir's bundled item data cannot describe, so those bonuses are not applied.")
+            Some("2 fitted modules have hit point bonuses Vardis's bundled item data cannot describe, so those bonuses are not applied.")
         );
     }
 
@@ -9666,15 +9666,15 @@ mod tests {
         );
         assert_eq!(
             FITTING_SHIP_NAV_TARGETING_NO_CATALOGUE,
-            "Ship navigation and targeting unavailable: Mimir's bundled item data failed to load."
+            "Ship navigation and targeting unavailable: Vardis's bundled item data failed to load."
         );
         assert_eq!(
             FITTING_SHIP_NAV_TARGETING_NO_SHIP_DATA,
-            "Ship navigation and targeting unavailable: Mimir's bundled item data has no navigation or targeting data for this fitting's ship."
+            "Ship navigation and targeting unavailable: Vardis's bundled item data has no navigation or targeting data for this fitting's ship."
         );
         assert_eq!(
             FITTING_SHIP_NAV_TARGETING_DISCLOSURE,
-            "These are the bare hull's base navigation and targeting values from Mimir's bundled item data. Fitted modules, rigs, subsystems, skills, implants, and ship bonuses are not applied, so these numbers can differ from EVE."
+            "These are the bare hull's base navigation and targeting values from Vardis's bundled item data. Fitted modules, rigs, subsystems, skills, implants, and ship bonuses are not applied, so these numbers can differ from EVE."
         );
     }
 
@@ -9863,24 +9863,24 @@ mod tests {
         );
         assert_eq!(
             FITTING_SHIP_NAV_TARGETING_WITH_BONUSES_NO_CATALOGUE,
-            "Ship navigation and targeting with fitted module bonuses unavailable: Mimir's bundled item data failed to load."
+            "Ship navigation and targeting with fitted module bonuses unavailable: Vardis's bundled item data failed to load."
         );
         assert_eq!(
             FITTING_SHIP_NAV_TARGETING_WITH_BONUSES_NO_SHIP_DATA,
-            "Ship navigation and targeting with fitted module bonuses unavailable: Mimir's bundled item data has no navigation or targeting data for this fitting's ship."
+            "Ship navigation and targeting with fitted module bonuses unavailable: Vardis's bundled item data has no navigation or targeting data for this fitting's ship."
         );
         assert_eq!(
             FITTING_SHIP_NAV_TARGETING_WITH_BONUSES_DISCLOSURE,
-            "These navigation and targeting values add the fitted modules' and rigs' navigation and targeting bonuses from Mimir's bundled item data to the base values above. Align time follows from the bonused agility and mass. Every fitted module is counted as active, because the fitting data does not say which modules are on. Ship bonuses, subsystems, skills, implants, loaded scripts, and navigation or targeting changes from anything outside this ship are not applied, and max speed is not included: it is a base value in the Ship block above, and afterburner and microwarpdrive speed bonuses are not applied anywhere, so these numbers can differ from EVE."
+            "These navigation and targeting values add the fitted modules' and rigs' navigation and targeting bonuses from Vardis's bundled item data to the base values above. Align time follows from the bonused agility and mass. Every fitted module is counted as active, because the fitting data does not say which modules are on. Ship bonuses, subsystems, skills, implants, loaded scripts, and navigation or targeting changes from anything outside this ship are not applied, and max speed is not included: it is a base value in the Ship block above, and afterburner and microwarpdrive speed bonuses are not applied anywhere, so these numbers can differ from EVE."
         );
         assert_eq!(bonused_nav_targeting_excluded_line(0), None);
         assert_eq!(
             bonused_nav_targeting_excluded_line(1).as_deref(),
-            Some("1 fitted module is not in Mimir's bundled item data, so any navigation or targeting bonus from it is not counted.")
+            Some("1 fitted module is not in Vardis's bundled item data, so any navigation or targeting bonus from it is not counted.")
         );
         assert_eq!(
             bonused_nav_targeting_excluded_line(2).as_deref(),
-            Some("2 fitted modules are not in Mimir's bundled item data, so any navigation or targeting bonuses from them are not counted.")
+            Some("2 fitted modules are not in Vardis's bundled item data, so any navigation or targeting bonuses from them are not counted.")
         );
         let nouns = [
             "warp speed",
@@ -9900,32 +9900,32 @@ mod tests {
             assert_eq!(
                 bonused_nav_targeting_unapplied_line(noun, 1),
                 Some(format!(
-                    "1 fitted module has a {noun} bonus Mimir's bundled item data cannot describe, so that bonus is not applied."
+                    "1 fitted module has a {noun} bonus Vardis's bundled item data cannot describe, so that bonus is not applied."
                 ))
             );
             assert_eq!(
                 bonused_nav_targeting_unapplied_line(noun, 2),
                 Some(format!(
-                    "2 fitted modules have {noun} bonuses Mimir's bundled item data cannot describe, so those bonuses are not applied."
+                    "2 fitted modules have {noun} bonuses Vardis's bundled item data cannot describe, so those bonuses are not applied."
                 ))
             );
         }
         // Verbatim anchors for the two named nouns.
         assert_eq!(
             bonused_nav_targeting_unapplied_line("warp speed", 1).as_deref(),
-            Some("1 fitted module has a warp speed bonus Mimir's bundled item data cannot describe, so that bonus is not applied.")
+            Some("1 fitted module has a warp speed bonus Vardis's bundled item data cannot describe, so that bonus is not applied.")
         );
         assert_eq!(
             bonused_nav_targeting_unapplied_line("warp speed", 3).as_deref(),
-            Some("3 fitted modules have warp speed bonuses Mimir's bundled item data cannot describe, so those bonuses are not applied.")
+            Some("3 fitted modules have warp speed bonuses Vardis's bundled item data cannot describe, so those bonuses are not applied.")
         );
         assert_eq!(
             bonused_nav_targeting_unapplied_line("max locked targets", 1).as_deref(),
-            Some("1 fitted module has a max locked targets bonus Mimir's bundled item data cannot describe, so that bonus is not applied.")
+            Some("1 fitted module has a max locked targets bonus Vardis's bundled item data cannot describe, so that bonus is not applied.")
         );
         assert_eq!(
             bonused_nav_targeting_unapplied_line("max locked targets", 3).as_deref(),
-            Some("3 fitted modules have max locked targets bonuses Mimir's bundled item data cannot describe, so those bonuses are not applied.")
+            Some("3 fitted modules have max locked targets bonuses Vardis's bundled item data cannot describe, so those bonuses are not applied.")
         );
     }
 
@@ -9950,9 +9950,9 @@ mod tests {
                 "Scan resolution: 660.0 mm",
                 "Sensor strength: RADAR 0.0 points, Ladar 8.0 points, Magnetometric 0.0 points, Gravimetric 0.0 points",
                 "Max locked targets: 4",
-                "2 fitted modules are not in Mimir's bundled item data, so any navigation or targeting bonuses from them are not counted.",
-                "1 fitted module has a mass bonus Mimir's bundled item data cannot describe, so that bonus is not applied.",
-                "4 fitted modules have max locked targets bonuses Mimir's bundled item data cannot describe, so those bonuses are not applied.",
+                "2 fitted modules are not in Vardis's bundled item data, so any navigation or targeting bonuses from them are not counted.",
+                "1 fitted module has a mass bonus Vardis's bundled item data cannot describe, so that bonus is not applied.",
+                "4 fitted modules have max locked targets bonuses Vardis's bundled item data cannot describe, so those bonuses are not applied.",
             ]
         );
     }
@@ -9990,18 +9990,18 @@ mod tests {
                 "Scan resolution: 660.0 mm",
                 "Sensor strength: RADAR 0.0 points, Ladar 8.0 points, Magnetometric 0.0 points, Gravimetric 0.0 points",
                 "Max locked targets: 4",
-                "1 fitted module is not in Mimir's bundled item data, so any navigation or targeting bonus from it is not counted.",
-                "1 fitted module has a warp speed bonus Mimir's bundled item data cannot describe, so that bonus is not applied.",
-                "1 fitted module has a agility bonus Mimir's bundled item data cannot describe, so that bonus is not applied.",
-                "1 fitted module has a mass bonus Mimir's bundled item data cannot describe, so that bonus is not applied.",
-                "1 fitted module has a signature radius bonus Mimir's bundled item data cannot describe, so that bonus is not applied.",
-                "1 fitted module has a targeting range bonus Mimir's bundled item data cannot describe, so that bonus is not applied.",
-                "1 fitted module has a scan resolution bonus Mimir's bundled item data cannot describe, so that bonus is not applied.",
-                "1 fitted module has a RADAR sensor strength bonus Mimir's bundled item data cannot describe, so that bonus is not applied.",
-                "1 fitted module has a Ladar sensor strength bonus Mimir's bundled item data cannot describe, so that bonus is not applied.",
-                "1 fitted module has a Magnetometric sensor strength bonus Mimir's bundled item data cannot describe, so that bonus is not applied.",
-                "1 fitted module has a Gravimetric sensor strength bonus Mimir's bundled item data cannot describe, so that bonus is not applied.",
-                "1 fitted module has a max locked targets bonus Mimir's bundled item data cannot describe, so that bonus is not applied.",
+                "1 fitted module is not in Vardis's bundled item data, so any navigation or targeting bonus from it is not counted.",
+                "1 fitted module has a warp speed bonus Vardis's bundled item data cannot describe, so that bonus is not applied.",
+                "1 fitted module has a agility bonus Vardis's bundled item data cannot describe, so that bonus is not applied.",
+                "1 fitted module has a mass bonus Vardis's bundled item data cannot describe, so that bonus is not applied.",
+                "1 fitted module has a signature radius bonus Vardis's bundled item data cannot describe, so that bonus is not applied.",
+                "1 fitted module has a targeting range bonus Vardis's bundled item data cannot describe, so that bonus is not applied.",
+                "1 fitted module has a scan resolution bonus Vardis's bundled item data cannot describe, so that bonus is not applied.",
+                "1 fitted module has a RADAR sensor strength bonus Vardis's bundled item data cannot describe, so that bonus is not applied.",
+                "1 fitted module has a Ladar sensor strength bonus Vardis's bundled item data cannot describe, so that bonus is not applied.",
+                "1 fitted module has a Magnetometric sensor strength bonus Vardis's bundled item data cannot describe, so that bonus is not applied.",
+                "1 fitted module has a Gravimetric sensor strength bonus Vardis's bundled item data cannot describe, so that bonus is not applied.",
+                "1 fitted module has a max locked targets bonus Vardis's bundled item data cannot describe, so that bonus is not applied.",
             ]
         );
         assert_eq!(lines.len(), 20);
@@ -10075,7 +10075,7 @@ mod tests {
                 rifter_numbers[5],
                 rifter_numbers[6],
                 rifter_numbers[7],
-                "1 fitted module is not in Mimir's bundled item data, so any navigation or targeting bonus from it is not counted.",
+                "1 fitted module is not in Vardis's bundled item data, so any navigation or targeting bonus from it is not counted.",
             ],
             "bonused Brawler lines are the base numbers plus exactly the excluded line"
         );
@@ -10158,38 +10158,38 @@ mod tests {
         assert_eq!(
             bay_excluded_line("Cargo bay", 1, "volume").as_deref(),
             Some(
-                "Cargo bay does not count 1 item with no volume data in Mimir's bundled item data."
+                "Cargo bay does not count 1 item with no volume data in Vardis's bundled item data."
             )
         );
         assert_eq!(
             bay_excluded_line("Cargo bay", 2, "volume").as_deref(),
-            Some("Cargo bay does not count 2 items with no volume data in Mimir's bundled item data.")
+            Some("Cargo bay does not count 2 items with no volume data in Vardis's bundled item data.")
         );
         assert_eq!(
             bay_excluded_line("Drone bay", 1, "volume").as_deref(),
             Some(
-                "Drone bay does not count 1 item with no volume data in Mimir's bundled item data."
+                "Drone bay does not count 1 item with no volume data in Vardis's bundled item data."
             )
         );
         assert_eq!(
             bay_excluded_line("Drone bay", 2, "volume").as_deref(),
-            Some("Drone bay does not count 2 items with no volume data in Mimir's bundled item data.")
+            Some("Drone bay does not count 2 items with no volume data in Vardis's bundled item data.")
         );
         assert_eq!(
             bay_excluded_line("Drone bandwidth", 1, "bandwidth").as_deref(),
-            Some("Drone bandwidth does not count 1 item with no bandwidth data in Mimir's bundled item data.")
+            Some("Drone bandwidth does not count 1 item with no bandwidth data in Vardis's bundled item data.")
         );
         assert_eq!(
             bay_excluded_line("Drone bandwidth", 2, "bandwidth").as_deref(),
-            Some("Drone bandwidth does not count 2 items with no bandwidth data in Mimir's bundled item data.")
+            Some("Drone bandwidth does not count 2 items with no bandwidth data in Vardis's bundled item data.")
         );
         assert_eq!(
             bay_excluded_line("Fighter bay", 1, "volume").as_deref(),
-            Some("Fighter bay does not count 1 item with no volume data in Mimir's bundled item data.")
+            Some("Fighter bay does not count 1 item with no volume data in Vardis's bundled item data.")
         );
         assert_eq!(
             bay_excluded_line("Fighter bay", 2, "volume").as_deref(),
-            Some("Fighter bay does not count 2 items with no volume data in Mimir's bundled item data.")
+            Some("Fighter bay does not count 2 items with no volume data in Vardis's bundled item data.")
         );
     }
 
@@ -10198,15 +10198,15 @@ mod tests {
         assert_eq!(FITTINGS_BAYS_HEADING, "Bays (base values)");
         assert_eq!(
             FITTING_BAYS_NO_CATALOGUE,
-            "Bay usage unavailable: Mimir's bundled item data failed to load."
+            "Bay usage unavailable: Vardis's bundled item data failed to load."
         );
         assert_eq!(
             FITTING_BAYS_NO_SHIP_DATA,
-            "Bay usage unavailable: Mimir's bundled item data has no bay capacity data for this fitting's ship."
+            "Bay usage unavailable: Vardis's bundled item data has no bay capacity data for this fitting's ship."
         );
         assert_eq!(
             FITTING_BAYS_DISCLOSURE,
-            "Base bay capacities and plain item volumes from Mimir's bundled item data. Capacity bonuses from skills, modules (such as cargo expanders), rigs, subsystems, implants, and the ship itself are not applied, and specialized holds are not counted, so these numbers can differ from EVE."
+            "Base bay capacities and plain item volumes from Vardis's bundled item data. Capacity bonuses from skills, modules (such as cargo expanders), rigs, subsystems, implants, and the ship itself are not applied, and specialized holds are not counted, so these numbers can differ from EVE."
         );
     }
 
@@ -10277,7 +10277,7 @@ mod tests {
                     true
                 ),
                 (
-                    "Cargo bay does not count 200 items with no volume data in Mimir's bundled item data."
+                    "Cargo bay does not count 200 items with no volume data in Vardis's bundled item data."
                         .to_string(),
                     false
                 ),
@@ -10442,13 +10442,13 @@ mod tests {
         assert_eq!(
             calibration_excluded_line(1).as_deref(),
             Some(
-                "Calibration does not count 1 fitted rig with no calibration cost data in Mimir's bundled item data."
+                "Calibration does not count 1 fitted rig with no calibration cost data in Vardis's bundled item data."
             )
         );
         assert_eq!(
             calibration_excluded_line(2).as_deref(),
             Some(
-                "Calibration does not count 2 fitted rigs with no calibration cost data in Mimir's bundled item data."
+                "Calibration does not count 2 fitted rigs with no calibration cost data in Vardis's bundled item data."
             )
         );
     }
@@ -10461,15 +10461,15 @@ mod tests {
         );
         assert_eq!(
             FITTING_CALIBRATION_NO_CATALOGUE,
-            "Rig calibration unavailable: Mimir's bundled item data failed to load."
+            "Rig calibration unavailable: Vardis's bundled item data failed to load."
         );
         assert_eq!(
             FITTING_CALIBRATION_NO_SHIP_DATA,
-            "Rig calibration unavailable: Mimir's bundled item data has no calibration data for this fitting's ship."
+            "Rig calibration unavailable: Vardis's bundled item data has no calibration data for this fitting's ship."
         );
         assert_eq!(
             FITTING_CALIBRATION_DISCLOSURE,
-            "Base rig calibration costs against the ship's base calibration, from Mimir's bundled item data. Skills, implants, and bonuses from modules, rigs, subsystems, and the ship itself are not applied, so these numbers can differ from EVE."
+            "Base rig calibration costs against the ship's base calibration, from Vardis's bundled item data. Skills, implants, and bonuses from modules, rigs, subsystems, and the ship itself are not applied, so these numbers can differ from EVE."
         );
     }
 
@@ -10530,7 +10530,7 @@ mod tests {
         assert_eq!(
             calibration_excluded_line(brawler.excluded_rigs).as_deref(),
             Some(
-                "Calibration does not count 1 fitted rig with no calibration cost data in Mimir's bundled item data."
+                "Calibration does not count 1 fitted rig with no calibration cost data in Vardis's bundled item data."
             )
         );
 
@@ -10669,31 +10669,31 @@ mod tests {
         assert_eq!(
             hardpoint_excluded_line("Turret hardpoints", 1).as_deref(),
             Some(
-                "Turret hardpoints does not count 1 fitted module missing from Mimir's bundled item data."
+                "Turret hardpoints does not count 1 fitted module missing from Vardis's bundled item data."
             )
         );
         assert_eq!(
             hardpoint_excluded_line("Turret hardpoints", 2).as_deref(),
             Some(
-                "Turret hardpoints does not count 2 fitted modules missing from Mimir's bundled item data."
+                "Turret hardpoints does not count 2 fitted modules missing from Vardis's bundled item data."
             )
         );
         assert_eq!(
             hardpoint_excluded_line("Launcher hardpoints", 1).as_deref(),
             Some(
-                "Launcher hardpoints does not count 1 fitted module missing from Mimir's bundled item data."
+                "Launcher hardpoints does not count 1 fitted module missing from Vardis's bundled item data."
             )
         );
         assert_eq!(
             hardpoint_excluded_line("Launcher hardpoints", 2).as_deref(),
             Some(
-                "Launcher hardpoints does not count 2 fitted modules missing from Mimir's bundled item data."
+                "Launcher hardpoints does not count 2 fitted modules missing from Vardis's bundled item data."
             )
         );
         assert_eq!(
             hardpoint_excluded_line("Turret hardpoints", 3).as_deref(),
             Some(
-                "Turret hardpoints does not count 3 fitted modules missing from Mimir's bundled item data."
+                "Turret hardpoints does not count 3 fitted modules missing from Vardis's bundled item data."
             )
         );
     }
@@ -10703,11 +10703,11 @@ mod tests {
         assert_eq!(FITTINGS_SLOT_LAYOUT_HEADING, "Slot layout (base values)");
         assert_eq!(
             FITTING_SLOT_LAYOUT_NO_CATALOGUE,
-            "Slot layout unavailable: Mimir's bundled item data failed to load."
+            "Slot layout unavailable: Vardis's bundled item data failed to load."
         );
         assert_eq!(
             FITTING_SLOT_LAYOUT_NO_SHIP_DATA,
-            "Slot layout unavailable: Mimir's bundled item data has no slot layout data for this fitting's ship."
+            "Slot layout unavailable: Vardis's bundled item data has no slot layout data for this fitting's ship."
         );
         assert_eq!(
             FITTING_SLOT_LAYOUT_TECH3_NOTE,
@@ -10715,7 +10715,7 @@ mod tests {
         );
         assert_eq!(
             FITTING_SLOT_LAYOUT_DISCLOSURE,
-            "Base slot and hardpoint counts from Mimir's bundled item data. Slots and hardpoints granted by fitted subsystems are not applied, and no skill, implant, module, rig, or ship bonuses are applied, so these numbers can differ from EVE."
+            "Base slot and hardpoint counts from Vardis's bundled item data. Slots and hardpoints granted by fitted subsystems are not applied, and no skill, implant, module, rig, or ship bonuses are applied, so these numbers can differ from EVE."
         );
     }
 
@@ -10773,12 +10773,12 @@ mod tests {
                     false
                 ),
                 (
-                    "Turret hardpoints does not count 2 fitted modules missing from Mimir's bundled item data."
+                    "Turret hardpoints does not count 2 fitted modules missing from Vardis's bundled item data."
                         .to_string(),
                     false
                 ),
                 (
-                    "Launcher hardpoints does not count 1 fitted module missing from Mimir's bundled item data."
+                    "Launcher hardpoints does not count 1 fitted module missing from Vardis's bundled item data."
                         .to_string(),
                     false
                 ),
@@ -11100,7 +11100,7 @@ mod tests {
                 "Volley: 47.8 damage".to_string(),
                 "Turret optimal range: 1.2 km".to_string(),
                 "Turret falloff range: 5.2 km".to_string(),
-                "Launcher DPS does not count 1 item with no damage data in Mimir's bundled item data."
+                "Launcher DPS does not count 1 item with no damage data in Vardis's bundled item data."
                     .to_string(),
                 "2 fitted weapons have no loaded charge listed, so they are not counted above."
                     .to_string(),
@@ -11152,7 +11152,7 @@ mod tests {
             assert_eq!(
                 dps_excluded_line(label, 1).as_deref(),
                 Some(
-                    "Turret DPS does not count 1 item with no damage data in Mimir's bundled item data."
+                    "Turret DPS does not count 1 item with no damage data in Vardis's bundled item data."
                         .replace("Turret", label)
                         .as_str()
                 )
@@ -11160,7 +11160,7 @@ mod tests {
             assert_eq!(
                 dps_excluded_line(label, 2).as_deref(),
                 Some(
-                    "Turret DPS does not count 2 items with no damage data in Mimir's bundled item data."
+                    "Turret DPS does not count 2 items with no damage data in Vardis's bundled item data."
                         .replace("Turret", label)
                         .as_str()
                 )
@@ -11195,11 +11195,11 @@ mod tests {
                 "Launcher DPS: 0.0 DPS".to_string(),
                 "Drone DPS: 0.0 DPS".to_string(),
                 "Fighter DPS: 270.0 DPS".to_string(),
-                "Turret DPS does not count 1 item with no damage data in Mimir's bundled item data."
+                "Turret DPS does not count 1 item with no damage data in Vardis's bundled item data."
                     .to_string(),
-                "Launcher DPS does not count 2 items with no damage data in Mimir's bundled item data."
+                "Launcher DPS does not count 2 items with no damage data in Vardis's bundled item data."
                     .to_string(),
-                "Fighter DPS does not count 3 items with no damage data in Mimir's bundled item data."
+                "Fighter DPS does not count 3 items with no damage data in Vardis's bundled item data."
                     .to_string(),
                 "1 fitted weapon has no loaded charge listed, so it is not counted above."
                     .to_string(),
@@ -11228,15 +11228,15 @@ mod tests {
         assert_eq!(FITTINGS_DPS_HEADING, "Damage per second (base values)");
         assert_eq!(
             FITTING_DPS_NO_CATALOGUE,
-            "Damage per second unavailable: Mimir's bundled item data failed to load."
+            "Damage per second unavailable: Vardis's bundled item data failed to load."
         );
         assert_eq!(
             FITTING_DPS_NO_SHIP_DATA,
-            "Damage per second unavailable: Mimir's bundled item data has no damage data for this fitting's ship."
+            "Damage per second unavailable: Vardis's bundled item data has no damage data for this fitting's ship."
         );
         assert_eq!(
             FITTING_DPS_DISCLOSURE,
-            "Base damage per second from Mimir's bundled item data: base charge, drone, and fighter damage per firing cycle, with no skill, implant, ship, module, rig, or subsystem bonuses applied. Turret and launcher damage counts only a loaded charge recorded with its module, listed after the module in imported EFT text or set on the module's item row in a fitting draft, counted exactly as recorded; saved fittings record no loaded charges, and no charge is assumed. Volley is the turret and launcher damage in one firing cycle from those same recorded charges; drone and fighter damage is not in the volley. Turret optimal and falloff ranges are averages of the fitted turrets' base ranges, weighted by each turret's share of the turret volley, and each is shown only when every counted turret has that range in the bundled data. Fitted weapons are treated as online, drones and fighters as launched up to the ship's base drone bandwidth and fighter tubes, and every shot is counted at full damage, with no tracking, missile application, reload time, or flight time applied. No combined damage-per-second total is shown, because any family's damage can be unknown while another's is counted."
+            "Base damage per second from Vardis's bundled item data: base charge, drone, and fighter damage per firing cycle, with no skill, implant, ship, module, rig, or subsystem bonuses applied. Turret and launcher damage counts only a loaded charge recorded with its module, listed after the module in imported EFT text or set on the module's item row in a fitting draft, counted exactly as recorded; saved fittings record no loaded charges, and no charge is assumed. Volley is the turret and launcher damage in one firing cycle from those same recorded charges; drone and fighter damage is not in the volley. Turret optimal and falloff ranges are averages of the fitted turrets' base ranges, weighted by each turret's share of the turret volley, and each is shown only when every counted turret has that range in the bundled data. Fitted weapons are treated as online, drones and fighters as launched up to the ship's base drone bandwidth and fighter tubes, and every shot is counted at full damage, with no tracking, missile application, reload time, or flight time applied. No combined damage-per-second total is shown, because any family's damage can be unknown while another's is counted."
         );
     }
 
@@ -11707,7 +11707,7 @@ mod tests {
         }
         assert_eq!(
             add_refusal_message(EditRefusal::UnknownName),
-            "Could not add: no item in Mimir's bundled data has this exact name."
+            "Could not add: no item in Vardis's bundled data has this exact name."
         );
         assert_eq!(
             quantity_refusal_message(EditRefusal::InvalidQuantity),
@@ -11822,11 +11822,11 @@ mod tests {
         assert_eq!(draft_label(ImportFormat::Dna), "Imported fitting");
         assert_eq!(
             editor_note(ImportFormat::Created),
-            "Edits change only this fitting in Mimir. Nothing is sent to EVE unless you save below. Removing a module also removes its loaded charge. Items can be added only when Mimir's bundled data proves which slot they fit. Set or clear a module's loaded charge on its item row below. A charge can be set only when Mimir's bundled data lists it as a kind that module can be loaded with; the charge's size is not checked."
+            "Edits change only this fitting in Vardis. Nothing is sent to EVE unless you save below. Removing a module also removes its loaded charge. Items can be added only when Vardis's bundled data proves which slot they fit. Set or clear a module's loaded charge on its item row below. A charge can be set only when Vardis's bundled data lists it as a kind that module can be loaded with; the charge's size is not checked."
         );
         assert_eq!(
             editor_note(ImportFormat::Eft),
-            "Edits change only this imported fitting in Mimir. Nothing is sent to EVE unless you save below. Removing a module also removes its loaded charge. Items can be added only when Mimir's bundled data proves which slot they fit. Set or clear a module's loaded charge on its item row below. A charge can be set only when Mimir's bundled data lists it as a kind that module can be loaded with; the charge's size is not checked."
+            "Edits change only this imported fitting in Vardis. Nothing is sent to EVE unless you save below. Removing a module also removes its loaded charge. Items can be added only when Vardis's bundled data proves which slot they fit. Set or clear a module's loaded charge on its item row below. A charge can be set only when Vardis's bundled data lists it as a kind that module can be loaded with; the charge's size is not checked."
         );
         assert_eq!(
             copy_eft_button_label(ImportFormat::Created),
@@ -12322,7 +12322,7 @@ mod tests {
         assert_eq!(draft_label(ImportFormat::Copied), "Copied fitting");
         assert_eq!(
             editor_note(ImportFormat::Copied),
-            "Edits change only this copy in Mimir. The saved fitting in EVE stays as it is. Nothing is sent to EVE unless you save below, and saving adds a new fitting. Removing a module also removes its loaded charge. Items can be added only when Mimir's bundled data proves which slot they fit. Set or clear a module's loaded charge on its item row below. A charge can be set only when Mimir's bundled data lists it as a kind that module can be loaded with; the charge's size is not checked."
+            "Edits change only this copy in Vardis. The saved fitting in EVE stays as it is. Nothing is sent to EVE unless you save below, and saving adds a new fitting. Removing a module also removes its loaded charge. Items can be added only when Vardis's bundled data proves which slot they fit. Set or clear a module's loaded charge on its item row below. A charge can be set only when Vardis's bundled data lists it as a kind that module can be loaded with; the charge's size is not checked."
         );
         assert_eq!(
             copy_eft_button_label(ImportFormat::Copied),
@@ -12399,7 +12399,7 @@ mod tests {
         );
         assert_eq!(
             charge_refusal_message(ChargeRefusal::IncompatibleCharge),
-            "Could not set the charge: Mimir's bundled data does not list this charge as one this module can be loaded with."
+            "Could not set the charge: Vardis's bundled data does not list this charge as one this module can be loaded with."
         );
         for message in [
             charge_refusal_message(ChargeRefusal::UnknownCharge),

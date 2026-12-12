@@ -44,8 +44,9 @@ fn settings_toggle_detaches_and_redock_restores_pane() {
     // Public path: Settings -> Pop-out windows toggle.
     harness::show_view(&mut harness, View::Settings);
     let texts = accesskit_texts(&harness);
+    assert!(any_contains(&texts, "VARDIS"), "missing Vardis wordmark");
     assert!(
-        any_contains(&texts, "Menu-bar tray status: Alidade - "),
+        any_contains(&texts, "Menu-bar tray status: Vardis - "),
         "tray status line renders with a resolved name: {texts:?}"
     );
     harness.get_by_label("Intel in its own window").click();

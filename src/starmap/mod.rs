@@ -594,7 +594,7 @@ mod intel_privacy {
         }
         for agent in transport.seen_agents.lock().unwrap().iter() {
             assert_eq!(agent, EveConfig::USER_AGENT);
-            assert!(agent.starts_with("Alidade/"));
+            assert!(agent.starts_with("Vardis/"));
         }
         assert!(
             !may_fetch_kills(true, false, None, None, NOW),

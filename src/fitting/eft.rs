@@ -109,10 +109,10 @@ impl ImportIssueKind {
     pub fn reason(&self) -> &'static str {
         match self {
             ImportIssueKind::UnknownName => {
-                "no item in Mimir's bundled data has this exact name"
+                "no item in Vardis's bundled data has this exact name"
             }
             ImportIssueKind::AmbiguousName => {
-                "this name matches more than one item in Mimir's bundled data"
+                "this name matches more than one item in Vardis's bundled data"
             }
             ImportIssueKind::BracketedLine => {
                 "bracketed lines other than empty-slot markers are not part of a fitting"
@@ -130,16 +130,16 @@ impl ImportIssueKind {
                 "this item is not a fitted module; drones, fighters, and cargo need a quantity suffix like x5"
             }
             ImportIssueKind::NoSlotForModule => {
-                "Mimir's bundled data does not say which slot this module fits"
+                "Vardis's bundled data does not say which slot this module fits"
             }
             ImportIssueKind::MalformedChargeLine => {
                 "a fitted module line may name one loaded charge, like Module Name, Charge Name"
             }
             ImportIssueKind::UnknownCharge => {
-                "the loaded charge after the comma has no exact match in Mimir's bundled data"
+                "the loaded charge after the comma has no exact match in Vardis's bundled data"
             }
             ImportIssueKind::AmbiguousCharge => {
-                "the loaded charge after the comma matches more than one item in Mimir's bundled data"
+                "the loaded charge after the comma matches more than one item in Vardis's bundled data"
             }
             ImportIssueKind::NotACharge => "the name after the comma is not a charge",
             ImportIssueKind::EmptySegment => {
@@ -152,7 +152,7 @@ impl ImportIssueKind {
                 "the item at the start of this segment is not written as a whole number from 1 to 2,147,483,647"
             }
             ImportIssueKind::UnknownTypeId => {
-                "Mimir's bundled data has no item for this segment"
+                "Vardis's bundled data has no item for this segment"
             }
             ImportIssueKind::InvalidSegmentQuantity => {
                 "the quantity after the semicolon must be a whole number from 1 to 2,147,483,647"
@@ -222,10 +222,10 @@ impl ImportFatal {
                 "Could not import: the first line must look like [Ship name, Fitting name]. Nothing was imported."
             }
             ImportFatal::ShipUnknown => {
-                "Could not import: Mimir's bundled data has no ship with that exact name. Nothing was imported."
+                "Could not import: Vardis's bundled data has no ship with that exact name. Nothing was imported."
             }
             ImportFatal::ShipAmbiguous => {
-                "Could not import: that ship name matches more than one item in Mimir's bundled data. Nothing was imported."
+                "Could not import: that ship name matches more than one item in Vardis's bundled data. Nothing was imported."
             }
             ImportFatal::ShipNotShip => {
                 "Could not import: the first name in the header is not a ship. Nothing was imported."
@@ -234,10 +234,10 @@ impl ImportFatal {
                 "Could not import: paste an EFT block starting with [Ship name, Fitting name], or a single-line DNA fitting link. Nothing was imported."
             }
             ImportFatal::DnaShipUnknown => {
-                "Could not import: Mimir's bundled data has no ship for this DNA link. Nothing was imported."
+                "Could not import: Vardis's bundled data has no ship for this DNA link. Nothing was imported."
             }
             ImportFatal::DnaShipNotShip => {
-                "Could not import: this DNA link does not start with a ship in Mimir's bundled data. Nothing was imported."
+                "Could not import: this DNA link does not start with a ship in Vardis's bundled data. Nothing was imported."
             }
             ImportFatal::DnaTooManySegments => {
                 "That DNA link has too many segments to import (limit 1,000 segments). Nothing was imported."
@@ -1276,11 +1276,11 @@ mod tests {
     fn reasons_and_fatal_messages_are_exact() {
         assert_eq!(
             ImportIssueKind::UnknownName.reason(),
-            "no item in Mimir's bundled data has this exact name"
+            "no item in Vardis's bundled data has this exact name"
         );
         assert_eq!(
             ImportIssueKind::AmbiguousName.reason(),
-            "this name matches more than one item in Mimir's bundled data"
+            "this name matches more than one item in Vardis's bundled data"
         );
         assert_eq!(
             ImportIssueKind::BracketedLine.reason(),
@@ -1304,7 +1304,7 @@ mod tests {
         );
         assert_eq!(
             ImportIssueKind::NoSlotForModule.reason(),
-            "Mimir's bundled data does not say which slot this module fits"
+            "Vardis's bundled data does not say which slot this module fits"
         );
         assert_eq!(
             ImportIssueKind::MalformedChargeLine.reason(),
@@ -1312,11 +1312,11 @@ mod tests {
         );
         assert_eq!(
             ImportIssueKind::UnknownCharge.reason(),
-            "the loaded charge after the comma has no exact match in Mimir's bundled data"
+            "the loaded charge after the comma has no exact match in Vardis's bundled data"
         );
         assert_eq!(
             ImportIssueKind::AmbiguousCharge.reason(),
-            "the loaded charge after the comma matches more than one item in Mimir's bundled data"
+            "the loaded charge after the comma matches more than one item in Vardis's bundled data"
         );
         assert_eq!(
             ImportIssueKind::NotACharge.reason(),
@@ -1340,11 +1340,11 @@ mod tests {
         );
         assert_eq!(
             ImportFatal::ShipUnknown.message(),
-            "Could not import: Mimir's bundled data has no ship with that exact name. Nothing was imported."
+            "Could not import: Vardis's bundled data has no ship with that exact name. Nothing was imported."
         );
         assert_eq!(
             ImportFatal::ShipAmbiguous.message(),
-            "Could not import: that ship name matches more than one item in Mimir's bundled data. Nothing was imported."
+            "Could not import: that ship name matches more than one item in Vardis's bundled data. Nothing was imported."
         );
         assert_eq!(
             ImportFatal::ShipNotShip.message(),

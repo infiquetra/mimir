@@ -4,8 +4,8 @@
 //! are never logged.
 
 use std::collections::BTreeMap;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -86,7 +86,7 @@ impl StoredTokens {
         response: &TokenResponse,
         claims: &JwtClaims,
     ) -> Self {
-        tracing::debug!("[AUTH] building StoredTokens character_id={}", character_id);
+        tracing::debug!("[AUTH] building stored tokens from verified claims");
         Self {
             character_id,
             access: AccessToken(response.access_token.clone()),
@@ -100,10 +100,7 @@ impl StoredTokens {
     /// old one if a response ever omits the field. Expiry comes from
     /// the verified claims.
     pub fn apply_refresh(&mut self, response: &TokenResponse, claims: &JwtClaims) {
-        tracing::debug!(
-            "[AUTH] applying refreshed tokens character_id={}",
-            self.character_id
-        );
+        tracing::debug!("[AUTH] applying refreshed tokens");
         self.access = AccessToken(response.access_token.clone());
         if !response.refresh_token.is_empty() {
             self.refresh = RefreshToken(response.refresh_token.clone());
@@ -151,6 +148,7 @@ impl TokenPayload {
 
 pub struct TokenStore {
     pub fallback_path: PathBuf,
+    legacy_fallback_path: Option<PathBuf>,
     use_keyring: bool,
     store_lock: Mutex<()>,
 }
@@ -164,6 +162,7 @@ impl TokenStore {
         );
         Self {
             fallback_path,
+            legacy_fallback_path: None,
             use_keyring: true,
             store_lock: Mutex::new(()),
         }
@@ -177,9 +176,18 @@ impl TokenStore {
         );
         Self {
             fallback_path,
+            legacy_fallback_path: None,
             use_keyring: false,
             store_lock: Mutex::new(()),
         }
+    }
+
+    pub fn with_legacy_dir(mut self, dir: PathBuf) -> Self {
+        let legacy = dir.join(EveConfig::TOKEN_FILE_FILENAME);
+        if legacy != self.fallback_path {
+            self.legacy_fallback_path = Some(legacy);
+        }
+        self
     }
 
     pub fn keyring_service() -> &'static str {
@@ -191,10 +199,7 @@ impl TokenStore {
     }
 
     pub fn save(&self, tokens: &StoredTokens) -> AppResult<()> {
-        tracing::debug!(
-            "[AUTH] TokenStore::save character_id={}",
-            tokens.character_id
-        );
+        tracing::debug!("[AUTH] saving tokens");
         let _guard = self
             .store_lock
             .lock()
@@ -204,48 +209,40 @@ impl TokenStore {
 
     fn save_locked(&self, tokens: &StoredTokens) -> AppResult<()> {
         let payload = TokenPayload::from(tokens);
-        let text = serde_json::to_string(&payload)?;
-        if self.use_keyring {
-            match keyring::Entry::new(
-                Self::keyring_service(),
-                &Self::keyring_user(tokens.character_id),
-            ) {
-                Ok(entry) => match entry.set_password(&text) {
-                    Ok(()) => {
-                        tracing::info!(
-                            "[AUTH] tokens saved to keyring character_id={}",
-                            tokens.character_id
-                        );
-                        // Remove any older fallback entry so plaintext tokens never
-                        // linger or shadow newer rotations if keyring later fails.
-                        let _ = self.remove_from_file_locked(tokens.character_id);
-                        return Ok(());
-                    }
-                    Err(e) => {
-                        tracing::warn!("[AUTH] keyring save failed, using file fallback: {}", e);
-                    }
-                },
-                Err(e) => {
-                    tracing::warn!("[AUTH] keyring unavailable, using file fallback: {}", e);
-                }
+        let id = tokens.character_id;
+        let entry = self.entry(Self::keyring_service(), id);
+        if let Some(entry) = &entry {
+            if entry
+                .set_password(&serde_json::to_string(&payload)?)
+                .is_ok()
+            {
+                tracing::info!("[AUTH] tokens saved to Vardis keyring");
+                // Do not remove the rollback copy during a save or refresh.
+                let _ = Self::remove_from_file(&self.fallback_path, id, false);
+                return Ok(());
             }
+            tracing::warn!("[AUTH] keyring save failed, using file fallback");
         }
-        self.save_to_file_locked(tokens.character_id, &payload)?;
-        if self.use_keyring {
-            if let Ok(entry) = keyring::Entry::new(
-                Self::keyring_service(),
-                &Self::keyring_user(tokens.character_id),
-            ) {
-                // Best-effort purge of stale keyring secret after rotated token landed
-                // in the fallback file so the next load cannot return the old token.
-                let _ = entry.delete_credential();
-            }
+        let mut map = Self::read_file_map(&self.fallback_path, true)?;
+        map.insert(id.to_string(), payload);
+        write_private_file(&self.fallback_path, &serde_json::to_string_pretty(&map)?)?;
+        tracing::info!("[AUTH] tokens saved to private Vardis fallback");
+        if let Some(entry) = entry {
+            // Purge a stale primary entry only after the rotation is durable.
+            let _ = entry.delete_credential();
         }
         Ok(())
     }
 
+    fn entry(&self, service: &str, character_id: i64) -> Option<std::sync::Arc<keyring::Entry>> {
+        if !self.use_keyring {
+            return None;
+        }
+        crate::auth::keyring_entry(service, &Self::keyring_user(character_id)).ok()
+    }
+
     pub fn load(&self, character_id: i64) -> AppResult<Option<StoredTokens>> {
-        tracing::debug!("[AUTH] TokenStore::load character_id={}", character_id);
+        tracing::debug!("[AUTH] loading tokens");
         let _guard = self
             .store_lock
             .lock()
@@ -261,10 +258,7 @@ impl TokenStore {
         expected_access: &str,
         expected_refresh: &str,
     ) -> AppResult<RefreshSaveResult> {
-        tracing::debug!(
-            "[AUTH] TokenStore::save_refreshed character_id={}",
-            tokens.character_id
-        );
+        tracing::debug!("[AUTH] checking credentials before saving a refresh");
         let _guard = self
             .store_lock
             .lock()
@@ -283,206 +277,171 @@ impl TokenStore {
     }
 
     fn load_locked(&self, character_id: i64) -> AppResult<Option<StoredTokens>> {
-        let mut keyring_tokens = None;
-        if self.use_keyring {
-            if let Ok(entry) =
-                keyring::Entry::new(Self::keyring_service(), &Self::keyring_user(character_id))
-            {
-                match entry.get_password() {
-                    Ok(text) => {
-                        if let Ok(payload) = serde_json::from_str::<TokenPayload>(&text) {
-                            tracing::debug!(
-                                "[AUTH] tokens loaded from keyring character_id={}",
-                                character_id
-                            );
-                            keyring_tokens = Some(payload.into_stored(character_id));
-                        } else {
-                            tracing::warn!(
-                                "[AUTH] keyring payload undecodable character_id={}",
-                                character_id
-                            );
-                        }
-                    }
-                    Err(keyring::Error::NoEntry) => {}
-                    Err(e) => {
-                        tracing::warn!("[AUTH] keyring load failed, trying file fallback: {}", e);
-                    }
-                }
-            }
+        let primary = self.load_service(
+            character_id,
+            Self::keyring_service(),
+            Some(&self.fallback_path),
+        )?;
+        if primary.is_some() {
+            return Ok(primary);
         }
-        let file_tokens = match self.load_from_file_locked(character_id) {
-            Ok(tokens) => tokens,
-            Err(AppError::Json(e)) => {
-                tracing::warn!(
-                    "[AUTH] ignoring corrupt fallback token file on load character_id={} error={}",
-                    character_id,
-                    e
-                );
-                None
-            }
-            Err(e) if keyring_tokens.is_some() => {
-                tracing::warn!(
-                    "[AUTH] ignoring unreadable fallback file while keyring succeeded: {}",
-                    e
-                );
+        tracing::debug!("[AUTH] checking legacy credentials");
+        self.load_service(
+            character_id,
+            EveConfig::LEGACY_KEYRING_SERVICE,
+            self.legacy_fallback_path.as_deref(),
+        )
+    }
+
+    /// Compare expiry within one service only. An old login must never
+    /// outrank a Vardis refresh, even if the old expiry is further out.
+    fn load_service(
+        &self,
+        id: i64,
+        service: &str,
+        path: Option<&Path>,
+    ) -> AppResult<Option<StoredTokens>> {
+        let entry = self.entry(service, id);
+        let keyring_tokens = entry
+            .as_ref()
+            .and_then(|e| e.get_password().ok())
+            .and_then(|text| serde_json::from_str::<TokenPayload>(&text).ok())
+            .map(|payload| payload.into_stored(id));
+        let Some(path) = path else {
+            return Ok(keyring_tokens);
+        };
+        let file_tokens = match Self::read_file_map(path, true) {
+            Ok(mut map) => map.remove(&id.to_string()).map(|p| p.into_stored(id)),
+            Err(_) if keyring_tokens.is_some() => {
+                tracing::warn!("[AUTH] ignoring unreadable fallback while keyring succeeded");
                 None
             }
             Err(e) => return Err(e),
         };
-        let had_keyring = keyring_tokens.is_some();
-        let had_file = file_tokens.is_some();
-        match select_fresher_tokens(keyring_tokens, file_tokens) {
-            Some((winner, true)) => {
-                if had_file {
-                    let _ = self.remove_from_file_locked(character_id);
-                }
-                Ok(Some(winner))
+        let both = keyring_tokens.is_some() && file_tokens.is_some();
+        let Some((winner, from_keyring)) = select_fresher_tokens(keyring_tokens, file_tokens)
+        else {
+            return Ok(None);
+        };
+        if both && service == Self::keyring_service() {
+            if from_keyring {
+                let _ = Self::remove_from_file(path, id, false);
+            } else if let Some(entry) = entry {
+                let _ = entry.delete_credential();
             }
-            Some((winner, false)) => {
-                if had_keyring && self.use_keyring {
-                    if let Ok(entry) = keyring::Entry::new(
-                        Self::keyring_service(),
-                        &Self::keyring_user(character_id),
-                    ) {
-                        let _ = entry.delete_credential();
-                    }
-                }
-                Ok(Some(winner))
-            }
-            None => Ok(None),
         }
+        Ok(Some(winner))
     }
 
     pub fn delete(&self, character_id: i64) -> AppResult<()> {
-        tracing::debug!("[AUTH] TokenStore::delete character_id={}", character_id);
+        tracing::debug!("[AUTH] explicitly removing current and legacy credentials");
         let _guard = self
             .store_lock
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        if self.use_keyring {
-            if let Ok(entry) =
-                keyring::Entry::new(Self::keyring_service(), &Self::keyring_user(character_id))
-            {
+        // Sign-out must try every copy, even if an earlier one is inaccessible.
+        let mut first_error = None;
+        for (service, path) in [
+            (
+                EveConfig::LEGACY_KEYRING_SERVICE,
+                self.legacy_fallback_path.as_deref(),
+            ),
+            (Self::keyring_service(), Some(self.fallback_path.as_path())),
+        ] {
+            if let Some(entry) = self.entry(service, character_id) {
                 match entry.delete_credential() {
-                    Ok(()) => tracing::info!(
-                        "[AUTH] tokens deleted from keyring character_id={}",
-                        character_id
-                    ),
-                    Err(keyring::Error::NoEntry) => {}
-                    Err(e) => tracing::warn!("[AUTH] keyring delete failed: {}", e),
+                    Ok(()) | Err(keyring::Error::NoEntry) => {}
+                    Err(_) => {
+                        first_error.get_or_insert_with(|| {
+                            AppError::Message("Could not remove keyring credentials".into())
+                        });
+                    }
+                }
+            }
+            if let Some(path) = path {
+                let primary = service == Self::keyring_service();
+                match Self::remove_from_file(path, character_id, primary) {
+                    Ok(()) => {}
+                    Err(AppError::Json(_)) if !primary => {
+                        // Reads already ignore malformed data. Preserve the legacy file.
+                        tracing::debug!("[AUTH] leaving corrupt legacy token file untouched");
+                    }
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                    }
                 }
             }
         }
-        match self.read_file_map() {
-            Ok(mut map) => {
-                if map.remove(&character_id.to_string()).is_some() {
-                    self.write_file_map(&map)?;
-                    tracing::info!(
-                        "[AUTH] tokens deleted from fallback file character_id={}",
-                        character_id
-                    );
-                }
-            }
-            Err(AppError::Json(e)) => {
-                tracing::warn!(
-                    "[AUTH] clearing corrupt fallback token file during delete character_id={} error={}",
-                    character_id,
-                    e
-                );
-                self.write_file_map(&BTreeMap::new())?;
-            }
-            Err(e) => return Err(e),
+        if let Some(error) = first_error {
+            tracing::warn!("[AUTH] could not remove all stored credentials");
+            return Err(error);
         }
         Ok(())
     }
 
-    /// Character IDs present in the fallback file. Keyring entries cannot be
-    /// enumerated portably, so keyring-only installs report via `load`.
+    /// Keyring entries cannot be enumerated portably. Include both files.
     pub fn file_character_ids(&self) -> AppResult<Vec<i64>> {
         tracing::debug!("[AUTH] TokenStore::file_character_ids");
         let _guard = self
             .store_lock
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        let map = self.read_file_map()?;
-        let mut ids: Vec<i64> = map.keys().filter_map(|k| k.parse::<i64>().ok()).collect();
+        let mut ids = Vec::new();
+        for path in std::iter::once(&self.fallback_path).chain(&self.legacy_fallback_path) {
+            ids.extend(
+                Self::read_file_map(path, false)?
+                    .keys()
+                    .filter_map(|k| k.parse::<i64>().ok()),
+            );
+        }
         ids.sort_unstable();
+        ids.dedup();
         Ok(ids)
     }
 
-    fn save_to_file_locked(&self, character_id: i64, payload: &TokenPayload) -> AppResult<()> {
-        let mut map = self.read_file_map_lossy()?;
-        map.insert(character_id.to_string(), payload.clone());
-        self.write_file_map(&map)?;
-        tracing::info!(
-            "[AUTH] tokens saved to fallback file character_id={}",
-            character_id
-        );
-        Ok(())
-    }
-
-    fn remove_from_file_locked(&self, character_id: i64) -> AppResult<()> {
-        if !self.fallback_path.exists() {
-            return Ok(());
-        }
-        let mut map = self.read_file_map_lossy()?;
-        if map.remove(&character_id.to_string()).is_some() {
-            self.write_file_map(&map)?;
+    fn remove_from_file(path: &Path, id: i64, reset_corrupt: bool) -> AppResult<()> {
+        let mut map = match Self::read_file_map(path, false) {
+            Ok(map) => map,
+            Err(AppError::Json(_)) if reset_corrupt => return write_private_file(path, "{}"),
+            Err(e) => return Err(e),
+        };
+        if map.remove(&id.to_string()).is_some() {
+            write_private_file(path, &serde_json::to_string_pretty(&map)?)?;
         }
         Ok(())
     }
 
-    fn load_from_file_locked(&self, character_id: i64) -> AppResult<Option<StoredTokens>> {
-        let map = self.read_file_map()?;
-        Ok(map
-            .get(&character_id.to_string())
-            .cloned()
-            .map(|p| p.into_stored(character_id)))
-    }
-
-    fn read_file_map(&self) -> AppResult<BTreeMap<String, TokenPayload>> {
-        if !self.fallback_path.exists() {
+    fn read_file_map(
+        path: &Path,
+        tolerate_corrupt: bool,
+    ) -> AppResult<BTreeMap<String, TokenPayload>> {
+        if !crate::storage::private_file_exists(path)? {
             return Ok(BTreeMap::new());
         }
-        let text = std::fs::read_to_string(&self.fallback_path)?;
-        if text.trim().is_empty() {
-            return Ok(BTreeMap::new());
+        let mut file = std::fs::File::open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let opened = file.metadata()?;
+            let current = path.symlink_metadata()?;
+            if !current.is_file() || current.dev() != opened.dev() || current.ino() != opened.ino()
+            {
+                return Err(io::Error::other("token file changed while opening").into());
+            }
         }
-        serde_json::from_str(&text).map_err(|e| {
-            tracing::warn!("[AUTH] fallback token file undecodable: {}", e);
-            AppError::from(e)
-        })
-    }
-
-    fn read_file_map_lossy(&self) -> AppResult<BTreeMap<String, TokenPayload>> {
-        if !self.fallback_path.exists() {
-            return Ok(BTreeMap::new());
-        }
-        let text = std::fs::read_to_string(&self.fallback_path)?;
+        let mut text = String::new();
+        file.read_to_string(&mut text)?;
         if text.trim().is_empty() {
             return Ok(BTreeMap::new());
         }
         match serde_json::from_str(&text) {
             Ok(map) => Ok(map),
-            Err(e) => {
-                tracing::warn!(
-                    "[AUTH] fallback token file corrupt; resetting fallback store error={}",
-                    e
-                );
+            Err(_) if tolerate_corrupt => {
+                tracing::warn!("[AUTH] ignoring corrupt fallback token file");
                 Ok(BTreeMap::new())
             }
+            Err(e) => Err(e.into()),
         }
-    }
-
-    fn write_file_map(&self, map: &BTreeMap<String, TokenPayload>) -> AppResult<()> {
-        if let Some(parent) = self.fallback_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        let text = serde_json::to_string_pretty(map)?;
-        write_private_file(&self.fallback_path, &text)?;
-        Ok(())
     }
 }
 
@@ -509,53 +468,19 @@ fn select_fresher_tokens(
 /// Atomically write with owner-only permissions (0600 on Unix) via a unique
 /// sibling temp file and rename so concurrent crashes never leave a truncated file.
 fn write_private_file(path: &Path, contents: &str) -> AppResult<()> {
-    use std::io::Write;
-    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let base_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("tokens");
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".{}.{}.{}.tmp", base_name, std::process::id(), seq));
-
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-
-    let write_res = (|| -> AppResult<()> {
-        let mut file = options.open(&tmp_path)?;
+    crate::storage::private_file_exists(path)?;
+    let tmp = path.with_file_name(format!(".tokens-{:032x}.tmp", rand::random::<u128>()));
+    let mut file = crate::storage::create_private_file(&tmp)?;
+    let result = (|| -> io::Result<()> {
         file.write_all(contents.as_bytes())?;
         file.sync_all()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
-        }
-        Ok(())
+        drop(file);
+        std::fs::rename(&tmp, path)
     })();
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    if let Err(e) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e.into());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
+    Ok(result?)
 }
 
 #[cfg(test)]
@@ -569,6 +494,138 @@ mod tests {
             refresh: RefreshToken("secret-refresh-value".to_string()),
             expires_at_unix: 4_000_000_000,
         }
+    }
+
+    #[test]
+    fn delete_clears_active_credentials_despite_corrupt_legacy_file() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("mimir");
+        let store = TokenStore::new(root.path().join("vardis")).with_legacy_dir(legacy.clone());
+        let old_path = legacy.join("tokens.json");
+        let corrupt = "{corrupt legacy json";
+        write_private_file(&old_path, corrupt).unwrap();
+        store.save(&sample(42)).unwrap();
+        let file = TokenStore::file_only(store.fallback_path.clone());
+        file.save(&sample(42)).unwrap();
+        let entry = store.entry(TokenStore::keyring_service(), 42).unwrap();
+        assert!(entry.get_password().is_ok());
+
+        let result = store.delete(42);
+        assert!(matches!(entry.get_password(), Err(keyring::Error::NoEntry)));
+        assert!(file.load(42).unwrap().is_none());
+        assert!(store.load(42).unwrap().is_none());
+        assert_eq!(std::fs::read_to_string(old_path).unwrap(), corrupt);
+        result.unwrap();
+    }
+
+    #[test]
+    fn delete_clears_active_file_despite_primary_keyring_error() {
+        let root = tempfile::tempdir().unwrap();
+        let store = TokenStore::new(root.path().join("vardis"));
+        let file = TokenStore::file_only(store.fallback_path.clone());
+        file.save(&sample(42)).unwrap();
+        file.save(&sample(43)).unwrap();
+        let entry = store.entry(TokenStore::keyring_service(), 42).unwrap();
+        entry
+            .get_credential()
+            .downcast_ref::<keyring::mock::MockCredential>()
+            .unwrap()
+            .set_error(keyring::Error::NoStorageAccess("denied".into()));
+
+        assert!(matches!(store.delete(42), Err(AppError::Message(_))));
+        assert!(file.load(42).unwrap().is_none());
+        assert_eq!(file.load(43).unwrap(), Some(sample(43)));
+    }
+
+    #[test]
+    fn delete_returns_first_error_after_attempting_all_locations() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("mimir");
+        let store = TokenStore::new(root.path().join("vardis")).with_legacy_dir(legacy.clone());
+        let old = store.entry(EveConfig::LEGACY_KEYRING_SERVICE, 42).unwrap();
+        old.get_credential()
+            .downcast_ref::<keyring::mock::MockCredential>()
+            .unwrap()
+            .set_error(keyring::Error::NoStorageAccess("denied".into()));
+        let old_file = TokenStore::file_only(legacy.join("tokens.json"));
+        old_file.save(&sample(42)).unwrap();
+        store.save(&sample(42)).unwrap();
+        // A directory in the primary file's place produces a second, distinct error.
+        std::fs::create_dir_all(&store.fallback_path).unwrap();
+
+        assert!(matches!(store.delete(42), Err(AppError::Message(_))));
+        assert!(old_file.load(42).unwrap().is_none());
+        let active = store.entry(TokenStore::keyring_service(), 42).unwrap();
+        assert!(matches!(
+            active.get_password(),
+            Err(keyring::Error::NoEntry)
+        ));
+    }
+
+    #[test]
+    fn keyring_and_fallback_read_legacy_mimir_service_seamlessly() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("mimir");
+        let primary = root.path().join("vardis");
+        let store = TokenStore::new(primary.clone()).with_legacy_dir(legacy.clone());
+        let old_entry = crate::auth::keyring_entry("mimir", "7").unwrap();
+        let new_entry = crate::auth::keyring_entry("vardis", "7").unwrap();
+        let original = serde_json::to_string(&TokenPayload::from(&sample(7))).unwrap();
+        old_entry.set_password(&original).unwrap();
+        let old_file = TokenStore::file_only(legacy.join("tokens.json"));
+        old_file.save(&sample(8)).unwrap();
+        old_file.save(&sample(9)).unwrap();
+        let bytes = std::fs::read(&old_file.fallback_path).unwrap();
+        assert_eq!(store.load(7).unwrap(), Some(sample(7)));
+        assert_eq!(store.load(8).unwrap(), Some(sample(8)));
+        assert!(!primary.exists());
+        let mut rotated = sample(7);
+        rotated.refresh = RefreshToken("rotated-fixture".into());
+        rotated.expires_at_unix -= 1;
+        assert_eq!(
+            store
+                .save_refreshed(
+                    &rotated,
+                    sample(7).access.as_str(),
+                    sample(7).refresh.as_str()
+                )
+                .unwrap(),
+            RefreshSaveResult::Saved
+        );
+        assert_eq!(store.load(7).unwrap(), Some(rotated));
+        assert!(new_entry.get_password().is_ok());
+        assert_eq!(old_entry.get_password().unwrap(), original);
+        let files = TokenStore::file_only(primary.join("tokens.json")).with_legacy_dir(legacy);
+        let mut newer = sample(8);
+        newer.refresh = RefreshToken("updated-file".into());
+        files.save(&newer).unwrap();
+        assert_eq!(store.load(8).unwrap(), Some(newer));
+        assert_eq!(files.file_character_ids().unwrap(), [8, 9]);
+        assert_eq!(std::fs::read(&old_file.fallback_path).unwrap(), bytes);
+        store.delete(7).unwrap();
+        store.delete(8).unwrap();
+        assert!(store.load(7).unwrap().is_none());
+        assert!(store.load(8).unwrap().is_none());
+        assert_eq!(store.load(9).unwrap(), Some(sample(9)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fallback_rejects_symlinks_for_reads_and_writes() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join("other");
+        let file = dir.path().join("tokens.json");
+        std::fs::write(&other, b"{}").unwrap();
+        symlink(&other, &file).unwrap();
+        let store = TokenStore::file_only(file);
+        assert!(store.load(7).is_err());
+        assert!(store.save(&sample(7)).is_err());
+        assert_eq!(std::fs::read(&other).unwrap(), b"{}");
+        symlink(dir.path(), dir.path().join("link")).unwrap();
+        let nested = TokenStore::file_only(dir.path().join("link/other"));
+        assert!(nested.save(&sample(7)).is_err());
+        assert_eq!(std::fs::read(&other).unwrap(), b"{}");
     }
 
     #[test]

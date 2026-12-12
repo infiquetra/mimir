@@ -103,7 +103,7 @@ impl ChargeRefusal {
             ChargeRefusal::AmbiguousCharge => ImportIssueKind::AmbiguousCharge.reason(),
             ChargeRefusal::NotACharge => ImportIssueKind::NotACharge.reason(),
             ChargeRefusal::IncompatibleCharge => {
-                "Mimir's bundled data does not list this charge as one this module can be loaded with"
+                "Vardis's bundled data does not list this charge as one this module can be loaded with"
             }
         }
     }

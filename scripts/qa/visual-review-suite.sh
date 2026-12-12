@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the four reference twins and evaluate each Alidade demo view on the guest.
+# Build the four reference twins and evaluate each Vardis demo view on the guest.
 set +x
 set -euo pipefail
 
@@ -97,7 +97,7 @@ done
 if [[ -z "$app" ]]; then
     bundle="$captures/bundle"
     run scripts/bundle-macos.sh --no-install --out-dir "$bundle"
-    app="$bundle/Alidade.app"
+    app="$bundle/Vardis.app"
 fi
 
 shadow_review() (
@@ -119,12 +119,13 @@ record_failure() {
 }
 for view in "${views[@]}"; do
     ref="$(reference_view "$view")"
-    run scripts/qa/utm-smoke.sh --host macos-test-03 --view "$view" --window-size 1440x900 \
+    run scripts/qa/utm-smoke.sh --view "$view" --window-size 1440x900 \
         --app "$app" --out-dir "$captures" --git-sha "$sha" --git-branch "$branch"
     candidate="$captures/$view-1440x900"
     args=(--view "$view" --reference "$refs/$ref.png" --candidate "$candidate.png"
         --twin "$refs/$ref-twin.json" --tokens "$refs/tokens.json" --capture-meta "$candidate.capture.json")
     if [[ -f "$captures/$view-bounds.json" ]]; then args+=(--bounds "$captures/$view-bounds.json"); fi
+    # Retain the existing credential profile name in ai-keys.
     run ai-keys run alidade -- python3 "$review" evaluate "${args[@]}" \
         --provider liquid --model d1.2-ultra --out-root "$primary" --ledger-dir "$primary/_ledger" || record_failure "$?"
     if [[ "$shadow" == 1 ]]; then shadow_review "${args[@]}" || record_failure "$?"; fi

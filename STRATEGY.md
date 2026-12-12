@@ -1,13 +1,13 @@
 ---
-name: Alidade
+name: Vardis
 repository: infiquetra/mimir
 context_library: infiquetra/mimir-context-library
-last_updated: 2026-11-27
+last_updated: 2026-12-12
 ---
 
-# Alidade Strategy
+# Vardis Strategy
 
-> **Brand & Repository Note:** **Alidade** (named for the precision sighting arm of an astrolabe used to take star bearings) is the product name for our native Rust EVE Online astrometric, industrial, and fitting companion. Repository slugs remain `infiquetra/mimir` and `infiquetra/mimir-context-library` on GitHub Project #16 for Git and SDLC routing stability.
+**Vardis** (pronounced **VAR-dis**) is the desktop companion for EVE Online. The executable is `vardis` and the macOS bundle is `Vardis.app`. The Rust library remains `mimir`. GitHub Project #16 continues to track `infiquetra/mimir` and `infiquetra/mimir-context-library`.
 
 ## Target problem
 
@@ -15,7 +15,7 @@ EVE Online players—especially on macOS—face a fragmented, Windows-centric co
 
 ## Guiding approach
 
-Build **Alidade** as a fast, offline-capable native Rust desktop instrument (`egui 0.37` + `eframe` on `wgpu` Metal, Rerun-style `DesignTokens`, and `egui_tiles` multi-viewport docking) that replaces spreadsheet tables with **spatial, flow, and polar visualizations** (`egui_wgpu::CallbackTrait` 120 fps 2D/3D star maps, WGSL polar application envelopes, radial fitting wheels, and Sankey-DAG industry/PI pipelines) and **solver-backed AI copilots** (routing cleanly across local Home Lab, Ollama, and Colab OpenAI-compatible endpoints plus OS keyring BYOK cloud providers, grounded in live ESI, `SDE over HTTP`, and real-time local EVE client log + clipboard telemetry).
+Build **Vardis** as a fast, offline-capable native Rust desktop instrument (`egui 0.37` + `eframe` on `wgpu` Metal, Rerun-style `DesignTokens`, and `egui_tiles` multi-viewport docking) that replaces spreadsheet tables with **spatial, flow, and polar visualizations** (`egui_wgpu::CallbackTrait` 120 fps 2D/3D star maps, WGSL polar application envelopes, radial fitting wheels, and Sankey-DAG industry/PI pipelines) and **solver-backed AI copilots** (routing cleanly across local Home Lab, Ollama, and Colab OpenAI-compatible endpoints plus OS keyring BYOK cloud providers, grounded in live ESI, `SDE over HTTP`, and real-time local EVE client log + clipboard telemetry).
 
 ## Primary persona
 
@@ -30,7 +30,7 @@ Multi-character EVE Online players on macOS (with Linux and Windows secondary su
 
 ## Investment tracks (Objectives on Project #16)
 
-1. **`ui-foundation-and-tooling`** — Upgrade `egui`/`eframe` `0.29 -> 0.37` on `wgpu` (Metal), rebrand UI/bundle to `Alidade.app`, land Rerun-inspired `DesignTokens` + `egui_tiles` workspace gated by HTML/Canvas prototypes, maintain multi-agent UI/wgpu/UTM skills (Muse, Claude, Codex, OpenCode, Gemini), and enforce `egui_kittest` + UTM visual QA.
+1. **`ui-foundation-and-tooling`** — Upgrade `egui`/`eframe` `0.29 -> 0.37` on `wgpu` (Metal), rebrand UI/bundle to `Vardis.app`, land Rerun-inspired `DesignTokens` + `egui_tiles` workspace gated by HTML/Canvas prototypes, maintain multi-agent UI/wgpu/UTM skills (Muse, Claude, Codex, OpenCode, Gemini), and enforce `egui_kittest` + UTM visual QA.
 2. **`sde-http-and-log-daemon`** — Replace compiled static JSON extracts with dynamic CCP `SDE over HTTP` + pure OpenAPI sync, add real-time macOS `FSEvents` watching of local EVE Gamelogs/Chatlogs and clipboard watcher, and ship multi-viewport pop-outs + macOS menu-bar tray notifications.
 3. **`visual-fitting-and-aar`** — Replace text-heavy fitting blocks with a radial fitting wheel, 120 fps WGSL polar application & angular-velocity heatmaps, capacitor/tank curves, "Fit From My Hangar" spare-parts solver, and the revived AI Engagement AAR + synchronized timeline scrubber.
 4. **`pantry-and-industry-dag`** — Deliver cross-character/cross-structure Pantry stockpile readiness, net-realized-ISK idle-stockpile liquidation routing, and `petgraph` + `dagre` + `egui-snarl` + `kurbo`/`lyon` Sankey-DAG manufacturing, reaction, invention, and Planetary Industry stall pipelines.

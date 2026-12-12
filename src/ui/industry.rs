@@ -51,7 +51,7 @@ pub const INVENTION_CALCULATOR_INPUT_GUIDANCE: &str =
     "Enter a base probability above 0 and at most 1 (for example 0.30 for 30%), skill levels from 1 to 5, and a decryptor multiplier above 0, to see the result.";
 pub const INVENTION_CALCULATOR_NO_RESULT_GUIDANCE: &str =
     "No result: the entered values are too large to calculate with.";
-pub const INVENTION_CALCULATOR_DISCLOSURE: &str = "Estimate using only the base probability, skill levels, and decryptor multiplier you entered. The starting values (base probability 0.30, each skill level 4, decryptor multiplier 1.0) are starting values to replace with your own: Mimir does not read the base probability from any blueprint, the skill levels from your character, or the multiplier from any decryptor you own. The decryptor choices in the retired app were None x1.0, Symmetry x1.1, Process x1.2, Parity x1.8, and Optimized x0.6; type the multiplier for the decryptor you mean. The chance is capped at 100%. Figures are rounded only for display, so these numbers can differ from EVE.";
+pub const INVENTION_CALCULATOR_DISCLOSURE: &str = "Estimate using only the base probability, skill levels, and decryptor multiplier you entered. The starting values (base probability 0.30, each skill level 4, decryptor multiplier 1.0) are starting values to replace with your own: Vardis does not read the base probability from any blueprint, the skill levels from your character, or the multiplier from any decryptor you own. The decryptor choices in the retired app were None x1.0, Symmetry x1.1, Process x1.2, Parity x1.8, and Optimized x0.6; type the multiplier for the decryptor you mean. The chance is capped at 100%. Figures are rounded only for display, so these numbers can differ from EVE.";
 
 pub const REACTION_CALCULATOR_HEADING: &str = "Reaction Calculator";
 pub const REACTION_CALCULATOR_INPUT_LABELS: [&str; 3] = [
@@ -61,24 +61,24 @@ pub const REACTION_CALCULATOR_INPUT_LABELS: [&str; 3] = [
 ];
 pub const REACTION_CHOICE_RENDER_MAX: usize = 100;
 pub const REACTION_CALCULATOR_NO_INDUSTRY_DATA: &str =
-    "Reaction calculator unavailable: Mimir's bundled industry data failed to load.";
+    "Reaction calculator unavailable: Vardis's bundled industry data failed to load.";
 pub const REACTION_CALCULATOR_NO_ITEM_DATA: &str =
-    "Reaction calculator unavailable: Mimir's bundled item data failed to load.";
+    "Reaction calculator unavailable: Vardis's bundled item data failed to load.";
 pub const REACTION_CALCULATOR_CHOOSE_GUIDANCE: &str =
     "Choose a reaction above to see its materials.";
 pub const REACTION_CALCULATOR_NO_MATCH: &str = "No reactions match the search.";
 pub const REACTION_CALCULATOR_INPUT_GUIDANCE: &str = "Enter runs of at least 1 and a facility material bonus percent of at least 0 and below 100, to see the result.";
 pub const REACTION_CALCULATOR_NO_RESULT_GUIDANCE: &str =
     "No result: the entered values are too large to calculate with.";
-pub const REACTION_CALCULATOR_DISCLOSURE: &str = "Estimate for the reaction you chose, using the per-run materials and products in Mimir's bundled industry data and only the runs and facility material bonus percent you entered. The starting values (1 run, 0.0% facility material bonus) are starting values to replace with your own: Mimir does not read the facility bonus from any structure you use, and it does not check that you own the reaction formula, have the materials, or can run the reaction. The facility choices in the retired app were No Bonus 0%, Athanor 2%, Athanor T1 Rig 2.4%, Athanor T2 Rig 2.8%, Tatara 4%, Tatara T1 Rig 4.8%, and Tatara T2 Rig 5.6%; type the percent for the facility you mean. The facility bonus applies to the total input amount for all runs, each input is rounded to a whole number with a minimum of 1, and outputs are the per-run amount times runs with no bonus. A reaction formula with no name in Mimir's bundled item data cannot be chosen. These numbers can differ from EVE.";
+pub const REACTION_CALCULATOR_DISCLOSURE: &str = "Estimate for the reaction you chose, using the per-run materials and products in Vardis's bundled industry data and only the runs and facility material bonus percent you entered. The starting values (1 run, 0.0% facility material bonus) are starting values to replace with your own: Vardis does not read the facility bonus from any structure you use, and it does not check that you own the reaction formula, have the materials, or can run the reaction. The facility choices in the retired app were No Bonus 0%, Athanor 2%, Athanor T1 Rig 2.4%, Athanor T2 Rig 2.8%, Tatara 4%, Tatara T1 Rig 4.8%, and Tatara T2 Rig 5.6%; type the percent for the facility you mean. The facility bonus applies to the total input amount for all runs, each input is rounded to a whole number with a minimum of 1, and outputs are the per-run amount times runs with no bonus. A reaction formula with no name in Vardis's bundled item data cannot be chosen. These numbers can differ from EVE.";
 
 pub const PRODUCTION_CHAIN_HEADING: &str = "Production Chain Calculator";
 pub const PRODUCTION_CHAIN_INPUT_LABELS: [&str; 2] = ["Product", "Quantity"];
 pub const PRODUCTION_CHAIN_CHOICE_RENDER_MAX: usize = 100;
 pub const PRODUCTION_CHAIN_NO_INDUSTRY_DATA: &str =
-    "Production chain calculator unavailable: Mimir's bundled industry data failed to load.";
+    "Production chain calculator unavailable: Vardis's bundled industry data failed to load.";
 pub const PRODUCTION_CHAIN_NO_ITEM_DATA: &str =
-    "Production chain calculator unavailable: Mimir's bundled item data failed to load.";
+    "Production chain calculator unavailable: Vardis's bundled item data failed to load.";
 pub const PRODUCTION_CHAIN_CHOOSE_GUIDANCE: &str =
     "Choose an item above to see its production chain.";
 pub const PRODUCTION_CHAIN_NO_MATCH: &str = "No items match the search.";
@@ -89,7 +89,7 @@ pub const PRODUCTION_CHAIN_NO_RESULT_GUIDANCE: &str =
 pub const SANKEY_CHOOSE_GUIDANCE: &str = "Choose an item above to see its production flow.";
 pub const SANKEY_SCI_INPUT_LABEL: &str = "Cost index (%)";
 pub const SANKEY_DISCLOSURE: &str = "Flow estimate for the selected product and quantity. Buy prices use the loaded Market view order book for the full batch. Items without a deep enough order book show Market Quote Needed. Revenue assumes an instant sell into buy orders, with sales tax at the 7.5% base rate for Accounting level 0 and no broker fee. Purchase quantities apply material efficiency from loaded blueprints owned by the active character, default to unresearched blueprints, and exclude structure rig bonuses. Job fees require a System Cost Index. Slot hours use bundled job times and apply time efficiency from owned blueprints. Pantry rings compare demand for purchased items with loaded stock across characters. These numbers can differ from EVE.";
-pub const PRODUCTION_CHAIN_DISCLOSURE: &str = "Estimate for the item and quantity you chose, using the per-run materials and products in Mimir's bundled industry data. Each item the bundled data can make is expanded into the materials for the whole runs needed to make at least the quantity shown, so a run that makes more than the chain needs can leave items over, and leftovers are not subtracted from other lines. Quantities are the bundled per-run amounts with no efficiency adjustment: Mimir does not apply blueprint material efficiency, facility bonuses, or skills, and it does not check that you own the blueprints or materials or can run the jobs. The starting quantity (1) is a starting value to replace with your own. An item with no name in Mimir's bundled item data, or made by more than one bundled blueprint, cannot be chosen, and where such an item appears inside a chain it is shown without expansion. An item that appears inside its own chain is shown once without being expanded again. These numbers can differ from EVE.";
+pub const PRODUCTION_CHAIN_DISCLOSURE: &str = "Estimate for the item and quantity you chose, using the per-run materials and products in Vardis's bundled industry data. Each item the bundled data can make is expanded into the materials for the whole runs needed to make at least the quantity shown, so a run that makes more than the chain needs can leave items over, and leftovers are not subtracted from other lines. Quantities are the bundled per-run amounts with no efficiency adjustment: Vardis does not apply blueprint material efficiency, facility bonuses, or skills, and it does not check that you own the blueprints or materials or can run the jobs. The starting quantity (1) is a starting value to replace with your own. An item with no name in Vardis's bundled item data, or made by more than one bundled blueprint, cannot be chosen, and where such an item appears inside a chain it is shown without expansion. An item that appears inside its own chain is shown once without being expanded again. These numbers can differ from EVE.";
 
 // Small Blaster Battery has raw inputs and a component the user can build or buy.
 const DEMO_PRODUCTION_PRODUCT: i64 = 17404;
@@ -362,7 +362,7 @@ fn industry_reauthorize_panel(ui: &mut egui::Ui, state: &mut AppState) {
     let active_id = state.active_character_id;
     if let Some(name) = state.active_character().map(|c| c.name.clone()) {
         ui.label(format!(
-            "Choose Re-authorize and Mimir opens EVE SSO in your browser for {name}, \
+            "Choose Re-authorize and Vardis opens EVE SSO in your browser for {name}, \
              asking for the permissions already granted plus these. Sign in as \
              {name}: approving as a different character is rejected and nothing \
              is saved."
@@ -2109,7 +2109,7 @@ mod tests {
              and decryptor multiplier you entered. \
              The starting values (base probability 0.30, each skill level 4, \
              decryptor multiplier 1.0) are starting values to replace with your own: \
-             Mimir does not read the base probability from any blueprint, \
+             Vardis does not read the base probability from any blueprint, \
              the skill levels from your character, or the multiplier from any decryptor \
              you own. \
              The decryptor choices in the retired app were None x1.0, Symmetry x1.1, \
@@ -2258,11 +2258,11 @@ mod tests {
         assert_eq!(REACTION_CHOICE_RENDER_MAX, 100);
         assert_eq!(
             REACTION_CALCULATOR_NO_INDUSTRY_DATA,
-            "Reaction calculator unavailable: Mimir's bundled industry data failed to load."
+            "Reaction calculator unavailable: Vardis's bundled industry data failed to load."
         );
         assert_eq!(
             REACTION_CALCULATOR_NO_ITEM_DATA,
-            "Reaction calculator unavailable: Mimir's bundled item data failed to load."
+            "Reaction calculator unavailable: Vardis's bundled item data failed to load."
         );
         assert_eq!(
             REACTION_CALCULATOR_CHOOSE_GUIDANCE,
@@ -2282,7 +2282,7 @@ mod tests {
         );
         assert_eq!(
             REACTION_CALCULATOR_DISCLOSURE,
-            "Estimate for the reaction you chose, using the per-run materials and products in Mimir's bundled industry data and only the runs and facility material bonus percent you entered. The starting values (1 run, 0.0% facility material bonus) are starting values to replace with your own: Mimir does not read the facility bonus from any structure you use, and it does not check that you own the reaction formula, have the materials, or can run the reaction. The facility choices in the retired app were No Bonus 0%, Athanor 2%, Athanor T1 Rig 2.4%, Athanor T2 Rig 2.8%, Tatara 4%, Tatara T1 Rig 4.8%, and Tatara T2 Rig 5.6%; type the percent for the facility you mean. The facility bonus applies to the total input amount for all runs, each input is rounded to a whole number with a minimum of 1, and outputs are the per-run amount times runs with no bonus. A reaction formula with no name in Mimir's bundled item data cannot be chosen. These numbers can differ from EVE."
+            "Estimate for the reaction you chose, using the per-run materials and products in Vardis's bundled industry data and only the runs and facility material bonus percent you entered. The starting values (1 run, 0.0% facility material bonus) are starting values to replace with your own: Vardis does not read the facility bonus from any structure you use, and it does not check that you own the reaction formula, have the materials, or can run the reaction. The facility choices in the retired app were No Bonus 0%, Athanor 2%, Athanor T1 Rig 2.4%, Athanor T2 Rig 2.8%, Tatara 4%, Tatara T1 Rig 4.8%, and Tatara T2 Rig 5.6%; type the percent for the facility you mean. The facility bonus applies to the total input amount for all runs, each input is rounded to a whole number with a minimum of 1, and outputs are the per-run amount times runs with no bonus. A reaction formula with no name in Vardis's bundled item data cannot be chosen. These numbers can differ from EVE."
         );
     }
 
@@ -2611,11 +2611,11 @@ mod tests {
         assert_eq!(PRODUCTION_CHAIN_CHOICE_RENDER_MAX, 100);
         assert_eq!(
             PRODUCTION_CHAIN_NO_INDUSTRY_DATA,
-            "Production chain calculator unavailable: Mimir's bundled industry data failed to load."
+            "Production chain calculator unavailable: Vardis's bundled industry data failed to load."
         );
         assert_eq!(
             PRODUCTION_CHAIN_NO_ITEM_DATA,
-            "Production chain calculator unavailable: Mimir's bundled item data failed to load."
+            "Production chain calculator unavailable: Vardis's bundled item data failed to load."
         );
         assert_eq!(
             PRODUCTION_CHAIN_CHOOSE_GUIDANCE,
@@ -2632,7 +2632,7 @@ mod tests {
         );
         assert_eq!(
             PRODUCTION_CHAIN_DISCLOSURE,
-            "Estimate for the item and quantity you chose, using the per-run materials and products in Mimir's bundled industry data. Each item the bundled data can make is expanded into the materials for the whole runs needed to make at least the quantity shown, so a run that makes more than the chain needs can leave items over, and leftovers are not subtracted from other lines. Quantities are the bundled per-run amounts with no efficiency adjustment: Mimir does not apply blueprint material efficiency, facility bonuses, or skills, and it does not check that you own the blueprints or materials or can run the jobs. The starting quantity (1) is a starting value to replace with your own. An item with no name in Mimir's bundled item data, or made by more than one bundled blueprint, cannot be chosen, and where such an item appears inside a chain it is shown without expansion. An item that appears inside its own chain is shown once without being expanded again. These numbers can differ from EVE."
+            "Estimate for the item and quantity you chose, using the per-run materials and products in Vardis's bundled industry data. Each item the bundled data can make is expanded into the materials for the whole runs needed to make at least the quantity shown, so a run that makes more than the chain needs can leave items over, and leftovers are not subtracted from other lines. Quantities are the bundled per-run amounts with no efficiency adjustment: Vardis does not apply blueprint material efficiency, facility bonuses, or skills, and it does not check that you own the blueprints or materials or can run the jobs. The starting quantity (1) is a starting value to replace with your own. An item with no name in Vardis's bundled item data, or made by more than one bundled blueprint, cannot be chosen, and where such an item appears inside a chain it is shown without expansion. An item that appears inside its own chain is shown once without being expanded again. These numbers can differ from EVE."
         );
     }
 

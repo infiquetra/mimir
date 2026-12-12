@@ -1,4 +1,4 @@
-//! Alidade theme application: consumes the centralized
+//! Vardis theme application: consumes the centralized
 //! Astrometric [`DesignTokens`](super::tokens::TOKENS) and
 //! installs visuals, spacing, and the strict 3-size type
 //! scale once at startup. Color literals live only in
@@ -53,7 +53,7 @@ pub fn traffic_light_inset() -> f32 {
     0.0
 }
 
-/// Configure Alidade's Astrometric theme, spacing, and the
+/// Configure Vardis's Astrometric theme, spacing, and the
 /// strict 3-size type scale (18 / 13.5 / 12, tabular mono)
 /// on the egui context from [`TOKENS`].
 pub fn apply(ctx: &egui::Context) {

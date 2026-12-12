@@ -8,7 +8,7 @@ impl EveConfig {
     pub const ESI_BASE_URL: &str = "https://esi.evetech.net/latest";
     pub const IMAGE_SERVER_URL: &str = "https://images.evetech.net";
     pub const DATASOURCE: &str = "tranquility";
-    pub const USER_AGENT: &str = concat!("Alidade/", env!("CARGO_PKG_VERSION"));
+    pub const USER_AGENT: &str = concat!("Vardis/", env!("CARGO_PKG_VERSION"));
 
     /// Pinned pure OpenAPI 3.1 compatibility date (ADR-011; contract
     /// `esi-sde-and-local-daemon-contracts.md` section 1). Bump only
@@ -198,9 +198,11 @@ impl EveConfig {
     pub const WALLET_REFRESH_SECS: u64 = 600;
     pub const CHARACTER_REFRESH_SECS: u64 = 21_600;
 
-    pub const DB_FILENAME: &str = "mimir.db";
+    pub const DB_FILENAME: &str = "vardis.db";
+    pub const LEGACY_DB_FILENAME: &str = "mimir.db";
     pub const TOKEN_FILE_FILENAME: &str = "tokens.json";
-    pub const KEYRING_SERVICE: &str = "mimir";
+    pub const KEYRING_SERVICE: &str = "vardis";
+    pub const LEGACY_KEYRING_SERVICE: &str = "mimir";
 
     pub const SDE_MANIFEST_URL: &str =
         "https://github.com/infiquetra/mimir-sde/releases/latest/download/manifest.json";
@@ -284,9 +286,11 @@ mod tests {
         assert_eq!(EveConfig::ESI_COMPATIBILITY_DATE, "2026-11-01");
         assert_eq!(
             EveConfig::USER_AGENT,
-            concat!("Alidade/", env!("CARGO_PKG_VERSION"))
+            concat!("Vardis/", env!("CARGO_PKG_VERSION"))
         );
-        assert!(EveConfig::USER_AGENT.starts_with("Alidade/"));
+        assert!(EveConfig::USER_AGENT.starts_with("Vardis/"));
+        assert_eq!(EveConfig::DB_FILENAME, "vardis.db");
+        assert_eq!(EveConfig::KEYRING_SERVICE, "vardis");
     }
 
     #[test]

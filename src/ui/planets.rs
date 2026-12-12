@@ -482,11 +482,11 @@ pub const EXTRACTOR_RENDER_MAX: usize = 100;
 pub const STORAGE_RENDER_MAX: usize = 100;
 pub const FACTORY_RENDER_MAX: usize = 100;
 pub const FACTORY_SCHEMATICS_UNAVAILABLE: &str =
-    "Factory schematics unavailable: Mimir's bundled planet schematic data failed to load.";
+    "Factory schematics unavailable: Vardis's bundled planet schematic data failed to load.";
 pub const FACTORY_SCHEMATIC_NOT_IN_EXTRACT: &str =
-    "Installed schematic is not in Mimir's bundled planet schematics.";
+    "Installed schematic is not in Vardis's bundled planet schematics.";
 pub const FACTORY_PIN_NOT_LISTED: &str =
-    "This pin's type is not listed for this schematic in Mimir's bundled data.";
+    "This pin's type is not listed for this schematic in Vardis's bundled data.";
 pub const COLONY_FLOW_HEADING: &str = "Colony Flow (Sankey)";
 
 /// Installed factory schematics of one colony with pin counts,
@@ -689,7 +689,7 @@ fn planetary_reauthorize_panel(ui: &mut egui::Ui, state: &mut AppState) {
     let active_id = state.active_character_id;
     if let Some(name) = state.active_character().map(|c| c.name.clone()) {
         ui.label(format!(
-            "Choose Re-authorize and Mimir opens EVE SSO in your browser for {name}, \
+            "Choose Re-authorize and Vardis opens EVE SSO in your browser for {name}, \
              asking for the permissions already granted plus these. Sign in as \
              {name}: approving as a different character is rejected and nothing \
              is saved."
@@ -1721,15 +1721,15 @@ mod tests {
         assert_eq!(FACTORY_RENDER_MAX, 100);
         assert_eq!(
             FACTORY_SCHEMATICS_UNAVAILABLE,
-            "Factory schematics unavailable: Mimir's bundled planet schematic data failed to load."
+            "Factory schematics unavailable: Vardis's bundled planet schematic data failed to load."
         );
         assert_eq!(
             FACTORY_SCHEMATIC_NOT_IN_EXTRACT,
-            "Installed schematic is not in Mimir's bundled planet schematics."
+            "Installed schematic is not in Vardis's bundled planet schematics."
         );
         assert_eq!(
             FACTORY_PIN_NOT_LISTED,
-            "This pin's type is not listed for this schematic in Mimir's bundled data."
+            "This pin's type is not listed for this schematic in Vardis's bundled data."
         );
     }
 

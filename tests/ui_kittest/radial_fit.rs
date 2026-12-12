@@ -194,7 +194,7 @@ fn saved_fit_selector_switches_the_instruments_and_actions() {
     app.get_by_label("Fit actions").click();
     app.run_steps(3);
     app.get_by_label("Copy as EFT");
-    app.get_by_label("Edit a copy in Mimir");
+    app.get_by_label("Edit a copy in Vardis");
 }
 
 #[test]

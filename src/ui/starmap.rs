@@ -774,7 +774,7 @@ fn waypoint_reauthorize_panel(ui: &mut egui::Ui, state: &mut AppState) {
     widgets::card(ui, |ui| {
         widgets::section_title(ui, "Autopilot waypoints need one more EVE permission");
         ui.label(format!(
-            "Alidade cannot send autopilot waypoints for this character until this EVE SSO scope is granted: {}. The map and jump planner are unaffected.",
+            "Vardis cannot send autopilot waypoints for this character until this EVE SSO scope is granted: {}. The map and jump planner are unaffected.",
             EveConfig::WAYPOINT_SCOPES.join(" ")
         ));
         let active_id = state.active_character_id;

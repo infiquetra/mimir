@@ -77,13 +77,15 @@ impl Backends {
     /// ESI client, and portrait service for live mode. Shared between
     /// startup and runtime transitions out of `--demo`.
     pub fn open_live() -> Option<Self> {
-        match db::open_db(&db::db_path()) {
+        match db::open_for_mode(false) {
             Ok(conn) => {
                 tracing::info!(
                     "[DB] startup database open ok path={}",
                     db::db_path().display()
                 );
-                let token_store = Arc::new(TokenStore::new(db::app_data_dir()));
+                let token_store = Arc::new(
+                    TokenStore::new(db::app_data_dir()).with_legacy_dir(db::legacy_app_data_dir()),
+                );
                 let jwt_verifier = match JwtVerifier::new() {
                     Ok(verifier) => Some(Arc::new(verifier)),
                     Err(e) => {
@@ -1075,7 +1077,7 @@ impl FittingWriteRefusal {
                 "A fitting change is already in progress. Wait for it to finish."
             }
             FittingWriteRefusal::UnknownCharacter => {
-                "That character is no longer in Alidade. Nothing was sent to EVE."
+                "That character is no longer in Vardis. Nothing was sent to EVE."
             }
             FittingWriteRefusal::NotActive => {
                 "The active character changed. Nothing was sent to EVE."
@@ -5203,7 +5205,7 @@ impl MimirApp {
         let tx = self.tx.clone();
         tracing::info!("[DAEMON] log watcher starting");
         let handle = std::thread::Builder::new()
-            .name("alidade-log-watcher".to_string())
+            .name("vardis-log-watcher".to_string())
             .spawn(move || {
                 let mut watcher = LogWatcher::start(&gamelogs, &chatlogs);
                 tx.send(BackendMsg::DaemonStatus(
@@ -5297,7 +5299,7 @@ impl MimirApp {
     /// Spawn the public ESI system-kills lookup (#647)
     /// when the rate limiter allows: live mode only,
     /// single flight, >= 60 s between fetches, polite
-    /// `Alidade/<version>` agent. The request URL carries
+    /// `Vardis/<version>` agent. The request URL carries
     /// no system id and no chat content. Failures land in
     /// `kills_status` and never disturb chat intel.
     fn try_spawn_intel_kills(&mut self) {
@@ -7094,7 +7096,7 @@ impl MimirApp {
                 request.character_id
             );
             self.state.status_message =
-                "Step-up sign-in skipped: that character is no longer in Alidade.".to_string();
+                "Step-up sign-in skipped: that character is no longer in Vardis.".to_string();
             return;
         }
         let granted: Vec<String> = match backends.db.lock() {
@@ -7757,7 +7759,7 @@ impl MimirApp {
 
     fn persist_startup_view_if_changed(&mut self) {
         // Check both `state.demo` and `last_demo_mode` so unchecking Demo mode
-        // mid-frame never flushes a demo-mode `startup_view` into live `mimir.db`
+        // mid-frame never flushes a demo-mode `startup_view` into live `vardis.db`
         // before `drain_requests()` reloads the live setting on the next frame.
         if !self.state.demo
             && !self.last_demo_mode
@@ -8092,7 +8094,7 @@ impl MimirApp {
         );
         // The frame already reserves 12 points at either edge.
         brand.add_space((ui::theme::traffic_light_inset() - 12.0).max(0.0));
-        chrome_heading(&mut brand, "ALIDADE");
+        chrome_heading(&mut brand, "VARDIS");
         if self.state.demo {
             ui::widgets::badge(&mut brand, "DEMO", TOKENS.warning_bg, TOKENS.warning);
         }
@@ -8588,7 +8590,7 @@ fn render_popout(ui: &mut egui::Ui, view: View, parked: &mut ParkedPopout) {
                             ui.heading("Star Map");
                             ui.label(
                                 "The bundled universe data failed to load, so the map is \
-                             unavailable in this session. Restart Alidade to try again.",
+                             unavailable in this session. Restart Vardis to try again.",
                             );
                         } else {
                             let data = parked.starmap.as_ref().map(|(graph, picker)| {
@@ -8851,7 +8853,7 @@ impl MimirApp {
                     ui.heading("Star Map");
                     ui.label(
                         "The bundled universe data failed to load, so the map is \
-                         unavailable in this session. Restart Alidade to try again.",
+                         unavailable in this session. Restart Vardis to try again.",
                     );
                     return;
                 }

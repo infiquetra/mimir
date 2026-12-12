@@ -1,7 +1,15 @@
 //! Rusqlite open/migrate and per-OS app-data path resolution.
 
-use std::path::PathBuf;
+use std::fs;
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
 
+use rusqlite::{
+    backup::{Backup, StepResult},
+    Connection, OpenFlags,
+};
+
+use super::{create_private_file, private_file_exists};
 use crate::config::EveConfig;
 use crate::error::AppResult;
 
@@ -10,7 +18,15 @@ pub const SCHEMA_VERSION: i64 = 3;
 
 pub fn app_data_dir() -> PathBuf {
     tracing::debug!("[DB] resolving app data dir");
-    if let Some(dirs) = directories::ProjectDirs::from("com", "infiquetra", "mimir") {
+    data_dir("vardis")
+}
+
+pub(crate) fn legacy_app_data_dir() -> PathBuf {
+    data_dir("mimir")
+}
+
+fn data_dir(application: &str) -> PathBuf {
+    if let Some(dirs) = directories::ProjectDirs::from("com", "infiquetra", application) {
         dirs.data_dir().to_path_buf()
     } else {
         tracing::warn!("[DB] no per-OS data dir available; falling back to working directory");
@@ -21,7 +37,7 @@ pub fn app_data_dir() -> PathBuf {
 /// Cache directory (portrait/icon image cache lives here, never the DB).
 pub fn app_cache_dir() -> PathBuf {
     tracing::debug!("[DB] resolving app cache dir");
-    if let Some(dirs) = directories::ProjectDirs::from("com", "infiquetra", "mimir") {
+    if let Some(dirs) = directories::ProjectDirs::from("com", "infiquetra", "vardis") {
         dirs.cache_dir().to_path_buf()
     } else {
         app_data_dir()
@@ -32,6 +48,82 @@ pub fn db_path() -> PathBuf {
     app_data_dir().join(EveConfig::DB_FILENAME)
 }
 
+pub fn open_for_mode(demo: bool) -> AppResult<Connection> {
+    open_for_paths(
+        demo,
+        &db_path(),
+        &legacy_app_data_dir().join(EveConfig::LEGACY_DB_FILENAME),
+    )
+}
+
+fn open_for_paths(demo: bool, primary: &Path, legacy: &Path) -> AppResult<Connection> {
+    if demo {
+        return open_in_memory();
+    }
+    if !database_exists(primary)? && database_exists(legacy)? {
+        copy_legacy_database(legacy, primary)?;
+    }
+    open_db(primary)
+}
+
+fn database_exists(path: &Path) -> io::Result<bool> {
+    let exists = private_file_exists(path)?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = path.as_os_str().to_owned();
+        sidecar.push(suffix);
+        if private_file_exists(Path::new(&sidecar))? && !exists {
+            return Err(io::Error::other("SQLite sidecar without a database"));
+        }
+    }
+    Ok(exists)
+}
+
+fn connect(path: &Path, mode: OpenFlags) -> rusqlite::Result<Connection> {
+    // Resolve only the system temp aliases permitted by private_file_exists.
+    #[cfg(target_os = "macos")]
+    let path = if path.starts_with("/var") || path.starts_with("/tmp") {
+        Path::new("/private").join(path.strip_prefix("/").unwrap())
+    } else {
+        path.to_path_buf()
+    };
+    Connection::open_with_flags(path, mode | OpenFlags::SQLITE_OPEN_NOFOLLOW)
+}
+
+/// SQLite's online backup reads a consistent snapshot including committed
+/// WAL pages. A read-only source never runs our schema migrations or a
+/// checkpoint. Publish the closed sibling without replacing another launch.
+fn copy_legacy_database(legacy: &Path, primary: &Path) -> AppResult<()> {
+    tracing::debug!("[DB] backing up legacy database for first live launch");
+    let source = connect(legacy, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    source.busy_timeout(std::time::Duration::from_secs(5))?;
+    let tmp = primary.with_file_name(format!(".vardis-{:032x}.tmp", rand::random::<u128>()));
+    let file = create_private_file(&tmp)?;
+    let result = (|| -> AppResult<()> {
+        let mut copy = connect(&tmp, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        if Backup::new(&source, &mut copy)?.step(-1)? != StepResult::Done {
+            return Err(io::Error::other("legacy database busy during backup").into());
+        }
+        // Finish any schema changes in the copy, with no WAL to publish.
+        copy.pragma_update(None, "journal_mode", "DELETE")?;
+        migrate(&copy)?;
+        copy.close().map_err(|(_, error)| error)?;
+        file.sync_all()?;
+        match fs::hard_link(&tmp, primary) {
+            Ok(()) => tracing::info!("[DB] legacy database copied to Vardis"),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                tracing::debug!("[DB] another launch published the database");
+            }
+            Err(e) => return Err(e.into()),
+        }
+        Ok(())
+    })();
+    drop(file);
+    if fs::remove_file(&tmp).is_err() {
+        tracing::warn!("[DB] could not remove temporary database backup");
+    }
+    result
+}
+
 /// Path of the F1 plaintext token fallback file (created with mode 0600 by
 /// the token store only when no OS keyring backend answers). The storage
 /// layer itself never reads or writes token values.
@@ -40,14 +132,16 @@ pub fn token_fallback_path() -> PathBuf {
 }
 
 /// Open (creating if needed) the database and run migrations.
-pub fn open_db(path: &std::path::Path) -> AppResult<rusqlite::Connection> {
+pub fn open_db(path: &Path) -> AppResult<Connection> {
     tracing::info!("[DB] opening database at {}", path.display());
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
+    if !database_exists(path)? {
+        match create_private_file(path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
         }
     }
-    let conn = rusqlite::Connection::open(path)?;
+    let conn = connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     configure(&conn)?;
     migrate(&conn)?;
     tracing::debug!("[DB] database ready version={}", SCHEMA_VERSION);
@@ -238,6 +332,103 @@ pub fn migrate(conn: &rusqlite::Connection) -> AppResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vardis_data_dir_migrates_or_falls_back_from_legacy_mimir_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let primary = root.path().join("com.infiquetra.vardis/vardis.db");
+        let legacy = root.path().join("com.infiquetra.mimir/mimir.db");
+        let old = open_db(&legacy).unwrap();
+        old.execute_batch(
+            "PRAGMA wal_autocheckpoint = 0;
+             PRAGMA wal_checkpoint(TRUNCATE);
+             BEGIN;
+             INSERT INTO characters(character_id, name) VALUES(1, 'Ada'), (2, 'Lin');
+             INSERT INTO skill_plans(plan_id, character_id, name) VALUES(10, 1, 'Scout'), (20, 2, 'Industry');
+             INSERT INTO skill_plan_entries VALUES(1, 10, 0, 42, 3), (2, 20, 0, 43, 4);
+             COMMIT;"
+        ).unwrap();
+        let wal = legacy.with_extension("db-wal");
+        let original = std::fs::read(&legacy).unwrap();
+        let pages = std::fs::read(&wal).unwrap();
+        assert!(!pages.is_empty());
+        let rows = |conn: &rusqlite::Connection| {
+            conn.prepare(
+                "SELECT c.name, p.name, e.skill_id, e.target_level
+                          FROM characters c JOIN skill_plans p USING(character_id)
+                          JOIN skill_plan_entries e USING(character_id, plan_id)
+                          ORDER BY c.character_id",
+            )
+            .unwrap()
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+        };
+        let demo = open_for_paths(true, &primary, &legacy).unwrap();
+        assert!(rows(&demo).is_empty());
+        assert!(!primary.parent().unwrap().exists());
+        assert_eq!(std::fs::read(&legacy).unwrap(), original);
+        assert_eq!(std::fs::read(&wal).unwrap(), pages);
+
+        let live = open_for_paths(false, &primary, &legacy).unwrap();
+        assert_eq!(rows(&old).len(), 2);
+        assert_eq!(rows(&live), rows(&old));
+        assert_eq!(std::fs::read(&legacy).unwrap(), original);
+        assert_eq!(std::fs::read(&wal).unwrap(), pages);
+        live.execute(
+            "UPDATE characters SET name = 'New' WHERE character_id = 1",
+            [],
+        )
+        .unwrap();
+        drop(live);
+        let reopened = open_for_paths(false, &primary, &legacy).unwrap();
+        assert_eq!(rows(&reopened)[0].0, "New");
+        assert_eq!(rows(&old)[0].0, "Ada");
+        #[cfg(unix)]
+        for path in [&legacy, &primary] {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn invalid_legacy_database_does_not_publish_an_empty_replacement() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("mimir.db");
+        let primary = root.path().join("vardis.db");
+        std::fs::write(&legacy, b"invalid database").unwrap();
+        assert!(open_for_paths(false, &primary, &legacy).is_err());
+        assert!(!primary.exists());
+        assert_eq!(std::fs::read(&legacy).unwrap(), b"invalid database");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn database_rejects_symlinks_in_either_location() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("mimir.db");
+        let primary = root.path().join("vardis.db");
+        let other = root.path().join("other.db");
+        symlink(&other, &legacy).unwrap();
+        assert!(open_for_paths(false, &primary, &legacy).is_err());
+        assert!(!primary.exists());
+        symlink(&other, &primary).unwrap();
+        assert!(open_db(&primary).is_err());
+        assert!(!other.exists());
+        let link = root.path().join("redirected");
+        symlink(root.path(), &link).unwrap();
+        assert!(open_db(&link.join("target.db")).is_err());
+        assert!(!root.path().join("target.db").exists());
+    }
 
     #[test]
     fn migrate_is_idempotent_and_sets_version() {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Capture Alidade's four local prototype views with headless Chrome."""
+"""Capture Vardis's four local prototype views with headless Chrome."""
 
 from __future__ import annotations
 
@@ -300,7 +300,7 @@ def capture_views(devtools: DevTools, mockup: Path) -> dict[str, bytes]:
 
 
 def render(mockup: Path) -> dict[str, bytes]:
-    with tempfile.TemporaryDirectory(prefix="alidade-mockup-chrome-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="vardis-mockup-chrome-") as tmp:
         profile = Path(tmp) / "profile"
         command = [
             chrome_executable(),
@@ -363,7 +363,7 @@ def main() -> int:
                 (staging / name).write_bytes(data)
             for name in artifacts:
                 (staging / name).replace(out_dir / name)
-        print(f"Rendered {len(VIEWS)} Alidade mockup references to {out_dir}.")
+        print(f"Rendered {len(VIEWS)} Vardis mockup references to {out_dir}.")
     except (CaptureError, OSError, ValueError, http.client.HTTPException) as error:
         print(f"render-mockup-refs: {error}", file=sys.stderr)
         return 1

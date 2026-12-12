@@ -1,13 +1,13 @@
 ---
-name: alidade-visual-qa
-description: "Verify Alidade UI, accessibility and Metal rendering with Tier 1 headless egui_kittest snapshots and Tier 2 window captures on macos-test-03. Run the paired visual review suite against the Astrometric mockups before merging visual changes."
+name: vardis-visual-qa
+description: "Verify Vardis UI, accessibility and Metal rendering with Tier 1 headless egui_kittest snapshots and Tier 2 window captures on macos-test-03. Run the paired visual review suite against the Astrometric mockups before merging visual changes."
 ---
 
-# Alidade Two-Tier Visual & GUI Verification
+# Vardis Two-Tier Visual & GUI Verification
 
 Every change to `src/ui/`, `src/app/shell.rs`, theme tokens, or `wgpu` shaders must be proven visually and interactively—never merged on `cargo check` alone.
 
-> **Host desktop isolation.** Run Tier 1 headlessly on the host. Launch Alidade, capture native windows, and drive desktop input only inside an allowlisted UTM guest.
+> **Host desktop isolation.** Run Tier 1 headlessly on the host. Launch Vardis, capture native windows, and drive desktop input only inside an allowlisted UTM guest.
 
 ## Tier 1: Headless `egui_kittest` + AccessKit Gate (Host & CI)
 
@@ -25,10 +25,10 @@ Use `macos-test-03` for the native Metal window. The verifier owns one build and
 Build a bundle for the revision under review, then capture a single view:
 
 ```sh
-export CARGO_TARGET_DIR=/tmp/alidade-shared-target
+export CARGO_TARGET_DIR=/tmp/vardis-shared-target
 round=$(mktemp -d)
 scripts/bundle-macos.sh --no-install --out-dir "$round"
-scripts/qa/utm-smoke.sh --app "$round/Alidade.app" --view fittings \
+scripts/qa/utm-smoke.sh --app "$round/Vardis.app" --view fittings \
     --window-size 1440x900 --git-sha "$(git rev-parse HEAD)" \
     --git-branch "$(git rev-parse --abbrev-ref HEAD)" --out-dir "$round"
 ```
@@ -39,7 +39,7 @@ For a review of all seven workspaces, run the suite from the checkout that produ
 
 ```sh
 scripts/qa/visual-review-suite.sh --dry-run --compare-typesafe
-scripts/qa/visual-review-suite.sh --app "$round/Alidade.app" --compare-typesafe
+scripts/qa/visual-review-suite.sh --app "$round/Vardis.app" --compare-typesafe
 ```
 
 The suite renders the four Astrometric mockups with headless Chrome, indexes the references against the Rust palette, and captures each candidate once. Liquid AI writes the primary review to `.reviews/visual/<view>/`. The optional TypeSafe comparison uses the same PNG and writes to `.reviews/visual-typesafe/<view>/`. Each root has its own verdict ledger. Exit 1 signals review findings after evaluation. Exit 2 from the evaluator means a degraded run and stops the suite. Open the contact sheet and report for each view before sign-off.

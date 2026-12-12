@@ -1,4 +1,4 @@
--- Mimir Rust schema v1. Mirrors the Drift mimir.db Phase-1 slice.
+-- Vardis Rust schema v1. Mirrors the Drift mimir.db Phase-1 slice.
 -- The first nine tables are the scaffold contract (F4 tests count them).
 -- esi_cache and token_meta are F2 additions; token_meta never holds token
 -- values, only non-secret metadata (the tokens themselves live in the F1
