@@ -10,6 +10,9 @@
 
 pub mod http_sync;
 
+#[cfg(test)]
+mod release_tests;
+
 pub use http_sync::{
     commit_fetched_build, local_build_number, read_snapshot, FetchOutcome, FetchedBuild,
     LocalSdeSnapshot, SdeSync, SyncOutcome,

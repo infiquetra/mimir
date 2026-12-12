@@ -9725,16 +9725,16 @@ mod tests {
     }
 
     #[test]
-    fn sde_sync_spawn_decision_gates_demo_empty_url_and_in_flight() {
+    fn same_build_release_spawn_uses_official_default_and_gates_demo_and_in_flight() {
         // Demo never spawns, even with a URL configured.
         assert!(!should_spawn_sde_sync(
             true,
             "http://127.0.0.1:9/sde",
             false
         ));
-        // Empty or whitespace-only URL never spawns (not configured).
-        assert!(!should_spawn_sde_sync(false, "", false));
-        assert!(!should_spawn_sde_sync(false, "   ", false));
+        // Blank selects the official service.
+        assert!(should_spawn_sde_sync(false, "", false));
+        assert!(should_spawn_sde_sync(false, "   ", false));
         // Live with a configured URL spawns.
         assert!(should_spawn_sde_sync(
             false,
@@ -9763,9 +9763,9 @@ mod tests {
             &state.sde_base_url,
             state.sde_sync_in_flight
         ));
-        // Live defaults with no URL configured cannot trigger sync.
+        // Live defaults select the official service.
         let live = AppState::new(false);
-        assert!(!should_spawn_sde_sync(
+        assert!(should_spawn_sde_sync(
             live.demo,
             &live.sde_base_url,
             live.sde_sync_in_flight
