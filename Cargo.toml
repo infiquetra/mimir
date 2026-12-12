@@ -26,6 +26,10 @@ rusqlite = { version = "0.32", features = ["bundled", "backup"] }
 keyring = { version = "3", features = ["apple-native"] }
 oauth2 = "4"
 sha2 = "0.10"
+# Already in the locked graph. Decode the official gzip streams into
+# anonymous temporary files before opening the publication transaction.
+flate2 = "1"
+tempfile = "3"
 base64 = "0.22"
 rand = "0.8"
 url = "2"
@@ -71,8 +75,6 @@ egui_plot = "0.38"
 # render-prep tests; pinned to the wgpu 30 line already in the tree.
 naga = { version = "30.0", features = ["wgsl-in"] }
 egui_kittest = { version = "0.37", features = ["snapshot", "wgpu"] }
-# WGSL validation for the polar envelope shader (#640): parses
-tempfile = "3"
 # Test-only fixture signing (design J7): both already transitive via
 # jsonwebtoken/rust_crypto; pinned to the same majors. Never in release.
 rsa = "0.10"

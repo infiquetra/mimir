@@ -78,6 +78,18 @@ pub struct Sde {
 }
 
 impl Sde {
+    /// Keep the bundled training rules while using the active release's names.
+    pub(crate) fn with_names(names: &HashMap<i64, String>) -> AppResult<Self> {
+        let mut skills = Self::load_bundled()?;
+        for skill in &mut skills.types {
+            if let Some(name) = names.get(&skill.type_id) {
+                skill.type_name.clone_from(name);
+            }
+        }
+        tracing::debug!("[SDE] refreshed skill names");
+        Ok(skills)
+    }
+
     pub fn load_bundled() -> AppResult<Self> {
         tracing::debug!("[SKILLS] loading bundled SDE skills extract");
         Self::from_json(include_str!("../../assets/sde/skills.json"))

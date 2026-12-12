@@ -34,6 +34,60 @@ pub const LOG_TAGS: [&str; 27] = [
     "[CAMPAIGNS]",
 ];
 
+type TableGroup = (&'static str, &'static [(&'static str, &'static str)]);
+const TABLE_GROUPS: &[TableGroup] = &[
+    (
+        "Items",
+        &[
+            ("types", "Types"),
+            ("groups", "Groups"),
+            ("categories", "Categories"),
+        ],
+    ),
+    (
+        "Map",
+        &[
+            ("mapSolarSystems", "Solar systems"),
+            ("mapStargates", "Stargates"),
+            ("mapStars", "Stars"),
+            ("mapPlanets", "Planets"),
+            ("mapMoons", "Moons"),
+            ("mapAsteroidBelts", "Asteroid belts"),
+        ],
+    ),
+    (
+        "Stations",
+        &[
+            ("npcStations", "NPC stations"),
+            ("npcCorporations", "Owners"),
+            ("stationOperations", "Operations"),
+        ],
+    ),
+    (
+        "Fitting",
+        &[
+            ("dogmaAttributes", "Dogma attributes"),
+            ("dogmaEffects", "Dogma effects"),
+            ("typeDogma", "Type dogma"),
+        ],
+    ),
+    (
+        "Industry",
+        &[
+            ("blueprints", "Blueprints"),
+            ("planetSchematics", "Planet schematics"),
+        ],
+    ),
+];
+
+fn table_label(name: &str) -> &str {
+    TABLE_GROUPS
+        .iter()
+        .flat_map(|(_, tables)| tables.iter())
+        .find_map(|(key, label)| (*key == name).then_some(*label))
+        .unwrap_or(name)
+}
+
 /// Pure log filter: substring (case-insensitive) plus optional tag.
 /// Malformed lines are kept when they match; nothing panics.
 pub fn filter_log_lines<'a>(lines: &'a [String], query: &str, tag: Option<&str>) -> Vec<&'a str> {
@@ -243,18 +297,102 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
         }
     });
 
-    // --- Static data (SDE over HTTP) ---
+    show_static_data(ui, state);
+
+    // --- Local telemetry (daemon, card #655) ---
+    show_telemetry_and_logs(ui, state);
+}
+
+/// Installed static data and sync controls, also rendered independently in headless tests.
+pub fn show_static_data(ui: &mut egui::Ui, state: &mut AppState) {
     super::widgets::card(ui, |ui| {
         super::widgets::section_title(ui, "Static data (SDE)");
-        ui.label(format!(
-            "Local build: {}",
-            if state.sde_build_number == 0 {
-                "embedded baseline (build 0)".to_string()
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(
+                super::theme::ACCENT_CYAN,
+                format!(
+                    "Source: {}",
+                    if state.sde_source.is_empty() {
+                        "Embedded baseline"
+                    } else {
+                        &state.sde_source
+                    }
+                ),
+            );
+            ui.separator();
+            ui.label(format!(
+                "Release: {}",
+                if state.sde_release.is_empty() {
+                    if state.sde_build_number > 0 {
+                        "Build only"
+                    } else {
+                        "Embedded"
+                    }
+                } else {
+                    &state.sde_release
+                }
+            ));
+            let checked = state
+                .sde_checked_at
+                .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
+                .map(|time| time.format("%Y-%m-%d %H:%M UTC").to_string())
+                .unwrap_or_else(|| "Never".to_string());
+            if state.sde_build_number > 0 {
+                ui.label(format!("Build {}", state.sde_build_number));
+            }
+            ui.separator();
+            ui.label(format!("Checked: {checked}"));
+        });
+        let color = if state.sde_status.contains("failed") || state.sde_status.contains("invalid") {
+            super::theme::NEGATIVE
+        } else if state.sde_sync_in_flight || state.demo {
+            super::theme::TEXT_SECONDARY
+        } else {
+            super::theme::POSITIVE
+        };
+        ui.colored_label(color, format!("Status: {}", state.sde_status));
+        for (group, tables) in TABLE_GROUPS {
+            let synced: Vec<_> = tables
+                .iter()
+                .filter(|(key, _)| state.sde_synced_tables.iter().any(|t| t.as_str() == *key))
+                .map(|(_, label)| *label)
+                .collect();
+            let embedded: Vec<_> = tables
+                .iter()
+                .filter(|(key, _)| !state.sde_synced_tables.iter().any(|t| t.as_str() == *key))
+                .map(|(_, label)| *label)
+                .collect();
+            let summary = if synced.is_empty() {
+                "embedded".to_string()
+            } else if embedded.is_empty() {
+                format!("synced ({})", synced.join(", "))
             } else {
-                format!("build {}", state.sde_build_number)
+                format!(
+                    "synced ({}) · embedded ({})",
+                    synced.join(", "),
+                    embedded.join(", ")
+                )
+            };
+            let color = if synced.is_empty() {
+                super::theme::TEXT_SECONDARY
+            } else {
+                super::theme::TEXT_PRIMARY
+            };
+            ui.colored_label(color, format!("{group}: {summary}"));
+        }
+        let updated: Vec<_> = state
+            .sde_updated_tables
+            .iter()
+            .map(|name| table_label(name))
+            .collect();
+        ui.label(format!(
+            "Updated: {}",
+            if updated.is_empty() {
+                "none".to_string()
+            } else {
+                updated.join(", ")
             }
         ));
-        ui.label(format!("Status: {}", state.sde_status));
         ui.horizontal(|ui| {
             let label = ui.label("SDE base URL:");
             let response = ui.text_edit_singleline(&mut state.sde_base_url);
@@ -268,22 +406,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
                 state.sde_base_url_persist_requested = true;
             }
         });
-        if state.sde_status.contains("invalid")
-            || state.sde_status.contains("must use https")
-            || state.sde_status.contains("not allowed")
-            || state.sde_status.contains("SDE sync failed")
-        {
-            ui.colored_label(
-                super::theme::NEGATIVE,
-                format!("SDE URL/status: {}", state.sde_status),
-            );
-        }
         ui.label(
-            egui::RichText::new(
-                "Operator-configured; no production URL is pinned yet. \
-                 Empty keeps the embedded baseline only.",
-            )
-            .color(super::theme::TEXT_SECONDARY),
+            egui::RichText::new("Leave blank for the official CCP source or enter a mirror URL.")
+                .color(super::theme::TEXT_SECONDARY),
         );
         let sync_enabled = !state.demo && !state.sde_sync_in_flight;
         if ui
@@ -301,7 +426,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
             ui.label("SDE sync in progress...");
         }
     });
+}
 
+fn show_telemetry_and_logs(ui: &mut egui::Ui, state: &mut AppState) {
     // --- Local telemetry (daemon, card #655) ---
     super::widgets::card(ui, |ui| {
         super::widgets::section_title(ui, "Local telemetry");

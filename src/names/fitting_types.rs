@@ -734,6 +734,7 @@ struct FittingTypesFile {
 /// In-memory index over the bundled fitting-types extract.
 #[derive(Debug, Clone, Default)]
 pub struct FittingTypes {
+    packaged_volumes: HashMap<i64, f64>,
     /// Every usable catalogue row, in file order.
     pub types: Vec<FittingType>,
     /// Normalized name to catalogue row indices, de-duplicated by
@@ -811,6 +812,39 @@ impl FittingTypes {
                 "[FITTING] fitting type catalogue is empty".to_string(),
             ));
         }
+        Ok(Self::index(types, HashMap::new()))
+    }
+
+    pub(crate) fn with_reference(
+        names: &HashMap<i64, String>,
+        volumes: &HashMap<i64, f64>,
+        packaged: HashMap<i64, f64>,
+    ) -> AppResult<Self> {
+        let base = Self::shared_bundled()
+            .ok_or_else(|| AppError::Message("[SDE] fitting baseline unavailable".into()))?;
+        let mut rows = base.types.clone();
+        for row in &mut rows {
+            if let Some(name) = names.get(&row.type_id) {
+                row.name.clone_from(name);
+            }
+            if let Some(volume) = volumes.get(&row.type_id) {
+                row.volume = Some(*volume);
+            }
+        }
+        tracing::debug!("[SDE] refreshing fitting lookup names and volumes");
+        Ok(Self::index(rows, packaged))
+    }
+
+    /// Hauling uses packaged volume. Fitting and bay calculations continue
+    /// to use the assembled volume, including for hulls.
+    pub fn repackaged_volume(&self, type_id: i64) -> Option<f64> {
+        self.packaged_volumes
+            .get(&type_id)
+            .copied()
+            .or_else(|| self.lookup_by_id(type_id)?.volume)
+    }
+
+    fn index(types: Vec<FittingType>, packaged_volumes: HashMap<i64, f64>) -> Self {
         let mut by_normalized: HashMap<String, Vec<usize>> = HashMap::new();
         let mut seen: HashSet<(String, i64)> = HashSet::new();
         for (index, row) in types.iter().enumerate() {
@@ -823,11 +857,12 @@ impl FittingTypes {
         for (index, row) in types.iter().enumerate() {
             by_id.entry(row.type_id).or_insert(index);
         }
-        Ok(Self {
+        Self {
+            packaged_volumes,
             types,
             by_normalized,
             by_id,
-        })
+        }
     }
 
     /// Look up a pasted name by normalized-exact match. The name

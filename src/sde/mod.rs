@@ -8,7 +8,13 @@
 //! is registered in `LOG_TAGS` in `src/ui/settings.rs`; the shell
 //! wiring lives in `src/app/shell.rs`.
 
+pub(crate) mod catalogue;
+pub mod derived;
 pub mod http_sync;
+pub(crate) mod reference;
+
+#[cfg(test)]
+mod release_tests;
 
 pub use http_sync::{
     commit_fetched_build, local_build_number, read_snapshot, FetchOutcome, FetchedBuild,

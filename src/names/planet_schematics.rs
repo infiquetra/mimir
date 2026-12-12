@@ -4,9 +4,11 @@
 
 use std::collections::BTreeMap;
 
+use rusqlite::Connection;
 use serde::Deserialize;
 
 use crate::error::{AppError, AppResult};
+use crate::sde::catalogue::{catalogue_error, read_records, record_ids};
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct SchematicTypeQty {
@@ -34,6 +36,85 @@ impl PlanetSchematic {
         }
         self.pins.binary_search(&pin_type_id).is_ok()
     }
+
+    fn validate(&self) -> Result<(), &'static str> {
+        if self.schematic_id <= 0 {
+            return Err("schematicId <= 0");
+        }
+        let name = self.name.trim();
+        if name.is_empty() {
+            return Err("name is empty");
+        }
+        let name_digits = name.strip_prefix(['-', '+']).unwrap_or(name);
+        if !name_digits.is_empty() && name_digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err("name is numeric");
+        }
+        if self.cycle_time <= 0 {
+            return Err("cycleTime <= 0");
+        }
+        if self.pins.is_empty() {
+            return Err("pins is empty");
+        }
+        if self.pins.iter().any(|&pin| pin <= 0) {
+            return Err("pins contain a non-positive id");
+        }
+        if self.pins.windows(2).any(|w| w[0] >= w[1]) {
+            return Err("pins not strictly ascending");
+        }
+        if !(1..=3).contains(&self.inputs.len()) {
+            return Err("inputs count outside 1..=3");
+        }
+        for input in &self.inputs {
+            if input.type_id <= 0 {
+                return Err("input typeId <= 0");
+            }
+            if input.quantity <= 0 {
+                return Err("input quantity <= 0");
+            }
+        }
+        if self.inputs.windows(2).any(|w| w[0].type_id >= w[1].type_id) {
+            return Err("inputs not strictly ascending");
+        }
+        if self.output.type_id <= 0 {
+            return Err("output typeId <= 0");
+        }
+        if self.output.quantity <= 0 {
+            return Err("output quantity <= 0");
+        }
+        if self
+            .inputs
+            .iter()
+            .any(|input| input.type_id == self.output.type_id)
+        {
+            return Err("output type repeats an input");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+struct SyncedSchematic {
+    #[serde(rename = "schematicID")]
+    id: i64,
+    #[serde(rename = "cycleTime")]
+    cycle_time: i64,
+    name: LocalizedName,
+    pins: Vec<i64>,
+    types: Vec<SyncedSchematicType>,
+}
+
+#[derive(Deserialize)]
+struct LocalizedName {
+    en: String,
+}
+
+#[derive(Deserialize)]
+struct SyncedSchematicType {
+    #[serde(rename = "typeID")]
+    type_id: i64,
+    #[serde(rename = "isInput")]
+    is_input: bool,
+    quantity: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -93,6 +174,72 @@ impl PlanetSchematicsRef {
         }
     }
 
+    /// Read and validate Planetary Industry recipes from the synced release.
+    pub fn from_synced(conn: &Connection) -> AppResult<Self> {
+        let types = record_ids(conn, "types")?;
+        let mut schematics = Vec::new();
+        read_records(
+            conn,
+            "planetSchematics",
+            |row: &SyncedSchematic| row.id,
+            |row| {
+                let mut pins = row.pins;
+                if pins.iter().any(|pin| !types.contains(pin)) {
+                    return Err(catalogue_error(
+                        "planetSchematics",
+                        "unknown pin type reference",
+                    ));
+                }
+                pins.sort_unstable();
+                let mut inputs = Vec::new();
+                let mut output = None;
+                for entry in row.types {
+                    if !types.contains(&entry.type_id) {
+                        return Err(catalogue_error(
+                            "planetSchematics",
+                            "unknown recipe type reference",
+                        ));
+                    }
+                    let quantity = SchematicTypeQty {
+                        type_id: entry.type_id,
+                        quantity: entry.quantity,
+                    };
+                    if entry.is_input {
+                        inputs.push(quantity);
+                    } else if output.replace(quantity).is_some() {
+                        return Err(catalogue_error(
+                            "planetSchematics",
+                            "schematic has multiple outputs",
+                        ));
+                    }
+                }
+                inputs.sort_unstable_by_key(|input| input.type_id);
+                let schematic = PlanetSchematic {
+                    schematic_id: row.id,
+                    name: row.name.en,
+                    cycle_time: row.cycle_time,
+                    pins,
+                    inputs,
+                    output: output.ok_or_else(|| {
+                        catalogue_error("planetSchematics", "missing schematic output")
+                    })?,
+                };
+                schematic
+                    .validate()
+                    .map_err(|reason| catalogue_error("planetSchematics", reason))?;
+                schematics.push(schematic);
+                Ok(())
+            },
+        )?;
+        let catalogue = Self { schematics };
+        tracing::debug!(
+            "[SDE] synced planet schematics loaded schematics={} type_entries={}",
+            catalogue.schematic_count(),
+            catalogue.type_entry_count(),
+        );
+        Ok(catalogue)
+    }
+
     pub fn from_json(json: &str) -> AppResult<Self> {
         let file: PlanetSchematicsFile = serde_json::from_str(json)?;
         let manifest = file.manifest.ok_or_else(|| {
@@ -132,95 +279,10 @@ impl PlanetSchematicsRef {
             ));
         }
         for schematic in &file.schematics {
-            let id = schematic.schematic_id;
-            if id <= 0 {
-                return Err(AppError::Message(format!(
-                    "[PI] schematic {id} schematicId <= 0"
-                )));
-            }
-            if schematic.name.trim().is_empty() {
-                return Err(AppError::Message(format!(
-                    "[PI] schematic {id} name is empty"
-                )));
-            }
-            // A digits-only name would render as a raw number;
-            // digit-checking (not parsing) also covers digit
-            // strings beyond the i64 range.
-            let name_digits = schematic
-                .name
-                .trim()
-                .strip_prefix(['-', '+'])
-                .unwrap_or(schematic.name.trim());
-            if !name_digits.is_empty() && name_digits.bytes().all(|byte| byte.is_ascii_digit()) {
-                return Err(AppError::Message(format!(
-                    "[PI] schematic {id} name is numeric"
-                )));
-            }
-            if schematic.cycle_time <= 0 {
-                return Err(AppError::Message(format!(
-                    "[PI] schematic {id} cycleTime <= 0"
-                )));
-            }
-            if schematic.pins.is_empty() {
-                return Err(AppError::Message(format!(
-                    "[PI] schematic {id} pins is empty"
-                )));
-            }
-            if schematic.pins.iter().any(|&pin| pin <= 0) {
-                return Err(AppError::Message(format!(
-                    "[PI] schematic {id} pins contain a non-positive id"
-                )));
-            }
-            if schematic.pins.windows(2).any(|w| w[0] >= w[1]) {
-                return Err(AppError::Message(format!(
-                    "[PI] schematic {id} pins not strictly ascending"
-                )));
-            }
-            if !(1..=3).contains(&schematic.inputs.len()) {
-                return Err(AppError::Message(format!(
-                    "[PI] schematic {id} inputs count outside 1..=3"
-                )));
-            }
-            for input in &schematic.inputs {
-                if input.type_id <= 0 {
-                    return Err(AppError::Message(format!(
-                        "[PI] schematic {id} input typeId <= 0"
-                    )));
-                }
-                if input.quantity <= 0 {
-                    return Err(AppError::Message(format!(
-                        "[PI] schematic {id} input quantity <= 0"
-                    )));
-                }
-            }
-            if schematic
-                .inputs
-                .windows(2)
-                .any(|w| w[0].type_id >= w[1].type_id)
-            {
-                return Err(AppError::Message(format!(
-                    "[PI] schematic {id} inputs not strictly ascending"
-                )));
-            }
-            if schematic.output.type_id <= 0 {
-                return Err(AppError::Message(format!(
-                    "[PI] schematic {id} output typeId <= 0"
-                )));
-            }
-            if schematic.output.quantity <= 0 {
-                return Err(AppError::Message(format!(
-                    "[PI] schematic {id} output quantity <= 0"
-                )));
-            }
-            if schematic
-                .inputs
-                .iter()
-                .any(|input| input.type_id == schematic.output.type_id)
-            {
-                return Err(AppError::Message(format!(
-                    "[PI] schematic {id} output type repeats an input"
-                )));
-            }
+            schematic.validate().map_err(|reason| {
+                let id = schematic.schematic_id;
+                AppError::Message(format!("[PI] schematic {id} {reason}"))
+            })?;
         }
         if file
             .schematics
@@ -263,7 +325,41 @@ impl PlanetSchematicsRef {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sde::catalogue::test_records;
     use serde_json::{json, Value};
+
+    #[test]
+    fn same_build_release_loads_planet_schematics_and_checks_pin_links() {
+        let conn = test_records(&[
+            ("types", 2470, r#"{"typeID":2470}"#),
+            ("types", 2389, r#"{"typeID":2389}"#),
+            ("types", 9838, r#"{"typeID":9838}"#),
+            (
+                "planetSchematics",
+                65,
+                r#"{"schematicID":65,"cycleTime":3600,"name":{"en":"Superconductors"},"pins":[2470],"types":[{"typeID":9838,"isInput":false,"quantity":5},{"typeID":2389,"isInput":true,"quantity":40}]}"#,
+            ),
+        ]);
+        let catalogue = PlanetSchematicsRef::from_synced(&conn).unwrap();
+        let schematic = catalogue.schematic(65).unwrap();
+        assert_eq!(schematic.name, "Superconductors");
+        assert_eq!(schematic.cycle_time, 3600);
+        assert!(schematic.allows_pin_type(2470));
+        assert_eq!(schematic.inputs, vec![qty(2389, 40)]);
+        assert_eq!(schematic.output, qty(9838, 5));
+        conn.execute(
+            "DELETE FROM sde_records WHERE table_name = 'types' AND record_id = 2470",
+            [],
+        )
+        .unwrap();
+        let err = PlanetSchematicsRef::from_synced(&conn)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("planetSchematics"));
+        assert!(err.contains("pin"));
+        assert!(!err.contains("2470"));
+    }
 
     fn qty(type_id: i64, quantity: i64) -> SchematicTypeQty {
         SchematicTypeQty { type_id, quantity }

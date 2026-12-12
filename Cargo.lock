@@ -3544,6 +3544,7 @@ dependencies = [
  "egui_plot",
  "egui_table",
  "egui_tiles",
+ "flate2",
  "glam",
  "image",
  "jsonwebtoken",

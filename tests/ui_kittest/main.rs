@@ -21,4 +21,5 @@ mod pantry;
 mod popouts;
 mod radial_fit;
 mod sankey_dag;
+mod sde_settings;
 mod starmap;

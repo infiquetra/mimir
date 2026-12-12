@@ -26,6 +26,18 @@
 
 ## 2026-12-12
 
+### Publish one complete Static Data Export release at a time (#680)
+
+**Decision.** With no mirror configured, resolve the [official index](https://sde.evetech.net/tranquility/latest/) once. Store the source, dated release, build and table versions separately. Use `_changes` for the installed release and `_schemaChangelog` to select entire tables to refresh. Also fetch any table whose version changed. A missing comparison triggers a full download. A legacy manifest owns only items, solar systems and stargates.
+
+**Rationale.** A hotfix can move a gate without changing the build. The worker streams bounded downloads into private temporary files and stages the changed tables in SQLite. A temporary view combines them with retained rows for reference checks and catalogue construction. An immediate transaction checks that the installed release is still the one used for the comparison before publishing the rows and metadata together. The map reads systems and gates in one transaction. Demo mode starts no worker.
+
+**Rejected alternatives.** Comparing build numbers alone loses hotfixes. Patching individual rows would require reproducing schema changes and deletion semantics. Updating the live tables during the download could leave item names and routes from different releases.
+
+**Revisit when.** Reconsider table replacement if the publisher adds complete, versioned row patches or the table sizes approach the download limits.
+
+**Refs.** [Release contract](https://developers.eveonline.com/blog/the-sde-over-http-static-data-dynamically), `src/sde/http_sync/{official,publish}.rs`, `src/sde/release_tests.rs`.
+
 ### Bind visual review captures to the executable that ran (#706)
 
 **Decision.** Embed the full Git revision in the Vardis version string. Check it

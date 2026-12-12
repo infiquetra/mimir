@@ -78,7 +78,7 @@ fn database_exists(path: &Path) -> io::Result<bool> {
     Ok(exists)
 }
 
-fn connect(path: &Path, mode: OpenFlags) -> rusqlite::Result<Connection> {
+pub(crate) fn connect(path: &Path, mode: OpenFlags) -> rusqlite::Result<Connection> {
     // Resolve only the system temp aliases permitted by private_file_exists.
     #[cfg(target_os = "macos")]
     let path = if path.starts_with("/var") || path.starts_with("/tmp") {

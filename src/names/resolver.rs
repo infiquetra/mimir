@@ -132,6 +132,10 @@ struct ResolvedName {
 
 #[derive(Default)]
 pub struct NameResolver {
+    // Static names are swapped as one release. Never persist them into
+    // the character and structure name cache or mix two releases.
+    inventory: HashMap<i64, String>,
+    locations: HashMap<i64, String>,
     cache: HashMap<i64, ResolvedName>,
     /// Ids ESI already failed to resolve this session; avoids re-asking
     /// for the same unknown id on every frame.
@@ -197,12 +201,37 @@ impl NameResolver {
     }
 
     pub fn cached(&self, id: i64) -> Option<&str> {
-        self.cache.get(&id).map(|e| e.name.as_str())
+        self.inventory
+            .get(&id)
+            .or_else(|| self.locations.get(&id))
+            .map(String::as_str)
+            .or_else(|| self.cache.get(&id).map(|e| e.name.as_str()))
+    }
+
+    pub(crate) fn has_static_data(&self) -> bool {
+        !self.inventory.is_empty()
+    }
+
+    pub(crate) fn install_static(
+        &mut self,
+        inventory: HashMap<i64, String>,
+        locations: HashMap<i64, String>,
+    ) {
+        tracing::debug!(
+            "[SDE] installing resolved items={} locations={}",
+            inventory.len(),
+            locations.len()
+        );
+        self.inventory = inventory;
+        self.locations = locations;
     }
 
     /// ESI category of a cached id (`inventory_type`, `character`,
     /// `corporation`, `station`, `solar_system`, …), when known.
     pub fn category(&self, id: i64) -> Option<&str> {
+        if self.inventory.contains_key(&id) {
+            return Some("inventory_type");
+        }
         self.cache
             .get(&id)
             .map(|e| e.category.as_str())
@@ -222,7 +251,7 @@ impl NameResolver {
         match self.cached(id) {
             Some(n) => n.to_string(),
             None => {
-                tracing::debug!("[DB] name miss id={}", id);
+                tracing::debug!("[DB] name miss");
                 UNKNOWN_ITEM.to_string()
             }
         }
@@ -246,7 +275,7 @@ impl NameResolver {
             if id <= 0 || !seen.insert(id) {
                 continue;
             }
-            if !self.cache.contains_key(&id) && !self.unresolved.contains(&id) {
+            if self.cached(id).is_none() && !self.unresolved.contains(&id) {
                 out.push(id);
             }
         }

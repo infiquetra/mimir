@@ -1,8 +1,8 @@
-//! Bundled Dogma catalogue and fitting-level modifier
+//! Dogma catalogue and fitting-level modifier
 //! resolution (#639 P1-5 wiring).
 //!
-//! [`DogmaCatalogue`] loads the two generated SDE extracts
-//! that carry complete Dogma (`assets/sde/dogma.json`:
+//! [`DogmaCatalogue`] joins synced Dogma and inventory
+//! records or reads the two generated extracts (`assets/sde/dogma.json`:
 //! every type's attributes and effect list;
 //! `assets/sde/effect_modifiers.json`: every effect's
 //! modifier rows) and builds real
@@ -54,12 +54,13 @@
 //!   their `overload*` ship-scoped modifiers. Offline
 //!   state is not present in saved-fitting data.
 //!
-//! Pure computation over bundled data — no egui, no state,
-//! no network, no database. Fitting-level entry points log
+//! Fitting evaluation is pure computation over catalogue data.
+//! Fitting-level entry points log
 //! one `[FITTING]` debug line with counts only.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
+use rusqlite::Connection;
 use serde::Deserialize;
 
 use crate::error::AppResult;
@@ -68,6 +69,7 @@ use crate::fitting::dogma_pipeline::{
     evaluate_attribute, DogmaModifier, DogmaOperator, EvaluatedAttribute, ModifierSource,
     ModuleState, OperandScaling, SkillContext,
 };
+use crate::sde::catalogue::{catalogue_error, read_records, record_ids};
 
 /// `speedFactor` (propulsion boost percent input).
 pub const ATTR_SPEED_FACTOR: i64 = 20;
@@ -171,6 +173,112 @@ struct RawEffectModifier {
     group_id: Option<i64>,
 }
 
+#[derive(Deserialize)]
+struct SyncedCategory {
+    #[serde(rename = "categoryID")]
+    id: i64,
+}
+
+#[derive(Deserialize)]
+struct SyncedGroup {
+    #[serde(rename = "groupID")]
+    id: i64,
+    #[serde(rename = "categoryID")]
+    category_id: i64,
+}
+
+#[derive(Deserialize)]
+struct SyncedType {
+    #[serde(rename = "typeID")]
+    id: i64,
+    #[serde(rename = "groupID")]
+    group_id: i64,
+    mass: Option<f64>,
+    volume: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct SyncedAttribute {
+    #[serde(rename = "attributeID")]
+    id: i64,
+    name: String,
+    #[serde(rename = "maxAttributeID")]
+    max_attribute_id: Option<i64>,
+    #[serde(rename = "minAttributeID")]
+    min_attribute_id: Option<i64>,
+    #[serde(rename = "chargeRechargeTimeID")]
+    charge_recharge_time_id: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct SyncedEffect {
+    #[serde(rename = "effectID")]
+    id: i64,
+    name: String,
+    #[serde(rename = "modifierInfo", default)]
+    modifiers: Vec<SyncedModifier>,
+    #[serde(rename = "dischargeAttributeID")]
+    discharge_attribute_id: Option<i64>,
+    #[serde(rename = "durationAttributeID")]
+    duration_attribute_id: Option<i64>,
+    #[serde(rename = "falloffAttributeID")]
+    falloff_attribute_id: Option<i64>,
+    #[serde(rename = "fittingUsageChanceAttributeID")]
+    fitting_usage_chance_attribute_id: Option<i64>,
+    #[serde(rename = "npcActivationChanceAttributeID")]
+    npc_activation_chance_attribute_id: Option<i64>,
+    #[serde(rename = "npcUsageChanceAttributeID")]
+    npc_usage_chance_attribute_id: Option<i64>,
+    #[serde(rename = "rangeAttributeID")]
+    range_attribute_id: Option<i64>,
+    #[serde(rename = "resistanceAttributeID")]
+    resistance_attribute_id: Option<i64>,
+    #[serde(rename = "trackingSpeedAttributeID")]
+    tracking_speed_attribute_id: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct SyncedModifier {
+    func: String,
+    domain: String,
+    operation: Option<i64>,
+    #[serde(rename = "modifiedAttributeID")]
+    modified_attribute_id: Option<i64>,
+    #[serde(rename = "modifyingAttributeID")]
+    modifying_attribute_id: Option<i64>,
+    #[serde(rename = "skillTypeID")]
+    skill_type_id: Option<i64>,
+    #[serde(rename = "groupID")]
+    group_id: Option<i64>,
+    #[serde(rename = "effectID")]
+    effect_id: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct SyncedTypeDogma {
+    #[serde(rename = "typeID")]
+    id: i64,
+    #[serde(rename = "dogmaAttributes")]
+    attributes: Vec<SyncedTypeAttribute>,
+    #[serde(rename = "dogmaEffects")]
+    effects: Vec<SyncedTypeEffect>,
+}
+
+#[derive(Deserialize)]
+struct SyncedTypeAttribute {
+    #[serde(rename = "attributeID")]
+    id: i64,
+    value: f64,
+}
+
+#[derive(Deserialize)]
+struct SyncedTypeEffect {
+    #[serde(rename = "effectID")]
+    id: i64,
+    #[serde(rename = "isDefault")]
+    _is_default: bool,
+}
+
 /// One Dogma type row: identity, category (through its
 /// group), base attributes, and effect ids.
 #[derive(Debug, Clone, PartialEq)]
@@ -212,7 +320,7 @@ pub struct UnsupportedModifier {
     pub label: String,
 }
 
-/// In-memory Dogma index over the bundled extracts.
+/// In-memory Dogma index over bundled or synced data.
 #[derive(Debug, Clone, Default)]
 pub struct DogmaCatalogue {
     types: HashMap<i64, DogmaType>,
@@ -249,6 +357,238 @@ impl DogmaCatalogue {
             include_str!("../../assets/sde/dogma.json"),
             include_str!("../../assets/sde/effect_modifiers.json"),
         )
+    }
+
+    /// Read and validate Dogma from the connection's staged or installed release.
+    pub fn from_synced(conn: &Connection) -> AppResult<Self> {
+        let mut categories = HashSet::new();
+        read_records(
+            conn,
+            "categories",
+            |row: &SyncedCategory| row.id,
+            |row| {
+                categories.insert(row.id);
+                Ok(())
+            },
+        )?;
+
+        let mut groups = HashMap::new();
+        read_records(
+            conn,
+            "groups",
+            |row: &SyncedGroup| row.id,
+            |row| {
+                if !categories.contains(&row.category_id) {
+                    return Err(catalogue_error("groups", "unknown category reference"));
+                }
+                groups.insert(row.id, row.category_id);
+                Ok(())
+            },
+        )?;
+
+        let mut types = HashMap::new();
+        read_records(
+            conn,
+            "types",
+            |row: &SyncedType| row.id,
+            |row| {
+                let category_id = *groups
+                    .get(&row.group_id)
+                    .ok_or_else(|| catalogue_error("types", "unknown group reference"))?;
+                // CCP publishes these attributes in the type row. Use the same
+                // fallback and precedence as the bundled Dogma generator.
+                let attributes = [(4, row.mass), (38, row.volume)]
+                    .into_iter()
+                    .filter_map(|(id, value)| value.map(|value| (id, value)))
+                    .collect();
+                types.insert(
+                    row.id,
+                    DogmaType {
+                        type_id: row.id,
+                        group_id: row.group_id,
+                        category_id,
+                        attributes,
+                        effect_ids: Vec::new(),
+                    },
+                );
+                Ok(())
+            },
+        )?;
+
+        let attributes = record_ids(conn, "dogmaAttributes")?;
+        read_records(
+            conn,
+            "dogmaAttributes",
+            |row: &SyncedAttribute| row.id,
+            |row| {
+                if row.id <= 0 || row.name.trim().is_empty() {
+                    return Err(catalogue_error(
+                        "dogmaAttributes",
+                        "invalid attribute definition",
+                    ));
+                }
+                for reference in [
+                    row.max_attribute_id,
+                    row.min_attribute_id,
+                    row.charge_recharge_time_id,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if !attributes.contains(&reference) {
+                        return Err(catalogue_error(
+                            "dogmaAttributes",
+                            "unknown attribute reference",
+                        ));
+                    }
+                }
+                Ok(())
+            },
+        )?;
+
+        let effect_ids = record_ids(conn, "dogmaEffects")?;
+        let mut effects = HashMap::with_capacity(effect_ids.len());
+        read_records(
+            conn,
+            "dogmaEffects",
+            |row: &SyncedEffect| row.id,
+            |row| {
+                if row.id <= 0 || row.name.trim().is_empty() {
+                    return Err(catalogue_error("dogmaEffects", "invalid effect definition"));
+                }
+                let references = [
+                    row.discharge_attribute_id,
+                    row.duration_attribute_id,
+                    row.falloff_attribute_id,
+                    row.fitting_usage_chance_attribute_id,
+                    row.npc_activation_chance_attribute_id,
+                    row.npc_usage_chance_attribute_id,
+                    row.range_attribute_id,
+                    row.resistance_attribute_id,
+                    row.tracking_speed_attribute_id,
+                ];
+                if references
+                    .into_iter()
+                    .flatten()
+                    .any(|id| !attributes.contains(&id))
+                {
+                    return Err(catalogue_error(
+                        "dogmaEffects",
+                        "unknown effect attribute reference",
+                    ));
+                }
+                let mut modifiers = Vec::new();
+                for modifier in row.modifiers {
+                    if modifier.func.trim().is_empty() || modifier.domain.trim().is_empty() {
+                        return Err(catalogue_error(
+                            "dogmaEffects",
+                            "invalid modifier kind or domain",
+                        ));
+                    }
+                    if modifier
+                        .group_id
+                        .is_some_and(|id| !groups.contains_key(&id))
+                    {
+                        return Err(catalogue_error(
+                            "dogmaEffects",
+                            "unknown modifier group reference",
+                        ));
+                    }
+                    if modifier.skill_type_id.is_some_and(|id| {
+                        types.get(&id).is_none_or(|skill| skill.category_id != 16)
+                    }) {
+                        return Err(catalogue_error(
+                            "dogmaEffects",
+                            "unknown modifier skill reference",
+                        ));
+                    }
+                    if modifier
+                        .effect_id
+                        .is_some_and(|id| !effect_ids.contains(&id))
+                    {
+                        return Err(catalogue_error(
+                            "dogmaEffects",
+                            "unknown modifier effect reference",
+                        ));
+                    }
+                    // EffectStopper references another effect. The attribute
+                    // evaluator only accepts modifiers that change attributes.
+                    if modifier.func == "EffectStopper" && modifier.effect_id.is_some() {
+                        continue;
+                    }
+                    let (Some(modified), Some(modifying), Some(operation)) = (
+                        modifier.modified_attribute_id,
+                        modifier.modifying_attribute_id,
+                        modifier.operation,
+                    ) else {
+                        return Err(catalogue_error(
+                            "dogmaEffects",
+                            "incomplete attribute modifier",
+                        ));
+                    };
+                    if !attributes.contains(&modified) || !attributes.contains(&modifying) {
+                        return Err(catalogue_error(
+                            "dogmaEffects",
+                            "unknown modifier attribute reference",
+                        ));
+                    }
+                    modifiers.push(EffectModifier {
+                        func: modifier.func,
+                        operator: operation,
+                        modified_attribute_id: modified,
+                        domain: modifier.domain,
+                        modifying_attribute_id: modifying,
+                        skill_type_id: modifier.skill_type_id,
+                        group_id: modifier.group_id,
+                    });
+                }
+                effects.insert(row.id, (row.name, modifiers));
+                Ok(())
+            },
+        )?;
+
+        read_records(
+            conn,
+            "typeDogma",
+            |row: &SyncedTypeDogma| row.id,
+            |row| {
+                let dogma = types
+                    .get_mut(&row.id)
+                    .ok_or_else(|| catalogue_error("typeDogma", "unknown type reference"))?;
+                let mut seen_attributes = HashSet::with_capacity(row.attributes.len());
+                for attribute in row.attributes {
+                    if !attributes.contains(&attribute.id) {
+                        return Err(catalogue_error("typeDogma", "unknown attribute reference"));
+                    }
+                    if !seen_attributes.insert(attribute.id) {
+                        return Err(catalogue_error(
+                            "typeDogma",
+                            "duplicate attribute reference",
+                        ));
+                    }
+                    dogma.attributes.insert(attribute.id, attribute.value);
+                }
+                for effect in row.effects {
+                    if !effects.contains_key(&effect.id) {
+                        return Err(catalogue_error("typeDogma", "unknown effect reference"));
+                    }
+                    if dogma.effect_ids.contains(&effect.id) {
+                        return Err(catalogue_error("typeDogma", "duplicate effect reference"));
+                    }
+                    dogma.effect_ids.push(effect.id);
+                }
+                Ok(())
+            },
+        )?;
+
+        let catalogue = Self::indexed(types, effects);
+        tracing::debug!(
+            "[SDE] synced dogma catalogue loaded types={} effects={} skills={}",
+            catalogue.types.len(),
+            catalogue.effects.len(),
+            catalogue.skill_type_ids.len()
+        );
+        Ok(catalogue)
     }
 
     pub fn from_json(dogma_json: &str, effect_modifiers_json: &str) -> AppResult<Self> {
@@ -302,6 +642,20 @@ impl DogmaCatalogue {
                 ),
             );
         }
+        let catalogue = Self::indexed(types, effects);
+        tracing::info!(
+            "[FITTING] dogma catalogue loaded types={} effects={} skills={}",
+            catalogue.types.len(),
+            catalogue.effects.len(),
+            catalogue.skill_type_ids.len()
+        );
+        Ok(catalogue)
+    }
+
+    fn indexed(
+        types: HashMap<i64, DogmaType>,
+        effects: HashMap<i64, (String, Vec<EffectModifier>)>,
+    ) -> Self {
         let skill_type_ids: Vec<i64> = types
             .values()
             .filter(|t| t.category_id == 16)
@@ -326,18 +680,12 @@ impl DogmaCatalogue {
                 }
             }
         }
-        tracing::info!(
-            "[FITTING] dogma catalogue loaded types={} effects={} skills={}",
-            types.len(),
-            effects.len(),
-            skill_type_ids.len()
-        );
-        Ok(Self {
+        Self {
             types,
             effects,
             skill_type_ids,
             per_level_skills,
-        })
+        }
     }
 
     pub fn type_by_id(&self, type_id: i64) -> Option<&DogmaType> {
@@ -810,6 +1158,65 @@ pub fn scaled_speed_factor_percent(
 mod tests {
     use super::*;
     use crate::esi::models::FittingItem;
+    use crate::sde::catalogue::test_records;
+
+    #[test]
+    fn same_build_release_loads_dogma_and_rejects_dangling_attributes() {
+        let conn = test_records(&[
+            ("categories", 6, r#"{"categoryID":6}"#),
+            ("groups", 25, r#"{"groupID":25,"categoryID":6}"#),
+            (
+                "types",
+                587,
+                r#"{"typeID":587,"groupID":25,"mass":12,"volume":20}"#,
+            ),
+            (
+                "dogmaAttributes",
+                37,
+                r#"{"attributeID":37,"name":"maxVelocity"}"#,
+            ),
+            (
+                "dogmaAttributes",
+                38,
+                r#"{"attributeID":38,"name":"volume"}"#,
+            ),
+            (
+                "dogmaEffects",
+                4,
+                r#"{"effectID":4,"name":"shieldBoosting"}"#,
+            ),
+            (
+                "dogmaEffects",
+                5,
+                r#"{"effectID":5,"name":"extraSpeed","modifierInfo":[{"func":"ItemModifier","domain":"shipID","modifiedAttributeID":37,"modifyingAttributeID":38,"operation":2}]}"#,
+            ),
+            (
+                "typeDogma",
+                587,
+                r#"{"typeID":587,"dogmaAttributes":[{"attributeID":37,"value":432.5}],"dogmaEffects":[{"effectID":4,"isDefault":false},{"effectID":5,"isDefault":true}]}"#,
+            ),
+        ]);
+        let dogma = DogmaCatalogue::from_synced(&conn).unwrap();
+        let ship = dogma.type_by_id(587).unwrap();
+        assert_eq!(ship.category_id, 6);
+        assert_eq!(ship.attribute(4), Some(12.0));
+        assert_eq!(ship.attribute(37), Some(432.5));
+        assert_eq!(ship.attribute(38), Some(20.0));
+        assert_eq!(ship.effect_ids, vec![4, 5]);
+        let modifier = &dogma.effects[&5].1[0];
+        assert_eq!(modifier.modified_attribute_id, 37);
+        assert_eq!(modifier.modifying_attribute_id, 38);
+        assert_eq!(modifier.operator, 2);
+        conn.execute(
+            "UPDATE sde_records SET data = replace(data, 'attributeID\":37', 'attributeID\":999') WHERE table_name = 'typeDogma'",
+            [],
+        )
+        .unwrap();
+        let err = DogmaCatalogue::from_synced(&conn).unwrap_err().to_string();
+        assert!(err.contains("typeDogma"));
+        assert!(err.contains("attribute"));
+        assert!(!err.contains("999"));
+    }
 
     fn assert_close(actual: f64, expected: f64, label: &str) {
         assert!(
