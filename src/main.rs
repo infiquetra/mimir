@@ -1,7 +1,10 @@
 //! Vardis entry point: tracing init, tokio runtime, database open, egui.
 //! Access and refresh tokens are never logged.
 
+mod check_plans;
+
 use std::io::Write;
+use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
 use mimir::app::shell::{Backends, MimirApp};
@@ -197,7 +200,12 @@ fn load_app_icon() -> Option<Arc<egui::IconData>> {
     }
 }
 
-fn main() -> eframe::Result<()> {
+fn main() -> eframe::Result<ExitCode> {
+    // Plan checks return before initializing any desktop services.
+    let headless_args: Vec<_> = std::env::args_os().skip(1).collect();
+    if check_plans::requested(&headless_args) {
+        return Ok(check_plans::run(&headless_args));
+    }
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|arg| arg == "--version") {
         // Keep the stamp contiguous so review scripts can check even old
@@ -209,7 +217,7 @@ fn main() -> eframe::Result<()> {
             env!("VARDIS_GIT_SHA"),
             ")"
         ));
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
     let demo =
         mimir::demo::data::is_demo_requested(&args, std::env::var("MIMIR_DEMO").ok().as_deref());
@@ -292,6 +300,7 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(app))
         }),
     )
+    .map(|()| ExitCode::SUCCESS)
 }
 
 #[cfg(test)]
