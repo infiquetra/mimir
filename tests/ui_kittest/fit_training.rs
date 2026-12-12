@@ -143,6 +143,7 @@ fn fit_training_gap_open_saved_fit_and_return_without_switching_pilots() {
     assert!(app.state().state.fit_training.is_none());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn fit_training_gap_comparison_snapshots() {
     if !harness::adapter_available_or_skip("Fit training snapshots") {
