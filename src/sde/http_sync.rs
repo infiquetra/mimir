@@ -1,23 +1,24 @@
-//! SDE over HTTP JSONL delta sync (ADR-011, card #654).
-//!
-//! Polls a release manifest (`build_number` + `ETag`), streams the
-//! `types`, `mapSolarSystems`, and `mapStargates` JSONL slices, and
-//! swaps them into the `sde_*` reference tables inside a single
-//! `rusqlite::Transaction`. All parsing and row-count validation
-//! happens before the transaction opens, and any failure before
-//! `commit()` leaves the prior verified build untouched. User tables
-//! (`characters`, `token_meta`, `skill_plans`, `skill_plan_entries`)
-//! are never deleted, dropped, or written here. Sync is background
-//! only: boot serves the embedded baseline first (see `super`).
+//! Sync a release-pinned official index or an explicitly configured legacy mirror.
+//! Downloads never hold a database lock. Publication checks the source and
+//! release again before changing reference tables in a single transaction.
+
+mod download;
+mod official;
+pub(crate) mod publish;
 
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 
 use crate::config::{now_unix, EveConfig};
 use crate::error::{AppError, AppResult};
 
-/// Maximum accepted SDE response body (128 MiB); larger aborts without commit.
+/// Limit for legacy mirror tables. Official files have independent wire,
+/// uncompressed, record and cumulative limits (see download).
 pub const MAX_SDE_BODY_BYTES: usize = 128 * 1024 * 1024;
-const MAX_SDE_BODY_U64: u64 = MAX_SDE_BODY_BYTES as u64;
+
+fn error(message: &str) -> AppError {
+    AppError::Message(format!("[SDE] {message}"))
+}
 
 /// Validate an operator SDE base URL: `https` everywhere except loopback
 /// `http` (127.0.0.1, localhost, [::1]) used by local mirrors and tests.
@@ -25,6 +26,11 @@ pub fn validate_base_url(raw: &str) -> AppResult<String> {
     let trimmed = raw.trim().trim_end_matches('/');
     let parsed = url::Url::parse(trimmed)
         .map_err(|e| AppError::Message(format!("[SDE] invalid base URL: {e}")))?;
+    if !download::safe_link(&parsed) {
+        return Err(error(
+            "invalid base URL: credentials, queries and fragments are not allowed",
+        ));
+    }
     let host = parsed
         .host_str()
         .ok_or_else(|| AppError::Message("[SDE] base URL missing host".to_string()))?;
@@ -94,7 +100,7 @@ pub struct SdeStargateRow {
 /// Result of one sync attempt.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SyncOutcome {
-    /// Manifest matched the local build (HTTP 304 or same build number).
+    /// An immutable release or a mirror validator matched the local data.
     NotModified { build_number: i64 },
     /// A newer build replaced the reference tables atomically.
     Updated {
@@ -107,26 +113,54 @@ pub enum SyncOutcome {
     SkippedDemo,
 }
 
-/// Short-lock snapshot of local SDE state (Step A). Read under the DB
-/// mutex, then drop the guard before any network work.
-#[derive(Debug, Clone, PartialEq)]
+/// Release identity and validators captured together before background work.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LocalSdeSnapshot {
     pub build_number: i64,
     pub etag: Option<String>,
+    pub release: String,
+    pub source: String,
+    pub versions: BTreeMap<String, String>,
+    pub checked_at: Option<i64>,
+    pub updated_tables: Vec<String>,
 }
 
-/// Read the snapshot under a short lock; caller drops the guard after.
+impl LocalSdeSnapshot {
+    // Checking for updates in another window does not invalidate a download.
+    fn same_release(&self, other: &Self) -> bool {
+        self.build_number == other.build_number
+            && self.source == other.source
+            && self.release == other.release
+            && self.etag == other.etag
+            && self.versions == other.versions
+    }
+}
+
+/// One SELECT keeps metadata consistent across concurrent publications.
 pub fn read_snapshot(conn: &rusqlite::Connection) -> AppResult<LocalSdeSnapshot> {
+    let mut stmt = conn.prepare("SELECT key, value FROM sde_meta")?;
+    let mut meta = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<BTreeMap<String, String>>>()?;
     Ok(LocalSdeSnapshot {
-        build_number: local_build_number(conn)?,
-        etag: local_meta(conn, "etag")?,
+        build_number: meta
+            .get("build_number")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_default(),
+        etag: meta.remove("etag"),
+        release: meta.remove("release").unwrap_or_default(),
+        source: meta.remove("source").unwrap_or_default(),
+        versions: serde_json::from_str(meta.get("versions").map_or("{}", String::as_str))?,
+        checked_at: meta.get("checked_at").and_then(|s| s.parse().ok()),
+        updated_tables: serde_json::from_str(meta.get("updated").map_or("[]", String::as_str))?,
     })
 }
 
-/// A fully fetched and parsed build, ready for the short-lock commit
-/// (Step C). Produced with zero DB lock held (Step B).
-#[derive(Debug, Clone)]
+/// Mirror rows or bounded, private official downloads awaiting validation.
+#[derive(Debug)]
 pub struct FetchedBuild {
+    source: String,
+    official: Option<official::Release>,
     pub build_number: i64,
     pub etag: Option<String>,
     pub types: Vec<SdeTypeRow>,
@@ -135,57 +169,25 @@ pub struct FetchedBuild {
 }
 
 /// Result of the lock-free fetch phase.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum FetchOutcome {
     NotModified { build_number: i64 },
     Ready(Box<FetchedBuild>),
     SkippedDemo,
 }
 
-/// Commit a fetched build under a short lock (Step C). Re-reads the
-/// local build and aborts as `NotModified` if it moved since Step A,
-/// so a stale fetch never overwrites a newer local build.
+/// Check the release again inside the write transaction, including the source
+/// and immutable identity. A second process may have committed the same build.
 pub fn commit_fetched_build(
     conn: &mut rusqlite::Connection,
     snapshot: &LocalSdeSnapshot,
     fetched: FetchedBuild,
 ) -> AppResult<SyncOutcome> {
-    let current = local_build_number(conn)?;
-    if current != snapshot.build_number {
-        tracing::warn!(
-            "[SDE] aborting stale apply: local build moved {} -> {} during fetch",
-            snapshot.build_number,
-            current
-        );
-        return Ok(SyncOutcome::NotModified {
-            build_number: current,
-        });
-    }
-    tracing::info!(
-        "[SDE] applying build {} types={} systems={} stargates={}",
-        fetched.build_number,
-        fetched.types.len(),
-        fetched.solar_systems.len(),
-        fetched.stargates.len()
-    );
-    apply_sde_build(
-        conn,
-        fetched.build_number,
-        fetched.etag.as_deref(),
-        &fetched.types,
-        &fetched.solar_systems,
-        &fetched.stargates,
-    )?;
-    Ok(SyncOutcome::Updated {
-        build_number: fetched.build_number,
-        types: fetched.types.len(),
-        solar_systems: fetched.solar_systems.len(),
-        stargates: fetched.stargates.len(),
-    })
+    publish::commit(conn, snapshot, fetched).map(|result| result.0)
 }
 
-/// SDE-over-HTTP client. Construct with `new` in production (validates
-/// the URL) and `with_http` against a local mock fixture in tests.
+pub const OFFICIAL_URL: &str = "https://sde.evetech.net/tranquility/latest";
+
 pub struct SdeSync {
     http: reqwest::Client,
     base_url: String,
@@ -193,30 +195,35 @@ pub struct SdeSync {
 
 impl SdeSync {
     pub fn new(base_url: String) -> AppResult<Self> {
-        let validated = validate_base_url(&base_url)?;
-        tracing::info!(
-            "[SDE] creating SDE sync client base={}",
-            redacted_base_for_log(&validated)
+        let base_url = validate_base_url(if base_url.trim().is_empty() {
+            OFFICIAL_URL
+        } else {
+            &base_url
+        })?;
+        tracing::debug!(
+            "[SDE] creating client source={}",
+            redacted_base_for_log(&base_url)
         );
         let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_millis(
-                EveConfig::DEFAULT_TIMEOUT_MS,
-            ))
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(180))
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(EveConfig::USER_AGENT)
             .build()
-            .map_err(|e| AppError::Message(e.to_string()))?;
-        Ok(Self::with_http(http, validated))
-    }
-
-    pub fn with_http(http: reqwest::Client, base_url: String) -> Self {
-        Self {
-            http,
-            base_url: base_url.trim_end_matches('/').to_string(),
-        }
+            .map_err(|_| error("could not start the download client"))?;
+        Ok(Self { http, base_url })
     }
 
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    fn source_key(&self) -> String {
+        if self.base_url == OFFICIAL_URL {
+            "CCP".into()
+        } else {
+            sha256_hex(&self.base_url)
+        }
     }
 
     async fn get_text(
@@ -224,49 +231,21 @@ impl SdeSync {
         path: &str,
         if_none_match: Option<&str>,
     ) -> AppResult<(u16, Option<String>, String)> {
-        let url = format!("{}{}", self.base_url, path);
-        tracing::debug!("[SDE] GET {}", path);
-        let mut request = self
-            .http
-            .get(&url)
-            .header(reqwest::header::USER_AGENT, EveConfig::USER_AGENT);
-        if let Some(etag) = if_none_match {
-            request = request.header(reqwest::header::IF_NONE_MATCH, etag);
-        }
-        let mut response = request
-            .send()
-            .await
-            .map_err(|e| AppError::Message(format!("[SDE] request failed: {}", e.without_url())))?;
-        let status = response.status().as_u16();
-        let etag = response
-            .headers()
-            .get(reqwest::header::ETAG)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
-        if let Some(len) = response.content_length() {
-            if len > MAX_SDE_BODY_U64 {
-                return Err(AppError::Message(format!(
-                    "[SDE] response body too large for {path}: {len} bytes exceeds cap"
-                )));
-            }
-        }
-        // Stream with an enforced cap: never unbounded `text()`.
-        let mut bytes: Vec<u8> = Vec::new();
-        loop {
-            let chunk = response.chunk().await.map_err(|e| {
-                AppError::Message(format!("[SDE] body read failed: {}", e.without_url()))
-            })?;
-            let Some(chunk) = chunk else { break };
-            if bytes.len() + chunk.len() > MAX_SDE_BODY_BYTES {
-                return Err(AppError::Message(format!(
-                    "[SDE] response body too large for {path}: exceeds cap"
-                )));
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        let body = String::from_utf8(bytes)
-            .map_err(|e| AppError::Message(format!("[SDE] body decode failed for {path}: {e}")))?;
-        Ok((status, etag, body))
+        let url = url::Url::parse(&format!("{}{path}", self.base_url))
+            .map_err(|_| error("invalid mirror URL"))?;
+        let limit = if path == "/manifest.json" {
+            download::INDEX_LIMIT
+        } else {
+            MAX_SDE_BODY_BYTES
+        };
+        let result = self
+            .download(url, if_none_match, limit, download::Redirect::None)
+            .await?;
+        let text = match result.body {
+            Some(body) => body.text(limit)?,
+            None => String::new(),
+        };
+        Ok((result.status.as_u16(), result.etag, text))
     }
 
     async fn get_slice(&self, path: &str) -> AppResult<String> {
@@ -282,18 +261,18 @@ impl SdeSync {
     /// Lock-free fetch phase (Step B): manifest + slices + parsing with
     /// no DB connection involved. Callable without any `&Connection`.
     pub async fn fetch_build(&self, snapshot: &LocalSdeSnapshot) -> AppResult<FetchOutcome> {
-        validate_base_url(&self.base_url)?;
+        if self.base_url.ends_with("/latest") {
+            return self.official(snapshot).await;
+        }
         let local_build = snapshot.build_number;
-        tracing::info!(
-            "[SDE] sync check local_build={} etag_present={}",
-            local_build,
-            snapshot.etag.is_some()
-        );
-        let (status, manifest_etag, manifest_body) = self
-            .get_text("/manifest.json", snapshot.etag.as_deref())
-            .await?;
-        if status == 304 {
-            tracing::info!("[SDE] manifest 304 not modified build={}", local_build);
+        let same_source = snapshot.source == self.source_key();
+        let tag = if same_source {
+            snapshot.etag.as_deref()
+        } else {
+            None
+        };
+        let (status, manifest_etag, manifest_body) = self.get_text("/manifest.json", tag).await?;
+        if status == 304 && tag.is_some() {
             return Ok(FetchOutcome::NotModified {
                 build_number: local_build,
             });
@@ -305,7 +284,14 @@ impl SdeSync {
         }
         let manifest = parse_manifest(&manifest_body)?;
         let remote_build = manifest.build_number;
-        if local_build > 0 && remote_build <= local_build {
+        if remote_build <= 0 {
+            return Err(error("invalid mirror build number"));
+        }
+        if same_source
+            && local_build > 0
+            && (remote_build < local_build
+                || (remote_build == local_build && snapshot.etag == manifest_etag))
+        {
             tracing::info!(
                 "[SDE] manifest build {} not newer than local {}",
                 remote_build,
@@ -342,6 +328,8 @@ impl SdeSync {
         }
         Ok(FetchOutcome::Ready(Box::new(FetchedBuild {
             build_number: remote_build,
+            source: self.source_key(),
+            official: None,
             etag: manifest_etag,
             types,
             solar_systems: systems,
@@ -391,12 +379,30 @@ pub fn apply_sde_build(
     systems: &[SdeSolarSystemRow],
     stargates: &[SdeStargateRow],
 ) -> AppResult<()> {
-    tracing::debug!("[SDE] opening swap transaction build={}", build_number);
     let tx = conn.transaction()?;
-    tx.execute("DELETE FROM sde_types", [])?;
-    tx.execute("DELETE FROM sde_solar_systems", [])?;
-    tx.execute("DELETE FROM sde_stargates", [])?;
-    {
+    tx.execute("DELETE FROM sde_records", [])?;
+    tx.execute("DELETE FROM sde_meta", [])?;
+    replace_core(
+        &tx,
+        types,
+        systems,
+        stargates,
+        &["types", "mapSolarSystems", "mapStargates"],
+    )?;
+    publish::stamp(&tx, build_number, etag)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn replace_core(
+    tx: &rusqlite::Connection,
+    types: &[SdeTypeRow],
+    systems: &[SdeSolarSystemRow],
+    stargates: &[SdeStargateRow],
+    changed: &[&str],
+) -> AppResult<()> {
+    if changed.contains(&"types") {
+        tx.execute("DELETE FROM sde_types", [])?;
         let mut stmt = tx.prepare(
             "INSERT INTO sde_types (type_id, name, group_id, published) VALUES (?1, ?2, ?3, ?4)",
         )?;
@@ -409,7 +415,8 @@ pub fn apply_sde_build(
             ])?;
         }
     }
-    {
+    if changed.contains(&"mapSolarSystems") {
+        tx.execute("DELETE FROM sde_solar_systems", [])?;
         let mut stmt = tx.prepare(
             "INSERT INTO sde_solar_systems (system_id, name, region_id, security_status, x, y, z) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )?;
@@ -429,7 +436,8 @@ pub fn apply_sde_build(
             ])?;
         }
     }
-    {
+    if changed.contains(&"mapStargates") {
+        tx.execute("DELETE FROM sde_stargates", [])?;
         let mut stmt = tx.prepare(
             "INSERT INTO sde_stargates (stargate_id, name, system_id, destination_stargate_id, destination_system_id) VALUES (?1, ?2, ?3, ?4, ?5)",
         )?;
@@ -450,8 +458,7 @@ pub fn apply_sde_build(
         tx.query_row("SELECT COUNT(*) FROM sde_stargates", [], |r| r.get(0))?;
     if type_count == 0 || system_count == 0 || stargate_count == 0 {
         tracing::warn!(
-            "[SDE] rolling back build {}: row counts types={} systems={} stargates={}",
-            build_number,
+            "[SDE] rolling back: row counts types={} systems={} stargates={}",
             type_count,
             system_count,
             stargate_count
@@ -460,25 +467,6 @@ pub fn apply_sde_build(
             "[SDE] row-count validation failed inside transaction; rolled back".to_string(),
         ));
     }
-    tx.execute(
-        "INSERT INTO sde_meta (key, value) VALUES ('build_number', ?1) \
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        [build_number.to_string()],
-    )?;
-    if let Some(etag) = etag {
-        tx.execute(
-            "INSERT INTO sde_meta (key, value) VALUES ('etag', ?1) \
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            [etag],
-        )?;
-    }
-    tx.execute(
-        "INSERT INTO sde_meta (key, value) VALUES ('synced_at', ?1) \
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        [now_unix().to_string()],
-    )?;
-    tx.commit()?;
-    tracing::info!("[SDE] committed build {}", build_number);
     Ok(())
 }
 
@@ -588,8 +576,8 @@ fn manifest_digest(value: &serde_json::Value, slice: &str) -> Option<String> {
 }
 
 fn parse_manifest(body: &str) -> AppResult<ManifestInfo> {
-    let value: serde_json::Value = serde_json::from_str(body)
-        .map_err(|e| AppError::Message(format!("[SDE] manifest decode failed: {e}")))?;
+    let value: serde_json::Value =
+        serde_json::from_str(body).map_err(|_| error("manifest decode failed"))?;
     let build_number = value
         .get("build_number")
         .or_else(|| value.get("buildNumber"))
@@ -666,7 +654,7 @@ fn json_f64(value: &serde_json::Value, keys: &[&str]) -> Option<f64> {
 fn json_string(value: &serde_json::Value, keys: &[&str]) -> Option<String> {
     keys.iter()
         .find_map(|key| value.get(*key))
-        .and_then(|v| v.as_str())
+        .and_then(|v| v.as_str().or_else(|| v.get("en")?.as_str()))
         .map(|s| s.to_string())
 }
 
@@ -681,20 +669,21 @@ fn json_bool(value: &serde_json::Value, keys: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
-fn parse_lines(body: &str) -> AppResult<Vec<serde_json::Value>> {
+fn parse_lines<T>(body: &str, parse: fn(&serde_json::Value) -> AppResult<T>) -> AppResult<Vec<T>> {
     let mut rows = Vec::new();
     for (index, line) in body.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() {
+        if line.trim().is_empty() {
             continue;
         }
-        let value: serde_json::Value = serde_json::from_str(line).map_err(|e| {
-            AppError::Message(format!("[SDE] corrupt JSONL at line {}: {e}", index + 1))
-        })?;
-        rows.push(value);
+        if line.len() > publish::ROW_LIMIT || rows.len() >= 600_000 {
+            return Err(error("mirror table exceeds record limits"));
+        }
+        let v = serde_json::from_str(line)
+            .map_err(|_| error(&format!("corrupt JSONL at line {}", index + 1)))?;
+        rows.push(parse(&v)?);
     }
     if rows.is_empty() {
-        return Err(AppError::Message("[SDE] empty JSONL payload".to_string()));
+        return Err(error("empty JSONL payload"));
     }
     Ok(rows)
 }
@@ -702,7 +691,10 @@ fn parse_lines(body: &str) -> AppResult<Vec<serde_json::Value>> {
 fn required_name(value: &serde_json::Value, keys: &[&str], label: &str) -> AppResult<String> {
     let name = json_string(value, keys)
         .ok_or_else(|| AppError::Message(format!("[SDE] {label} row missing name")))?;
-    if name.trim().is_empty() {
+    if name.len() > 1024
+        || !crate::names::resolver::is_displayable_name(&name)
+        || name.chars().any(char::is_control)
+    {
         return Err(AppError::Message(format!("[SDE] {label} row missing name")));
     }
     Ok(name)
@@ -713,112 +705,107 @@ fn required_name(value: &serde_json::Value, keys: &[&str], label: &str) -> AppRe
 /// matching name/group keys); a line missing its ID or name, or with
 /// an empty/whitespace name, is corrupt and rejects the whole slice.
 pub fn parse_types_jsonl(body: &str) -> AppResult<Vec<SdeTypeRow>> {
-    let values = parse_lines(body)?;
-    let mut rows = Vec::with_capacity(values.len());
-    for value in &values {
-        let type_id = json_i64(value, &["typeID", "typeId", "type_id", "id", "_key"])
-            .ok_or_else(|| AppError::Message("[SDE] types row missing type id".to_string()))?;
-        let name = required_name(value, &["typeName", "name", "type_name"], "types")?;
-        rows.push(SdeTypeRow {
-            type_id,
-            name,
-            group_id: json_i64(value, &["groupID", "groupId", "group_id"]),
-            published: json_bool(value, &["published"]),
-        });
-    }
-    Ok(rows)
+    parse_lines(body, types_row)
+}
+
+fn types_row(value: &serde_json::Value) -> AppResult<SdeTypeRow> {
+    let type_id = json_i64(value, &["typeID", "typeId", "type_id", "id", "_key"])
+        .ok_or_else(|| AppError::Message("[SDE] types row missing type id".to_string()))?;
+    let name = required_name(value, &["typeName", "name", "type_name"], "types")?;
+    Ok(SdeTypeRow {
+        type_id,
+        name,
+        group_id: json_i64(value, &["groupID", "groupId", "group_id"]),
+        published: json_bool(value, &["published"]),
+    })
 }
 
 /// Parse a `mapSolarSystems` JSONL slice. A line missing its ID or
 /// name, or with an empty/whitespace name, is corrupt.
 pub fn parse_solar_systems_jsonl(body: &str) -> AppResult<Vec<SdeSolarSystemRow>> {
-    let values = parse_lines(body)?;
-    let mut rows = Vec::with_capacity(values.len());
-    for value in &values {
-        let system_id = json_i64(
+    parse_lines(body, solar_systems_row)
+}
+
+fn solar_systems_row(value: &serde_json::Value) -> AppResult<SdeSolarSystemRow> {
+    let system_id = json_i64(
+        value,
+        &[
+            "solarSystemID",
+            "solarSystemId",
+            "systemID",
+            "system_id",
+            "id",
+            "_key",
+        ],
+    )
+    .ok_or_else(|| AppError::Message("[SDE] solar system row missing id".to_string()))?;
+    // Galactic position (meters): CCP SDE nests it
+    // under `position: {x, y, z}`; flat x/y/z fields
+    // are accepted too. All three finite components
+    // or no position at all.
+    let position = value.get("position");
+    let axis = |key: &str| -> Option<f64> {
+        let raw = json_f64(value, &[key]).or_else(|| position.and_then(|p| json_f64(p, &[key])))?;
+        raw.is_finite().then_some(raw)
+    };
+    let position = match (axis("x"), axis("y"), axis("z")) {
+        (Some(x), Some(y), Some(z)) => Some((x, y, z)),
+        _ => None,
+    };
+    Ok(SdeSolarSystemRow {
+        system_id,
+        name: required_name(
             value,
-            &[
-                "solarSystemID",
-                "solarSystemId",
-                "systemID",
-                "system_id",
-                "id",
-                "_key",
-            ],
-        )
-        .ok_or_else(|| AppError::Message("[SDE] solar system row missing id".to_string()))?;
-        // Galactic position (meters): CCP SDE nests it
-        // under `position: {x, y, z}`; flat x/y/z fields
-        // are accepted too. All three finite components
-        // or no position at all.
-        let position = value.get("position");
-        let axis = |key: &str| -> Option<f64> {
-            let raw =
-                json_f64(value, &[key]).or_else(|| position.and_then(|p| json_f64(p, &[key])))?;
-            raw.is_finite().then_some(raw)
-        };
-        let position = match (axis("x"), axis("y"), axis("z")) {
-            (Some(x), Some(y), Some(z)) => Some((x, y, z)),
-            _ => None,
-        };
-        rows.push(SdeSolarSystemRow {
-            system_id,
-            name: required_name(
-                value,
-                &["solarSystemName", "name", "system_name"],
-                "solar system",
-            )?,
-            region_id: json_i64(value, &["regionID", "regionId", "region_id"]),
-            security_status: json_f64(value, &["security", "securityStatus", "security_status"]),
-            position,
-        });
-    }
-    Ok(rows)
+            &["solarSystemName", "name", "system_name"],
+            "solar system",
+        )?,
+        region_id: json_i64(value, &["regionID", "regionId", "region_id"]),
+        security_status: json_f64(value, &["security", "securityStatus", "security_status"]),
+        position,
+    })
 }
 
 /// Parse a `mapStargates` JSONL slice (flat or nested `destination`).
 /// Stargate rows carry no name in the SDE slices, so a missing name is
 /// stored empty; a present but empty/whitespace name is corrupt.
 pub fn parse_stargates_jsonl(body: &str) -> AppResult<Vec<SdeStargateRow>> {
-    let values = parse_lines(body)?;
-    let mut rows = Vec::with_capacity(values.len());
-    for value in &values {
-        let stargate_id = json_i64(
-            value,
-            &["stargateID", "stargateId", "stargate_id", "id", "_key"],
-        )
-        .ok_or_else(|| AppError::Message("[SDE] stargate row missing id".to_string()))?;
-        let destination = value.get("destination");
-        let destination_stargate_id =
-            json_i64(value, &["destinationStargateID", "destination_stargate_id"]).or_else(|| {
-                destination.and_then(|d| json_i64(d, &["stargateID", "stargateId", "id"]))
-            });
-        let destination_system_id =
-            json_i64(value, &["destinationSystemID", "destination_system_id"]).or_else(|| {
-                destination.and_then(|d| {
-                    json_i64(
-                        d,
-                        &["solarSystemID", "solarSystemId", "systemID", "system_id"],
-                    )
-                })
-            });
-        let gate_name = json_string(value, &["name", "stargateName"]);
-        if let Some(n) = &gate_name {
-            if n.trim().is_empty() {
-                return Err(AppError::Message(
-                    "[SDE] stargate row missing name".to_string(),
-                ));
-            }
-        }
-        rows.push(SdeStargateRow {
-            stargate_id,
-            name: gate_name.unwrap_or_default(),
-            system_id: json_i64(value, &["solarSystemID", "solarSystemId", "system_id"]),
-            destination_stargate_id,
-            destination_system_id,
+    parse_lines(body, stargates_row)
+}
+
+fn stargates_row(value: &serde_json::Value) -> AppResult<SdeStargateRow> {
+    let stargate_id = json_i64(
+        value,
+        &["stargateID", "stargateId", "stargate_id", "id", "_key"],
+    )
+    .ok_or_else(|| AppError::Message("[SDE] stargate row missing id".to_string()))?;
+    let destination = value.get("destination");
+    let destination_stargate_id =
+        json_i64(value, &["destinationStargateID", "destination_stargate_id"])
+            .or_else(|| destination.and_then(|d| json_i64(d, &["stargateID", "stargateId", "id"])));
+    let destination_system_id = json_i64(value, &["destinationSystemID", "destination_system_id"])
+        .or_else(|| {
+            destination.and_then(|d| {
+                json_i64(
+                    d,
+                    &["solarSystemID", "solarSystemId", "systemID", "system_id"],
+                )
+            })
         });
+    let gate_name = json_string(value, &["name", "stargateName"]);
+    if let Some(n) = &gate_name {
+        if n.trim().is_empty() {
+            return Err(AppError::Message(
+                "[SDE] stargate row missing name".to_string(),
+            ));
+        }
     }
-    Ok(rows)
+    Ok(SdeStargateRow {
+        stargate_id,
+        name: gate_name.unwrap_or_default(),
+        system_id: json_i64(value, &["solarSystemID", "solarSystemId", "system_id"]),
+        destination_stargate_id,
+        destination_system_id,
+    })
 }
 
 #[cfg(test)]
@@ -1006,7 +993,7 @@ mod tests {
     async fn sync_applies_build_then_304_fast_path() {
         let (base, hits, captured) =
             mock_sde_server(mock_state(100, "\"build-100\"", TYPES_V1)).await;
-        let sync = SdeSync::with_http(reqwest::Client::new(), base);
+        let sync = SdeSync::new(base).unwrap();
         let mut conn = crate::storage::db::open_in_memory().expect("db");
         seed_user_rows(&conn);
         let outcome = run_sync(&sync, &mut conn).await.expect("first sync");
@@ -1048,14 +1035,14 @@ mod tests {
     async fn sync_atomic_build_number_upgrade_replaces_rows() {
         let (base, _hits, _captured) =
             mock_sde_server(mock_state(100, "\"build-100\"", TYPES_V1)).await;
-        let sync = SdeSync::with_http(reqwest::Client::new(), base.clone());
+        let sync = SdeSync::new(base.clone()).unwrap();
         let mut conn = crate::storage::db::open_in_memory().expect("db");
         seed_user_rows(&conn);
         run_sync(&sync, &mut conn).await.expect("v1 sync");
         assert_eq!(type_count(&conn), 2);
 
         let (base2, _h2, _c2) = mock_sde_server(mock_state(101, "\"build-101\"", TYPES_V2)).await;
-        let sync2 = SdeSync::with_http(reqwest::Client::new(), base2);
+        let sync2 = SdeSync::new(base2).unwrap();
         let _ = base;
         let outcome = run_sync(&sync2, &mut conn).await.expect("v2 sync");
         assert_eq!(
@@ -1090,7 +1077,7 @@ mod tests {
     #[tokio::test]
     async fn truncated_jsonl_rolls_back_and_keeps_prior_build() {
         let (base, _h, _c) = mock_sde_server(mock_state(100, "\"build-100\"", TYPES_V1)).await;
-        let sync = SdeSync::with_http(reqwest::Client::new(), base);
+        let sync = SdeSync::new(base).unwrap();
         let mut conn = crate::storage::db::open_in_memory().expect("db");
         seed_user_rows(&conn);
         run_sync(&sync, &mut conn).await.expect("good sync");
@@ -1098,7 +1085,7 @@ mod tests {
 
         let truncated = "{\"typeID\":34,\"typeName\":\"Tritanium\",\"groupID\":18,\"published\":true}\n{\"typeID\":36,\"typeName\":\"Mex";
         let (base2, _h2, _c2) = mock_sde_server(mock_state(101, "\"build-101\"", truncated)).await;
-        let sync2 = SdeSync::with_http(reqwest::Client::new(), base2);
+        let sync2 = SdeSync::new(base2).unwrap();
         let result = run_sync(&sync2, &mut conn).await;
         assert!(
             result.is_err(),
@@ -1122,11 +1109,11 @@ mod tests {
     #[tokio::test]
     async fn empty_jsonl_slice_aborts_without_touching_prior_build() {
         let (base, _h, _c) = mock_sde_server(mock_state(100, "\"build-100\"", TYPES_V1)).await;
-        let sync = SdeSync::with_http(reqwest::Client::new(), base);
+        let sync = SdeSync::new(base).unwrap();
         let mut conn = crate::storage::db::open_in_memory().expect("db");
         run_sync(&sync, &mut conn).await.expect("good sync");
         let (base2, _h2, _c2) = mock_sde_server(mock_state(101, "\"build-101\"", "")).await;
-        let sync2 = SdeSync::with_http(reqwest::Client::new(), base2);
+        let sync2 = SdeSync::new(base2).unwrap();
         let result = run_sync(&sync2, &mut conn).await;
         assert!(result.is_err(), "empty slice must abort, got: {result:?}");
         assert_eq!(local_build_number(&conn).expect("build"), 100);
@@ -1137,7 +1124,7 @@ mod tests {
     async fn demo_sde_isolation_issues_zero_requests() {
         let (base, hits, _captured) =
             mock_sde_server(mock_state(100, "\"build-100\"", TYPES_V1)).await;
-        let sync = SdeSync::with_http(reqwest::Client::new(), base);
+        let sync = SdeSync::new(base).unwrap();
         let conn = crate::storage::db::open_in_memory().expect("db");
         let snapshot = read_snapshot(&conn).expect("snapshot");
         let outcome = sync
@@ -1157,11 +1144,8 @@ mod tests {
     async fn fetch_build_callable_without_connection() {
         // Step B needs no &Connection: snapshot is plain data.
         let (base, _h, _c) = mock_sde_server(mock_state(100, "\"b100\"", TYPES_V1)).await;
-        let sync = SdeSync::with_http(reqwest::Client::new(), base);
-        let snapshot = LocalSdeSnapshot {
-            build_number: 0,
-            etag: None,
-        };
+        let sync = SdeSync::new(base).unwrap();
+        let snapshot = LocalSdeSnapshot::default();
         let outcome = sync.fetch_build(&snapshot).await.expect("fetch");
         match outcome {
             FetchOutcome::Ready(f) => {
@@ -1175,11 +1159,11 @@ mod tests {
     #[tokio::test]
     async fn commit_aborts_when_local_build_moved_during_fetch() {
         let (base, _h, _c) = mock_sde_server(mock_state(100, "\"b100\"", TYPES_V1)).await;
-        let sync = SdeSync::with_http(reqwest::Client::new(), base.clone());
+        let sync = SdeSync::new(base.clone()).unwrap();
         let mut conn = crate::storage::db::open_in_memory().expect("db");
         run_sync(&sync, &mut conn).await.expect("v1");
         let (base2, _h2, _c2) = mock_sde_server(mock_state(101, "\"b101\"", TYPES_V2)).await;
-        let sync2 = SdeSync::with_http(reqwest::Client::new(), base2);
+        let sync2 = SdeSync::new(base2).unwrap();
         let snapshot = read_snapshot(&conn).expect("snap");
         let fetched = match sync2.fetch_build(&snapshot).await.expect("fetch") {
             FetchOutcome::Ready(f) => *f,
@@ -1199,13 +1183,13 @@ mod tests {
     #[tokio::test]
     async fn slice_http_500_aborts_and_keeps_prior_build() {
         let (base, _h, _c) = mock_sde_server(mock_state(100, "\"b100\"", TYPES_V1)).await;
-        let sync = SdeSync::with_http(reqwest::Client::new(), base);
+        let sync = SdeSync::new(base).unwrap();
         let mut conn = crate::storage::db::open_in_memory().expect("db");
         run_sync(&sync, &mut conn).await.expect("good");
         let mut bad = mock_state(101, "\"b101\"", TYPES_V2);
         bad.types_status = 500;
         let (base2, _h2, _c2) = mock_sde_server(bad).await;
-        let sync2 = SdeSync::with_http(reqwest::Client::new(), base2);
+        let sync2 = SdeSync::new(base2).unwrap();
         let result = run_sync(&sync2, &mut conn).await;
         assert!(result.is_err(), "500 slice must abort: {result:?}");
         assert_eq!(local_build_number(&conn).expect("b"), 100);
@@ -1215,7 +1199,7 @@ mod tests {
     #[tokio::test]
     async fn manifest_count_mismatch_rolls_back() {
         let (base, _h, _c) = mock_sde_server(mock_state(100, "\"b100\"", TYPES_V1)).await;
-        let sync = SdeSync::with_http(reqwest::Client::new(), base);
+        let sync = SdeSync::new(base).unwrap();
         let mut conn = crate::storage::db::open_in_memory().expect("db");
         run_sync(&sync, &mut conn).await.expect("good");
         // Short-but-line-aligned: 1 type line, manifest claims 99.
@@ -1226,7 +1210,7 @@ mod tests {
                 .to_string(),
         );
         let (base2, _h2, _c2) = mock_sde_server(st).await;
-        let sync2 = SdeSync::with_http(reqwest::Client::new(), base2);
+        let sync2 = SdeSync::new(base2).unwrap();
         let result = run_sync(&sync2, &mut conn).await;
         assert!(result.is_err(), "count mismatch must abort: {result:?}");
         assert_eq!(local_build_number(&conn).expect("b"), 100);
@@ -1236,7 +1220,7 @@ mod tests {
     #[tokio::test]
     async fn manifest_sha_mismatch_rolls_back() {
         let (base, _h, _c) = mock_sde_server(mock_state(100, "\"b100\"", TYPES_V1)).await;
-        let sync = SdeSync::with_http(reqwest::Client::new(), base);
+        let sync = SdeSync::new(base).unwrap();
         let mut conn = crate::storage::db::open_in_memory().expect("db");
         run_sync(&sync, &mut conn).await.expect("good");
         let mut st = mock_state(101, "\"b101\"", TYPES_V2);
@@ -1245,7 +1229,7 @@ mod tests {
             "0".repeat(64)
         ));
         let (base2, _h2, _c2) = mock_sde_server(st).await;
-        let sync2 = SdeSync::with_http(reqwest::Client::new(), base2);
+        let sync2 = SdeSync::new(base2).unwrap();
         let result = run_sync(&sync2, &mut conn).await;
         assert!(result.is_err(), "sha mismatch must abort: {result:?}");
         assert_eq!(local_build_number(&conn).expect("b"), 100);
@@ -1260,7 +1244,7 @@ mod tests {
             sha256_hex(TYPES_V1)
         ));
         let (base, _h, _c) = mock_sde_server(st).await;
-        let sync = SdeSync::with_http(reqwest::Client::new(), base);
+        let sync = SdeSync::new(base).unwrap();
         let mut conn = crate::storage::db::open_in_memory().expect("db");
         let outcome = run_sync(&sync, &mut conn).await.expect("sha ok");
         assert!(matches!(
@@ -1287,11 +1271,8 @@ mod tests {
                 let _ = socket.flush().await;
             }
         });
-        let sync = SdeSync::with_http(reqwest::Client::new(), format!("http://{addr}"));
-        let snapshot = LocalSdeSnapshot {
-            build_number: 0,
-            etag: None,
-        };
+        let sync = SdeSync::new(format!("http://{addr}")).unwrap();
+        let snapshot = LocalSdeSnapshot::default();
         let result = sync.fetch_build(&snapshot).await;
         assert!(result.is_err(), "over-cap must abort: {result:?}");
         let msg = format!("{:?}", result.err());

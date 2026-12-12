@@ -258,11 +258,8 @@ impl UniverseGraph {
         }
     }
 
-    /// Bundled universe with the local SDE tables overlaid:
-    /// a synced build refreshes names, security, regions,
-    /// positions, and gates without ever dropping systems
-    /// the extract carries. Any DB failure degrades to the
-    /// bundled graph whole (logged, never fatal).
+    /// Official releases supply the entire graph. Partial legacy mirrors
+    /// overlay the bundled universe. A database failure keeps the bundle.
     pub fn from_db(conn: &rusqlite::Connection) -> AppResult<Self> {
         let mut graph = Self::bundled()?;
         match graph.overlay_db(conn) {
@@ -275,15 +272,27 @@ impl UniverseGraph {
             }
             Err(error) => {
                 tracing::warn!("[STARMAP] SDE overlay skipped ({error}); serving bundled universe");
+                return Self::bundled();
             }
         }
         Ok(graph)
     }
 
     fn overlay_db(&mut self, conn: &rusqlite::Connection) -> AppResult<(usize, usize)> {
+        // The sync worker can publish between SELECTs on another connection.
+        // Pin the metadata, systems and gates to the same read snapshot.
+        let tx = conn.unchecked_transaction()?;
+        // A complete CCP release is authoritative. Unioning its gates with the
+        // embedded graph would silently restore removed routes.
+        let complete = crate::sde::http_sync::local_meta(&tx, "release")?.is_some();
+        if complete {
+            self.nodes.clear();
+            self.by_id.clear();
+            self.gates.clear();
+        }
         let mut touched = 0usize;
         {
-            let mut stmt = conn.prepare(
+            let mut stmt = tx.prepare(
                 "SELECT system_id, name, region_id, security_status, x, y, z \
                  FROM sde_solar_systems",
             )?;
@@ -300,8 +309,23 @@ impl UniverseGraph {
             })?;
             for row in rows {
                 let row = row?;
-                let Some(&index) = self.by_id.get(&row.system_id) else {
-                    continue;
+                let index = match self.by_id.get(&row.system_id) {
+                    Some(&i) => i,
+                    None => {
+                        let (Some(x), Some(y), Some(z)) = (row.x, row.y, row.z) else {
+                            continue;
+                        };
+                        let index = self.nodes.len() as u32;
+                        self.nodes.push(SystemNode {
+                            system_id: row.system_id,
+                            name: row.name.clone(),
+                            region_id: row.region_id.unwrap_or_default(),
+                            security: row.security.unwrap_or_default() as f32,
+                            position_m: [x, y, z],
+                        });
+                        self.by_id.insert(row.system_id, index);
+                        index
+                    }
                 };
                 let node = &mut self.nodes[index as usize];
                 if !row.name.trim().is_empty() {
@@ -323,7 +347,7 @@ impl UniverseGraph {
         }
         let db_gates;
         {
-            let mut stmt = conn.prepare(
+            let mut stmt = tx.prepare(
                 "SELECT system_id, destination_system_id FROM sde_stargates \
                  WHERE system_id IS NOT NULL AND destination_system_id IS NOT NULL",
             )?;
@@ -339,7 +363,7 @@ impl UniverseGraph {
                 }
             }
             db_gates = extra.len();
-            if !extra.is_empty() {
+            if !extra.is_empty() || complete {
                 let mut all = std::mem::take(&mut self.gates);
                 all.extend(extra);
                 all.sort_unstable();
@@ -348,6 +372,7 @@ impl UniverseGraph {
                 *self = Self::from_parts(std::mem::take(&mut self.nodes), all);
             }
         }
+        tx.commit()?;
         Ok((touched, db_gates))
     }
 

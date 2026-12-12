@@ -46,34 +46,72 @@ fn rows(table: &str, second: bool, fault: &str) -> String {
     } else {
         22
     };
-    let values=match table {
-        "types"=>vec![
-            json!({"typeID":1,"groupID":25,"published":true,"volume":10000.0,"name":{"en":name}}),
-            json!({"typeID":2,"groupID":25,"published":true,"volume":1.0,"name":{"en":"Plate"}}),
-            json!({"typeID":3,"groupID":25,"published":true,"volume":0.01,"name":{"en":"Blueprint"}}),
+    let values = match table {
+        "types" => vec![
+            json!({"typeID":1, "groupID":25, "published":true, "volume":10000.0, "name":{"en":name}}),
+            json!({"typeID":2, "groupID":25, "published":true, "volume":1.0, "name":{"en":"Plate"}}),
+            json!({"typeID":3, "groupID":25, "published":true, "volume":0.01, "name":{"en":"Blueprint"}}),
         ],
-        "groups"=>vec![json!({"groupID":25,"categoryID":6,"name":{"en":"Frigate"}})],
-        "categories"=>vec![json!({"categoryID":6,"name":{"en":"Ship"}})],
-        "mapSolarSystems"=>[(11,"North"),(22,"East"),(33,"West")].into_iter().map(|(id,name)|json!({"solarSystemID":id,"name":{"en":name},"regionID":1,"securityStatus":0.5,"position":{"x":id,"y":0,"z":1}})).collect(),
-        "mapStargates"=>vec![
-            json!({"stargateID":101,"solarSystemID":11,"destination":{"solarSystemID":dest,"stargateID":102}}),
-            json!({"stargateID":102,"solarSystemID":dest,"destination":{"solarSystemID":11,"stargateID":101}}),
+        "groups" => vec![json!({"groupID":25, "categoryID":6, "name":{"en":"Frigate"}})],
+        "categories" => vec![json!({"categoryID":6, "name":{"en":"Ship"}})],
+        "mapSolarSystems" => [(11, "North"), (22, "East"), (33, "West")]
+            .into_iter()
+            .map(|(id, name)| {
+                json!({
+                    "solarSystemID":id, "name":{"en":name}, "regionID":1,
+                    "securityStatus":0.5, "position":{"x":id, "y":0, "z":1}
+                })
+            })
+            .collect(),
+        "mapStargates" => vec![
+            json!({"stargateID":101, "solarSystemID":11,
+                   "destination":{"solarSystemID":dest, "stargateID":102}}),
+            json!({"stargateID":102, "solarSystemID":dest,
+                   "destination":{"solarSystemID":11, "stargateID":101}}),
         ],
-        "dogmaAttributes"=>vec![json!({"attributeID":37,"name":"maxVelocity"})],
-        "dogmaEffects"=>vec![json!({"effectID":4,"name":"shieldBoosting"})],
-        "typeDogma"=>vec![json!({"typeID":1,"dogmaAttributes":[{"attributeID":37,"value":123}],"dogmaEffects":[{"effectID":4,"isDefault":false}]})],
-        "blueprints"=>vec![json!({"blueprintTypeID":3,"maxProductionLimit":300,"activities":{"manufacturing":{"time":600,"materials":[{"quantity":2,"typeID":1}],"products":[{"quantity":1,"typeID":2}]}}})],
-        "planetSchematics"=>vec![json!({"schematicID":65,"cycleTime":3600,"name":{"en":"Plate"},"pins":[3],"types":[{"typeID":1,"isInput":true,"quantity":40},{"typeID":2,"isInput":false,"quantity":5}]})],
-        "mapStars"=>vec![json!({"starID":110,"solarSystemID":11})],
-        "mapPlanets"=>vec![json!({"planetID":111,"solarSystemID":11,"celestialIndex":1,"orbitID":110})],
-        "mapMoons"=>vec![json!({"moonID":112,"solarSystemID":11,"celestialIndex":1,"orbitID":111,"orbitIndex":1})],
-        "mapAsteroidBelts"=>vec![json!({"asteroidBeltID":113,"solarSystemID":11,"celestialIndex":1,"orbitID":111,"orbitIndex":1})],
-        "npcCorporations"=>vec![json!({"corporationID":210,"name":{"en":"Labs"}})],
-        "stationOperations"=>vec![json!({"operationID":310,"operationName":{"en":"Research"}})],
-        "npcStations"=>vec![json!({"stationID":410,"ownerID":210,"operationID":310,"solarSystemID":11,"orbitID":112,"celestialIndex":1,"orbitIndex":1,"useOperationName":true})],
-        "_changes"=>vec![json!({"comparedWith":format!("tranquility@{FIRST}"),"tables":[{"table":"types","changed":{"ints":[1],"strings":[]}},{"table":"mapStargates","changed":{"ints":[101,102],"strings":[]}}]})],
-        "_schemaChangelog"=>vec![json!({"afterBuildNumber":17,"date":"2026-11-01","tables":[{"table":"groups","fields":[]}]})],
-        _=>panic!("unexpected table")
+        "dogmaAttributes" => vec![json!({"attributeID":37, "name":"maxVelocity"})],
+        "dogmaEffects" => vec![json!({"effectID":4, "name":"shieldBoosting"})],
+        "typeDogma" => vec![json!({
+            "typeID":1, "dogmaAttributes":[{"attributeID":37, "value":123}],
+            "dogmaEffects":[{"effectID":4, "isDefault":false}]
+        })],
+        "blueprints" => vec![json!({
+            "blueprintTypeID":3, "maxProductionLimit":300,
+            "activities":{"manufacturing":{
+                "time":600, "materials":[{"quantity":2, "typeID":1}],
+                "products":[{"quantity":1, "typeID":2}]
+            }}
+        })],
+        "planetSchematics" => vec![json!({
+            "schematicID":65, "cycleTime":3600, "name":{"en":"Plate"}, "pins":[3],
+            "types":[{"typeID":1, "isInput":true, "quantity":40},
+                     {"typeID":2, "isInput":false, "quantity":5}]
+        })],
+        "mapStars" => vec![json!({"starID":110, "solarSystemID":11})],
+        "mapPlanets" => vec![json!({
+            "planetID":111, "solarSystemID":11, "celestialIndex":1, "orbitID":110
+        })],
+        "mapMoons" => vec![json!({
+            "moonID":112, "solarSystemID":11, "celestialIndex":1, "orbitID":111, "orbitIndex":1
+        })],
+        "mapAsteroidBelts" => vec![json!({
+            "asteroidBeltID":113, "solarSystemID":11, "celestialIndex":1, "orbitID":111, "orbitIndex":1
+        })],
+        "npcCorporations" => vec![json!({"corporationID":210, "name":{"en":"Labs"}})],
+        "stationOperations" => vec![json!({"operationID":310, "operationName":{"en":"Research"}})],
+        "npcStations" => vec![json!({
+            "stationID":410, "ownerID":210, "operationID":310, "solarSystemID":11,
+            "orbitID":112, "celestialIndex":1, "orbitIndex":1, "useOperationName":true
+        })],
+        "_changes" => vec![json!({
+            "comparedWith":format!("tranquility@{FIRST}"),
+            "tables":[{"table":"types", "changed":{"ints":[1], "strings":[]}},
+                      {"table":"mapStargates", "changed":{"ints":[101,102], "strings":[]}}]
+        })],
+        "_schemaChangelog" => vec![json!({
+            "afterBuildNumber":77, "date":"2026-11-01", "tables":[{"table":"groups", "fields":[]}]
+        })],
+        _ => panic!("unexpected table"),
     };
     values.iter().map(|v| format!("{v}\n")).collect()
 }
@@ -116,17 +154,30 @@ async fn fixture() -> (SdeSync, Arc<Mutex<Server>>) {
                     if fault == "missing" && table == "blueprints" {
                         continue;
                     }
-                    let version = if second && matches!(table, "types" | "mapStargates") {
-                        "new"
+                    let version = if second && table == "types" {
+                        "b".repeat(64)
                     } else {
-                        "old"
+                        "a".repeat(64)
                     };
                     let folder = if fault == "mixed" && table == "types" {
                         "/tranquility/latest/"
                     } else {
                         &root
                     };
-                    tables.insert(table.to_owned(),json!({"version":version,"jsonl":{"url":format!("{origin}{folder}data/{table}.jsonl")}}));
+                    let mut entry = json!({
+                        "version": version,
+                        "jsonl": {"url": format!("{origin}{folder}data/{table}.jsonl")}
+                    });
+                    if table == "_changes" && (fault == "expired" || fault == "record") {
+                        entry["record"] = json!({
+                            "urlTemplate": format!("{origin}{folder}_changes/{{key}}.json")
+                        });
+                    }
+                    tables.insert(table.to_owned(), entry);
+                }
+                header.push_str("\r\nETag: \"build77\"");
+                if second && request.to_ascii_lowercase().contains("if-none-match:") {
+                    header = "304 Not Modified".into();
                 }
                 bytes = json!({"buildNumber":77,"release":release,"tables":tables})
                     .to_string()
@@ -137,16 +188,29 @@ async fn fixture() -> (SdeSync, Arc<Mutex<Server>>) {
                 if fault == "bomb" {
                     bytes = vec![b' '; 4 * 1024 * 1024 + 1];
                 }
+            } else if path == format!("{root}data/types.jsonl") {
+                let version = if fault == "wrong_blob" {
+                    "c"
+                } else if second {
+                    "b"
+                } else {
+                    "a"
+                };
+                header = format!("302 Found\r\nLocation: /blobs/{}.jsonl", version.repeat(64));
+            } else if path.starts_with("/blobs/") {
+                bytes = rows("types", second, fault).into_bytes();
+            } else if path == format!("{root}_changes/tranquility@{FIRST}.json") {
+                if fault == "expired" {
+                    header = "404 Not Found".into();
+                } else {
+                    bytes = rows("_changes", second, fault).into_bytes();
+                }
             } else if let Some(table) = path
                 .strip_prefix(&format!("{root}data/"))
                 .and_then(|v| v.strip_suffix(".jsonl"))
             {
-                if fault == "expired" && table == "_changes" {
-                    header = "404 Not Found".into();
-                } else {
-                    bytes = rows(table, second, fault).into_bytes();
-                    truncated = fault == "interrupt" && table == "mapStargates";
-                }
+                bytes = rows(table, second, fault).into_bytes();
+                truncated = fault == "interrupt" && table == "mapStargates";
             } else {
                 header = "404 Not Found".into();
             }
@@ -161,7 +225,15 @@ async fn fixture() -> (SdeSync, Arc<Mutex<Server>>) {
             if truncated {
                 bytes.truncate(bytes.len() / 2);
             }
-            let _=socket.write_all(format!("HTTP/1.1 {header}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n").as_bytes()).await;
+            if fault == "stream" && path == root {
+                header = "200 OK".into();
+                bytes = vec![b'x'; 2 * 1024 * 1024 + 1];
+            } else {
+                header.push_str(&format!("\r\nContent-Length: {length}"));
+            }
+            let _ = socket
+                .write_all(format!("HTTP/1.1 {header}\r\nConnection: close\r\n\r\n").as_bytes())
+                .await;
             let _ = socket.write_all(&bytes).await;
         }
     });
@@ -234,9 +306,27 @@ async fn same_build_release_changes_route_once_and_skips_unchanged_tables() {
     };
     sync(&client, &mut conn).await.unwrap();
     check_release(&conn, SECOND, "Alloy", "West");
+    let installed = read_snapshot(&conn).unwrap();
+    assert_eq!(
+        installed.updated_tables,
+        ["groups", "mapStargates", "types"]
+    );
+    assert!(installed.checked_at.is_some());
+    let recovered = super::reference::ReferenceData::installed(&conn).unwrap();
+    assert_eq!(recovered.items[&1], "Alloy");
+    assert_eq!(recovered.fittings.repackaged_volume(1), Some(2500.0));
+    assert_eq!(recovered.dogma.unwrap().attribute(1, 37), Some(123.0));
+    assert!(recovered.industry.unwrap().is_manufacturing_blueprint(3));
+    assert_eq!(recovered.planets.unwrap().schematic_count(), 1);
     {
         let mut s = state.lock().unwrap();
-        for table in ["_changes", "_schemaChangelog", "types", "mapStargates"] {
+        for table in [
+            "_changes",
+            "_schemaChangelog",
+            "groups",
+            "types",
+            "mapStargates",
+        ] {
             assert!(s
                 .requests
                 .iter()
@@ -258,6 +348,33 @@ async fn same_build_release_changes_route_once_and_skips_unchanged_tables() {
 }
 
 #[tokio::test]
+async fn same_build_release_record_delta_survives_concurrent_check() {
+    let (client, state) = fixture().await;
+    let mut conn = db::open_in_memory().unwrap();
+    sync(&client, &mut conn).await.unwrap();
+    let installed = read_snapshot(&conn).unwrap();
+    {
+        let mut s = state.lock().unwrap();
+        s.second = true;
+        s.fault = "record";
+        s.requests.clear();
+    }
+    let FetchOutcome::Ready(delta) = client.fetch_build(&installed).await.unwrap() else {
+        panic!("missing delta")
+    };
+    // A second window checked for updates, without publishing any data.
+    conn.execute("UPDATE sde_meta SET value='1' WHERE key='checked_at'", [])
+        .unwrap();
+    commit_fetched_build(&mut conn, &installed, *delta).unwrap();
+    check_release(&conn, SECOND, "Alloy", "West");
+    let s = state.lock().unwrap();
+    assert!(s.requests.contains(&format!(
+        "/tranquility/{SECOND}/_changes/tranquility@{FIRST}.json"
+    )));
+    assert!(!s.requests.iter().any(|r| r.ends_with("blueprints.jsonl")));
+}
+
+#[tokio::test]
 async fn same_build_release_expired_delta_replaces_full_snapshot() {
     let (client, state) = fixture().await;
     let mut conn = db::open_in_memory().unwrap();
@@ -270,6 +387,9 @@ async fn same_build_release_expired_delta_replaces_full_snapshot() {
     }
     sync(&client, &mut conn).await.unwrap();
     check_release(&conn, SECOND, "Alloy", "West");
+    assert!(state.lock().unwrap().requests.contains(&format!(
+        "/tranquility/{SECOND}/_changes/tranquility@{FIRST}.json"
+    )));
     for table in TABLES {
         assert!(state
             .lock()
@@ -287,7 +407,7 @@ async fn same_build_release_interruption_and_invalid_references_survive_restart(
     let path = dir.path().join("test.db");
     let mut conn = db::open_db(&path).unwrap();
     sync(&client, &mut conn).await.unwrap();
-    for fault in ["interrupt", "reference", "missing", "mixed"] {
+    for fault in ["interrupt", "reference", "missing", "mixed", "wrong_blob"] {
         {
             let mut s = state.lock().unwrap();
             s.second = true;
@@ -297,6 +417,11 @@ async fn same_build_release_interruption_and_invalid_references_survive_restart(
         drop(conn);
         conn = db::open_db(&path).unwrap();
         check_release(&conn, FIRST, "Ore", "East");
+        let recovered = super::reference::ReferenceData::installed(&conn).unwrap();
+        let mut names = crate::names::NameResolver::new();
+        names.install_static(recovered.items, recovered.locations);
+        assert_eq!(names.name(1), "Ore");
+        assert_eq!(names.location_name(410), "North I - Moon 1 - Labs Research");
     }
     state.lock().unwrap().fault = "";
     conn.execute_batch("CREATE TRIGGER stop_publish BEFORE INSERT ON sde_stargates BEGIN SELECT RAISE(ABORT,'stop'); END").unwrap();
@@ -312,6 +437,7 @@ async fn same_build_release_rejects_redirects_and_unbounded_bodies() {
         ("redirect", "redirect"),
         ("oversize", "too large"),
         ("bomb", "too large"),
+        ("stream", "too large"),
     ] {
         state.lock().unwrap().fault = fault;
         let text = sync(&client, &mut conn).await.unwrap_err().to_string();

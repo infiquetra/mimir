@@ -48,8 +48,8 @@ use crate::portraits::{
     ImageKind, PortraitError, PortraitService, LOGO_SIZE, PORTRAIT_SIZE, TYPE_ICON_SIZE,
 };
 use crate::sde::{
-    commit_fetched_build, ensure_embedded_baseline, local_build_number, read_snapshot,
-    FetchOutcome, SdeSync, SyncOutcome,
+    ensure_embedded_baseline, http_sync::publish, read_snapshot, reference::ReferenceData,
+    FetchOutcome, LocalSdeSnapshot, SdeSync, SyncOutcome,
 };
 use crate::skills::plans::{apply_demo_action, DemoApplyOutcome, SkillPlan, SkillPlanAction};
 use crate::storage::db;
@@ -235,8 +235,9 @@ enum BackendMsg {
         id: i64,
         image: Result<Arc<image::DynamicImage>, PortraitError>,
     },
+    SdeRestored(Box<ReferenceData>),
     SdeSynced {
-        summary: Result<SdeSyncSummary, String>,
+        summary: Result<Box<SdeSyncSummary>, String>,
     },
     /// Background Pantry persist finished (blocking pool): the
     /// reloaded cross-character snapshot for one character's
@@ -337,18 +338,91 @@ enum BackendMsg {
     },
 }
 
-/// Outcome of one background SDE sync, carried by `BackendMsg::SdeSynced`.
-#[derive(Debug, Clone, PartialEq)]
 struct SdeSyncSummary {
-    build_number: i64,
-    detail: String,
+    installed: LocalSdeSnapshot,
+    data: Option<Box<ReferenceData>>,
+    updated: bool,
 }
 
-/// Whether a background SDE sync may spawn: never in demo mode (zero
-/// HTTP by construction), never without an operator-configured base
-/// URL, and never while another sync is already in flight.
-fn should_spawn_sde_sync(demo: bool, base_url: &str, in_flight: bool) -> bool {
-    !demo && !base_url.trim().is_empty() && !in_flight
+fn show_installed_sde(state: &mut AppState, snapshot: LocalSdeSnapshot) {
+    state.sde_build_number = snapshot.build_number;
+    state.sde_source = match (snapshot.build_number, snapshot.source.as_str()) {
+        (0, _) => String::new(),
+        (_, "CCP") => "Official CCP".into(),
+        _ => "Custom mirror".into(),
+    };
+    state.sde_release = snapshot.release;
+    state.sde_checked_at = snapshot.checked_at;
+    state.sde_synced_tables = if snapshot.build_number > 0 && snapshot.versions.is_empty() {
+        vec![
+            "types".into(),
+            "mapSolarSystems".into(),
+            "mapStargates".into(),
+        ]
+    } else {
+        snapshot.versions.into_keys().collect()
+    };
+    state.sde_updated_tables = snapshot.updated_tables;
+}
+
+/// A separate connection keeps decompression, validation and catalogue
+/// construction off the UI thread and outside the shared database mutex.
+async fn refresh_sde(
+    path: PathBuf,
+    base_url: String,
+    restore: bool,
+    tx: &BackendSender,
+) -> crate::error::AppResult<Box<SdeSyncSummary>> {
+    use crate::error::{AppError, AppResult};
+    let worker_failed = |_| AppError::Message("[SDE] reference data worker failed".into());
+    let (mut conn, snapshot, data) = tokio::task::spawn_blocking(move || -> AppResult<_> {
+        let mut conn = db::connect(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        ensure_embedded_baseline(&mut conn)?;
+        let snapshot = read_snapshot(&conn)?;
+        let data = if restore && snapshot.build_number > 0 {
+            Some(Box::new(ReferenceData::installed(&conn)?))
+        } else {
+            None
+        };
+        Ok((conn, snapshot, data))
+    })
+    .await
+    .map_err(worker_failed)??;
+    if let Some(data) = data {
+        tx.send(BackendMsg::SdeRestored(data));
+    }
+    let fetched = SdeSync::new(base_url)?
+        .fetch_if_allowed(&snapshot, false)
+        .await;
+    tokio::task::spawn_blocking(move || -> AppResult<_> {
+        let result = match fetched {
+            Ok(FetchOutcome::Ready(build)) => publish::commit(&mut conn, &snapshot, *build),
+            Ok(FetchOutcome::NotModified { build_number }) => {
+                Ok((SyncOutcome::NotModified { build_number }, None))
+            }
+            Ok(FetchOutcome::SkippedDemo) => unreachable!("demo cannot start the live worker"),
+            Err(e) => Err(e),
+        };
+        if !matches!(result, Ok((SyncOutcome::Updated { .. }, _))) {
+            publish::checked(&conn)?;
+        }
+        let (outcome, data) = result?;
+        let installed = read_snapshot(&conn)?;
+        let updated = matches!(outcome, SyncOutcome::Updated { .. });
+        Ok(Box::new(SdeSyncSummary {
+            installed,
+            data,
+            updated,
+        }))
+    })
+    .await
+    .map_err(worker_failed)?
+}
+
+/// An empty URL selects the official source. Demo mode is always offline.
+fn should_spawn_sde_sync(demo: bool, _base_url: &str, in_flight: bool) -> bool {
+    !demo && !in_flight
 }
 
 /// Disposition of one landed Combat AAR coaching result
@@ -1883,22 +1957,12 @@ impl MimirApp {
             }
             if !demo {
                 if let Ok(mut conn) = b.db.lock() {
-                    match ensure_embedded_baseline(&mut conn) {
-                        Ok(_) => match local_build_number(&conn) {
-                            Ok(build) => {
-                                state.sde_build_number = build;
-                                if state.sde_base_url.trim().is_empty() {
-                                    state.sde_status = "SDE not configured: set a base URL in Settings to enable sync (embedded baseline only).".to_string();
-                                } else {
-                                    state.sde_status =
-                                        format!("SDE build {build} loaded; sync pending.");
-                                }
-                            }
-                            Err(e) => {
-                                tracing::warn!("[SDE] local build read failed: {}", e)
-                            }
-                        },
-                        Err(e) => tracing::warn!("[SDE] embedded baseline seed failed: {}", e),
+                    match ensure_embedded_baseline(&mut conn).and_then(|_| read_snapshot(&conn)) {
+                        Ok(snapshot) => {
+                            show_installed_sde(&mut state, snapshot);
+                            state.sde_status = "Local data loaded. Checking for updates.".into();
+                        }
+                        Err(_) => tracing::warn!("[SDE] could not load local reference data"),
                     }
                 }
             }
@@ -3722,31 +3786,35 @@ impl MimirApp {
                         }
                     }
                 }
+                BackendMsg::SdeRestored(data) => {
+                    if !self.state.demo {
+                        self.install_reference(*data);
+                    }
+                }
                 BackendMsg::SdeSynced { summary } => {
                     self.state.sde_sync_in_flight = false;
                     if self.state.demo {
-                        tracing::warn!("[SDE] dropping sync result in demo mode");
-                        self.state.sde_status =
-                            "Demo mode: SDE sync disabled (embedded baseline only, no network)."
-                                .to_string();
                         continue;
                     }
                     match summary {
                         Ok(summary) => {
-                            tracing::info!(
-                                "[SDE] sync landed build={} detail={}",
-                                summary.build_number,
-                                summary.detail
-                            );
-                            self.state.sde_build_number = summary.build_number;
-                            self.state.sde_status = summary.detail;
+                            if let Some(data) = summary.data {
+                                self.install_reference(*data);
+                            }
+                            show_installed_sde(&mut self.state, summary.installed);
+                            self.state.sde_status = if summary.updated {
+                                "Sync complete".into()
+                            } else {
+                                self.state.sde_updated_tables.clear();
+                                "Up to date".into()
+                            };
                         }
                         Err(message) => {
-                            tracing::warn!("[SDE] sync failed: {}", message);
-                            self.state.sde_status = format!(
-                                "SDE sync failed: {message} (embedded baseline still serving, build {}).",
-                                self.state.sde_build_number
-                            );
+                            tracing::warn!("[SDE] sync failed: {message}");
+                            self.state.sde_checked_at = Some(crate::config::now_unix());
+                            self.state.sde_updated_tables.clear();
+                            self.state.sde_status =
+                                format!("SDE sync failed: {message}. Kept the installed data.");
                         }
                     }
                 }
@@ -4135,8 +4203,8 @@ impl MimirApp {
                         }
                         self.viewport_persist_pending_since = None;
                         self.active_workspace = ui::tiles::Workspace::for_view(self.state.view);
-                        if let Ok(build) = local_build_number(&conn) {
-                            self.state.sde_build_number = build;
+                        if let Ok(snapshot) = read_snapshot(&conn) {
+                            show_installed_sde(&mut self.state, snapshot);
                         }
                         if should_spawn_sde_sync(
                             self.state.demo,
@@ -4988,24 +5056,32 @@ impl MimirApp {
         }
     }
 
-    /// Spawn the background SDE sync when the decision helper allows
-    /// it; otherwise settle the request flag with an honest status.
-    /// Never panics and never blocks startup: every failure lands in
-    /// `sde_status` and clears `sde_sync_in_flight` on completion.
-    /// The DB mutex is never held across `.await`: Step A reads a
-    /// snapshot under a short lock, Step B fetches lock-free, Step C
-    /// re-locks only to commit (see `commit_fetched_build`).
+    fn install_reference(&mut self, data: ReferenceData) {
+        tracing::debug!("[SDE] installing a consistent reference snapshot");
+        self.resolver.install_static(data.items, data.locations);
+        self.sde = data.skills;
+        self.fitting_types = Some(data.fittings);
+        self.industry_data = data.industry;
+        self.planet_schematics = data.planets;
+        // A late bundled warm-up must never displace a synced catalogue.
+        self.dogma_receiver = None;
+        self.dogma_load_failed = data.dogma.is_none();
+        self.dogma_catalogue = data.dogma;
+        self.starmap_universe = None;
+        self.starmap_picker = None;
+        self.starmap_load_failed = false;
+        self.intel_parser = None;
+        self.state.exploration_route_result = None;
+        self.state.exploration_route_message = None;
+    }
+
+    /// In demo mode the worker is never constructed and no URL is requested.
     fn try_spawn_sde_sync(&mut self) {
         self.state.sde_sync_requested = false;
         if self.state.demo {
             tracing::info!("[SDE] sync spawn skipped: demo mode");
             self.state.sde_status =
                 "Demo mode: SDE sync disabled (embedded baseline only, no network).".to_string();
-            return;
-        }
-        if self.state.sde_base_url.trim().is_empty() {
-            tracing::info!("[SDE] sync spawn skipped: no base URL configured");
-            self.state.sde_status = "SDE not configured: set a base URL in Settings to enable sync (embedded baseline only).".to_string();
             return;
         }
         if self.state.sde_sync_in_flight {
@@ -5019,88 +5095,35 @@ impl MimirApp {
                 "SDE sync unavailable (no backend); embedded baseline only.".to_string();
             return;
         };
-        let base_url = self.state.sde_base_url.trim().to_string();
-        // Construction validates the URL; the error surfaces via sde_status.
-        let sync = match SdeSync::new(base_url) {
-            Ok(sync) => sync,
-            Err(e) => {
-                tracing::warn!("[SDE] invalid SDE base URL: {}", e);
-                self.state.sde_status = format!("SDE base URL invalid: {e}");
-                return;
-            }
+        let Some(path) = backends
+            .db
+            .lock()
+            .ok()
+            .and_then(|c| c.path().filter(|p| !p.is_empty()).map(PathBuf::from))
+        else {
+            self.state.sde_status = "SDE sync requires live storage.".into();
+            return;
         };
-        let db = backends.db.clone();
+        let base_url = self.state.sde_base_url.trim().to_owned();
         let tx = self.tx.clone();
+        let restore = !self.resolver.has_static_data();
         self.state.sde_sync_in_flight = true;
-        self.state.sde_status = "SDE sync in progress...".to_string();
-        tracing::info!("[SDE] background sync spawned");
+        self.state.sde_status = "Checking for updates".into();
+        tracing::debug!("[SDE] background sync spawned");
         runtime.spawn(async move {
-            let summary: Result<SdeSyncSummary, String> = async {
-                // Step A: short lock — baseline + snapshot, then drop.
-                let snapshot = {
-                    let mut conn = db
-                        .lock()
-                        .map_err(|_| "database lock poisoned".to_string())?;
-                    ensure_embedded_baseline(&mut conn).map_err(|e| e.to_string())?;
-                    read_snapshot(&conn).map_err(|e| e.to_string())?
-                };
-                // Step B: all HTTP + parsing with zero DB lock held.
-                let fetched = sync
-                    .fetch_if_allowed(&snapshot, false)
+            let summary =
+                refresh_sde(path, base_url, restore, &tx)
                     .await
-                    .map_err(|e| e.to_string())?;
-                // Step C: re-lock only around the commit.
-                let (outcome, build_number) = match fetched {
-                    FetchOutcome::SkippedDemo => (
-                        SyncOutcome::SkippedDemo,
-                        snapshot.build_number,
-                    ),
-                    FetchOutcome::NotModified { build_number } => (
-                        SyncOutcome::NotModified { build_number },
-                        build_number,
-                    ),
-                    FetchOutcome::Ready(fetched) => {
-                        let mut conn = db
-                            .lock()
-                            .map_err(|_| "database lock poisoned".to_string())?;
-                        // Baseline only if still needed (no rows yet).
-                        let type_count: i64 = conn
-                            .query_row("SELECT COUNT(*) FROM sde_types", [], |r| r.get(0))
-                            .map_err(|e| e.to_string())?;
-                        if type_count == 0 {
-                            ensure_embedded_baseline(&mut conn)
-                                .map_err(|e| e.to_string())?;
+                    .map_err(|err| match err {
+                        crate::error::AppError::Message(text) => {
+                            text.strip_prefix("[SDE] ").unwrap_or(&text).to_owned()
                         }
-                        let outcome = commit_fetched_build(&mut conn, &snapshot, *fetched)
-                            .map_err(|e| e.to_string())?;
-                        let build =
-                            local_build_number(&conn).map_err(|e| e.to_string())?;
-                        (outcome, build)
-                    }
-                };
-                let detail = match outcome {
-                    SyncOutcome::NotModified { build_number } => {
-                        format!("SDE up to date (build {build_number}).")
-                    }
-                    SyncOutcome::Updated {
-                        build_number,
-                        types,
-                        solar_systems,
-                        stargates,
-                    } => format!(
-                        "SDE updated to build {build_number} ({types} types, {solar_systems} systems, {stargates} stargates)."
-                    ),
-                    SyncOutcome::SkippedDemo => {
-                        "Demo mode: SDE sync disabled (embedded baseline only, no network)."
-                            .to_string()
-                    }
-                };
-                Ok(SdeSyncSummary {
-                    build_number,
-                    detail,
-                })
-            }
-            .await;
+                        crate::error::AppError::Io(_) => {
+                            "Storage unavailable or download incomplete".to_owned()
+                        }
+                        crate::error::AppError::Db(_) => "Database update failed".to_owned(),
+                        _ => "Invalid reference data".to_owned(),
+                    });
             tx.send(BackendMsg::SdeSynced { summary });
         });
     }
@@ -5116,8 +5139,7 @@ impl MimirApp {
             && !self.last_demo_mode
             && self.persisted_sde_base_url.as_deref() != Some(self.state.sde_base_url.as_str())
         {
-            // An empty field means "not configured": delete any stale
-            // saved URL so the next load reads as not configured.
+            // Removing the override restores the official source.
             if let Some(backends) = self.backends.as_ref() {
                 if let Ok(conn) = backends.db.lock() {
                     let value = self.state.sde_base_url.trim();

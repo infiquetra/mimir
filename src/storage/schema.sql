@@ -129,13 +129,21 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_skill_plan_entries_skill
 CREATE INDEX IF NOT EXISTS idx_skill_plans_character
     ON skill_plans (character_id, updated_at DESC);
 -- SDE over HTTP reference tables (ADR-011, card #654). Additive only:
--- sync replaces rows inside these four tables in one transaction and
+-- sync replaces reference rows inside one transaction and
 -- never deletes or drops characters, token_meta, skill_plans, or
 -- skill_plan_entries.
 CREATE TABLE IF NOT EXISTS sde_meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL DEFAULT ''
 );
+-- Keep the original records by logical table and typed key. A delta can
+-- replace one table and validate its joins against the retained tables.
+CREATE TABLE IF NOT EXISTS sde_records (
+    table_name TEXT NOT NULL,
+    record_id INTEGER NOT NULL,
+    data TEXT NOT NULL,
+    PRIMARY KEY (table_name, record_id)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS sde_types (
     type_id INTEGER PRIMARY KEY,
     name TEXT NOT NULL DEFAULT '',

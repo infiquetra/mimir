@@ -31,6 +31,16 @@
 
 ## 2026-12-12
 
+### Dated table links can redirect to a versioned file (#680)
+
+**Evidence.** A live check of the public Static Data Export release `20261211T110725Z` initially stopped at the table redirect. After the redirect rule changed, an isolated database reopened with 584,813 records in 17 tables and 6,991 unique gate connections. The next check reported no change.
+
+**Mechanism.** The index points to a dated table URL. The server can redirect that request to `/blobs/<version>.jsonl` on the same origin. The version comes from that table's entry in the index. The compressed transfer size also understates the amount of data the importer processes.
+
+**Fix.** Allow one redirect to the exact versioned file. Limit downloaded bytes, decoded bytes and individual records independently. The loopback tests in `src/sde/release_tests.rs` exercise a mismatched version, interrupted transfer, failed transaction and restart with the earlier names and route intact.
+
+**Generalizable rule.** Check each redirect against the resource selected by the index and budget for the expanded data.
+
 ### Sign-out must try every credential copy (#705)
 
 **Evidence.** On the first version of [PR #713](https://github.com/infiquetra/mimir/pull/713), four regression tests in `src/auth/token_store.rs:500` and `src/ai/provider.rs:1364` reproduced skipped deletions using temporary files and mock keyring errors.

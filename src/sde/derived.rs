@@ -382,8 +382,11 @@ impl Name {
             Self::Localized { en } => en,
             Self::Plain(text) => text,
         };
-        if text.trim().is_empty() {
-            return Err(invalid(table, "English display name is empty"));
+        if !crate::names::resolver::is_displayable_name(&text)
+            || text.len() > 512
+            || text.chars().any(char::is_control)
+        {
+            return Err(invalid(table, "invalid English display name"));
         }
         Ok(text)
     }
