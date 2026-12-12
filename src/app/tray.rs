@@ -14,12 +14,8 @@
 //! from a real eframe frame, which is itself proof a
 //! window server session exists.
 //!
-//! The app is never hidden into the tray: the main
-//! window and Dock icon always stay reachable, and if
-//! tray initialization fails the handle stays a
-//! headless-safe no-op while the app runs normally.
-//! [`TrayHandle::may_hide`] pins that rule - hiding
-//! would only ever be allowed with a live tray icon.
+//! Closing the dock while flying can hide it only with a working
+//! tray. Show Vardis and Quit Vardis must both remain reachable.
 
 use crate::app::state::AppState;
 use crate::ui::widgets;
@@ -164,7 +160,7 @@ pub fn headless_from_env(opt_out: Option<&str>, is_test: bool) -> bool {
 pub fn runtime_headless() -> bool {
     headless_from_env(
         tray_opt_out(|key| std::env::var(key).ok()).as_deref(),
-        cfg!(test),
+        cfg!(test) || std::env::var_os("VARDIS_HEADLESS").is_some(),
     )
 }
 
@@ -180,6 +176,27 @@ pub fn app_may_hide_to_tray(tray_ready: bool) -> bool {
     tray_ready
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayAction {
+    Show,
+    ToggleHud,
+    ToggleLayout,
+    NextStrip,
+    Quit,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn action_for(id: &str) -> Option<TrayAction> {
+    match id {
+        "vardis-show" => Some(TrayAction::Show),
+        "vardis-hud" => Some(TrayAction::ToggleHud),
+        "vardis-hud-layout" => Some(TrayAction::ToggleLayout),
+        "vardis-hud-next" => Some(TrayAction::NextStrip),
+        "vardis-quit" => Some(TrayAction::Quit),
+        _ => None,
+    }
+}
+
 /// Owned by the shell. Starts unstarted: OS
 /// registration happens only from the real
 /// `eframe::App::ui` frame (main thread, event loop
@@ -193,8 +210,6 @@ pub struct TrayHandle {
     icon: Option<tray_icon::TrayIcon>,
     #[cfg(target_os = "macos")]
     status_item: Option<tray_icon::menu::MenuItem>,
-    #[cfg(target_os = "macos")]
-    quit_id: Option<tray_icon::menu::MenuId>,
 }
 
 impl Default for TrayHandle {
@@ -213,8 +228,6 @@ impl TrayHandle {
             icon: None,
             #[cfg(target_os = "macos")]
             status_item: None,
-            #[cfg(target_os = "macos")]
-            quit_id: None,
         }
     }
 
@@ -268,10 +281,21 @@ impl TrayHandle {
             }
         };
         let status_item = MenuItem::new(self.status_line.clone(), false, None);
+        let show = MenuItem::with_id("vardis-show", "Show Vardis", true, None);
+        let toggle = MenuItem::with_id("vardis-hud", "Toggle HUD Pill", true, None);
+        let layout = MenuItem::with_id("vardis-hud-layout", "Toggle HUD Layout Mode", true, None);
+        let strip = MenuItem::with_id("vardis-hud-next", "Next HUD strip", true, None);
         let quit_item = MenuItem::with_id("vardis-quit", "Quit Vardis", true, None);
-        let quit_id = quit_item.id().clone();
         let separator = PredefinedMenuItem::separator();
-        let menu = match Menu::with_items(&[&status_item, &separator, &quit_item]) {
+        let menu = match Menu::with_items(&[
+            &status_item,
+            &separator,
+            &show,
+            &toggle,
+            &layout,
+            &strip,
+            &quit_item,
+        ]) {
             Ok(menu) => menu,
             Err(error) => {
                 tracing::warn!("[UI] tray menu build failed ({error}); staying visible");
@@ -289,7 +313,6 @@ impl TrayHandle {
                 tracing::info!("[UI] macOS menu-bar tray registered");
                 self.icon = Some(tray_icon);
                 self.status_item = Some(status_item);
-                self.quit_id = Some(quit_id);
             }
             Err(error) => {
                 tracing::warn!("[UI] tray registration failed ({error}); app stays in Dock");
@@ -343,33 +366,21 @@ impl TrayHandle {
         }
     }
 
-    /// Hiding is allowed only behind a live tray icon,
-    /// and the shell never hides either way - this is
-    /// the pinned safety rule, not a feature toggle.
+    /// Never hide behind an unavailable tray.
     pub fn may_hide(&self) -> bool {
         app_may_hide_to_tray(self.is_active())
     }
 
-    /// Drain pending tray menu events; `true` when the
-    /// operator picked Quit Vardis. Always `false`
-    /// without a live menu (headless/no-op fallback).
-    pub fn poll_quit_requested(&mut self) -> bool {
+    /// Preserve selection order. A quit-only consumer would discard toggles.
+    pub fn poll_actions(&mut self) -> Vec<TrayAction> {
         #[cfg(target_os = "macos")]
-        {
-            if let Some(quit_id) = &self.quit_id {
-                while let Ok(event) = tray_icon::menu::MenuEvent::receiver().try_recv() {
-                    if event.id() == quit_id {
-                        tracing::info!("[UI] tray Quit Vardis selected");
-                        return true;
-                    }
-                }
-            }
-            false
+        if self.is_active() {
+            return tray_icon::menu::MenuEvent::receiver()
+                .try_iter()
+                .filter_map(|event| action_for(event.id().as_ref()))
+                .collect();
         }
-        #[cfg(not(target_os = "macos"))]
-        {
-            false
-        }
+        Vec::new()
     }
 }
 
@@ -387,6 +398,18 @@ mod tests {
             alliance_id: None,
             is_active: true,
         }
+    }
+
+    #[test]
+    fn hud_pill_tray_actions_are_distinct_and_unknown_items_are_ignored() {
+        assert_eq!(action_for("vardis-hud"), Some(TrayAction::ToggleHud));
+        assert_eq!(
+            action_for("vardis-hud-layout"),
+            Some(TrayAction::ToggleLayout)
+        );
+        assert_eq!(action_for("vardis-hud-next"), Some(TrayAction::NextStrip));
+        assert_eq!(action_for("vardis-quit"), Some(TrayAction::Quit));
+        assert_eq!(action_for("other"), None);
     }
 
     #[test]
@@ -491,7 +514,7 @@ mod tests {
         assert!(!handle.may_hide(), "no live tray, never hide");
         assert!(!app_may_hide_to_tray(false));
         assert!(app_may_hide_to_tray(true));
-        assert!(!handle.poll_quit_requested());
+        assert!(handle.poll_actions().is_empty());
         // Status still derives and updates headlessly.
         let mut state = AppState::new(true);
         state.characters.push(character("Amara Lin"));

@@ -134,6 +134,7 @@ impl AppState {
             self.triage.message = Some(self.shopping.loot_summary(items, types));
         }
         self.triage.on_demand = explicit;
+        self.show_hud_clipboard_toast(&kind, self.now_utc());
         self.clipboard_suggestion = Some(kind);
     }
 
