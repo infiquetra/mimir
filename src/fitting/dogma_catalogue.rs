@@ -697,6 +697,13 @@ impl DogmaCatalogue {
         self.types.get(&type_id)?.attribute(attribute_id)
     }
 
+    /// Name and modifiers for a defined effect, including marker effects.
+    pub(crate) fn effect_definition(&self, effect_id: i64) -> Option<(&str, &[EffectModifier])> {
+        self.effects
+            .get(&effect_id)
+            .map(|(name, rows)| (name.as_str(), rows.as_slice()))
+    }
+
     /// Scaling skill for one operand attribute carried by
     /// `owner`, when the bundled level chain proves the
     /// operand is per-level (module doc rule).
