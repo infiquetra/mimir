@@ -1572,16 +1572,17 @@ pub struct AppState {
     /// even though they are Denied. Drained by the shell at
     /// spawn; cleared wherever the corporation context resets.
     pub corp_access_check_requested: Vec<crate::corporation::CorpCapability>,
-    // SDE over HTTP state (card #654 wiring). `sde_base_url` is the
-    // operator-configured sync base (empty = not configured, embedded
-    // baseline only); the contract pins no production URL, so sync
-    // stays disabled until the operator sets one. The shell persists
-    // it through the `app_settings` key/value store (key
-    // `sde_base_url`) in live mode only and never in demo mode; the
-    // remaining fields are session-only status, never persisted.
+    // An empty base URL selects the official source. The shell persists
+    // the override in live mode only; displayed metadata describes the
+    // installed release, not an in-progress download.
     pub sde_base_url: String,
     pub sde_build_number: i64,
     pub sde_status: String,
+    pub sde_source: String,
+    pub sde_release: String,
+    pub sde_checked_at: Option<i64>,
+    pub sde_synced_tables: Vec<String>,
+    pub sde_updated_tables: Vec<String>,
     pub sde_sync_requested: bool,
     pub sde_sync_in_flight: bool,
     /// Set only when the URL field loses focus, Enter is pressed, or
@@ -1674,9 +1675,7 @@ impl AppState {
             sde_status: if demo {
                 "Demo mode: SDE sync disabled (embedded baseline only, no network).".to_string()
             } else {
-                "SDE not configured: set a base URL in Settings to enable sync \
-                 (embedded baseline only)."
-                    .to_string()
+                "Embedded baseline; ready to check the official source.".to_string()
             },
             // Demo seeding lives in `seed_demo_state`
             // (after its mode reset), like intel.
