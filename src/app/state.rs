@@ -1447,6 +1447,10 @@ pub struct AppState {
     // the view, confirmed explicitly, scope-checked and
     // drained by the shell; never auto-fires).
     pub starmap: StarMapUiState,
+    /// The live release never contains pilot-specific connections. Demo
+    /// always selects the bundled graph, even with an open live backend.
+    pub synced_universe: Option<Arc<crate::starmap::UniverseGraph>>,
+    pub show_gate_route: bool,
     pub starmap_waypoint_requested: Option<WaypointWriteRequest>,
     pub starmap_waypoint_in_flight: Option<WaypointWriteInFlight>,
     pub starmap_waypoint_generation: u64,
@@ -1523,6 +1527,7 @@ pub struct AppState {
     pub exploration_route_ship: Option<crate::exploration::router::ShipClass>,
     pub exploration_route_result: Option<crate::exploration::router::Route>,
     pub exploration_route_message: Option<String>,
+    pub route_revision: u64,
     pub exploration_origin_confirmed: bool,
     pub exploration_origin_system_id: Option<i64>,
     pub exploration_pending_import: Option<(i64, Vec<crate::exploration::notebook::ParsedScanRow>)>,
@@ -1795,6 +1800,9 @@ impl AppState {
         self.active_character_id = Some(character_id);
         if previous != Some(character_id) {
             self.active_character_generation = self.active_character_generation.wrapping_add(1);
+            if previous.is_none() {
+                self.invalidate_gate_route();
+            }
         }
         for c in &mut self.characters {
             c.is_active = c.character_id == character_id;
@@ -2385,6 +2393,48 @@ impl AppState {
         }
     }
 
+    pub fn gate_graph(&self) -> Option<Arc<crate::starmap::UniverseGraph>> {
+        if !self.demo {
+            if let Some(graph) = &self.synced_universe {
+                return Some(Arc::clone(graph));
+            }
+        }
+        crate::starmap::UniverseGraph::shared_bundled()
+    }
+
+    pub fn active_chain_edges(&self) -> &[crate::exploration::router::RouterEdge] {
+        if self.demo
+            || (self.active_character_id.is_some()
+                && self.exploration_loaded_for == self.active_character_id)
+        {
+            &self.exploration_chain_edges
+        } else {
+            &[]
+        }
+    }
+
+    pub fn invalidate_gate_route(&mut self) {
+        if self.show_gate_route {
+            self.starmap.cache_key = None;
+            self.starmap.cached_route = Arc::default();
+        }
+        self.route_revision = self.route_revision.wrapping_add(1);
+        self.exploration_route_request = None;
+        self.exploration_route_result = None;
+        self.exploration_route_message = None;
+    }
+
+    pub(crate) fn invalidate_map_geometry(&mut self) {
+        self.invalidate_gate_route();
+        // The release can reorder nodes or remove gates without changing
+        // node count. Neither cached instances nor jump indices survive.
+        self.starmap.cache_key = None;
+        self.starmap.camera_seeded = false;
+        self.starmap.route = None;
+        self.starmap.route_inputs = None;
+        self.starmap.route_message = None;
+    }
+
     /// Clear every exploration domain field (#646 repair):
     /// chain edges, snapshot, signatures, drafts, requests and
     /// route results never bleed across characters or modes.
@@ -2405,13 +2455,11 @@ impl AppState {
         self.exploration_route_destination.clear();
         self.exploration_route_mode = crate::exploration::router::RouteMode::Shortest;
         self.exploration_route_ship = None;
-        self.exploration_route_result = None;
-        self.exploration_route_message = None;
+        self.invalidate_gate_route();
         self.exploration_origin_confirmed = false;
         self.exploration_origin_system_id = None;
         self.exploration_pending_import = None;
         self.exploration_confirm_request = None;
-        self.exploration_route_request = None;
         self.exploration_loaded_for = None;
         self.exploration_load_requested = false;
     }

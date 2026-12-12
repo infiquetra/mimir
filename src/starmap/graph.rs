@@ -6,11 +6,8 @@
 //! `assets/sde/universe_jumps.psv`, generated from the CCP
 //! SDE `mapSolarSystems` / `mapSolarSystemJumps` slices and
 //! cross-checked against ESI `/universe/systems/{id}`).
-//! [`UniverseGraph::from_db`] overlays the local `sde_*`
-//! tables (refreshed by SDE-over-HTTP sync) onto that base:
-//! synced names, security, regions, and positions win per
-//! system, but the overlay never shrinks the universe, so
-//! offline and demo launches always plot the full map.
+//! A complete synchronized release replaces the entire gate set.
+//! Unversioned slices cannot prove that an omitted gate was removed.
 //! Synthetic universes exist only behind `#[cfg(test)]`
 //! for the performance budgets and are never shipped.
 
@@ -111,6 +108,7 @@ impl HeatmapMode {
 /// edges (node-index pairs), and framing statistics.
 #[derive(Debug, Clone)]
 pub struct UniverseGraph {
+    release: Option<String>,
     nodes: Vec<SystemNode>,
     gates: Vec<(u32, u32)>,
     adjacency: Vec<Vec<u32>>,
@@ -184,6 +182,7 @@ impl UniverseGraph {
             kspace_radius_ly
         );
         Self {
+            release: None,
             nodes,
             gates,
             adjacency,
@@ -231,149 +230,118 @@ impl UniverseGraph {
         }
     }
 
-    /// Shared-base load with the local SDE overlay: clones
-    /// the shared bundled graph, overlays, and returns the
-    /// SHARED arc untouched when the overlay touched
-    /// nothing (empty tables — the demo/test case), so the
-    /// shared picker stays valid and no parse repeats.
+    /// Read one transaction. A seed or legacy slice carries no evidence of a
+    /// complete gate set, so neither is allowed to amend the bundled graph.
     pub fn from_db_shared(conn: &rusqlite::Connection) -> AppResult<std::sync::Arc<Self>> {
-        let base = Self::shared_bundled().ok_or_else(|| {
-            crate::error::AppError::Message("bundled universe unavailable".into())
-        })?;
-        let mut graph = (*base).clone();
-        match graph.overlay_db(conn) {
-            Ok((0, 0)) => Ok(base),
-            Ok((systems, gates)) => {
-                tracing::info!(
-                    "[STARMAP] SDE overlay applied systems_touched={} db_gates={}",
-                    systems,
-                    gates
-                );
-                Ok(std::sync::Arc::new(graph))
-            }
-            Err(error) => {
-                tracing::warn!("[STARMAP] SDE overlay skipped ({error}); serving bundled universe");
-                Ok(base)
-            }
-        }
-    }
-
-    /// Official releases supply the entire graph. Partial legacy mirrors
-    /// overlay the bundled universe. A database failure keeps the bundle.
-    pub fn from_db(conn: &rusqlite::Connection) -> AppResult<Self> {
-        let mut graph = Self::bundled()?;
-        match graph.overlay_db(conn) {
-            Ok((systems, gates)) => {
-                tracing::info!(
-                    "[STARMAP] SDE overlay applied systems_touched={} db_gates={}",
-                    systems,
-                    gates
-                );
-            }
-            Err(error) => {
-                tracing::warn!("[STARMAP] SDE overlay skipped ({error}); serving bundled universe");
-                return Self::bundled();
-            }
-        }
+        let tx = conn.unchecked_transaction()?;
+        let graph = Self::installed(&tx)?
+            .or_else(Self::shared_bundled)
+            .ok_or_else(|| {
+                crate::error::AppError::Message("Bundled universe unavailable".into())
+            })?;
+        tx.commit()?;
         Ok(graph)
     }
 
-    fn overlay_db(&mut self, conn: &rusqlite::Connection) -> AppResult<(usize, usize)> {
-        // The sync worker can publish between SELECTs on another connection.
-        // Pin the metadata, systems and gates to the same read snapshot.
-        let tx = conn.unchecked_transaction()?;
-        // A complete CCP release is authoritative. Unioning its gates with the
-        // embedded graph would silently restore removed routes.
-        let complete = crate::sde::http_sync::local_meta(&tx, "release")?.is_some();
-        if complete {
-            self.nodes.clear();
-            self.by_id.clear();
-            self.gates.clear();
+    pub fn from_db(conn: &rusqlite::Connection) -> AppResult<Self> {
+        Self::from_db_shared(conn).map(std::sync::Arc::unwrap_or_clone)
+    }
+
+    /// Run inside the same read or publication transaction as all the other
+    /// reference data. Reject the entire candidate on a dangling gate. A
+    /// half-updated pair must never become a two-way route on the map.
+    pub(crate) fn installed(
+        tx: &rusqlite::Transaction<'_>,
+    ) -> AppResult<Option<std::sync::Arc<Self>>> {
+        let Some(release) = crate::sde::http_sync::local_meta(tx, "release")? else {
+            return Ok(None);
+        };
+        let incomplete = || crate::error::AppError::Message("Incomplete gate topology".into());
+        let mut systems = tx.prepare(
+            "SELECT system_id,name,region_id,security_status,x,y,z FROM sde_solar_systems ORDER BY system_id",
+        )?;
+        let rows = systems.query_map([], |row| {
+            Ok(SystemNode {
+                system_id: row.get(0)?,
+                name: row.get(1)?,
+                region_id: row.get(2)?,
+                security: row.get(3)?,
+                position_m: [row.get(4)?, row.get(5)?, row.get(6)?],
+            })
+        })?;
+        let mut by_id = HashMap::new();
+        let mut nodes = Vec::new();
+        for row in rows {
+            let node = row?;
+            if node.system_id <= 0
+                || node.region_id <= 0
+                || !crate::names::resolver::is_displayable_name(&node.name)
+                || node.name.contains(char::is_control)
+                || !node.security.is_finite()
+                || !node.position_ly().is_finite()
+            {
+                return Err(incomplete());
+            }
+            by_id.insert(node.system_id, nodes.len() as u32);
+            nodes.push(node);
         }
-        let mut touched = 0usize;
-        {
-            let mut stmt = tx.prepare(
-                "SELECT system_id, name, region_id, security_status, x, y, z \
-                 FROM sde_solar_systems",
-            )?;
-            let rows = stmt.query_map([], |row| {
-                Ok(DbSystemRow {
-                    system_id: row.get(0)?,
-                    name: row.get(1)?,
-                    region_id: row.get(2)?,
-                    security: row.get(3)?,
-                    x: row.get(4)?,
-                    y: row.get(5)?,
-                    z: row.get(6)?,
-                })
-            })?;
-            for row in rows {
-                let row = row?;
-                let index = match self.by_id.get(&row.system_id) {
-                    Some(&i) => i,
-                    None => {
-                        let (Some(x), Some(y), Some(z)) = (row.x, row.y, row.z) else {
-                            continue;
-                        };
-                        let index = self.nodes.len() as u32;
-                        self.nodes.push(SystemNode {
-                            system_id: row.system_id,
-                            name: row.name.clone(),
-                            region_id: row.region_id.unwrap_or_default(),
-                            security: row.security.unwrap_or_default() as f32,
-                            position_m: [x, y, z],
-                        });
-                        self.by_id.insert(row.system_id, index);
-                        index
-                    }
-                };
-                let node = &mut self.nodes[index as usize];
-                if !row.name.trim().is_empty() {
-                    node.name = row.name;
-                }
-                if let Some(region_id) = row.region_id {
-                    node.region_id = region_id;
-                }
-                if let Some(security) = row.security {
-                    node.security = security as f32;
-                }
-                if let (Some(x), Some(y), Some(z)) = (row.x, row.y, row.z) {
-                    if x.is_finite() && y.is_finite() && z.is_finite() {
-                        node.position_m = [x, y, z];
-                    }
-                }
-                touched += 1;
+        let mut stmt = tx.prepare(
+            "SELECT g.system_id, g.destination_system_id, d.system_id, d.destination_system_id, d.destination_stargate_id, g.stargate_id
+             FROM sde_stargates g LEFT JOIN sde_stargates d ON g.destination_stargate_id=d.stargate_id",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut gates = Vec::new();
+        while let Some(row) = rows.next()? {
+            let from: i64 = row.get(0)?;
+            let to: i64 = row.get(1)?;
+            if from == to
+                || row.get::<_, i64>(2)? != to
+                || row.get::<_, i64>(3)? != from
+                || row.get::<_, i64>(4)? != row.get::<_, i64>(5)?
+            {
+                return Err(incomplete());
+            }
+            if from < to {
+                gates.push((
+                    *by_id.get(&from).ok_or_else(incomplete)?,
+                    *by_id.get(&to).ok_or_else(incomplete)?,
+                ));
             }
         }
-        let db_gates;
-        {
-            let mut stmt = tx.prepare(
-                "SELECT system_id, destination_system_id FROM sde_stargates \
-                 WHERE system_id IS NOT NULL AND destination_system_id IS NOT NULL",
-            )?;
-            let rows =
-                stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?;
-            let mut extra: Vec<(u32, u32)> = Vec::new();
-            for row in rows {
-                let (from, to) = row?;
-                if let (Some(&a), Some(&b)) = (self.by_id.get(&from), self.by_id.get(&to)) {
-                    if a != b {
-                        extra.push(if a < b { (a, b) } else { (b, a) });
-                    }
-                }
-            }
-            db_gates = extra.len();
-            if !extra.is_empty() || complete {
-                let mut all = std::mem::take(&mut self.gates);
-                all.extend(extra);
-                all.sort_unstable();
-                all.dedup();
-                // Rebuild derived state (adjacency + framing).
-                *self = Self::from_parts(std::mem::take(&mut self.nodes), all);
-            }
+        if release.trim().is_empty() || release.contains(char::is_control) || gates.is_empty() {
+            return Err(incomplete());
         }
-        tx.commit()?;
-        Ok((touched, db_gates))
+        gates.sort_unstable();
+        gates.dedup();
+        let mut graph = Self::from_parts(nodes, gates);
+        graph.release = Some(release);
+        tracing::debug!(
+            "[EXPLORE] validated public graph systems={} gates={}",
+            graph.nodes.len(),
+            graph.gates.len()
+        );
+        Ok(Some(std::sync::Arc::new(graph)))
+    }
+
+    pub fn source_label(&self) -> String {
+        match &self.release {
+            Some(id) => format!("Synced gates · {id}"),
+            None => "Bundled gates".into(),
+        }
+    }
+
+    pub fn resolve_system(&self, name: &str) -> Option<i64> {
+        let mut matches = self
+            .nodes
+            .iter()
+            .filter(|n| n.name.eq_ignore_ascii_case(name.trim()));
+        let node = matches.next()?;
+        matches.next().is_none().then_some(node.system_id)
+    }
+
+    pub fn system_name(&self, id: i64) -> Option<&str> {
+        let name = self.node(self.index_of(id)?)?.name.as_str();
+        crate::names::resolver::is_displayable_name(name).then_some(name)
     }
 
     pub fn nodes(&self) -> &[SystemNode] {
@@ -454,16 +422,6 @@ impl UniverseGraph {
         // display rate. The view logs once per query change.
         prefix
     }
-}
-
-struct DbSystemRow {
-    system_id: i64,
-    name: String,
-    region_id: Option<i64>,
-    security: Option<f64>,
-    x: Option<f64>,
-    y: Option<f64>,
-    z: Option<f64>,
 }
 
 /// Parse `system_id|name|region_id|security|x|y|z` rows
@@ -668,7 +626,7 @@ mod tests {
     }
 
     #[test]
-    fn db_overlay_refreshes_without_shrinking_the_universe() {
+    fn offline_gate_route_unstamped_partial_mirror_cannot_modify_public_topology() {
         let conn = crate::storage::db::open_in_memory().expect("in-memory db opens");
         conn.execute(
             "INSERT INTO sde_solar_systems (system_id, name, region_id, security_status, x, y, z) \
@@ -682,23 +640,11 @@ mod tests {
             [],
         )
         .expect("seed synced gate");
-        let graph = UniverseGraph::from_db(&conn).expect("overlay load");
-        // Full bundled universe still present.
-        assert!(graph.nodes().len() >= 8_400);
-        let jita = graph
-            .node(graph.index_of(30_000_142).expect("Jita"))
-            .expect("node");
-        assert_eq!(jita.security, 0.5, "synced security wins");
-        assert_eq!(
-            jita.position_m,
-            [1.0e16, 2.0e16, 3.0e16],
-            "synced position wins"
-        );
-        // Systems the DB does not know keep extract data.
-        let amarr = graph
-            .node(graph.index_of(30_002_187).expect("Amarr"))
-            .expect("node");
-        assert!((amarr.security - 0.949).abs() < 0.01);
+        let graph = UniverseGraph::from_db_shared(&conn).unwrap();
+        assert!(std::sync::Arc::ptr_eq(
+            &graph,
+            &UniverseGraph::shared_bundled().unwrap()
+        ));
     }
 
     #[test]

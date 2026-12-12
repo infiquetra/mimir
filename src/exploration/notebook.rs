@@ -196,12 +196,7 @@ pub fn import_scan(
     now: i64,
 ) -> AppResult<usize> {
     ensure_notebook_tables(conn)?;
-    tracing::info!(
-        "[EXPLORE] import_scan character_id={} system_id={} rows={}",
-        character_id,
-        system_id,
-        rows.len()
-    );
+    tracing::debug!("[EXPLORE] importing scan rows={}", rows.len());
     let tx = conn.unchecked_transaction()?;
     let mut written = 0;
     for row in rows {
@@ -225,10 +220,7 @@ pub fn import_scan(
                          WHERE character_id=?1 AND from_system_id=?2 AND to_system_id=?3",
                         params![character_id, system_id, dest],
                     )?;
-                    tracing::info!(
-                        "[EXPLORE] retired connection on rescan signature_id={}",
-                        row.signature_id
-                    );
+                    tracing::debug!("[EXPLORE] retired connection on rescan");
                 }
             }
         }
@@ -344,11 +336,7 @@ pub fn confirm_connection(conn: &Connection, req: &ConfirmConnection) -> AppResu
             "connection expiry must be in the future".to_string(),
         ));
     }
-    tracing::info!(
-        "[EXPLORE] confirm_connection character_id={} signature_id={}",
-        character_id,
-        signature_id
-    );
+    tracing::debug!("[EXPLORE] confirming notebook connection");
     let tx = conn.unchecked_transaction()?;
     // R20 inside the transaction: only an active Wormhole
     // signature may own a connection.

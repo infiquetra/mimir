@@ -585,7 +585,7 @@ fn show_systems(ui: &mut egui::Ui, state: &mut AppState, reference: &Exploration
                             let selected =
                                 state.exploration_selected_system_id == Some(system.system_id);
                             if ui.selectable_label(selected, row).clicked() {
-                                tracing::info!("[EXPLORE] selected system name={}", system.name);
+                                tracing::debug!("[EXPLORE] selected reference system");
                                 state.exploration_selected_system_id = Some(system.system_id);
                             }
                         }
@@ -952,12 +952,8 @@ fn show_subway_strip(ui: &mut egui::Ui, state: &AppState, reference: &Exploratio
         .as_ref()
         .map(|snap| crate::exploration::evescout::snapshot_edges(snap, now, false))
         .unwrap_or_default();
-    let (nodes, connectors) = ordered_chain(
-        &state.exploration_chain_edges,
-        &snapshot_edges,
-        reference,
-        now,
-    );
+    let (nodes, connectors) =
+        ordered_chain(state.active_chain_edges(), &snapshot_edges, reference, now);
     widgets::card(ui, |ui| {
         ui.label(
             egui::RichText::new("Wormhole subway chain")
@@ -1104,19 +1100,6 @@ fn resolve_system_id(reference: &ExplorationRef, name: &str) -> Option<i64> {
         .map(|s| s.system_id)
 }
 
-fn router_nodes(reference: &ExplorationRef) -> Vec<crate::exploration::router::SystemNode> {
-    reference
-        .systems
-        .iter()
-        .map(|s| crate::exploration::router::SystemNode {
-            system_id: s.system_id,
-            name: s.name.clone(),
-            security: s.raw_security,
-            wormhole_class: s.inherited_class.or(s.raw_class),
-        })
-        .collect()
-}
-
 /// In-memory demo import: same upsert/retire semantics as
 /// `notebook::import_scan`, against state only (zero DB).
 fn apply_demo_import(
@@ -1182,7 +1165,6 @@ fn apply_demo_import(
 /// requests drained off the UI thread. No network is added.
 fn show_domain_panels(ui: &mut egui::Ui, state: &mut AppState, reference: &ExplorationRef) {
     use crate::exploration::notebook::SignatureType;
-    use crate::exploration::router::{RouteMode, ShipClass};
     let now = state.now_utc().timestamp();
     // Live chain load: once per active character.
     if !state.demo
@@ -1199,10 +1181,14 @@ fn show_domain_panels(ui: &mut egui::Ui, state: &mut AppState, reference: &Explo
                 .color(super::tokens::TOKENS.text_primary),
         );
         ui.label("Current system");
-        ui.add(
+        let input = ui.add(
             egui::TextEdit::singleline(&mut state.exploration_route_origin)
                 .hint_text("Current system name"),
         );
+        state.text_input_focused |= input.has_focus();
+        if input.changed() {
+            state.invalidate_gate_route();
+        }
         ui.label("Probe Scanner paste");
         ui.add(
             egui::TextEdit::multiline(&mut state.exploration_paste)
@@ -1355,150 +1341,176 @@ fn show_domain_panels(ui: &mut egui::Ui, state: &mut AppState, reference: &Explo
             }
         }
     });
+}
+
+/// Shared by the offline reference pane and the Star Map. The graph is
+/// immutable for a frame and both controls raise the same shell request.
+pub(super) fn gate_route(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    graph: &crate::starmap::UniverseGraph,
+) {
+    use crate::exploration::router::{RouteMode, RouteVia, ShipClass};
+    let tokens = &super::tokens::TOKENS;
     widgets::card(ui, |ui| {
-        ui.label(
-            egui::RichText::new("Route finder")
-                .font(super::tokens::TOKENS.typography.heading_font())
-                .color(super::tokens::TOKENS.text_primary),
-        );
-        ui.label("Origin system");
-        ui.add(
-            egui::TextEdit::singleline(&mut state.exploration_route_origin)
-                .hint_text("Current system name"),
-        );
-        let stale_origin = state.exploration_origin_system_id.is_some()
-            && state.exploration_signatures_system_id.is_some()
-            && state.exploration_origin_system_id != state.exploration_signatures_system_id;
-        if stale_origin {
-            ui.label("Origin may be stale");
-            ui.checkbox(&mut state.exploration_origin_confirmed, "Confirm origin");
-        }
-        ui.label("Destination system");
-        ui.add(
-            egui::TextEdit::singleline(&mut state.exploration_route_destination)
-                .hint_text("Destination system name"),
-        );
-        ui.label("Route mode");
+        let mut changed = false;
+        let mut find = false;
         ui.horizontal_wrapped(|ui| {
+            ui.colored_label(
+                tokens.brass_sight,
+                egui::RichText::new("Route finder").strong(),
+            );
+            ui.colored_label(tokens.text_muted, graph.source_label());
+            for (label, value) in [
+                ("Origin system", &mut state.exploration_route_origin),
+                (
+                    "Destination system",
+                    &mut state.exploration_route_destination,
+                ),
+            ] {
+                let caption = ui.label(label);
+                let input = ui
+                    .add(
+                        egui::TextEdit::singleline(value)
+                            .desired_width(128.)
+                            .hint_text("System name"),
+                    )
+                    .labelled_by(caption.id);
+                state.text_input_focused |= input.has_focus();
+                changed |= input.changed();
+                find |= input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            }
+            find |= ui.button("Find route").clicked();
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Route mode");
             for mode in [
                 RouteMode::Shortest,
                 RouteMode::Safest,
                 RouteMode::LessSecure,
             ] {
-                if ui
-                    .selectable_label(state.exploration_route_mode == mode, mode.label())
-                    .clicked()
-                {
-                    state.exploration_route_mode = mode;
-                }
+                changed |= ui
+                    .selectable_value(&mut state.exploration_route_mode, mode, mode.label())
+                    .changed();
             }
-        });
-        ui.label("Ship mass class");
-        ui.horizontal_wrapped(|ui| {
+            ui.separator();
+            ui.label("Ship mass class");
             for (label, ship) in [
                 ("Any", None),
                 ("Frigate", Some(ShipClass::Frigate)),
                 ("Battleship", Some(ShipClass::Battleship)),
                 ("Capital", Some(ShipClass::Capital)),
             ] {
-                if ui
-                    .selectable_label(state.exploration_route_ship == ship, label)
-                    .clicked()
-                {
-                    state.exploration_route_ship = ship;
-                }
+                changed |= ui
+                    .selectable_value(&mut state.exploration_route_ship, ship, label)
+                    .changed();
             }
+            changed |= ui
+                .checkbox(
+                    &mut state.intel.avoid_threatened,
+                    "Avoid threatened systems",
+                )
+                .changed();
         });
-        // Intel route avoidance (#647): opt-in, default off.
-        let mut avoid_threatened = state.intel.avoid_threatened;
-        if ui
-            .checkbox(&mut avoid_threatened, "Avoid threatened systems")
-            .changed()
-        {
-            tracing::info!("[INTEL] avoid threatened toggled enabled={avoid_threatened}");
-            state.intel.avoid_threatened = avoid_threatened;
+        let stale_origin = state.exploration_origin_system_id.is_some()
+            && state.exploration_signatures_system_id.is_some()
+            && state.exploration_origin_system_id != state.exploration_signatures_system_id;
+        if changed || find {
+            state.invalidate_gate_route();
         }
-        if ui.button("Find route").clicked() {
-            let origin = resolve_system_id(reference, &state.exploration_route_origin);
-            let destination = resolve_system_id(reference, &state.exploration_route_destination);
+        if stale_origin {
+            ui.label("Origin may be stale");
+            ui.checkbox(&mut state.exploration_origin_confirmed, "Confirm origin");
+        }
+        if find {
+            let origin = graph.resolve_system(&state.exploration_route_origin);
+            let destination = graph.resolve_system(&state.exploration_route_destination);
             match (origin, destination) {
+                _ if stale_origin && !state.exploration_origin_confirmed => {
+                    state.exploration_route_message =
+                        Some("Confirm the stale origin before routing".into());
+                }
                 (Some(origin_id), Some(destination_id)) => {
-                    if stale_origin && !state.exploration_origin_confirmed {
-                        state.exploration_route_message =
-                            Some("Confirm the stale origin before routing".to_string());
-                    } else if state.demo {
-                        let snapshot_edges = state
-                            .exploration_snapshot
-                            .as_ref()
-                            .map(|snap| {
-                                crate::exploration::evescout::snapshot_edges(snap, now, false)
-                            })
-                            .unwrap_or_default();
-                        let mut edges = state.exploration_chain_edges.clone();
-                        edges.extend(snapshot_edges);
-                        let route = crate::exploration::router::find_route_with_threats(
-                            &router_nodes(reference),
-                            &edges,
+                    state.exploration_route_request =
+                        Some(crate::app::state::ExplorationRouteRequest {
                             origin_id,
                             destination_id,
-                            state.exploration_route_mode,
-                            state.exploration_route_ship,
-                            now,
-                            &state.intel.threat_map(now),
-                            state.intel.avoid_threatened,
-                        );
-                        state.exploration_route_message = if route.is_some() {
-                            None
-                        } else {
-                            Some("No route in the available connection graph".to_string())
-                        };
-                        state.exploration_route_result = route;
-                    } else {
-                        state.exploration_route_request =
-                            Some(crate::app::state::ExplorationRouteRequest {
-                                origin_id,
-                                destination_id,
-                                mode: state.exploration_route_mode,
-                                ship: state.exploration_route_ship,
-                            });
-                        state.exploration_route_message = Some("Routing queued".to_string());
-                    }
+                            mode: state.exploration_route_mode,
+                            ship: state.exploration_route_ship,
+                        });
+                    tracing::debug!("[EXPLORE] route requested");
+                    ui.ctx().request_repaint();
                 }
                 _ => {
                     state.exploration_route_message =
-                        Some("Origin or destination name not found".to_string());
+                        Some("Choose two exact system names from the active map".into())
                 }
             }
-            tracing::info!("[EXPLORE] find route requested");
         }
         if let Some(message) = &state.exploration_route_message {
-            ui.label(message.clone());
+            ui.colored_label(tokens.warning, message);
         }
         if let Some(route) = &state.exploration_route_result {
-            if route.system_ids.len() <= 1 {
-                ui.label("No travel required");
-            } else {
-                for step in &route.steps {
-                    let name = reference
-                        .system_by_id(step.system_id)
-                        .map(|s| s.name.clone())
-                        .unwrap_or_else(|| "Unknown system".to_string());
-                    let via = match &step.via {
-                        None => "Origin".to_string(),
-                        Some(crate::exploration::router::RouteVia::Gate) => "Stargate".to_string(),
-                        Some(crate::exploration::router::RouteVia::Wormhole { code }) => {
-                            format!("Wormhole {}", code.as_deref().unwrap_or("Unknown"))
-                        }
-                    };
-                    ui.label(format!("{} \u{00B7} {}", name, via));
+            let Some(names) = route.ordered_names(graph) else {
+                ui.colored_label(
+                    tokens.warning,
+                    "Route names unavailable · Find the route again",
+                );
+                return;
+            };
+            ui.horizontal_wrapped(|ui| {
+                if route.jumps() == 0 {
+                    ui.label("No travel required");
+                } else {
+                    let hops = if route.jumps() == 1 { "jump" } else { "jumps" };
+                    ui.monospace(format!("{} {hops}", route.jumps()));
                 }
-            }
+                if ui
+                    .button("Copy route")
+                    .on_hover_text("Copy system names in travel order, one per line")
+                    .clicked()
+                {
+                    ui.ctx().copy_text(names.join("\n"));
+                    tracing::debug!("[EXPLORE] copied route jumps={}", route.jumps());
+                }
+            });
+            egui::ScrollArea::vertical()
+                .id_salt("gate-itinerary")
+                .max_height(100.)
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for (step, name) in route.steps.iter().zip(names) {
+                            let via = match &step.via {
+                                None => "Origin",
+                                Some(RouteVia::Gate) => "Stargate",
+                                Some(RouteVia::Wormhole { .. }) => "Wormhole",
+                            };
+                            if step.via.is_some() {
+                                let (area, _) = ui.allocate_exact_size(
+                                    egui::vec2(16., 12.),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().arrow(
+                                    area.left_center(),
+                                    egui::vec2(area.width(), 0.),
+                                    egui::Stroke::new(1., tokens.text_muted),
+                                );
+                            }
+                            ui.colored_label(tokens.cyan_telemetry, format!("{name} · {via}"));
+                        }
+                    });
+                });
         }
     });
 }
 
 pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
     ui.heading("Exploration");
+    if let Some(graph) = state.gate_graph() {
+        gate_route(ui, state, &graph);
+    } else {
+        ui.colored_label(super::tokens::TOKENS.warning, "Gate data unavailable");
+    }
     // Clone only the `Arc` handle out of the load state so the frame
     // can mutate view-local state while reading the catalogue; the
     // catalogue itself (2,631 systems plus indexes) is never cloned.
