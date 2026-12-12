@@ -139,7 +139,7 @@ pub fn merge_training(
         })
     });
     let merged = unique_targets(existing.iter().chain(missing).cloned());
-    tracing::debug!(
+    tracing::trace!(
         "[SKILLS] merged training existing={} incoming={} targets={}",
         existing.len(),
         incoming.len(),

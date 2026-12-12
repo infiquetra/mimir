@@ -31,6 +31,14 @@
 
 ## 2026-12-12
 
+### Count the queue once and follow all prerequisite slots (#683)
+
+**Evidence.** The carrier test in `src/skills/prereqs.rs` needs skill edges beyond the third slot. The two-pilot test in `src/skills/training/fit.rs` checks the clock at noon on November 15, 2026, in Coordinated Universal Time.
+
+**Mechanism.** The compact skill extract can omit a later requirement. The fitting catalogue exposes six pairs of requirement and level attributes. Following all six and raising each skill to its maximum target preserves shared prerequisites. The queue already accounts for the first pilot's Gunnery training until 14:00. The remaining 5,400 points take 180 minutes at 30 points per minute, finishing at 17:00. A hypothetical rate of 36 after the queue moves the finish to 16:30. The second pilot already has Gunnery trained and finishes at 15:00 at the original rate.
+
+**Generalizable rule.** Expand dependencies before subtracting completed and scheduled work. Apply a hypothetical rate only to the work whose duration the solver controls.
+
 ### Dated table links can redirect to a versioned file (#680)
 
 **Evidence.** A live check of the public Static Data Export release `20261211T110725Z` initially stopped at the table redirect. After the redirect rule changed, an isolated database reopened with 584,813 records in 17 tables and 6,991 unique gate connections. The next check reported no change.

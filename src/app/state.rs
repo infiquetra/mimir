@@ -1484,6 +1484,8 @@ pub struct AppState {
     pub skill_plan_description_draft: String,
     pub skill_plan_confirm: Option<SkillPlanConfirm>,
     pub skill_plan_action: Option<SkillPlanAction>,
+    pub fit_training: Option<super::fit_training::FitTraining>,
+    pub training_import: Option<(i64, String)>,
     pub skill_plan_picker_open: bool,
     pub skill_plan_picker_search: String,
     pub demo_skill_plans: HashMap<i64, Vec<SkillPlan>>,
@@ -1785,6 +1787,8 @@ impl AppState {
         tracing::info!("[CHAR] set active character_id={}", character_id);
         self.active_character_id = Some(character_id);
         if previous != Some(character_id) {
+            self.fit_training = None;
+            self.training_import = None;
             self.active_character_generation = self.active_character_generation.wrapping_add(1);
         }
         for c in &mut self.characters {
@@ -2038,6 +2042,8 @@ impl AppState {
     /// removed one was active. Persistence/token cleanup is the
     /// integrator's job via `delete_requested_id`.
     pub fn remove_character(&mut self, character_id: i64) {
+        self.fit_training = None;
+        self.training_import = None;
         tracing::info!("[CHAR] remove character_id={}", character_id);
         self.characters.retain(|c| c.character_id != character_id);
         self.summaries.remove(&character_id);
@@ -2409,6 +2415,8 @@ impl AppState {
     /// character-independent static reference data (`exploration`,
     /// `skill_catalogue_type_ids`).
     pub fn reset_for_mode_switch(&mut self) {
+        self.fit_training = None;
+        self.training_import = None;
         tracing::debug!("[DEMO] reset_for_mode_switch");
         self.auth = AuthState::Idle;
         self.characters.clear();

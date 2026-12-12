@@ -15,6 +15,7 @@ mod corporation;
 mod demo_startup;
 mod depth_validation;
 mod exploration;
+mod fit_training;
 mod intel_overlay;
 mod mining_hud;
 mod pantry;

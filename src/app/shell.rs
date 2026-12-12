@@ -164,7 +164,13 @@ impl BackendSender {
     }
 }
 
+mod fit_training;
+
 enum BackendMsg {
+    TrainingCompared {
+        ticket: Arc<()>,
+        pilots: std::collections::BTreeMap<i64, super::fit_training::PilotSnapshot>,
+    },
     Refreshed {
         generation: u64,
         character_id: i64,
@@ -3793,6 +3799,18 @@ impl MimirApp {
                         }
                     }
                 }
+                BackendMsg::TrainingCompared { ticket, pilots } => {
+                    if let Some(review) = self
+                        .state
+                        .fit_training
+                        .as_mut()
+                        .filter(|r| Arc::ptr_eq(&r.ticket, &ticket) && !self.state.demo)
+                    {
+                        tracing::debug!("[SKILLS] compared linked pilots count={}", pilots.len());
+                        review.pilots = pilots;
+                        review.loading = false;
+                    }
+                }
                 BackendMsg::SdeRestored(data) => {
                     if !self.state.demo {
                         self.install_reference(*data);
@@ -4336,6 +4354,7 @@ impl MimirApp {
         if let Some(action) = self.state.skill_plan_action.take() {
             self.drain_skill_plan_action(action);
         }
+        self.drain_fit_training();
         if !self.state.portrait_requests.is_empty() {
             self.start_portrait_fetches();
         }
@@ -5073,6 +5092,7 @@ impl MimirApp {
     }
 
     fn install_reference(&mut self, data: ReferenceData) {
+        self.state.fit_training = None;
         tracing::debug!("[SDE] installing a consistent reference snapshot");
         self.resolver.install_static(data.items, data.locations);
         self.sde = data.skills;
@@ -7790,6 +7810,11 @@ impl MimirApp {
             || self.state.fittings_write_requested.is_some()
             || self.state.sde_sync_requested
             || self.state.skill_plan_action.is_some()
+            || self
+                .state
+                .fit_training
+                .as_ref()
+                .is_some_and(|r| r.requested || r.save)
             || self.state.demo != self.last_demo_mode
             || self.state.active_character_id != self.last_active_id
             || self.state.active_character_generation != self.last_active_generation

@@ -165,7 +165,7 @@ pub fn fit_timeline(
         }
         Ok(_) => {}
     }
-    tracing::debug!(
+    tracing::trace!(
         "[SKILLS] fit timeline requirements={} remaining={} gaps={}",
         result.rows.len(),
         result.remaining.len(),
