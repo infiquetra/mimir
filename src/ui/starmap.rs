@@ -517,10 +517,7 @@ fn wormhole_strip(ui: &mut egui::Ui, state: &AppState) {
             .cloned()
             .collect();
         let public: Vec<_> = state
-            .exploration_snapshot
-            .as_ref()
-            .map(|snapshot| crate::exploration::evescout::snapshot_edges(snapshot, now, false))
-            .unwrap_or_default()
+            .public_edges(now)
             .iter()
             .filter(in_reference)
             .cloned()
@@ -538,8 +535,18 @@ fn wormhole_strip(ui: &mut egui::Ui, state: &AppState) {
         widgets::section_title(ui, "Wormhole subway");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
-                widgets::numeric_text(format!("{} verified hops", connectors.len()))
-                    .color(TOKENS.text_muted),
+                widgets::numeric_text(
+                    if state.scout.enabled
+                        && nodes
+                            .iter()
+                            .any(|node| node.mass == super::exploration::MassState::NotReported)
+                    {
+                        format!("{} hops · Confirm in game", connectors.len())
+                    } else {
+                        format!("{} verified hops", connectors.len())
+                    },
+                )
+                .color(TOKENS.text_muted),
             );
         });
     });

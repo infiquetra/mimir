@@ -27,18 +27,23 @@ fn route(view: View, outage: bool, size: (f32, f32)) -> Harness<'static, MimirAp
     let template = snapshot.connections[0].clone();
     // These synthetic reports replace four bundled gate hops with two wormhole legs.
     snapshot.fetched_at = now - if outage { 360 } else { 10 };
-    snapshot.connections = [("Jita", Some(now + 14_400)), ("Outuni", None)]
-        .into_iter()
-        .map(|(system, expiry)| {
-            let mut report = template.clone();
-            report.record_key = format!("test-{system}");
-            report.hub_system_id = graph.resolve_system("Thera").unwrap();
-            report.far_system_id = graph.resolve_system(system).unwrap();
-            report.reported_at = now - if outage { 600 } else { 60 };
-            report.expires_at = expiry;
-            report
-        })
-        .collect();
+    snapshot.connections = [
+        ("Jita", Some(now + 14_400), "ABC-123", "DEF-456"),
+        ("Outuni", None, "GHI-789", "JKL-012"),
+    ]
+    .into_iter()
+    .map(|(system, expiry, hub, far)| {
+        let mut report = template.clone();
+        report.record_key = format!("test-{system}");
+        report.hub_system_id = graph.resolve_system("Thera").unwrap();
+        report.far_system_id = graph.resolve_system(system).unwrap();
+        report.hub_signature = Some(hub.into());
+        report.far_signature = Some(far.into());
+        report.reported_at = now - if outage { 600 } else { 60 };
+        report.expires_at = expiry;
+        report
+    })
+    .collect();
 
     let mut h = harness::shell_harness(app, size);
     harness::show_view(&mut h, view);
@@ -61,8 +66,10 @@ fn public_connection_feed_route_details_and_fallback_in_both_views() {
                 ENABLE_LABEL,
                 "Offline EVE-Scout example",
                 "3 jumps with EVE-Scout · 5 by gates · 2 jumps saved",
-                "Thera ↔ Jita",
-                "Thera ↔ Outuni",
+                "Thera / Jita",
+                "Thera / Outuni",
+                "ABC-123 / DEF-456",
+                "GHI-789 / JKL-012",
                 "EVE-Scout · Reported 1 min ago",
                 "Expires 2026-11-28 16:00 UTC",
                 "Expiry not reported",

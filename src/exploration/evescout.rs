@@ -1,7 +1,7 @@
-//! Eve-Scout public Thera/Turnur feed (#646): fixture/bundled
-//! JSON parser, TTL staleness, offline fallback. Live HTTP, if
-//! wired by the shell, must be background, live-mode-only and
-//! error-tolerant; this module itself performs no network I/O.
+//! EVE-Scout public Thera and Turnur connections. The live adapter
+//! validates the provider schema before publishing an entire list.
+
+pub mod live;
 
 use crate::error::AppResult;
 use crate::exploration::router::{EdgeKind, RouterEdge};
@@ -15,11 +15,11 @@ pub const TURNUR_SYSTEM_ID: i64 = 30_002_086;
 
 /// Bundled fixture (Thera + Turnur rows) used offline/tests.
 pub const FIXTURE_JSON: &str = r#"[
-  {"id": 101, "out_system_id": 31000005, "in_system_id": 30000142,
+  {"id": 101, "out_system_id": 31000005, "in_system_id": 30000142, "completed_at":1000,
    "out_signature": "ABC-123", "in_signature": "DEF-456",
    "wh_type": "B274", "wh_exits_outward": true, "expires_at": 2000000000,
    "max_ship_size": "Battleship"},
-  {"id": 102, "out_system_id": 30002086, "in_system_id": 30002672,
+  {"id": 102, "out_system_id": 30002086, "in_system_id": 30002672, "completed_at":1000,
    "out_signature": "GHI-789", "in_signature": null,
    "wh_type": "N944", "wh_exits_outward": false, "expires_at": null,
    "max_ship_size": "Capital"}
@@ -66,6 +66,8 @@ impl MaxShipSize {
 #[derive(Debug, Clone, PartialEq)]
 pub struct EveScoutConnection {
     pub record_key: String,
+    /// Provider observation time. Downloading the list never advances it.
+    pub reported_at: i64,
     pub hub_system_id: i64,
     pub far_system_id: i64,
     pub hub_signature: Option<String>,
@@ -75,6 +77,21 @@ pub struct EveScoutConnection {
     /// Unix seconds; None = Unknown time (never closure/zero).
     pub expires_at: Option<i64>,
     pub max_ship_size: Option<MaxShipSize>,
+}
+
+impl EveScoutConnection {
+    fn deadline(&self, fetched_at: i64, window: i64) -> i64 {
+        self.reported_at
+            .min(fetched_at)
+            .saturating_add(window)
+            .min(self.expires_at.unwrap_or(i64::MAX))
+    }
+    pub fn fresh_until(&self, fetched_at: i64) -> i64 {
+        self.deadline(fetched_at, EVESCOUT_TTL_SECS)
+    }
+    pub fn hard_expiry(&self, fetched_at: i64) -> i64 {
+        self.deadline(fetched_at, EVESCOUT_MAX_STALE_SECS)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -137,6 +154,12 @@ pub fn parse_evescout_json(json: &str, fetched_at: i64) -> AppResult<EveScoutSna
         let str_field = |key: &str| row.get(key).and_then(|v| v.as_str()).map(|s| s.to_string());
         connections.push(EveScoutConnection {
             record_key: record_key(row.get("id").unwrap_or(&serde_json::Value::Null)),
+            reported_at: parse_expires(
+                &row.get("completed_at")
+                    .or_else(|| row.get("created_at"))
+                    .cloned(),
+            )
+            .unwrap_or_default(),
             hub_system_id: out_id,
             far_system_id: in_id,
             hub_signature: str_field("out_signature"),
@@ -162,12 +185,20 @@ pub fn snapshot_edges(snapshot: &EveScoutSnapshot, now: i64, use_stale: bool) ->
     }
     let mut edges = Vec::new();
     for conn in &snapshot.connections {
-        if conn.expires_at.is_some_and(|exp| now >= exp) {
+        let deadline = if use_stale {
+            conn.hard_expiry(snapshot.fetched_at)
+        } else {
+            conn.fresh_until(snapshot.fetched_at)
+        };
+        if conn.reported_at <= 0
+            || conn.reported_at > snapshot.fetched_at
+            || snapshot.fetched_at > now
+            || now >= deadline
+        {
             continue;
         }
-        let mass: Option<i64> = None; // public feed reports no mass state (R10)
-                                      // R9 directionality: `wh_exits_outward` names the side
-                                      // displaying `wh_type`; the far side displays K162.
+        // wh_exits_outward names the side displaying wh_type.
+        // The other side displays K162.
         let (hub_code, far_code): (Option<String>, Option<String>) = match conn.wh_exits_outward {
             Some(true) => (conn.wh_type.clone(), Some("K162".to_string())),
             Some(false) => (Some("K162".to_string()), conn.wh_type.clone()),
@@ -193,13 +224,15 @@ pub fn snapshot_edges(snapshot: &EveScoutSnapshot, now: i64, use_stale: bool) ->
                 None
             };
             edges.push(RouterEdge {
+                public_key: Some(conn.record_key.clone()),
                 from_id: from,
                 to_id: to,
                 kind: EdgeKind::Wormhole,
-                max_jump_mass_kg: mass,
+                max_jump_mass_kg: None, // Size categories cannot certify mass.
                 wormhole_code: code,
                 paired_forward_code: paired_forward,
                 expires_at: conn.expires_at,
+                eligible_until: Some(deadline),
                 verified: true,
             });
         }
@@ -222,6 +255,17 @@ mod tests {
     use super::*;
     use crate::exploration::router::{find_route, RouteMode, SystemNode};
 
+    #[test]
+    fn public_connection_feed_new_retrieval_cannot_refresh_a_past_report() {
+        let json = r#"[{"id":"42","out_system_id":31000005,"in_system_id":30000142,
+            "out_signature":"ABC-123","in_signature":"DEF-456","completed_at":"2026-12-13T00:00:00Z"}]"#;
+        let report = 1_797_120_000;
+        let now = report + EVESCOUT_TTL_SECS;
+        let snap = parse_evescout_json(json, now).unwrap();
+        assert!(snapshot_edges(&snap, now, false).is_empty());
+        assert_eq!(snapshot_edges(&snap, now, true).len(), 2);
+        assert!(snapshot_edges(&snap, report + EVESCOUT_MAX_STALE_SECS, true).is_empty());
+    }
     #[test]
     fn fixture_parse_thera_turnur_and_orientation() {
         let snap = parse_evescout_json(FIXTURE_JSON, 1_000).unwrap();

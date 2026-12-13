@@ -22,6 +22,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, graph: &UniverseGraph) {
         .inner
         .changed()
     {
+        if !state.scout.enabled {
+            state.disable_scout();
+        }
+        ui.ctx().request_repaint();
         tracing::debug!(
             "[EXPLORE] EVE-Scout opt-in changed enabled={}",
             state.scout.enabled
@@ -77,10 +81,13 @@ fn show_reports(
     snapshot: &EveScoutSnapshot,
     now: i64,
 ) {
-    if !matches!(status, ScoutStatus::Ready) {
-        if let Some(fetched) = utc_label(snapshot.fetched_at) {
-            ui.label(compact(format!("Last complete update {fetched}")));
-        }
+    if let Some(fetched) = utc_label(snapshot.fetched_at) {
+        let label = if status == ScoutStatus::Ready {
+            "Retrieved"
+        } else {
+            "Last complete update"
+        };
+        ui.label(compact(format!("{label} {fetched}")));
     }
     if snapshot.connections.is_empty() {
         return;
@@ -123,7 +130,7 @@ pub fn route_summary(ui: &mut egui::Ui, state: &AppState) {
         }
         None => format!("{route_jumps} with EVE-Scout · No route by gates"),
     };
-    ui.label(compact(comparison).color(TOKENS.cyan_telemetry));
+    ui.colored_label(TOKENS.cyan_telemetry, comparison);
 
     let (Some(snapshot), Some(graph)) = (&state.exploration_snapshot, state.gate_graph()) else {
         ui.colored_label(TOKENS.warning, CONFIRM_LABEL);
@@ -162,7 +169,19 @@ fn report_row(
     let far = graph
         .system_name(report.far_system_id)
         .unwrap_or("Unknown system");
-    ui.label(RichText::new(format!("{hub} ↔ {far}")).strong());
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(format!("{hub} / {far}")).strong());
+        if let (Some(here), Some(there)) = (&report.hub_signature, &report.far_signature) {
+            ui.label(compact(format!("{here} / {there}")).font(TOKENS.typography.mono_font()));
+        }
+        if let Some(size) = &report.max_ship_size {
+            ui.label(compact(format!(
+                "Max size {} · Mass not reported",
+                size.label()
+            )));
+        }
+        ui.label(compact(CONFIRM_LABEL).color(TOKENS.warning));
+    });
     let expiry = match report.expires_at.and_then(utc_label) {
         Some(expiry) => format!("Expires {expiry}"),
         None => "Expiry not reported".to_owned(),
@@ -176,15 +195,14 @@ fn report_row(
             .font(TOKENS.typography.mono_font()),
         );
         ui.label(compact(expiry).font(TOKENS.typography.mono_font()));
+        if report.expires_at.is_some_and(|expiry| now >= expiry) {
+            ui.label(compact("Report expired · View only").color(TOKENS.warning));
+        } else if now >= report.hard_expiry(fetched_at) {
+            ui.label(compact("Report too old for routing").color(TOKENS.warning));
+        } else if now >= report.fresh_until(fetched_at) {
+            ui.label(compact("Stale report · Excluded by default").color(TOKENS.warning));
+        }
     });
-    if report.expires_at.is_some_and(|expiry| now >= expiry) {
-        ui.label(compact("Report expired · View only").color(TOKENS.warning));
-    } else if now >= report.hard_expiry(fetched_at) {
-        ui.label(compact("Report too old for routing").color(TOKENS.warning));
-    } else if now >= report.fresh_until(fetched_at) {
-        ui.label(compact("Stale report · Excluded by default").color(TOKENS.warning));
-    }
-    ui.label(compact(CONFIRM_LABEL).color(TOKENS.warning));
 }
 
 fn compact(text: impl Into<String>) -> RichText {

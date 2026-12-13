@@ -1919,6 +1919,7 @@ fn seed_demo_exploration(state: &mut AppState) {
     state.exploration_snapshot = Some(EveScoutSnapshot {
         connections: vec![EveScoutConnection {
             record_key: "evescout:646".to_string(),
+            reported_at: anchor,
             hub_system_id: ids[5],
             far_system_id: ids[6],
             hub_signature: Some("ABC-123".to_string()),

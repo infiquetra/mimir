@@ -166,6 +166,7 @@ impl BackendSender {
 }
 
 mod fit_training;
+mod scout;
 
 enum BackendMsg {
     TrainingCompared {
@@ -271,6 +272,13 @@ enum BackendMsg {
         signatures: Vec<crate::exploration::notebook::TrackedSignature>,
         signatures_system_id: Option<i64>,
         status: String,
+    },
+    ScoutFetched {
+        ticket: Arc<()>,
+        result: Result<
+            crate::exploration::evescout::EveScoutSnapshot,
+            crate::exploration::evescout::live::FeedError,
+        >,
     },
     /// Background route result (#646 repair).
     ExplorationRouteResult {
@@ -3925,6 +3933,7 @@ impl MimirApp {
                     self.state.exploration_loaded_for = Some(character_id);
                     self.state.exploration_status = Some(status);
                 }
+                BackendMsg::ScoutFetched { ticket, result } => self.finish_scout(ticket, result),
                 BackendMsg::ExplorationRouteResult {
                     pilot,
                     generation,
@@ -4434,6 +4443,7 @@ impl MimirApp {
         if let Some(build) = self.state.impact_save.take() {
             self.save_plan_inputs(None, Some(build));
         }
+        self.tick_scout();
         self.drain_exploration_requests();
         self.drain_aar_ai_requests();
         if let Some(action) = self.state.station.action.take() {
@@ -5132,8 +5142,9 @@ impl MimirApp {
     }
 
     fn start_gate_route(&mut self, request: crate::app::state::ExplorationRouteRequest) {
-        use crate::exploration::{evescout, notebook, router};
+        use crate::exploration::{notebook, router};
         self.state.invalidate_gate_route();
+        self.state.scout.last_route = Some(request);
         let Some(graph) = self.state.gate_graph() else {
             self.state.exploration_route_message = Some("Gate data unavailable".into());
             return;
@@ -5149,12 +5160,7 @@ impl MimirApp {
             .map(|d| Arc::clone(&d.reference));
         let threats = self.state.intel.threat_map(now);
         let avoid = self.state.intel.avoid_threatened;
-        let mut extra = self
-            .state
-            .exploration_snapshot
-            .as_ref()
-            .map(|s| evescout::snapshot_edges(s, now, false))
-            .unwrap_or_default();
+        let mut extra = self.state.public_edges(now);
         let notebook = if self.state.demo {
             extra.extend_from_slice(&self.state.exploration_chain_edges);
             None
@@ -5164,6 +5170,7 @@ impl MimirApp {
         let compute = move || {
             let nodes = router::system_nodes(&graph, reference.as_deref());
             let mut edges = router::stargate_edges(&graph);
+            let gates = edges.len();
             edges.extend(extra);
             if let Some((id, db)) = notebook {
                 // Recheck verification/expiry on each request. Never attach
@@ -5178,17 +5185,24 @@ impl MimirApp {
                     tracing::debug!("[EXPLORE] notebook unavailable, using public connections");
                 }
             }
-            router::find_route_with_threats(
-                &nodes,
-                &edges,
-                request.origin_id,
-                request.destination_id,
-                request.mode,
-                request.ship,
-                now,
-                &threats,
-                avoid,
-            )
+            let find = |links: &[router::RouterEdge]| {
+                router::find_route_with_threats(
+                    &nodes,
+                    links,
+                    request.origin_id,
+                    request.destination_id,
+                    request.mode,
+                    request.ship,
+                    now,
+                    &threats,
+                    avoid,
+                )
+            };
+            let mut route = find(&edges)?;
+            if !route.public_keys.is_empty() {
+                route.gate_jumps = find(&edges[..gates]).map(|ordinary| ordinary.jumps());
+            }
+            Some(route)
         };
         if let Some(runtime) = self.runtime.as_ref().filter(|_| !self.state.demo) {
             self.state.exploration_route_message = Some("Finding route…".into());
@@ -7975,7 +7989,7 @@ impl MimirApp {
     }
 
     fn needs_tick(&self) -> bool {
-        if !self.state.demo && self.state.clipboard_opt_in {
+        if !self.state.demo && (self.state.clipboard_opt_in || self.state.scout.enabled) {
             return true;
         }
         if self.state.auth.is_busy() {

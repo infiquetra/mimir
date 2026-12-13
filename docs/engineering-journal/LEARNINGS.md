@@ -31,6 +31,22 @@
 
 ## 2026-12-12
 
+### Retrieval time cannot establish when a wormhole was observed (#686)
+
+**Evidence.** The first run of
+`public_connection_feed_new_retrieval_cannot_refresh_a_past_report` returned
+edges when the observation was already five minutes old. The downloaded
+list itself was brand new.
+
+**Mechanism.** EVE-Scout tracks creation, completion and edits independently.
+An edit can postdate the scan. Vardis uses completion time with creation time
+as the conservative fallback. The earliest of provider expiry, observation
+deadline and retrieval deadline governs each edge. The shell also expires
+an already displayed route and rejects older workers by route revision.
+
+**Generalizable rule.** Test the age of the underlying observation and the
+age of the cache independently, including an open view with no further input.
+
 ### A completed asset request can still leave station coverage unknown
 
 **Evidence.** Issue #682 regressions in `src/esi/endpoints.rs`, `src/pantry/mod.rs` and `src/pantry/station_tests.rs` cover pagination without a final page, an absent owner, a delayed refresh after removal and two competing plans.

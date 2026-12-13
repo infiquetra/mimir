@@ -1511,12 +1511,10 @@ pub struct AppState {
     pub exploration_selected_system_id: Option<i64>,
     pub exploration_selected_family: Option<EffectFamily>,
     pub exploration_selected_strength: u8,
-    // Exploration domain state (#646 repair): real chain edges
-    // (confirmed notebook connections for the active character
-    // plus Eve-Scout snapshot edges), the latest snapshot, and
-    // view drafts. Reset on character switch/removal and mode
-    // switches via `reset_exploration_domain`.
+    // Notebook edges and drafts belong to the active pilot. Anonymous
+    // EVE-Scout reports are shared for the duration of a live opt-in.
     pub exploration_chain_edges: Vec<crate::exploration::router::RouterEdge>,
+    pub scout: super::scout::ScoutFeed,
     pub exploration_snapshot: Option<crate::exploration::evescout::EveScoutSnapshot>,
     pub exploration_signatures: Vec<crate::exploration::notebook::TrackedSignature>,
     pub exploration_signatures_system_id: Option<i64>,
@@ -2439,6 +2437,7 @@ impl AppState {
     }
 
     pub fn invalidate_gate_route(&mut self) {
+        self.scout.last_route = None;
         if self.show_gate_route {
             self.starmap.cache_key = None;
             self.starmap.cached_route = Arc::default();
@@ -2460,13 +2459,13 @@ impl AppState {
         self.starmap.route_message = None;
     }
 
-    /// Clear every exploration domain field (#646 repair):
-    /// chain edges, snapshot, signatures, drafts, requests and
-    /// route results never bleed across characters or modes.
+    /// Only anonymous live reports may survive a pilot switch.
     pub fn reset_exploration_domain(&mut self) {
         tracing::debug!("[EXPLORE] reset exploration domain state");
         self.exploration_chain_edges.clear();
-        self.exploration_snapshot = None;
+        if self.demo || !self.scout.enabled {
+            self.exploration_snapshot = None;
+        }
         self.exploration_signatures.clear();
         self.exploration_signatures_system_id = None;
         self.exploration_paste.clear();
@@ -2622,6 +2621,7 @@ impl AppState {
         self.intel.clear();
         self.intel_channel_filter = None;
         self.focus_search = false;
+        self.scout = Default::default();
         self.reset_exploration_domain();
     }
 
@@ -2773,6 +2773,10 @@ impl AppState {
     /// uses the real clock. Network/auth code must keep
     /// using real time directly, never this helper.
     pub fn now_utc(&self) -> chrono::DateTime<chrono::Utc> {
+        #[cfg(test)]
+        if let Some(now) = self.scout.clock {
+            return chrono::DateTime::from_timestamp(now, 0).unwrap();
+        }
         if self.demo {
             use chrono::TimeZone;
             chrono::Utc
