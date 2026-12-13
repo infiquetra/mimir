@@ -31,6 +31,14 @@
 
 ## 2026-12-12
 
+### Check the neighboring controls when extending Settings (#710)
+
+**Evidence.** The first full run passed the audio label tests but failed the Intel checkbox click in `tests/ui_kittest/popouts.rs:54`. The split workspace also places a narrower limit on Settings than the outer window size suggests.
+
+**Mechanism.** An accessibility node can remain in the tree below the scroll window. The provider and audio cards now share a row when the pane can fit both. The silent-demo indicator shares the heading row, keeping the Voice Forge Apply button clickable at 1280 × 800.
+
+**Generalizable rule.** Test both a new control and the existing control it displaces with real click assertions at the supported pane widths.
+
 ### Give a coalesced callout its own queue clock (#710)
 
 **Evidence.** The six-report test in `src/audio/spotter.rs:220` checks the immediate tone and the single summary due at five seconds. The cancellation test in `src/audio/native.rs:217` mutes after the local listener receives a request.

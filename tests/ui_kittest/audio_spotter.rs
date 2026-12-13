@@ -116,7 +116,9 @@ fn audio_spotter_voice_forge_applies_only_valid_pairs() {
         .set_text_value_accesskit("navigator");
     app.run_steps(2);
     assert_eq!(app.state().state.audio.settings.endpoint, default_endpoint);
-    app.get_by_label("Apply Voice Forge settings").click();
+    let apply = app.get_by_label("Apply Voice Forge settings");
+    assert!(!apply.accesskit_node().is_disabled());
+    apply.click();
     app.run_steps(2);
     let settings = &app.state().state.audio.settings;
     assert_eq!(settings.endpoint, valid_endpoint);

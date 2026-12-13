@@ -187,8 +187,23 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
         }
     });
 
-    show_tactical_audio(ui, state);
+    // Keep the pop-out toggles within reach on laptop screens. Narrow
+    // workspaces retain a single column with normal vertical scrolling.
+    if ui.available_width() >= 660.0 {
+        ui.columns(2, |columns| {
+            show_provider(&mut columns[0], state);
+            show_tactical_audio(&mut columns[1], state);
+        });
+    } else {
+        show_provider(ui, state);
+        show_tactical_audio(ui, state);
+    }
+    show_popouts(ui, state);
+    show_static_data(ui, state);
+    show_telemetry_and_logs(ui, state);
+}
 
+fn show_provider(ui: &mut egui::Ui, state: &mut AppState) {
     // --- AI provider (local / keychain BYOK; shared #641 seam) ---
     // The advisor surfaces' "Configure Local / Keychain AI" CTA
     // lands here (#644). These controls edit the SAME drafts
@@ -197,7 +212,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
     // in the OS keyring and is never shown or logged.
     super::widgets::card(ui, |ui| {
         super::widgets::section_title(ui, "AI provider (local / keychain)");
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Route:");
             ui.selectable_value(
                 &mut state.combat_aar.ai_mode,
@@ -231,7 +246,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
         };
         ui.label(format!("Provider status: {status}"));
         if state.combat_aar.ai_mode == crate::ai::AiMode::Byok {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let label = ui.label("API key:");
                 let response = ui.add(
                     egui::TextEdit::singleline(&mut state.combat_aar.ai_key_draft)
@@ -261,7 +276,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
             }
         }
     });
+}
 
+fn show_popouts(ui: &mut egui::Ui, state: &mut AppState) {
     // --- Pop-out windows & tray (#656) ---
     super::widgets::card(ui, |ui| {
         super::widgets::section_title(ui, "Pop-out windows");
@@ -299,17 +316,21 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
             ui.label("Pop-out placement is remembered only in live mode.");
         }
     });
-
-    show_static_data(ui, state);
-
-    // --- Local telemetry (daemon, card #655) ---
-    show_telemetry_and_logs(ui, state);
 }
 
 fn show_tactical_audio(ui: &mut egui::Ui, state: &mut AppState) {
     super::widgets::card(ui, |ui| {
-        super::widgets::section_title(ui, "Tactical audio");
         let audio = &mut state.audio;
+        ui.horizontal_wrapped(|ui| {
+            super::widgets::section_title(ui, "Tactical audio");
+            if state.demo {
+                ui.colored_label(super::theme::TEXT_SECONDARY, "Demo mode is silent.");
+            } else if !cfg!(target_os = "macos") {
+                ui.colored_label(super::theme::TEXT_SECONDARY, "Playback requires macOS.");
+            } else if audio.unavailable {
+                ui.colored_label(super::theme::WARNING, "Audio output unavailable.");
+            }
+        });
         ui.horizontal_wrapped(|ui| {
             if ui
                 .checkbox(&mut audio.settings.enabled, "Enable tactical audio")
@@ -324,11 +345,6 @@ fn show_tactical_audio(ui: &mut egui::Ui, state: &mut AppState) {
             if ui.checkbox(&mut muted, "Mute tactical audio").changed() {
                 audio.toggle_mute();
                 tracing::debug!(muted, "[UI] tactical audio mute changed");
-            }
-            if state.demo {
-                ui.colored_label(super::theme::TEXT_SECONDARY, "Demo mode is silent.");
-            } else if audio.unavailable {
-                ui.colored_label(super::theme::WARNING, "Audio output unavailable.");
             }
         });
         if cfg!(target_os = "macos") && !state.demo {
@@ -423,9 +439,11 @@ fn show_voice_forge(ui: &mut egui::Ui, state: &mut AppState) {
         ("Voice Forge endpoint", &mut endpoint),
         ("Voice Forge voice", &mut voice),
     ] {
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
             let label = ui.label(label);
-            let response = ui.text_edit_singleline(text).labelled_by(label.id);
+            let response = ui
+                .add(egui::TextEdit::singleline(text).desired_width(ui.available_width()))
+                .labelled_by(label.id);
             state.text_input_focused |= response.has_focus();
         });
     }
