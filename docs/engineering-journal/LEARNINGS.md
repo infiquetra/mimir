@@ -31,6 +31,22 @@
 
 ## 2026-12-12
 
+### Give a coalesced callout its own queue clock (#710)
+
+**Evidence.** The six-report test in `src/audio/spotter.rs:220` checks the immediate tone and the single summary due at five seconds. The cancellation test in `src/audio/native.rs:217` mutes after the local listener receives a request.
+
+**Mechanism.** A four-second expiration measured from the first report would discard every summary before a five-second window could close. The summary uses its scheduled deadline as the queue timestamp. Both dispatch and playback check its age. Dropping the worker handle cancels outstanding synthesis independently of queue capacity.
+
+**Generalizable rule.** Measure queued work from when it becomes eligible, and give cancellation a separate path.
+
+### Verify both the deadline and the local audio format (#710)
+
+**Evidence.** Voice Forge revision `40bdfba4` documents raw 24 kHz mono samples in `docs/API_SPEC.md`. Its batch route also returns a wave header with `audio/L16`. The response tests in `src/audio/tts.rs:393` exercise both forms. The hung-listener test at line 536 checks socket closure and the first fallback call.
+
+**Mechanism.** One 110 millisecond deadline covers connect, request, headers and body, leaving headroom within the 150 millisecond limit. The decoder bounds the response and checks the wave format before exposing samples to the mixer.
+
+**Generalizable rule.** Test the receiver against the producer's output and time the fallback action itself.
+
 ### A completed asset request can still leave station coverage unknown
 
 **Evidence.** Issue #682 regressions in `src/esi/endpoints.rs`, `src/pantry/mod.rs` and `src/pantry/station_tests.rs` cover pagination without a final page, an absent owner, a delayed refresh after removal and two competing plans.

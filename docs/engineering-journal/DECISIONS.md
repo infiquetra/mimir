@@ -26,6 +26,16 @@
 
 ## 2026-12-12
 
+### Keep tactical speech local and interruptible (#710)
+
+**Decision.** Audio starts disabled. Enabling it selects the installed macOS synthesizer. A pilot may opt into Voice Forge through a validated loopback address or a local Unix socket. Only fixed phrases leave the queue. The Control + Option + M shortcut always mutes. Only the tray or Settings can unmute.
+
+**Rationale.** A single worker owns the mixer and native speech. Cancelling a session bypasses the bounded playback queue, so a hung voice request cannot keep the previous pilot talking. The first report sounds immediately. Speech summarizes the next five seconds for that system.
+
+**Rejected alternatives.** General web requests can inherit proxies or redirects. A hostname lookup also lets local resolver policy change the destination. The client instead constructs literal loopback addresses and uses a fixed request path. Queueing a stop command behind ordinary alerts would delay mute under heavy load.
+
+**Revisit when.** Review the 1,000 hit point single-hit damage threshold when pilots can configure ship-specific thresholds. Revisit critical mass detection if a source provides remaining mass. The maximum mass of one jump cannot establish that a wormhole is about to collapse.
+
 ### Keep assembly promises against a pilot's parts at one station (#682)
 
 **Decision.** Keep the cross-character stockpile for browsing. Assembly starts with an explicit fit, count and destination. Only the active pilot starts approved. Each pool of identical parts belongs to one owner at one station. A plan uses local units first and can claim remote units only for selected moves. Protected minimums for the same pool overlap, so the largest floor applies. Other plans' claims add together.

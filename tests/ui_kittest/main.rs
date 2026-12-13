@@ -8,6 +8,7 @@
 mod harness;
 
 mod ai_advisor;
+mod audio_spotter;
 mod campaigns;
 mod card_653;
 mod combat_aar;
