@@ -36,6 +36,25 @@
 
 **Revisit when** the graphics library offers a safe native import that retains the producer sample through queue completion, or macOS changes the rules for nonactivating panels.
 
+### Freeze the fit and pilot inputs for local comparisons (#689)
+
+Store the original fit, loaded charges, reference revision and pilot levels with each
+private variant. Apply absolute Dogma values by slot before skill reductions. The
+wheel and comparison table share the resulting values. A map keyed by module type
+would change both copies of a module, and following the current game fit would
+silently change the baseline after a refresh. Revisit when historical catalogues
+are available for replay across releases.
+
+### Keep assembly promises against a pilot's parts at one station (#682)
+
+**Decision.** Keep the cross-character stockpile for browsing. Assembly starts with an explicit fit, count and destination. Only the active pilot starts approved. Each pool of identical parts belongs to one owner at one station. A plan uses local units first and can claim remote units only for selected moves. Protected minimums for the same pool overlap, so the largest floor applies. Other plans' claims add together.
+
+**Rationale.** Item stacks can split or merge without changing the available quantity. A stock revision identifies even an empty refresh. An immediate SQLite transaction verifies the ledger, grants and revisions before replacing one plan. The plan stores type quantities and source pools. Approvals stay in memory, and a stock drop requires a visible reconciliation or release. Demo uses an in-memory ledger.
+
+**Rejected alternatives.** Combining stations overstates readiness. Appending claims on every save counts the same plan twice. Automatically shrinking promises on refresh hides conflicts. A cached structure name alone cannot establish the owner's access.
+
+**Revisit when.** Reconsider the 24-hour freshness cutoff when the asset service exposes a reliable observation age per owner. Extend eligible roots when per-owner structure access is verifiable.
+
 ### Give the tactical heads-up display its own AppKit panel (#708)
 
 **Decision.** Vardis creates a nonactivating `NSPanel` on the main thread. Native text fields and the headless egui view share one two-row presentation and the same design tokens. The panel starts hidden. Layout mode and the optional Control + Option + H shortcut last only for the session. The existing hotkey registry owns both clipboard and layout actions.

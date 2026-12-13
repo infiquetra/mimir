@@ -50,6 +50,7 @@ use crate::fitting::ship_resistances::{
     ship_resistances_with_module_bonuses, BonusedShipResistancesOutcome, ResistLayer,
 };
 use crate::fitting::slot_layout::{slot_layout, SlotLayout, SlotLayoutOutcome};
+use crate::fitting::variants::{Comparison, Metric};
 use crate::names::fitting_types::FittingTypes;
 use crate::names::resolver::NameResolver;
 use crate::ui::tokens::TOKENS;
@@ -204,6 +205,9 @@ pub struct WheelModel {
     pub resists: Vec<ResistModel>,
     pub capacitor: CapStabilityOutcome,
     pub capacitor_disclosure: String,
+    /// Variant mode presents capacity and speed from the comparison,
+    /// never the separate continuous-cycle estimate.
+    pub variant_readouts: Option<[String; 2]>,
     /// Tech-3 hull: base layout comes from subsystems.
     pub subsystem_layout: bool,
     /// No usable slot layout at all (Capsule / unknown hull).
@@ -259,6 +263,34 @@ pub fn build_wheel_model(
     resolver: &NameResolver,
     states: &HashMap<(i64, String), ModuleState>,
     levels: Option<ResourceSkillLevels>,
+) -> WheelModel {
+    wheel_model(fitting, catalogue, resolver, states, levels, None)
+}
+
+pub fn variant_wheel(
+    fitting: &CharacterFitting,
+    types: &FittingTypes,
+    resolver: &NameResolver,
+    states: &HashMap<(i64, String), ModuleState>,
+    comparison: &Comparison,
+) -> WheelModel {
+    wheel_model(
+        fitting,
+        Some(types),
+        resolver,
+        states,
+        None,
+        Some(comparison),
+    )
+}
+
+fn wheel_model(
+    fitting: &CharacterFitting,
+    catalogue: Option<&FittingTypes>,
+    resolver: &NameResolver,
+    states: &HashMap<(i64, String), ModuleState>,
+    levels: Option<ResourceSkillLevels>,
+    variant: Option<&Comparison>,
 ) -> WheelModel {
     let layout_outcome = catalogue.map(|cat| slot_layout(fitting, cat));
     let (layout, subsystem_layout, layout_unavailable) = match &layout_outcome {
@@ -345,6 +377,48 @@ pub fn build_wheel_model(
         rings.push(WheelRingModel { ring, slots });
     }
 
+    if let Some(diff) = variant {
+        use Metric::*;
+        let mut gauges = Vec::new();
+        for (label, used, output, unit) in [
+            ("CPU", CpuUsed, CpuOutput, "tf"),
+            ("Powergrid", PowerUsed, PowerOutput, "MW"),
+        ] {
+            if let Some((load, max)) = diff[used]
+                .value
+                .zip(diff[output].value)
+                .filter(|(_, max)| *max > 0.0)
+            {
+                gauges.push(GaugeModel {
+                    label,
+                    fraction: (load / max) as f32,
+                    over: load > max,
+                    text: format!("{label} {load:.1}/{max:.1} {unit}"),
+                });
+            }
+        }
+        let readouts = [Velocity, Capacitor].map(|key| {
+            let (label, unit) = key.label();
+            diff[key].value.map_or_else(
+                || format!("{label} —"),
+                |x| format!("{label} {x:.1} {unit}"),
+            )
+        });
+        return WheelModel {
+            ship_name: resolver.name(fitting.ship_type_id),
+            rings,
+            gauges,
+            resists: vec![ResistModel {
+                layer: "Shield",
+                channels: [Em, Thermal, Kinetic, Explosive].map(|k| diff[k].value),
+            }],
+            capacitor: CapStabilityOutcome::Unavailable,
+            capacitor_disclosure: String::new(),
+            variant_readouts: Some(readouts),
+            subsystem_layout,
+            layout_unavailable,
+        };
+    }
     // Offline modules contribute nothing to the numbers
     // below (bonuses or needs); overheated modules are
     // counted at their online values because these baked
@@ -416,6 +490,7 @@ pub fn build_wheel_model(
         resists,
         capacitor,
         capacitor_disclosure,
+        variant_readouts: None,
         subsystem_layout,
         layout_unavailable,
     }
@@ -975,7 +1050,13 @@ pub fn show_radial_instrument(
             "Calibration" => "Calib",
             other => other,
         };
-        let text = if index == 3 {
+        let variant_text = model
+            .variant_readouts
+            .as_ref()
+            .and_then(|pair| index.checked_sub(2).map(|i| pair[i].clone()));
+        let text = if let Some(readout) = &variant_text {
+            readout.clone()
+        } else if index == 3 {
             cap.clone()
         } else {
             gauge.map_or_else(
@@ -989,7 +1070,9 @@ pub fn show_radial_instrument(
                 },
             )
         };
-        let full = if index == 3 {
+        let full = if let Some(readout) = variant_text {
+            readout
+        } else if index == 3 {
             format!("{text}. {}", model.capacitor_disclosure)
         } else {
             gauge.map_or_else(|| format!("{name} unavailable"), |g| g.text.clone())

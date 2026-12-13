@@ -31,6 +31,59 @@ use crate::fitting::eft::{
 };
 use crate::names::fitting_types::{normalize_type_name, FittingTypes, NameLookup};
 
+/// Replacing a module invalidates both the old roll and its attached charge.
+pub fn replace_variant_module(
+    slot: &mut super::variants::Slot,
+    name: &str,
+    types: &FittingTypes,
+) -> Result<(), &'static str> {
+    let NameLookup::Found(candidate) = types.lookup(name) else {
+        return Err("Choose an exact module name");
+    };
+    let current = types
+        .lookup_by_id(slot.type_id)
+        .and_then(|row| slot_section(&row.slot_effects));
+    if current.is_none()
+        || current != slot_section(&candidate.slot_effects)
+        || !matches!(candidate.category_id, CATEGORY_MODULE | CATEGORY_SUBSYSTEM)
+    {
+        return Err("Choose a module for the same slot");
+    }
+    if candidate.type_id != slot.type_id {
+        slot.type_id = candidate.type_id;
+        slot.roll = None;
+        slot.charge = None;
+        slot.state = super::ModuleState::Online;
+    }
+    Ok(())
+}
+
+pub fn load_variant_charge(
+    slot: &mut super::variants::Slot,
+    name: &str,
+    types: &FittingTypes,
+    dogma: &super::DogmaCatalogue,
+) -> Result<(), &'static str> {
+    let NameLookup::Found(charge) = types.lookup(name) else {
+        return Err("Choose an exact charge name");
+    };
+    let accepted = types
+        .lookup_by_id(slot.type_id)
+        .and_then(|row| row.charge_group_ids.as_ref());
+    let size = dogma.attribute(slot.type_id, 128);
+    if charge.category_id != CATEGORY_CHARGE
+        || !charge
+            .charge_group_id
+            .zip(accepted)
+            .is_some_and(|(group, list)| list.contains(&group))
+        || (size.is_some() && size != dogma.attribute(charge.type_id, 128))
+    {
+        return Err("Choose a compatible charge");
+    }
+    slot.charge = Some(charge.type_id);
+    Ok(())
+}
+
 /// One refusal kind per import condition. The user-facing
 /// wording delegates to the matching
 /// [`ImportIssueKind::reason`] so the editor and the importer

@@ -1,0 +1,277 @@
+{
+  "pyfa_version": "v2.71.0",
+  "pyfa_commit": "3cc02d7950dae3059b32614212d889277d332d65",
+  "client_build": 3798390,
+  "ship_type_id": 587,
+  "module_type_id": 2048,
+  "absolute_tolerance": 1e-06,
+  "units": {
+    "cpu_output": "tf",
+    "cpu_used": "tf",
+    "power_output": "MW",
+    "power_used": "MW",
+    "capacitor_capacity": "GJ",
+    "max_velocity": "m/s",
+    "shield_capacity": "HP",
+    "armor_hp": "HP",
+    "shield_em": "%",
+    "shield_thermal": "%",
+    "shield_kinetic": "%",
+    "shield_explosive": "%"
+  },
+  "cases": [
+    {
+      "name": "baseline",
+      "skills": {},
+      "implant": null,
+      "online": true,
+      "expected": {
+        "cpu_output": 130.0,
+        "cpu_used": 30.0,
+        "power_output": 41.0,
+        "power_used": 1.0,
+        "capacitor_capacity": 250.0,
+        "max_velocity": 365.0,
+        "shield_capacity": 450.0,
+        "armor_hp": 450.0,
+        "shield_em": 12.5,
+        "shield_thermal": 29.999999999999993,
+        "shield_kinetic": 47.5,
+        "shield_explosive": 56.25
+      }
+    },
+    {
+      "name": "partial",
+      "skills": {
+        "3426": 4,
+        "3413": 3,
+        "3418": 2,
+        "3449": 3,
+        "3419": 4,
+        "3394": 2
+      },
+      "implant": null,
+      "online": true,
+      "expected": {
+        "cpu_output": 156.0,
+        "cpu_used": 30.0,
+        "power_output": 47.15,
+        "power_used": 1.0,
+        "capacitor_capacity": 275.0,
+        "max_velocity": 419.74999999999994,
+        "shield_capacity": 540.0,
+        "armor_hp": 495.00000000000006,
+        "shield_em": 12.5,
+        "shield_thermal": 29.999999999999993,
+        "shield_kinetic": 47.5,
+        "shield_explosive": 56.25
+      }
+    },
+    {
+      "name": "partial_implant",
+      "skills": {
+        "3426": 4,
+        "3413": 3,
+        "3418": 2,
+        "3449": 3,
+        "3419": 4,
+        "3394": 2
+      },
+      "implant": 13237,
+      "online": true,
+      "expected": {
+        "cpu_output": 156.0,
+        "cpu_used": 30.0,
+        "power_output": 47.15,
+        "power_used": 1.0,
+        "capacitor_capacity": 275.0,
+        "max_velocity": 432.3425,
+        "shield_capacity": 540.0,
+        "armor_hp": 495.00000000000006,
+        "shield_em": 12.5,
+        "shield_thermal": 29.999999999999993,
+        "shield_kinetic": 47.5,
+        "shield_explosive": 56.25
+      }
+    },
+    {
+      "name": "partial_offline",
+      "skills": {
+        "3426": 4,
+        "3413": 3,
+        "3418": 2,
+        "3449": 3,
+        "3419": 4,
+        "3394": 2
+      },
+      "implant": null,
+      "online": false,
+      "expected": {
+        "cpu_output": 156.0,
+        "cpu_used": 0,
+        "power_output": 47.15,
+        "power_used": 0,
+        "capacitor_capacity": 275.0,
+        "max_velocity": 419.74999999999994,
+        "shield_capacity": 540.0,
+        "armor_hp": 495.00000000000006,
+        "shield_em": 0.0,
+        "shield_thermal": 19.999999999999996,
+        "shield_kinetic": 40.0,
+        "shield_explosive": 50.0
+      }
+    }
+  ],
+  "module_units": {
+    "6": "GJ",
+    "20": "%",
+    "30": "MW",
+    "50": "tf",
+    "51": "ms",
+    "54": "m",
+    "64": "x",
+    "68": "HP",
+    "73": "ms",
+    "84": "HP",
+    "204": "x",
+    "1886": "x"
+  },
+  "module_attributes": {
+    "400": {
+      "68": 35.0
+    },
+    "527": {
+      "50": 30.0,
+      "30": 1.0,
+      "6": 6.0,
+      "20": -60.0,
+      "54": 10000.0,
+      "73": 5000.0
+    },
+    "519": {
+      "64": 1.1,
+      "204": 0.895
+    },
+    "1183": {
+      "84": 92.0
+    },
+    "2889": {
+      "51": 3750.0
+    },
+    "33076": {
+      "84": 52.0,
+      "1886": 3.0
+    }
+  },
+  "source_attributes": {
+    "587": {
+      "48": 130.0,
+      "11": 41.0,
+      "482": 250.0,
+      "37": 365.0,
+      "263": 450.0,
+      "265": 450.0,
+      "271": 1.0,
+      "274": 0.8,
+      "273": 0.6,
+      "272": 0.5
+    },
+    "2048": {
+      "50": 30.0,
+      "30": 1.0,
+      "271": 0.875,
+      "274": 0.875,
+      "273": 0.875,
+      "272": 0.875
+    },
+    "3426": {
+      "424": 5.0
+    },
+    "3413": {
+      "313": 5.0
+    },
+    "3418": {
+      "1079": 5.0
+    },
+    "3449": {
+      "315": 5.0
+    },
+    "3419": {
+      "337": 5.0
+    },
+    "3394": {
+      "335": 5.0
+    },
+    "13237": {
+      "1076": 3.0
+    }
+  },
+  "rolled_web": {
+    "base_type_id": 527,
+    "mutaplasmid_type_id": 85558,
+    "type_id": 47702,
+    "overrides": {
+      "6": 7.5,
+      "20": -63,
+      "50": 27.5,
+      "54": 11000
+    },
+    "attributes": {
+      "50": 27.5,
+      "30": 1.0,
+      "6": 7.5,
+      "20": -63,
+      "54": 11000,
+      "73": 5000.0
+    },
+    "cases": [
+      {
+        "name": "baseline",
+        "skills": {},
+        "implant": null,
+        "online": true,
+        "expected": {
+          "cpu_output": 130.0,
+          "cpu_used": 27.5,
+          "power_output": 41.0,
+          "power_used": 1.0,
+          "capacitor_capacity": 250.0,
+          "max_velocity": 365.0,
+          "shield_capacity": 450.0,
+          "armor_hp": 450.0,
+          "shield_em": 0.0,
+          "shield_thermal": 19.999999999999996,
+          "shield_kinetic": 40.0,
+          "shield_explosive": 50.0
+        }
+      },
+      {
+        "name": "partial",
+        "skills": {
+          "3426": 4,
+          "3413": 3,
+          "3418": 2,
+          "3449": 3,
+          "3419": 4,
+          "3394": 2
+        },
+        "implant": null,
+        "online": true,
+        "expected": {
+          "cpu_output": 156.0,
+          "cpu_used": 27.5,
+          "power_output": 47.15,
+          "power_used": 1.0,
+          "capacitor_capacity": 275.0,
+          "max_velocity": 419.74999999999994,
+          "shield_capacity": 540.0,
+          "armor_hp": 495.00000000000006,
+          "shield_em": 0.0,
+          "shield_thermal": 19.999999999999996,
+          "shield_kinetic": 40.0,
+          "shield_explosive": 50.0
+        }
+      }
+    ]
+  }
+}

@@ -13,7 +13,6 @@ use std::sync::Arc;
 use crate::daemon::{ClipboardKind, LogEvent, LogEventKind};
 use crate::esi::endpoints::WriteFailureClass;
 use crate::esi::models::*;
-use crate::fitting::dogma_pipeline::ModuleState;
 use crate::fitting::editor::{BrowserRow, ShipRow};
 use crate::fitting::eft::{ImportSection, ImportedFitting};
 use crate::invention_calculator::{
@@ -1217,6 +1216,9 @@ pub struct AppState {
     /// switches; `remove_character` drops the removed character's
     /// rows so deleted holdings never bleed into the stockpile.
     pub pantry: LoadState<crate::pantry::PantrySnapshot>,
+    pub station: super::station::StationEditor,
+    /// None means storage was unavailable. Never assume zero commitments.
+    pub station_ledger: Option<Vec<crate::pantry::readiness::Reservation>>,
     /// Derived Pantry display data (rows, buckets, available
     /// totals, filtered indices), rebuilt only when the
     /// snapshot, name cache, or roster changes — a cache-hit
@@ -1424,17 +1426,6 @@ pub struct AppState {
     pub fittings_write_in_flight: Option<FittingWriteInFlight>,
     pub fittings_write_generation: u64,
     pub fittings_pending_selection: Option<(i64, i64)>,
-    // Radial fitting wheel + polar envelope view state
-    // (#640). Memory only, like the editor state above:
-    // module activation states keyed by (fitting id, slot
-    // flag) with the draft under id -1 (the synthesized
-    // draft fitting id), the envelope's selected weapon
-    // flag per fitting, and the pilot-chosen target
-    // signature radius per fitting in metres (absent
-    // reads as 40 m in the view). Cleared wherever the
-    // editor state clears so no character's wheel bleeds
-    // across.
-    pub fittings_module_states: HashMap<(i64, String), ModuleState>,
     /// Selected polar weapon flag per fitting id (#640
     /// repair: keyed by fitting, never one shared flag that
     /// silently selects whatever sits in that slot on the
@@ -1490,6 +1481,8 @@ pub struct AppState {
     pub skill_plan_confirm: Option<SkillPlanConfirm>,
     pub skill_plan_action: Option<SkillPlanAction>,
     pub fit_training: Option<super::fit_training::FitTraining>,
+    pub variants: super::variants::Workspace,
+    pub demo_variants: super::variants::DemoLibrary,
     pub training_import: Option<(i64, String)>,
     pub skill_plan_picker_open: bool,
     pub skill_plan_picker_search: String,
@@ -1947,7 +1940,6 @@ impl AppState {
                 // state too (#640): module states, the selected
                 // envelope weapon, and the target assumption
                 // never carry across a character switch.
-                self.fittings_module_states.clear();
                 self.fittings_polar_weapons.clear();
                 self.fittings_polar_target_sigs.clear();
                 self.fittings_browser_section = ImportSection::High;
@@ -2076,6 +2068,12 @@ impl AppState {
     /// integrator's job via `delete_requested_id`.
     pub fn remove_character(&mut self, character_id: i64) {
         self.clear_private_drafts();
+        if let Some(ledger) = &mut self.station_ledger {
+            ledger.retain(|r| r.plan.pilot != character_id);
+            for reservation in ledger {
+                reservation.claims.retain(|k, _| k.owner != character_id);
+            }
+        }
         tracing::info!("[CHAR] remove character_id={}", character_id);
         self.characters.retain(|c| c.character_id != character_id);
         self.fit_training = None;
@@ -2251,7 +2249,6 @@ impl AppState {
             self.fittings_editor_quantity.clear();
             self.fittings_editor_charge.clear();
             self.fittings_editor_name = None;
-            self.fittings_module_states.clear();
             self.fittings_polar_weapons.clear();
             self.fittings_polar_target_sigs.clear();
             self.fittings_browser_section = ImportSection::High;
@@ -2383,7 +2380,6 @@ impl AppState {
             self.fittings_ship_change_search.clear();
             self.fittings_ship_rows.clear();
             self.fittings_ship_rows_built = false;
-            self.fittings_module_states.clear();
             self.fittings_polar_weapons.clear();
             self.fittings_polar_target_sigs.clear();
             self.fittings_write_needs_reauthorize = false;
@@ -2494,6 +2490,7 @@ impl AppState {
     /// `skill_catalogue_type_ids`).
     pub fn reset_for_mode_switch(&mut self) {
         self.clear_private_drafts();
+        self.demo_variants = Default::default();
         tracing::debug!("[DEMO] reset_for_mode_switch");
         self.fit_training = None;
         self.training_import = None;
@@ -2512,6 +2509,7 @@ impl AppState {
         self.wallet = LoadState::Empty;
         self.assets = LoadState::Empty;
         self.pantry = LoadState::Empty;
+        self.station_ledger = None;
         self.pantry_cache = crate::pantry::indexer::PantryCache::default();
         self.pantry_search.clear();
         self.assets_needs_reauthorize = false;
@@ -2558,7 +2556,6 @@ impl AppState {
         self.fittings_write_needs_reauthorize = false;
         self.fittings_write_confirm = None;
         self.fittings_write_requested = None;
-        self.fittings_module_states.clear();
         self.fittings_polar_weapons.clear();
         self.fittings_polar_target_sigs.clear();
         // Star Map waypoint state is per character too (#645):

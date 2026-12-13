@@ -84,6 +84,14 @@ CREATE TABLE IF NOT EXISTS esi_cache (
     fetched_at INTEGER NOT NULL DEFAULT 0,
     expires_at INTEGER NOT NULL DEFAULT 0
 );
+-- Rolled module snapshots remain available to offline fitting comparisons.
+-- The cache holds only validated source types and dogma attribute values.
+CREATE TABLE IF NOT EXISTS dynamic_item_cache (
+    type_id INTEGER NOT NULL CHECK (type_id > 0),
+    item_id INTEGER NOT NULL CHECK (item_id > 0),
+    payload_json TEXT NOT NULL,
+    PRIMARY KEY (type_id, item_id)
+);
 -- Non-secret token metadata only: granted scopes and access-token expiry.
 -- There is deliberately no column capable of holding a token value.
 CREATE TABLE IF NOT EXISTS token_meta (
@@ -108,6 +116,14 @@ CREATE INDEX IF NOT EXISTS idx_esi_cache_expires
 -- see docs/skill-plans-design.md section 5). plan_id is
 -- storage-assigned; entries carry character_id so
 -- delete_character can cascade by its table list.
+CREATE TABLE IF NOT EXISTS local_fit_variants (
+    variant_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    character_id INTEGER NOT NULL REFERENCES characters(character_id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_local_variants_owner ON local_fit_variants(character_id,variant_id);
+
 CREATE TABLE IF NOT EXISTS skill_plans (
     plan_id INTEGER PRIMARY KEY AUTOINCREMENT,
     character_id INTEGER NOT NULL,
@@ -202,6 +218,30 @@ CREATE INDEX IF NOT EXISTS idx_character_assets_character
     ON character_assets (character_id);
 CREATE INDEX IF NOT EXISTS idx_character_assets_type
     ON character_assets (type_id);
+
+-- A complete empty hangar is distinct from a missing or failed refresh.
+-- A new observation gets a fresh revision even within the same second.
+CREATE TABLE IF NOT EXISTS pantry_observations (
+    revision INTEGER PRIMARY KEY AUTOINCREMENT,
+    character_id INTEGER NOT NULL UNIQUE REFERENCES characters(character_id) ON DELETE CASCADE,
+    observed_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS station_plans (
+    character_id INTEGER NOT NULL REFERENCES characters(character_id) ON DELETE CASCADE,
+    plan_number INTEGER NOT NULL CHECK(plan_number > 0),
+    recipe TEXT NOT NULL,
+    PRIMARY KEY (character_id, plan_number)
+);
+CREATE TABLE IF NOT EXISTS station_claims (
+    character_id INTEGER NOT NULL,
+    plan_number INTEGER NOT NULL,
+    owner_id INTEGER NOT NULL REFERENCES characters(character_id) ON DELETE CASCADE,
+    station_id INTEGER NOT NULL CHECK(station_id > 0),
+    type_id INTEGER NOT NULL CHECK(type_id > 0),
+    quantity INTEGER NOT NULL CHECK(quantity > 0),
+    PRIMARY KEY (character_id, plan_number, owner_id, station_id, type_id),
+    FOREIGN KEY (character_id, plan_number) REFERENCES station_plans ON DELETE CASCADE
+);
 
 -- Exploration notebook (#646): character-scoped private scans.
 -- Signatures never imply edges; only exploration_connections

@@ -589,6 +589,48 @@ impl EsiClient {
         Ok(value)
     }
 
+    /// Public requests with private path parameters and a separate persistent cache.
+    /// Use the literal route template for all diagnostics and discard error bodies.
+    pub(super) async fn public_get_redacted<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        route: &'static str,
+    ) -> AppResult<T> {
+        self.check_error_limit(route)?;
+        tracing::debug!("[ESI] GET {}", route);
+        let response = Self::with_esi_headers(self.http.get(self.build_url(path)))
+            .send()
+            .await
+            .map_err(|_| EsiError::Message("public request failed".into()))?;
+        let status = response.status();
+        self.update_error_limit_from_headers(response.headers());
+        if !status.is_success() {
+            tracing::debug!("[ESI] request failed route={} status={}", route, status);
+            let reset = parse_retry_after(response.headers())
+                .unwrap_or_else(|| self.error_limit_reset_secs());
+            return Err(EsiError::from_status(status.as_u16(), "", reset).into());
+        }
+        // A single module contains a small attribute list. Bound decoded
+        // bytes too, including chunked responses with no declared length.
+        const LIMIT: usize = 256 * 1024;
+        let mut response = response;
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| EsiError::Message("could not read public response".into()))?
+        {
+            if chunk.len() > LIMIT - body.len() {
+                return Err(EsiError::Decode("oversized public response".into()).into());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let value = serde_json::from_slice(&body)
+            .map_err(|_| EsiError::Decode("invalid public response".into()))?;
+        tracing::debug!("[ESI] request ok route={} status={}", route, status);
+        Ok(value)
+    }
+
     pub async fn public_get_page<T: DeserializeOwned>(
         &self,
         path: &str,
