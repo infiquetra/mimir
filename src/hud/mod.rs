@@ -1,7 +1,7 @@
 //! In-flight display.
 
 #[cfg(target_os = "macos")]
-mod macos_panel;
+pub(crate) mod macos_panel;
 pub mod model;
 
 use crate::app::viewports::MonitorBounds;

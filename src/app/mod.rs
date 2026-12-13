@@ -6,4 +6,5 @@ pub mod state;
 pub mod station;
 pub mod tray;
 pub mod triage;
+pub mod variants;
 pub mod viewports;

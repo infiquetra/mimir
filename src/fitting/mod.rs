@@ -23,6 +23,7 @@ pub mod ship_peak_recharge;
 pub mod ship_resistances;
 pub mod ship_stats;
 pub mod slot_layout;
+pub mod variants;
 pub mod write_map;
 
 pub use active_repair::{fitting_active_repair, FittingActiveRepair};

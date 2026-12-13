@@ -168,8 +168,13 @@ impl BackendSender {
 mod coverage;
 use crate::storage::coverage::Source;
 mod fit_training;
+mod variants;
 
 enum BackendMsg {
+    RollLoaded {
+        ticket: Arc<()>,
+        item: Option<crate::esi::models::DynamicItem>,
+    },
     TrainingCompared {
         ticket: Arc<()>,
         pilots: std::collections::BTreeMap<i64, super::fit_training::PilotSnapshot>,
@@ -860,6 +865,11 @@ pub struct MimirApp {
     clipboard: Option<arboard::Clipboard>,
     hotkeys: Option<HotkeyRegistry>,
     bound_shortcut: Option<(super::triage::ClipboardShortcut, bool)>,
+    client_bindings: crate::multibox::Bindings,
+    #[cfg(target_os = "macos")]
+    client_deck: crate::multibox::Deck,
+    #[cfg(target_os = "macos")]
+    persisted_strip: Option<String>,
     last_clipboard_poll: Option<Instant>,
     /// Handle to an in-flight EVE SSO login or step-up callback task so demo
     /// entry can abort it promptly and release `127.0.0.1:54321`.
@@ -2048,6 +2058,11 @@ impl MimirApp {
             clipboard: None,
             hotkeys: None,
             bound_shortcut: None,
+            client_bindings: Default::default(),
+            #[cfg(target_os = "macos")]
+            client_deck: Default::default(),
+            #[cfg(target_os = "macos")]
+            persisted_strip: None,
             last_clipboard_poll: None,
             auth_task: None,
             corp_fetch_in_flight: false,
@@ -3738,6 +3753,15 @@ impl MimirApp {
                     }
                 }
                 BackendMsg::DecisionRead(outcome) => self.land_read(*outcome),
+                BackendMsg::RollLoaded { ticket, item } => {
+                    if !self.state.demo {
+                        self.state.variants.finish_lookup(
+                            &ticket,
+                            item,
+                            self.dogma_catalogue.as_deref(),
+                        );
+                    }
+                }
                 BackendMsg::TrainingCompared { ticket, mut pilots } => {
                     for (id, pilot) in &mut pilots {
                         if self.state.source_current(*id, Source::Skills) {
@@ -4115,6 +4139,15 @@ impl MimirApp {
             self.hud_backend = None;
             self.persisted_hud = None;
             self.state.hud = Default::default();
+            self.state.multibox = Default::default();
+            if self.state.demo {
+                self.state.multibox.seed_demo();
+            }
+            #[cfg(target_os = "macos")]
+            {
+                self.client_deck = Default::default();
+                self.persisted_strip = None;
+            }
             self.last_demo_mode = self.state.demo;
             self.demo_mode = self.state.demo;
             if exiting_demo {
@@ -4355,6 +4388,7 @@ impl MimirApp {
         }
         self.drain_coverage();
         self.drain_fit_training();
+        self.drain_variants();
         if !self.state.portrait_requests.is_empty() {
             self.start_portrait_fetches();
         }
@@ -5205,6 +5239,11 @@ impl MimirApp {
 
     fn install_reference(&mut self, data: ReferenceData) {
         self.state.fit_training = None;
+        // The comparison keeps its frozen inputs. Both sides will replay
+        // against the installed rules and disclose a revision change.
+        if let Some(editor) = &mut self.state.variants.editor {
+            editor.pending = None;
+        }
         tracing::debug!("[SDE] installing a consistent reference snapshot");
         self.state.shopping.invalidate();
         self.state.clipboard_suggestion = None;
@@ -5573,7 +5612,14 @@ impl MimirApp {
                 match action {
                     HotkeyAction::ClipboardTriage => invoked = true,
                     HotkeyAction::ToggleHudLayout => self.state.hud.toggle_layout_mode(),
-                    HotkeyAction::ActivateClients(_) => {}
+                    HotkeyAction::ActivateClients(pids) => {
+                        if let [pid] = pids.as_slice() {
+                            crate::multibox::activate(&self.state.multibox, *pid);
+                        }
+                    }
+                    HotkeyAction::CycleClient { previous } => {
+                        crate::multibox::cycle(&self.state.multibox, previous)
+                    }
                 }
             }
         }
@@ -5613,18 +5659,21 @@ impl MimirApp {
             self.state.clipboard_shortcut,
             self.state.hud.enable_layout_shortcut,
         );
-        if self.bound_shortcut == Some(selection) {
+        let clients = crate::multibox::Bindings::for_dock(&self.state.multibox, self.state.demo);
+        if self.bound_shortcut == Some(selection) && clients == self.client_bindings {
             return;
         }
+        self.client_bindings = clients;
         self.hotkeys = None;
         self.bound_shortcut = Some(selection);
         self.state.shortcut_unavailable = false;
         self.state.hud.layout_shortcut_unavailable = false;
+        self.state.multibox.shortcuts_unavailable = false;
         if !cfg!(target_os = "macos") || self.state.demo || super::tray::runtime_headless() {
             return;
         }
         let (clipboard, layout) = (selection.0.chord(), selection.1);
-        if clipboard.is_none() && !layout {
+        if clipboard.is_none() && !layout && self.client_bindings.actions().next().is_none() {
             return;
         }
         // One owner of the global event queue. A conflict must not disable
@@ -5633,12 +5682,23 @@ impl MimirApp {
         let mut bind = |chord, action| keys.as_mut().is_some_and(|k| k.bind(chord, action).is_ok());
         let clip_bound = clipboard.is_some_and(|c| bind(c, HotkeyAction::ClipboardTriage));
         let hud_bound = layout && bind(HotkeyChord::hud_layout(), HotkeyAction::ToggleHudLayout);
+        let mut client_bound = false;
+        for (chord, action) in self.client_bindings.actions() {
+            if bind(chord, action) {
+                client_bound = true;
+            } else {
+                self.state.multibox.shortcuts_unavailable = true;
+            }
+        }
         self.state.shortcut_unavailable = clipboard.is_some() && !clip_bound;
         self.state.hud.layout_shortcut_unavailable = layout && !hud_bound;
-        if self.state.shortcut_unavailable || self.state.hud.layout_shortcut_unavailable {
+        if self.state.shortcut_unavailable
+            || self.state.hud.layout_shortcut_unavailable
+            || self.state.multibox.shortcuts_unavailable
+        {
             tracing::warn!("[DAEMON] one or more global shortcuts unavailable");
         }
-        if clip_bound || hud_bound {
+        if clip_bound || hud_bound || client_bound {
             self.hotkeys = keys;
         }
     }
@@ -7881,6 +7941,7 @@ impl MimirApp {
             || self.state.planetary_detail_fetch_requested
             || self.state.mining_fetch_requested
             || self.state.fittings_write_requested.is_some()
+            || self.state.variants.action.is_some()
             || self.state.sde_sync_requested
             || self.state.exploration_route_request.is_some()
             || self.state.impact_save.is_some()
@@ -8509,6 +8570,9 @@ impl MimirApp {
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
                 TrayAction::ToggleHud => self.state.hud.toggle_visible(),
+                TrayAction::ToggleMultibox => {
+                    self.state.multibox.visible = !self.state.multibox.visible
+                }
                 TrayAction::ToggleLayout => self.state.hud.toggle_layout_mode(),
                 TrayAction::NextStrip => {
                     self.state.hud.preset = match self.state.hud.preset {
@@ -8544,14 +8608,55 @@ impl MimirApp {
             }
         }
         if !self.quitting
-            && self.state.hud.visible
+            && (self.state.hud.visible || self.state.multibox.visible)
             && self.tray.may_hide()
             && ctx.input(|i| i.viewport().close_requested())
         {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             self.dock_in_tray = true;
-            tracing::debug!("[UI] dock hidden behind tray while HUD is visible");
+            tracing::debug!("[UI] dock hidden behind tray with a flight overlay active");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn sync_multibox(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        use crate::multibox::dock_strip::SETTINGS_KEY;
+        if super::tray::runtime_headless() {
+            return;
+        }
+        let demo = self.state.demo || self.last_demo_mode;
+        if !demo && self.persisted_strip.is_none() {
+            if let Some(backends) = &self.backends {
+                if let Ok(conn) = backends.db.lock() {
+                    match repositories::get_setting(&conn, SETTINGS_KEY) {
+                        Ok(saved) => {
+                            if let Some(json) = saved.as_deref() {
+                                self.state.multibox.restore_settings(json, false);
+                            }
+                            // Missing or invalid settings alone do not justify a write.
+                            self.persisted_strip = self.state.multibox.encode_settings(false);
+                        }
+                        Err(_) => tracing::warn!("[UI] could not read preview settings"),
+                    }
+                }
+            }
+        }
+        self.client_deck
+            .tick(&mut self.state, frame.wgpu_render_state(), ctx);
+        if let (Some(last), Some(next), Some(backends)) = (
+            &self.persisted_strip,
+            self.state.multibox.encode_settings(demo),
+            &self.backends,
+        ) {
+            if *last != next {
+                if let Ok(conn) = backends.db.lock() {
+                    match repositories::set_setting(&conn, SETTINGS_KEY, &next) {
+                        Ok(()) => self.persisted_strip = Some(next),
+                        Err(_) => tracing::warn!("[UI] could not save preview settings"),
+                    }
+                }
+            }
         }
     }
 
@@ -8605,7 +8710,11 @@ impl MimirApp {
     fn paint_shell(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         if !ctx.input(|i| {
-            super::viewports::paint_root(i.viewport(), self.dock_in_tray, self.state.hud.visible)
+            super::viewports::paint_root(
+                i.viewport(),
+                self.dock_in_tray,
+                self.state.hud.visible || self.state.multibox.visible,
+            )
         }) {
             // A detached child still needs its callback and shared state.
             self.show_popout_viewports(&ctx);
@@ -9379,6 +9488,8 @@ impl eframe::App for MimirApp {
         self.start_hud_backend();
         self.sync_shortcuts();
         self.begin_frame(ctx);
+        #[cfg(target_os = "macos")]
+        self.sync_multibox(ctx, _frame);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {

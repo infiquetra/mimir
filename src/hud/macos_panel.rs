@@ -26,14 +26,14 @@ fn behavior() -> NSWindowCollectionBehavior {
         | NSWindowCollectionBehavior::Stationary
 }
 
-fn color(ink: egui::Color32) -> Retained<NSColor> {
+pub(crate) fn color(ink: egui::Color32) -> Retained<NSColor> {
     let [r, g, b, a] = ink.to_srgba_unmultiplied().map(|c| f64::from(c) / 255.0);
     NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, a)
 }
 
 // AppKit's origin is the bottom left of the primary screen. Workspace JSON
 // uses its top left. Do not use mainScreen (the current keyboard screen).
-fn from_native(rect: NSRect, top: f64) -> ViewportGeometry {
+pub(crate) fn from_native(rect: NSRect, top: f64) -> ViewportGeometry {
     ViewportGeometry::new(
         rect.origin.x as f32,
         (top - rect.origin.y - rect.size.height) as f32,
@@ -42,14 +42,14 @@ fn from_native(rect: NSRect, top: f64) -> ViewportGeometry {
     )
 }
 
-fn to_native(g: ViewportGeometry, top: f64) -> NSRect {
+pub(crate) fn to_native(g: ViewportGeometry, top: f64) -> NSRect {
     NSRect::new(
         NSPoint::new(g.x.into(), top - f64::from(g.y + g.height)),
         NSSize::new(g.width.into(), g.height.into()),
     )
 }
 
-pub(super) fn monitors(mtm: MainThreadMarker) -> Option<(f64, Vec<MonitorBounds>)> {
+pub(crate) fn monitors(mtm: MainThreadMarker) -> Option<(f64, Vec<MonitorBounds>)> {
     let screens = NSScreen::screens(mtm);
     let top = screens.firstObject()?.frame().size.height;
     let areas = screens
@@ -67,7 +67,7 @@ pub(super) fn monitors(mtm: MainThreadMarker) -> Option<(f64, Vec<MonitorBounds>
     Some((top, areas))
 }
 
-fn label(mtm: MainThreadMarker, size: f32) -> Retained<NSTextField> {
+pub(crate) fn label(mtm: MainThreadMarker, size: f32) -> Retained<NSTextField> {
     let text = NSTextField::labelWithString(&NSString::from_str(""), mtm);
     text.setSelectable(false);
     text.setEditable(false);
@@ -88,32 +88,52 @@ pub(crate) struct Panel {
     last: Option<HudPresentation>,
 }
 
+/// Both flight overlays own their NSPanel. They must never acquire keyboard focus.
+pub(crate) fn floating_panel(
+    mtm: MainThreadMarker,
+    frame: NSRect,
+    title: &str,
+    passthrough: bool,
+) -> Option<Retained<NSPanel>> {
+    // SAFETY: Same typed selector, argument ABI and init-family ownership
+    // as NSPanel::initWithContentRect_styleMask_backing_defer. Use an
+    // optional retained return to handle nil before accessing the panel.
+    // Allocation requires the main thread. No raw pointer escapes.
+    let window: Option<Retained<NSPanel>> = unsafe {
+        msg_send![NSPanel::alloc(mtm), initWithContentRect: frame,
+                styleMask: style(), backing: NSBackingStoreType::Buffered, defer: false]
+    };
+    let window = window?;
+    // SAFETY: Rust owns this +1 reference until Drop. AppKit must never
+    // release it a second time on close, including during app shutdown.
+    unsafe { window.setReleasedWhenClosed(false) };
+    window.setTitle(&NSString::from_str(title));
+    window.setFloatingPanel(true);
+    window.setBecomesKeyOnlyIfNeeded(true);
+    window.setHidesOnDeactivate(false);
+    window.setCanHide(false);
+    window.setExcludedFromWindowsMenu(true);
+    window.setCollectionBehavior(behavior());
+    window.setLevel(LEVEL);
+    window.setIgnoresMouseEvents(passthrough);
+    window.setMovableByWindowBackground(true);
+    window.setOpaque(false);
+    window.setBackgroundColor(Some(&NSColor::clearColor()));
+    panel_matches(&window, passthrough).then_some(window)
+}
+
+pub(crate) fn panel_matches(window: &NSPanel, passthrough: bool) -> bool {
+    window.styleMask().contains(style())
+        && window.collectionBehavior().contains(behavior())
+        && window.level() == LEVEL
+        && window.ignoresMouseEvents() == passthrough
+        && !window.isKeyWindow()
+        && !window.isMainWindow()
+}
+
 impl Panel {
     pub(super) fn create(mtm: MainThreadMarker, frame: NSRect) -> Option<Self> {
-        // SAFETY: Same typed selector, argument ABI and init-family ownership
-        // as NSPanel::initWithContentRect_styleMask_backing_defer. Use an
-        // optional retained return to handle nil before accessing the panel.
-        // Allocation requires the main thread. No raw pointer escapes.
-        let window: Option<Retained<NSPanel>> = unsafe {
-            msg_send![NSPanel::alloc(mtm), initWithContentRect: frame,
-                styleMask: style(), backing: NSBackingStoreType::Buffered, defer: false]
-        };
-        let window = window?;
-        // SAFETY: Rust owns this +1 reference until Drop. AppKit must never
-        // release it a second time on close, including during app shutdown.
-        unsafe { window.setReleasedWhenClosed(false) };
-        window.setTitle(&NSString::from_str("Vardis HUD"));
-        window.setFloatingPanel(true);
-        window.setBecomesKeyOnlyIfNeeded(true);
-        window.setHidesOnDeactivate(false);
-        window.setCanHide(false);
-        window.setExcludedFromWindowsMenu(true);
-        window.setCollectionBehavior(behavior());
-        window.setLevel(LEVEL);
-        window.setIgnoresMouseEvents(true);
-        window.setMovableByWindowBackground(true);
-        window.setOpaque(false);
-        window.setBackgroundColor(Some(&NSColor::clearColor()));
+        let window = floating_panel(mtm, frame, "Vardis HUD", true)?;
         let rect = NSRect::new(NSPoint::default(), frame.size);
         let content = NSView::initWithFrame(NSView::alloc(mtm), rect);
         let border = NSBox::initWithFrame(NSBox::alloc(mtm), rect);
@@ -138,12 +158,7 @@ impl Panel {
     }
 
     fn matches(&self, passthrough: bool) -> bool {
-        self.window.styleMask().contains(style())
-            && self.window.collectionBehavior().contains(behavior())
-            && self.window.level() == LEVEL
-            && self.window.ignoresMouseEvents() == passthrough
-            && !self.window.isKeyWindow()
-            && !self.window.isMainWindow()
+        panel_matches(&self.window, passthrough)
     }
 
     fn place_labels(&self, size: NSSize) {

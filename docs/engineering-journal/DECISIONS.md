@@ -45,6 +45,25 @@ Releasing a local reservation remains available without fresh inventory.
 **Revisit when** EVE supplies a snapshot identifier shared by all pages or a
 separate process starts writing the same local cache.
 
+### Keep client previews and client switching independent (#709)
+
+**Decision.** The Magnetic Dock Strip groups pilots on one nonactivating panel. Detaching a pilot creates a second panel using the same window policy. ScreenCaptureKit supplies whole windows to the graphics device. Only local game logs can drive alert borders. A shortcut or click selects at most one verified client.
+
+**Rationale.** Capture permission, ownership of a graphics buffer and permission to focus a window have different lifetimes. The client process and pilot title must still agree when a user acts. A missing permission clears video and disables switching while retaining pilot cards.
+
+**Rejected alternatives.** A standard activating viewport can change the foreground application. Reading pixels back introduces extra copies and creates a path to deriving alerts from video. A shortcut that retries another client after an activation error can focus an unintended pilot.
+
+**Revisit when** the graphics library offers a safe native import that retains the producer sample through queue completion, or macOS changes the rules for nonactivating panels.
+
+### Freeze the fit and pilot inputs for local comparisons (#689)
+
+Store the original fit, loaded charges, reference revision and pilot levels with each
+private variant. Apply absolute Dogma values by slot before skill reductions. The
+wheel and comparison table share the resulting values. A map keyed by module type
+would change both copies of a module, and following the current game fit would
+silently change the baseline after a refresh. Revisit when historical catalogues
+are available for replay across releases.
+
 ### Keep assembly promises against a pilot's parts at one station (#682)
 
 **Decision.** Keep the cross-character stockpile for browsing. Assembly starts with an explicit fit, count and destination. Only the active pilot starts approved. Each pool of identical parts belongs to one owner at one station. A plan uses local units first and can claim remote units only for selected moves. Protected minimums for the same pool overlap, so the largest floor applies. Other plans' claims add together.
