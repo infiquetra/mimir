@@ -10,6 +10,7 @@ pub mod dna;
 pub mod dogma_catalogue;
 pub mod dogma_pipeline;
 pub mod dps;
+pub mod duel_sim;
 pub mod editor;
 pub mod eft;
 pub mod polar_envelope;

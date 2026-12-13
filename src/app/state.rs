@@ -509,6 +509,7 @@ pub enum AarTab {
     Damage,
     Timeline,
     FitComparison,
+    Replay,
     Coaching,
 }
 
@@ -518,6 +519,7 @@ impl AarTab {
             AarTab::Damage => "Damage",
             AarTab::Timeline => "Timeline",
             AarTab::FitComparison => "Fit comparison",
+            AarTab::Replay => "What-If Replay",
             AarTab::Coaching => "AI coaching",
         }
     }
@@ -1480,6 +1482,8 @@ pub struct AppState {
     pub skill_plan_confirm: Option<SkillPlanConfirm>,
     pub skill_plan_action: Option<SkillPlanAction>,
     pub fit_training: Option<super::fit_training::FitTraining>,
+    pub duel: Option<super::duel::Duel>,
+    pub duel_replay: Option<super::duel::Duel>,
     pub variants: super::variants::Workspace,
     pub demo_variants: super::variants::DemoLibrary,
     pub training_import: Option<(i64, String)>,
@@ -1816,6 +1820,8 @@ impl AppState {
             self.multibox.clear_alerts();
             self.active_character_generation = self.active_character_generation.wrapping_add(1);
             self.fit_training = None;
+            self.duel = None;
+            self.duel_replay = None;
             self.training_import = None;
         }
         for c in &mut self.characters {
@@ -2083,6 +2089,8 @@ impl AppState {
         tracing::info!("[CHAR] remove character_id={}", character_id);
         self.characters.retain(|c| c.character_id != character_id);
         self.fit_training = None;
+        self.duel = None;
+        self.duel_replay = None;
         self.training_import = None;
         self.summaries.remove(&character_id);
         // Pantry is cross-character: drop exactly the removed
@@ -2503,6 +2511,8 @@ impl AppState {
         self.demo_variants = Default::default();
         tracing::debug!("[DEMO] reset_for_mode_switch");
         self.fit_training = None;
+        self.duel = None;
+        self.duel_replay = None;
         self.training_import = None;
         self.auth = AuthState::Idle;
         self.characters.clear();
@@ -2656,6 +2666,7 @@ impl AppState {
     /// survive; any in-flight generation is fenced by a
     /// generation bump.
     pub fn clear_combat_aar_state(&mut self) {
+        self.duel_replay = None;
         let keep = (
             self.combat_aar.ai_mode,
             std::mem::take(&mut self.combat_aar.ai_base_url),

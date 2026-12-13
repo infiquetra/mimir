@@ -37,7 +37,7 @@ fn any_contains(texts: &[String], needle: &str) -> bool {
     texts.iter().any(|text| text.contains(needle))
 }
 
-fn full_pane_harness(size: (f32, f32)) -> Harness<'static, MimirApp> {
+pub(super) fn full_pane_harness(size: (f32, f32)) -> Harness<'static, MimirApp> {
     let resolver = NameResolver::new();
     let types = FittingTypes::shared_bundled().expect("bundled fitting types");
     let dogma = shared_bundled_dogma().expect("bundled dogma");

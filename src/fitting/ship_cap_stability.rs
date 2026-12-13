@@ -209,7 +209,7 @@ fn lcm(a: f64, b: f64) -> Option<f64> {
 /// Closed-form recharge between events (Flutter `_recharge`,
 /// `cap_simulator.dart` lines 272–275): `dt` is the exact gap
 /// to the next event; there is no step size.
-fn recharge(cap: f64, dt_ms: f64, tau: f64, capacity: f64) -> f64 {
+pub(super) fn recharge(cap: f64, dt_ms: f64, tau: f64, capacity: f64) -> f64 {
     let ratio = cap / capacity;
     let factor = 1.0 + (ratio.sqrt() - 1.0) * (-dt_ms / tau).exp();
     factor * factor * capacity

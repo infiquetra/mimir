@@ -31,6 +31,16 @@
 
 ## 2026-12-12
 
+### A depleted capacitor needs a finite recharge interval (#711)
+
+**Evidence.** The first release run of `duel_crossover_full_drain_recovers_and_large_charge_can_fire` left a 500 GJ capacitor at zero on the tick after a full drain. For a 100 second recharge time, the expected recovery is `500 × (1 − exp(−0.05))²` GJ.
+
+**Mechanism.** Sampling the instantaneous recharge rate at zero gives zero forever. Waiting until after recharge to check room for an oversized injection creates a second error. Even the first small gain prevents a charge as large as the capacitor from ever fitting.
+
+**Fix and validation.** The duel reuses the closed form from `src/fitting/ship_cap_stability.rs` for shield and capacitor recovery. It checks room at the tick boundary and clamps the injected total to capacity. The regression covers passive recovery and an 800 GJ charge in the same depleted hull.
+
+**Generalizable rule.** Test both the entry into an empty state and the first tick out of it.
+
 ### A complete market page can still leave a production plan unpriced (#684)
 
 **Evidence.** Before the change, the regression in `src/ui/industry.rs` picked up a 10 ISK ask from Market without an Industry request. The fixture in `src/industry_dag/make_vs_buy/basket/tests.rs` now prices two units at 10 and three at 15 for 65 ISK. Requesting six keeps that subtotal, shows one unfilled unit and withholds profit. The interface test in `tests/ui_kittest/basket.rs` changes the Market item and region while checking the displayed amounts.

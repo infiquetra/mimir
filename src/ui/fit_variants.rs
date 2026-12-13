@@ -489,6 +489,16 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, types: &FittingTypes, cat: 
             }
         }
         export(ui, &editor.variant, &names);
+        if ui.button("Duel variant").clicked() {
+            super::duel::launch(
+                state,
+                &editor.variant.selected(),
+                None,
+                Some(&editor.variant),
+                Some(types),
+                Some(cat),
+            );
+        }
     });
     if back {
         state.variants = Default::default();
