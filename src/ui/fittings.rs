@@ -4368,7 +4368,17 @@ fn fittings_draft_editor_panel(
     };
 
     widgets::card(ui, |ui| {
-        widgets::section_title(ui, "Working fitting draft (in memory)");
+        ui.horizontal_wrapped(|ui| {
+            widgets::section_title(ui, "Working fitting draft (in memory)");
+            super::fit_training::launch(
+                ui,
+                state,
+                sde,
+                dogma,
+                &imported.to_character_fitting(),
+                Some(&imported),
+            );
+        });
         ui.label(imported_summary_line_edited(
             &imported,
             state.fittings_import_edited,
@@ -5290,6 +5300,7 @@ fn show_saved_fittings_section(
                                 TOKENS.text_muted,
                                 format!("{} items", fit.items.len()),
                             );
+                            super::fit_training::launch(ui, state, sde, dogma, fit, None);
                             let button = ui.button("Fit actions");
                             egui::Popup::menu(&button)
                                 .width(320.0)
@@ -5423,6 +5434,10 @@ pub fn show(
     widgets::mode_notice(ui, state.demo, state.offline);
     if state.active_character().is_none() {
         widgets::no_character_panel(ui);
+        return;
+    }
+    if state.fit_training.is_some() {
+        super::fit_training::show(ui, state, sde);
         return;
     }
     if let Some(catalogue) = fitting_types {
