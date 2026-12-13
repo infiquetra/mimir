@@ -446,6 +446,8 @@ pub fn traversable_edges(
         }
         // Both directions: wormholes are traversable both ways (R21).
         edges.push(RouterEdge {
+            public_key: None,
+            eligible_until: None,
             from_id: from,
             to_id: to,
             kind: EdgeKind::Wormhole,
@@ -456,6 +458,8 @@ pub fn traversable_edges(
             verified: true,
         });
         edges.push(RouterEdge {
+            public_key: None,
+            eligible_until: None,
             from_id: to,
             to_id: from,
             kind: EdgeKind::Wormhole,

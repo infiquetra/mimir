@@ -26,6 +26,30 @@
 
 ## 2026-12-12
 
+### Share public wormhole reports for one opted-in session (#686)
+
+**Decision.** Exploration and Star Map use a single in-memory EVE-Scout list.
+The session starts with the feed off. A separate anonymous client reads only
+the [public signatures endpoint](https://api.eve-scout.com/ui/paths/public/signatures.yaml).
+It accepts no redirect and caps each download at 512 KiB. The
+[public API terms](https://api.eve-scout.com/ui/openapi.yaml) permit use in
+third-party EVE tools. The minimized fixture follows the signature schema
+observed on 2026-12-13 UTC. It contains synthetic identifiers and omits contributors.
+
+**Rationale.** A complete list can remove a hole. A failed update leaves dated
+reports available for inspection and withdraws public edges. Route calculation
+still checks the current pilot's local notebook. The gate comparison uses the
+same origin, destination, mode, mass filter and threat policy. A reported size
+category supplies no numeric mass guarantee.
+
+**Rejected alternatives.** Merging lists can resurrect a closed hole. Saving
+public edges as private discoveries would silently give them the lifetime and
+verification status of a local observation. Per-view polling duplicates requests.
+
+**Revisit when.** The provider changes its public permission, observation time
+semantics, cache window or mass fields. See `src/exploration/evescout/live.rs`
+and `src/app/shell/scout.rs`.
+
 ### Keep tactical speech local and interruptible (#710)
 
 **Decision.** Audio starts disabled. Enabling it selects the installed macOS synthesizer. A pilot may opt into Voice Forge through a validated loopback address or a local Unix socket. Only fixed phrases leave the queue. The Control + Option + M shortcut always mutes. Only the tray or Settings can unmute.
