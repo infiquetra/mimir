@@ -73,6 +73,50 @@ fn solve(request: &StationDraft, stock: &PantrySnapshot, ledger: &[Reservation])
 }
 
 #[test]
+fn station_readiness_pasted_and_saved_fit_share_the_same_split_station_result() {
+    use crate::app::state::AppState;
+    use crate::fitting::eft::{parse_eft, EftImportOutcome};
+    let types = crate::names::FittingTypes::shared_bundled().unwrap();
+    let EftImportOutcome::Imported(import) =
+        parse_eft("[Rifter, Supply run]\nDamage Control II", &types)
+    else {
+        panic!("expected bundled fit");
+    };
+    let fit = import.to_character_fitting();
+    let module = fit.items[0].type_id;
+    let mut resolver = names();
+    resolver.insert_with_category(module, "Damage Control II".into(), "inventory_type".into());
+    let mut split = PantrySnapshot::new(
+        vec![
+            item(1, 101, fit.ship_type_id, 10, 1),
+            item(1, 102, module, 20, 1),
+        ],
+        vec![],
+    );
+    split.observed.insert(1, 1_000);
+    let mut state = AppState::new(true);
+    state.active_character_id = Some(1);
+    for source in [Some(&import), None] {
+        state.plan_fitting(&fit, source);
+        let draft = &mut state.station.draft;
+        draft.plan.destination = 10;
+        let report = draft.evaluate(&split, &[], &resolver, 1_001).unwrap();
+        assert_eq!(report.local_copies, Some(0));
+        assert_eq!(report.multibuy, "Damage Control II x1");
+        let key = StockKey {
+            kind: module,
+            owner: 1,
+            station: 20,
+        };
+        assert_eq!(report.moves[&key], 1);
+        draft.moves.insert(key);
+        let moved = draft.evaluate(&split, &[], &resolver, 1_001).unwrap();
+        assert!(moved.multibuy.is_empty());
+        assert_eq!(moved.local_copies, Some(0));
+    }
+}
+
+#[test]
 fn station_readiness_hand_count_moves_and_competition() {
     let mut request = draft();
     let split = solve(&request, &stock(0), &[]);

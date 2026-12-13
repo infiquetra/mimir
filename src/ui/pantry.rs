@@ -598,9 +598,16 @@ fn readiness_panel(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResol
                 }
             });
         });
+        // Leave space for the fixed action rows without hiding a short move
+        // sheet behind an empty export row on a narrow Pantry pane.
+        let footer = if report.multibuy.is_empty() {
+            52.0
+        } else {
+            92.0
+        };
         egui::ScrollArea::vertical()
             .id_salt("assembly_parts")
-            .max_height((ui.available_height() - 132.0).max(96.0))
+            .max_height((ui.available_height() - footer).max(96.0))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 for (&kind, line) in &report.lines {
