@@ -171,11 +171,15 @@ sed -e "s|__VERSION__|$esc_version|g" -e "s|__BUILD_NUMBER__|$esc_build|g" \
 plutil -lint "$APP_BUNDLE/Contents/Info.plist" >/dev/null
 
 WORK_DIR="$(mktemp -d)"
-STAGED_APP=""
+INSTALL_STAGE=""
 cleanup() {
     rm -rf "$WORK_DIR"
-    if [[ -n "$STAGED_APP" && -e "$STAGED_APP" ]]; then
-        rm -rf "$STAGED_APP"
+    if [[ -n "$INSTALL_STAGE" && -d "$INSTALL_STAGE" ]]; then
+        if [[ -e "$INSTALL_STAGE/Previous.app" ]]; then
+            echo "Previous bundle retained at $INSTALL_STAGE/Previous.app" >&2
+        else
+            rm -rf "$INSTALL_STAGE"
+        fi
     fi
 }
 trap cleanup EXIT
@@ -201,8 +205,8 @@ render_icon 1024 icon_512x512@2x.png
 
 iconutil -c icns "$ICONSET_DIR" -o "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 
-echo "==> Signing $APP_BUNDLE (identity: $SIGN_IDENTITY)..."
-codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+echo "==> Signing $APP_BUNDLE..."
+codesign --force --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
 codesign --verify --deep --strict "$APP_BUNDLE"
 echo "==> Packaged $APP_BUNDLE (v$VERSION build $BUILD_NUMBER)"
 
@@ -224,15 +228,25 @@ if [[ "$DO_INSTALL" -eq 1 ]]; then
         fi
     fi
     mkdir -p "$INSTALL_DIR"
-    STAGED_APP="$INSTALL_DIR/.Vardis.app.new.$$"
-    rm -rf "$STAGED_APP"
+    INSTALL_STAGE="$(mktemp -d "$INSTALL_DIR/.vardis.XXXXXX")"
+    STAGED_APP="$INSTALL_STAGE/Vardis.app"
     ditto "$APP_BUNDLE" "$STAGED_APP"
-    xattr -dr com.apple.quarantine "$STAGED_APP" 2>/dev/null || true
+    codesign --verify --deep --strict "$STAGED_APP"
     DEST_APP="$INSTALL_DIR/Vardis.app"
-    rm -rf "$DEST_APP"
-    mv "$STAGED_APP" "$DEST_APP"
-    STAGED_APP=""
+    if [[ -e "$DEST_APP" || -L "$DEST_APP" ]]; then
+        [[ -d "$DEST_APP" && ! -L "$DEST_APP" ]] || exit 1
+        [[ "$(plutil -extract CFBundleIdentifier raw "$DEST_APP/Contents/Info.plist")" = com.infiquetra.vardis ]] ||
+            { echo "refusing to replace an unrelated bundle" >&2; exit 1; }
+        mv "$DEST_APP" "$INSTALL_STAGE/Previous.app"
+    fi
+    if ! mv "$STAGED_APP" "$DEST_APP"; then
+        if [[ -d "$INSTALL_STAGE/Previous.app" && ! -e "$DEST_APP" ]]; then
+            mv "$INSTALL_STAGE/Previous.app" "$DEST_APP"
+        fi
+        exit 1
+    fi
     codesign --verify --deep --strict "$DEST_APP"
+    rm -rf "$INSTALL_STAGE/Previous.app"
     OPEN_TARGET="$DEST_APP"
     echo "==> Installed $DEST_APP"
 fi

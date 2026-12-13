@@ -58,7 +58,7 @@ jobs:
       - name: Test (excluding ui_kittest; runs once below)
         # Keep this target list in sync with tests/*.rs minus
         # ui_kittest so the GPU snapshot suite never runs twice.
-        run: cargo test --locked --lib --bins --test demo_seed --test dogma_pyfa_oracles --test esi_models --test storage_roundtrip
+        run: cargo test --locked --lib --bins --test demo_seed --test dogma_pyfa_oracles --test esi_models --test packaged_demo --test storage_roundtrip
 
       - name: UI kittest snapshots (Tier 1)
         # Single-threaded: Mesa Lavapipe on ubuntu-latest
@@ -81,9 +81,10 @@ jobs:
       - name: QA shell scripts
         run: |
           sudo apt-get install -y shellcheck
-          scripts=(scripts/bundle-macos.sh scripts/qa/{utm-smoke,utm-smoke-test,visual-review-suite}.sh)
+          scripts=(scripts/{bundle,release}-macos.sh scripts/qa/{utm-smoke,utm-smoke-test,visual-review-suite,release-macos-test,packaged-demo}.sh)
           for script in "${scripts[@]}"; do bash -n "$script"; done
           shellcheck "${scripts[@]}"
+          ruby scripts/qa/release-workflow-test.rb
           ./scripts/qa/utm-smoke-test.sh
           python3 scripts/qa/export-tokens.py --check
           ./scripts/qa/visual-review-suite.sh --dry-run --compare-typesafe
@@ -133,3 +134,10 @@ jobs:
           test "$(plutil -extract LSMinimumSystemVersion raw "$plist")" = "13.0"
           test -f "target/debug/bundle/Vardis-macos-$(uname -m).zip"
           codesign --verify --deep --strict "$bundle"
+
+      - name: Check local Apple silicon disk image, Cask and tamper refusal
+        if: runner.arch == 'ARM64'
+        run: |
+          tag="vardis-v$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[0].version')"
+          scripts/release-macos.sh build "$tag" "$RUNNER_TEMP/packaged demo"
+          scripts/qa/release-macos-test.sh "$tag" "$RUNNER_TEMP/packaged demo"

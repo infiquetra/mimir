@@ -39,6 +39,22 @@
 
 **Generalizable rule.** When replacing an event queue, test what happens to a pending stop request and to actions whose targets have disappeared.
 
+### Exercise a disk image with a different user (#699)
+
+**Evidence.** The first install under the guest's non-administrator account could not traverse the mounted image. With the payload directory explicitly created at mode 0755 in `scripts/release-macos.sh:86`, the same account copied and verified the bundle in a path with spaces. The local ad-hoc build passed strict code signature verification and Gatekeeper rejected it with exit 3.
+
+**Mechanism.** The disk image inherits its source directory permissions. A private staging directory protects temporary files, but copying those permissions to the volume root can make a valid app unreachable to another account.
+
+**Generalizable rule.** Check permissions from a second account and record signature integrity separately from distribution trust.
+
+### Test the installed demo with live storage inaccessible (#699)
+
+**Evidence.** `scripts/qa/packaged-demo.sh` exercises the installed copy with network access denied. The demo sandbox also denies access to the synthetic application support directory. The Mission Runner fit reached Pantry with ten missing units of Isogen, and both database digests stayed unchanged.
+
+**Mechanism.** `MimirApp::for_desktop` in `src/app/shell.rs` skips construction of the live backends on a demo launch. The shell keeps the validated embedded bundle for pilot switches. Leaving demo explicitly opens the live profile. A separate live launch verifies that legacy plans survive the SQLite backup and that the current profile takes precedence.
+
+**Generalizable rule.** Pair a before-and-after digest with a denied-read test. An unchanged file alone cannot prove that private data was never consulted.
+
 ### Check the neighboring controls when extending Settings (#710)
 
 **Evidence.** The first full run passed the audio label tests but failed the Intel checkbox click in `tests/ui_kittest/popouts.rs:54`. The split workspace also places a narrower limit on Settings than the outer window size suggests.

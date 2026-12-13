@@ -49,21 +49,27 @@ pub fn db_path() -> PathBuf {
 }
 
 pub fn open_for_mode(demo: bool) -> AppResult<Connection> {
-    open_for_paths(
-        demo,
-        &db_path(),
-        &legacy_app_data_dir().join(EveConfig::LEGACY_DB_FILENAME),
-    )
+    open_for_paths(demo, || {
+        (
+            db_path(),
+            legacy_app_data_dir().join(EveConfig::LEGACY_DB_FILENAME),
+        )
+    })
 }
 
-fn open_for_paths(demo: bool, primary: &Path, legacy: &Path) -> AppResult<Connection> {
+fn open_for_paths(
+    demo: bool,
+    resolve_paths: impl FnOnce() -> (PathBuf, PathBuf),
+) -> AppResult<Connection> {
     if demo {
+        tracing::debug!("[DB] demo bypasses live profile lookup");
         return open_in_memory();
     }
-    if !database_exists(primary)? && database_exists(legacy)? {
-        copy_legacy_database(legacy, primary)?;
+    let (primary, legacy) = resolve_paths();
+    if !database_exists(&primary)? && database_exists(&legacy)? {
+        copy_legacy_database(&legacy, &primary)?;
     }
-    open_db(primary)
+    open_db(&primary)
 }
 
 pub(crate) fn database_exists(path: &Path) -> io::Result<bool> {
@@ -332,12 +338,124 @@ pub fn migrate(conn: &rusqlite::Connection) -> AppResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::repositories::{
+        get_setting, list_characters, list_skill_plans, set_setting,
+    };
+
+    fn profile_paths(home: &Path) -> (PathBuf, PathBuf) {
+        let support = home.join("Synthetic Pilot/Library/Application Support");
+        (
+            support.join("com.infiquetra.vardis/vardis.db"),
+            support.join("com.infiquetra.mimir/mimir.db"),
+        )
+    }
+
+    #[test]
+    fn packaged_demo_skips_live_path_resolution() {
+        let demo = open_for_paths(true, || panic!("demo requested live paths")).unwrap();
+        assert_eq!(demo.path(), Some(""));
+        set_setting(&demo, "startup_view", "fittings").unwrap();
+        let next = open_for_mode(true).unwrap();
+        assert_eq!(next.path(), Some(""));
+        assert_eq!(get_setting(&next, "startup_view").unwrap(), None);
+    }
+
+    #[test]
+    fn packaged_demo_never_creates_or_opens_inaccessible_live_profiles() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = || profile_paths(root.path());
+        let (primary, legacy) = paths();
+        drop(open_for_paths(true, paths).unwrap());
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+
+        // A regular file at the parent blocks access even for privileged test users.
+        for path in [&legacy, &primary] {
+            let parent = path.parent().unwrap();
+            fs::create_dir_all(parent.parent().unwrap()).unwrap();
+            fs::write(parent, b"blocked").unwrap();
+            assert!(database_exists(path).is_err());
+            assert!(open_for_paths(false, paths).is_err());
+            let demo = open_for_paths(true, paths).unwrap();
+            assert!(list_characters(&demo).unwrap().is_empty());
+            assert_eq!(fs::read(parent).unwrap(), b"blocked");
+        }
+    }
+
+    #[test]
+    fn packaged_demo_upgrade_preserves_plans_and_prefers_existing_vardis_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = || profile_paths(root.path());
+        let (primary, legacy) = paths();
+        // Only the v2 character and plan tables exist before the first Vardis launch.
+        create_private_file(&legacy).unwrap();
+        let old = connect(&legacy, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+        old.execute_batch(
+            "PRAGMA user_version=2;
+             CREATE TABLE characters (
+                 character_id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT '',
+                 corporation_id INTEGER NOT NULL DEFAULT 0, alliance_id INTEGER,
+                 is_active INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL DEFAULT '');
+             CREATE TABLE skill_plans (
+                 plan_id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,
+                 name TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '',
+                 created_at TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT '');
+             CREATE TABLE skill_plan_entries (
+                 character_id INTEGER NOT NULL, plan_id INTEGER NOT NULL,
+                 sort_position INTEGER NOT NULL, skill_id INTEGER NOT NULL,
+                 target_level INTEGER NOT NULL DEFAULT 1,
+                 PRIMARY KEY (character_id, plan_id, sort_position));
+             INSERT INTO characters VALUES(1,'Ada',11,12,1,'2026-11-15T00:00:00Z');
+             INSERT INTO skill_plans VALUES(10,1,'Scout','Route planning',
+                 '2026-11-13T00:00:00Z','2026-11-14T00:00:00Z');
+             INSERT INTO skill_plan_entries VALUES(1,10,0,3436,3),(1,10,1,3300,4);",
+        )
+        .unwrap();
+        let profile = |conn: &Connection| {
+            let characters = list_characters(conn).unwrap();
+            let plans = list_skill_plans(conn, 1).unwrap();
+            assert_eq!(characters.len(), 1);
+            assert_eq!(plans.len(), 1);
+            assert_eq!(plans[0].entries.len(), 2);
+            let updated: String = conn
+                .query_row("SELECT updated_at FROM characters", [], |row| row.get(0))
+                .unwrap();
+            (characters, updated, plans)
+        };
+        let original = profile(&old);
+        drop(old);
+        let legacy_bytes = fs::read(&legacy).unwrap();
+        let live = open_for_paths(false, paths).unwrap();
+        assert_eq!(schema_version(&live).unwrap(), SCHEMA_VERSION);
+        assert_eq!(profile(&live), original);
+        live.execute_batch(
+            "UPDATE characters SET name='Lin', alliance_id=NULL;
+             UPDATE skill_plans SET name='Industry';
+             UPDATE skill_plan_entries SET target_level=5 WHERE sort_position=1;",
+        )
+        .unwrap();
+        let current = profile(&live);
+        assert_ne!(current, original);
+        drop(live);
+
+        let primary_bytes = fs::read(&primary).unwrap();
+        let demo = open_for_paths(true, paths).unwrap();
+        assert!(list_characters(&demo).unwrap().is_empty());
+        assert!(list_skill_plans(&demo, 1).unwrap().is_empty());
+        set_setting(&demo, "startup_view", "fittings").unwrap();
+        drop(demo);
+        assert_eq!(fs::read(&primary).unwrap(), primary_bytes);
+        assert_eq!(fs::read(&legacy).unwrap(), legacy_bytes);
+        let reopened = open_for_paths(false, paths).unwrap();
+        assert_eq!(get_setting(&reopened, "startup_view").unwrap(), None);
+        assert_eq!(profile(&reopened), current);
+        assert_eq!(fs::read(&legacy).unwrap(), legacy_bytes);
+    }
 
     #[test]
     fn vardis_data_dir_migrates_or_falls_back_from_legacy_mimir_dir() {
         let root = tempfile::tempdir().unwrap();
-        let primary = root.path().join("com.infiquetra.vardis/vardis.db");
-        let legacy = root.path().join("com.infiquetra.mimir/mimir.db");
+        let paths = || profile_paths(root.path());
+        let (primary, legacy) = paths();
         let old = open_db(&legacy).unwrap();
         old.execute_batch(
             "PRAGMA wal_autocheckpoint = 0;
@@ -372,13 +490,13 @@ mod tests {
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap()
         };
-        let demo = open_for_paths(true, &primary, &legacy).unwrap();
+        let demo = open_for_paths(true, paths).unwrap();
         assert!(rows(&demo).is_empty());
         assert!(!primary.parent().unwrap().exists());
         assert_eq!(std::fs::read(&legacy).unwrap(), original);
         assert_eq!(std::fs::read(&wal).unwrap(), pages);
 
-        let live = open_for_paths(false, &primary, &legacy).unwrap();
+        let live = open_for_paths(false, paths).unwrap();
         assert_eq!(rows(&old).len(), 2);
         assert_eq!(rows(&live), rows(&old));
         assert_eq!(std::fs::read(&legacy).unwrap(), original);
@@ -389,7 +507,7 @@ mod tests {
         )
         .unwrap();
         drop(live);
-        let reopened = open_for_paths(false, &primary, &legacy).unwrap();
+        let reopened = open_for_paths(false, paths).unwrap();
         assert_eq!(rows(&reopened)[0].0, "New");
         assert_eq!(rows(&old)[0].0, "Ada");
         #[cfg(unix)]
@@ -405,7 +523,7 @@ mod tests {
         let legacy = root.path().join("mimir.db");
         let primary = root.path().join("vardis.db");
         std::fs::write(&legacy, b"invalid database").unwrap();
-        assert!(open_for_paths(false, &primary, &legacy).is_err());
+        assert!(open_for_paths(false, || (primary.clone(), legacy.clone())).is_err());
         assert!(!primary.exists());
         assert_eq!(std::fs::read(&legacy).unwrap(), b"invalid database");
     }
@@ -419,7 +537,7 @@ mod tests {
         let primary = root.path().join("vardis.db");
         let other = root.path().join("other.db");
         symlink(&other, &legacy).unwrap();
-        assert!(open_for_paths(false, &primary, &legacy).is_err());
+        assert!(open_for_paths(false, || (primary.clone(), legacy)).is_err());
         assert!(!primary.exists());
         symlink(&other, &primary).unwrap();
         assert!(open_db(&primary).is_err());

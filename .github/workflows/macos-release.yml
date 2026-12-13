@@ -1,0 +1,267 @@
+name: Vardis macOS release candidate
+
+'on':
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Proposed application tag (vardis-vX.Y.Z matching Cargo.toml)
+        required: true
+        type: string
+      commit:
+        description: Full commit hash of the reviewed main revision
+        required: true
+        type: string
+      mode:
+        description: Request separate signing and notarization reviews or just build a test package
+        required: true
+        type: choice
+        default: dry-run
+        options: [dry-run, notarized-candidate]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  TAG: ${{ inputs.tag }}
+
+jobs:
+  build:
+    runs-on: macos-15
+    outputs:
+      sha256: ${{ steps.digest.outputs.sha256 }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - name: Require the reviewed revision on protected main
+        env:
+          REVIEWED: ${{ inputs.commit }}
+          MODE: ${{ inputs.mode }}
+          PROTECTED: ${{ github.ref_protected }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == infiquetra/mimir && "$GITHUB_REF" == refs/heads/main ]]
+          [[ "$PROTECTED" == true && "$REVIEWED" == "$GITHUB_SHA" ]]
+          [[ "$MODE" == dry-run || "$MODE" == notarized-candidate ]]
+          [[ "$GITHUB_RUN_ATTEMPT" == 1 && "$(uname -m)" == arm64 ]]
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - &validate
+        name: Check the app version and any existing tag without creating one
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          bash scripts/release-macos.sh validate-tag "$TAG"
+          if git show-ref --verify --quiet "refs/tags/$TAG"; then
+            [[ "$(git rev-parse "refs/tags/$TAG^{commit}")" == "$GITHUB_SHA" ]]
+          fi
+          echo "DMG=Vardis-${TAG#vardis-v}-arm64.dmg" >> "$GITHUB_ENV"
+      - name: Build and verify the ad hoc release with the pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          bash scripts/release-macos.sh build "$TAG" "$RUNNER_TEMP/release"
+          bash scripts/release-macos.sh check "$TAG" "$RUNNER_TEMP/release"
+      - &digest
+        name: Record the disk image for review
+        id: digest
+        run: |
+          set -euo pipefail
+          digest=$(shasum -a 256 "$RUNNER_TEMP/release/$DMG" | cut -d ' ' -f 1)
+          echo "sha256=$digest" >> "$GITHUB_OUTPUT"
+          printf '%s at %s, SHA-256 %s\n' "$TAG" "$GITHUB_SHA" "$digest" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: vardis-dry-run
+          if-no-files-found: error
+          path: &package |
+            ${{ runner.temp }}/release/${{ env.DMG }}
+            ${{ runner.temp }}/release/SHA256SUMS
+            ${{ runner.temp }}/release/provenance.json
+            ${{ runner.temp }}/release/vardis.rb
+
+  # Check both gates before referencing either environment. GitHub can create
+  # missing environments with no protection rules when a job names one.
+  preflight:
+    needs: build
+    if: inputs.mode == 'notarized-candidate' && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+    outputs:
+      signing: ${{ steps.gates.outputs.signing }}
+      notarization: ${{ steps.gates.outputs.notarization }}
+    steps:
+      - name: Require independent reviewers and main-only deployment rules
+        id: gates
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for gate in signing notarization; do
+            endpoint="repos/$GITHUB_REPOSITORY/environments/vardis-macos-$gate"
+            id=$(gh api "$endpoint" | jq -er '
+              select(.deployment_branch_policy.custom_branch_policies == true)
+              | select(any(.protection_rules[];
+                  .type == "required_reviewers" and .prevent_self_review == true and
+                  (.reviewers | length) > 0))
+              | .id | numbers')
+            gh api "$endpoint/deployment-branch-policies" | jq -e '
+              .total_count == 1 and .branch_policies[0].name == "main" and
+              (.branch_policies[0].type // "branch") == "branch"'
+            echo "$gate=$id" >> "$GITHUB_OUTPUT"
+          done
+
+  sign:
+    needs: [build, preflight]
+    if: inputs.mode == 'notarized-candidate' && github.run_attempt == '1'
+    runs-on: macos-15
+    environment: vardis-macos-signing
+    permissions: &review_permissions
+      contents: read
+      actions: read
+    env:
+      GATE_ID: ${{ needs.preflight.outputs.signing }}
+      EXPECTED_SHA256: ${{ needs.build.outputs.sha256 }}
+    outputs:
+      sha256: ${{ steps.digest.outputs.sha256 }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - &approval
+        name: Require a recorded approval of this environment for this dispatch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" |
+            jq -e --argjson gate "$GATE_ID" --arg actor "$GITHUB_ACTOR_ID" '
+              any(.[]; .state == "approved" and .user.type == "User" and
+                (.user.id | numbers | tostring) != $actor and
+                [.environments[].id] == [$gate])'
+      - *checkout
+      - *validate
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          digest-mismatch: error
+          path: ${{ runner.temp }}/release
+      - &verify
+        name: Verify the exact disk image from the preceding job
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  %s\n' "$EXPECTED_SHA256" "$RUNNER_TEMP/release/$DMG" | shasum -a 256 -c -
+      - name: Extract the verified application without running it
+        run: |
+          set -euo pipefail
+          mount=$(mktemp -d)
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$RUNNER_TEMP/release/$DMG"
+          trap 'hdiutil detach "$mount"' EXIT
+          mkdir "$RUNNER_TEMP/signed"
+          ditto "$mount/Vardis.app" "$RUNNER_TEMP/signed/Vardis.app"
+          codesign --verify --deep --strict "$RUNNER_TEMP/signed/Vardis.app"
+      - name: Sign the app and disk image with Developer ID
+        env:
+          CERT: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
+          PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+          IDENTITY: ${{ secrets.DEVELOPER_ID_SHA1 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ -n "$CERT" && -n "$PASSWORD" && "$IDENTITY" =~ ^[[:xdigit:]]{40}$ ]]
+          tmp=$(mktemp -d)
+          keychain="$tmp/sign.keychain-db"
+          trap 'rm -f "$tmp/sign.p12"; security delete-keychain "$keychain"; rm -rf "$tmp"' EXIT
+          pass=$(openssl rand -hex 32)
+          security create-keychain -p "$pass" "$keychain"
+          security unlock-keychain -p "$pass" "$keychain"
+          printf '%s' "$CERT" | base64 -D > "$tmp/sign.p12"
+          security import "$tmp/sign.p12" -k "$keychain" -P "$PASSWORD" -T /usr/bin/codesign
+          rm "$tmp/sign.p12"
+          unset CERT PASSWORD
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$pass" "$keychain" >/dev/null
+
+          # Signature resources in the distributed app must be readable by all users.
+          umask 022
+          out="$RUNNER_TEMP/signed"
+          requirement='=anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists'
+          codesign --force --options runtime --timestamp --keychain "$keychain" --sign "$IDENTITY" "$out/Vardis.app"
+          codesign --verify --deep --strict -R "$requirement" "$out/Vardis.app"
+          security lock-keychain "$keychain"
+          env -u IDENTITY bash scripts/release-macos.sh image "$TAG" "$out"
+          security unlock-keychain -p "$pass" "$keychain"
+          codesign --force --timestamp --keychain "$keychain" --sign "$IDENTITY" "$out/$DMG"
+          codesign --verify --strict -R "$requirement" "$out/$DMG"
+          mv "$out/$DMG" "$RUNNER_TEMP/release/$DMG"
+      - *digest
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: vardis-signed-unstapled
+          if-no-files-found: error
+          path: ${{ runner.temp }}/release/${{ env.DMG }}
+
+  notarize:
+    needs: [preflight, sign]
+    if: inputs.mode == 'notarized-candidate' && github.run_attempt == '1'
+    runs-on: macos-15
+    environment: vardis-macos-notarization
+    permissions: *review_permissions
+    env:
+      GATE_ID: ${{ needs.preflight.outputs.notarization }}
+      EXPECTED_SHA256: ${{ needs.sign.outputs.sha256 }}
+    steps:
+      - *approval
+      - *checkout
+      - *validate
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.sign.outputs.artifact }}
+          digest-mismatch: error
+          path: ${{ runner.temp }}/release
+      - *verify
+      - name: Submit the signed image and require acceptance by Apple
+        env:
+          KEY: ${{ secrets.APP_STORE_CONNECT_KEY_BASE64 }}
+          KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          ISSUER: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ -n "$KEY" && -n "$KEY_ID" && -n "$ISSUER" ]]
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          printf '%s' "$KEY" | base64 -D > "$tmp/key.p8"
+          unset KEY
+          xcrun notarytool submit "$RUNNER_TEMP/release/$DMG" \
+            --key "$tmp/key.p8" --key-id "$KEY_ID" --issuer "$ISSUER" \
+            --wait --output-format json | jq -e '.status == "Accepted"'
+      - name: Staple the ticket and assess the mounted application with Gatekeeper
+        run: |
+          set -euo pipefail
+          image="$RUNNER_TEMP/release/$DMG"
+          xcrun stapler staple "$image"
+          xcrun stapler validate "$image"
+          spctl --assess --type open --context context:primary-signature "$image"
+          mount=$(mktemp -d)
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$image"
+          trap 'hdiutil detach "$mount"' EXIT
+          codesign --verify --deep --strict "$mount/Vardis.app"
+          spctl --assess --type execute "$mount/Vardis.app"
+      - name: Generate and verify provenance and cask for the final bytes
+        run: |
+          set -euo pipefail
+          bash scripts/release-macos.sh finalize "$TAG" "$RUNNER_TEMP/release"
+          bash scripts/release-macos.sh check "$TAG" "$RUNNER_TEMP/release"
+      - *digest
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vardis-notarized-candidate
+          if-no-files-found: error
+          path: *package
