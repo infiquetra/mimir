@@ -15,6 +15,7 @@ mod corporation;
 mod coverage;
 mod demo_startup;
 mod depth_validation;
+mod duel;
 mod exploration;
 mod fit_training;
 mod fit_variants;

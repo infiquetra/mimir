@@ -26,6 +26,16 @@
 
 ## 2026-12-12
 
+### Freeze fitting inputs and advance both sides on the same clock (#711)
+
+**Decision.** Fittings and Combat What-If Replay take a local snapshot of the selected fit and active pilot data. Both use `fitting::duel_sim::solve` at a fixed distance. Up to five opponents focus fire while the pilot attacks in listed order. Every second, regeneration and charge injection precede capacitor costs, neutralizer pulses, repairs and simultaneous damage. Stop when either side breaks. Retain that sample through the end of the chart.
+
+**Rationale.** A steady repair rate hides the 60 seconds between ancillary magazines. Sequential damage would let the first ship avoid a simultaneous loss. Each range sample uses the same event order as the selected distance. The interface computes at most one projection per frame and reuses the sweep while the user changes only the selected distance within the same range scale.
+
+**Rejected alternatives.** Inferring enemy fits from log damage would disguise missing charges and skills. Replay uses recorded range when available and explicitly marks the opponent as hypothetical. Full orbital motion and fleet time dilation are outside this model.
+
+**Revisit when** the fitting catalogue supplies reliable magazine capacity, ammunition endurance or electronic warfare effects beyond the current web and scram controls.
+
 ### Separate a source's last attempt from its last complete observation (#681)
 
 **Decision.** Keep the character, source and market selection together. A complete

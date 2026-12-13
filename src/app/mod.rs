@@ -1,4 +1,5 @@
 pub mod coverage;
+pub mod duel;
 pub mod fit_training;
 pub mod shell;
 pub mod shopping;
