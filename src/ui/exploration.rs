@@ -781,7 +781,7 @@ pub fn ordered_chain(
             if edge.kind != EdgeKind::Wormhole || edge.from_id == edge.to_id {
                 continue;
             }
-            if edge.expires_at.is_some_and(|exp| now >= exp) {
+            if edge.is_expired(now) {
                 continue;
             }
             let key = (edge.from_id.min(edge.to_id), edge.from_id.max(edge.to_id));
@@ -947,11 +947,7 @@ fn mass_ring_color(mass: MassState) -> egui::Color32 {
 fn show_subway_strip(ui: &mut egui::Ui, state: &AppState, reference: &ExplorationRef) {
     let t = super::tokens::TOKENS;
     let now = state.now_utc().timestamp();
-    let snapshot_edges = state
-        .exploration_snapshot
-        .as_ref()
-        .map(|snap| crate::exploration::evescout::snapshot_edges(snap, now, false))
-        .unwrap_or_default();
+    let snapshot_edges = state.public_edges(now);
     let (nodes, connectors) =
         ordered_chain(state.active_chain_edges(), &snapshot_edges, reference, now);
     widgets::card(ui, |ui| {
@@ -1353,6 +1349,7 @@ pub(super) fn gate_route(
     use crate::exploration::router::{RouteMode, RouteVia, ShipClass};
     let tokens = &super::tokens::TOKENS;
     widgets::card(ui, |ui| {
+        super::scout::show(ui, state, graph);
         let mut changed = false;
         let mut find = false;
         ui.horizontal_wrapped(|ui| {
@@ -1450,6 +1447,7 @@ pub(super) fn gate_route(
         if let Some(message) = &state.exploration_route_message {
             ui.colored_label(tokens.warning, message);
         }
+        super::scout::route_summary(ui, state);
         if let Some(route) = &state.exploration_route_result {
             let Some(names) = route.ordered_names(graph) else {
                 ui.colored_label(
@@ -1483,6 +1481,7 @@ pub(super) fn gate_route(
                             let via = match &step.via {
                                 None => "Origin",
                                 Some(RouteVia::Gate) => "Stargate",
+                                Some(RouteVia::PublicWormhole) => "EVE-Scout · Confirm in game",
                                 Some(RouteVia::Wormhole { .. }) => "Wormhole",
                             };
                             if step.via.is_some() {

@@ -1,5 +1,6 @@
 pub mod coverage;
 pub mod fit_training;
+pub mod scout;
 pub mod shell;
 pub mod shopping;
 pub mod state;

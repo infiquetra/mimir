@@ -36,7 +36,10 @@ fn offline_gate_route_names_source_and_disconnection_in_both_views() {
         for size in harness::VIEWPORTS {
             let mut h = unsigned_route(view, "Perimeter", size);
             harness::assert_structural(&h, view, size);
+            assert!(!h.state().state.scout.enabled);
+            assert!(h.state().state.exploration_snapshot.is_none());
             for label in [
+                "Use EVE-Scout public connections",
                 "Bundled gates",
                 "Shortest",
                 "Safest",
