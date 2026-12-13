@@ -108,6 +108,14 @@ CREATE INDEX IF NOT EXISTS idx_esi_cache_expires
 -- see docs/skill-plans-design.md section 5). plan_id is
 -- storage-assigned; entries carry character_id so
 -- delete_character can cascade by its table list.
+CREATE TABLE IF NOT EXISTS local_fit_variants (
+    variant_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    character_id INTEGER NOT NULL REFERENCES characters(character_id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_local_variants_owner ON local_fit_variants(character_id,variant_id);
+
 CREATE TABLE IF NOT EXISTS skill_plans (
     plan_id INTEGER PRIMARY KEY AUTOINCREMENT,
     character_id INTEGER NOT NULL,

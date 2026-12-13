@@ -26,6 +26,15 @@
 
 ## 2026-12-12
 
+### Freeze the fit and pilot inputs for local comparisons (#689)
+
+Store the original fit, loaded charges, reference revision and pilot levels with each
+private variant. Apply absolute Dogma values by slot before skill reductions. The
+wheel and comparison table share the resulting values. A map keyed by module type
+would change both copies of a module, and following the current game fit would
+silently change the baseline after a refresh. Revisit when historical catalogues
+are available for replay across releases.
+
 ### Separate clipboard suggestions from shopping approval (#700)
 
 **Decision.** The daemon accepts one action per shortcut and one process per activation. The macOS shortcut can read once while monitoring is off. Passive checks skip Local lists. Only a deliberate shortcut can queue a validated probe scan for the active character and known system. The notebook keeps existing details on a partial rescan. Intel compares session-only hashes of pilot names.

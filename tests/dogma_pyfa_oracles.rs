@@ -1,7 +1,9 @@
 //! Independent reference fixtures for the pure Dogma
 //! engine (#639, repair of P1-2).
 //!
-//! Every expected value below is a pinned NUMERIC LITERAL
+//! The local variant tests replay independent headless Pyfa observations
+//! captured by `fixtures/local_fit_variants_pyfa.py`. Each older `oracle_*`
+//! test uses a pinned numeric literal
 //! derived by hand from bundled SDE operands
 //! (`assets/sde/dogma.json` type attributes and
 //! `assets/sde/effect_modifiers.json` effect rows, quoted
@@ -13,8 +15,7 @@
 //! a wrong formula fails here. Assertions use ONLY the
 //! acceptance ceiling: 0.1% relative tolerance. Values
 //! are independent hand arithmetic over SDE operands, not
-//! captured Pyfa/EVE output (neither is runnable in this
-//! environment); the derivation beside each literal is
+//! captured Pyfa/EVE output. The derivation beside each literal is
 //! the audit trail.
 //!
 //! Stacking effectiveness literals used in derivations:
@@ -37,6 +38,142 @@ use mimir::fitting::dogma_pipeline::{
 use mimir::fitting::dps::{fitting_dps, FittingDpsOutcome};
 use mimir::fitting::propulsion::{fitting_propulsion, FittingPropulsionOutcome, PropulsionModule};
 use mimir::names::fitting_types::FittingTypes;
+
+#[test]
+fn local_fit_variants_replay_independent_pyfa_observations() {
+    use mimir::esi::models::{CharacterSkills, Skill};
+    use mimir::fitting::variants::{Metric, Roll, Variant, FIELDS};
+    use serde_json::Value;
+    use sha2::{Digest, Sha256};
+    let capture = include_bytes!("fixtures/local_fit_variants_pyfa.json");
+    // Pin the whole capture, including the source attributes, both profiles,
+    // module state and every expected value. An empty scenario cannot pass.
+    assert_eq!(
+        format!("{:x}", Sha256::digest(capture)),
+        "8011ea56d03986cf6e9fe86bd081dce6d42c44343561fe86e7843c3df2412789"
+    );
+    let reference: Value = serde_json::from_slice(capture).unwrap();
+    assert_eq!(reference["client_build"], 3798390);
+    assert_eq!(reference["pyfa_version"], "v2.71.0");
+    let tolerance = reference["absolute_tolerance"].as_f64().unwrap();
+    assert_eq!(tolerance, 1e-6);
+    let types = bundled();
+    let dogma = dogma();
+    for table in ["source_attributes", "module_attributes"] {
+        for (kind, row) in reference[table].as_object().unwrap() {
+            for (id, input) in row.as_object().unwrap() {
+                assert_eq!(
+                    dogma
+                        .attribute(kind.parse().unwrap(), id.parse().unwrap())
+                        .unwrap(),
+                    input.as_f64().unwrap(),
+                    "Pyfa snapshot input drift"
+                );
+            }
+        }
+    }
+    for &(id, label, unit) in FIELDS {
+        let key = id.to_string();
+        assert_eq!(
+            reference["module_units"][&key],
+            unit.replace('×', "x"),
+            "{label}"
+        );
+        assert!(
+            reference["module_attributes"]
+                .as_object()
+                .unwrap()
+                .values()
+                .any(|attrs| attrs[&key].is_number()),
+            "missing {label}"
+        );
+    }
+    let fields = [
+        "cpu_used",
+        "cpu_output",
+        "power_used",
+        "power_output",
+        "capacitor_capacity",
+        "max_velocity",
+        "shield_capacity",
+        "armor_hp",
+        "shield_em",
+        "shield_thermal",
+        "shield_kinetic",
+        "shield_explosive",
+    ];
+    assert_eq!(fields.len(), Metric::ALL.len());
+    let web = &reference["rolled_web"];
+    let mut checked = 0;
+    for (rolled, scenarios) in [(false, &reference["cases"]), (true, &web["cases"])] {
+        for case in scenarios.as_array().unwrap() {
+            let (flag, kind) = if rolled {
+                ("MedSlot0", 527)
+            } else {
+                ("LoSlot0", 2048)
+            };
+            let fit = fitting(587, vec![item(flag, 1, kind)]);
+            let mut v = Variant::new(&fit, None, None, "embedded");
+            let skills = case["skills"].as_object().unwrap();
+            if !skills.is_empty() {
+                v.skills = Some(CharacterSkills {
+                    skills: skills
+                        .iter()
+                        .map(|(id, lvl)| Skill {
+                            skill_id: id.parse().unwrap(),
+                            active_skill_level: lvl.as_i64().unwrap() as i32,
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                });
+            }
+            v.implant = case["implant"].as_i64();
+            let slot = v.slots.get_mut(flag).unwrap();
+            if !case["online"].as_bool().unwrap() {
+                slot.state = ModuleState::Offline;
+            }
+            if rolled {
+                let pairs = web["overrides"]
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .map(|(k, v)| (k.parse::<i64>().unwrap(), v.as_f64().unwrap()));
+                let roll = Roll::from_attributes(kind, kind, pairs, true, &dogma).unwrap();
+                for (k, v) in web["attributes"].as_object().unwrap() {
+                    let id = k.parse().unwrap();
+                    assert_eq!(
+                        roll.value(id)
+                            .or_else(|| dogma.attribute(kind, id))
+                            .unwrap(),
+                        v.as_f64().unwrap()
+                    );
+                }
+                slot.roll = Some(roll);
+            }
+            let diff = v.compare(&types, &dogma);
+            for (metric, key) in Metric::ALL.into_iter().zip(fields) {
+                assert_eq!(reference["units"][key], metric.label().1);
+                let actual = diff[metric]
+                    .value
+                    .unwrap_or_else(|| panic!("unsupported {key} in {}", case["name"]));
+                let expected = case["expected"][key].as_f64().unwrap();
+                let residual = (actual - expected).abs();
+                println!(
+                    "{} {rolled} {key} {actual} {expected} {residual}",
+                    case["name"]
+                );
+                assert!(
+                    residual <= tolerance,
+                    "{} {key} {actual} vs {expected}",
+                    case["name"]
+                );
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!(checked, 72);
+}
 
 fn bundled() -> FittingTypes {
     FittingTypes::load_bundled().expect("bundled catalogue loads")

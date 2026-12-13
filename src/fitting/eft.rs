@@ -16,6 +16,9 @@
 use std::collections::HashMap;
 
 use crate::esi::models::{CharacterFitting, FittingItem};
+
+/// Both clipboard writers synthesize a static fit. Show this before copying.
+pub const VARIANT_EXPORT_NOTICE:&str="EFT and DNA omit module states, heat, loaded charges, rolls, skills and implants. DNA also omits cargo and bays.";
 use crate::names::fitting_types::{FittingTypes, NameLookup};
 use crate::names::resolver::NameResolver;
 

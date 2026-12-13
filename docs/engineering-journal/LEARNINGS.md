@@ -31,6 +31,20 @@
 
 ## 2026-12-12
 
+### Check fitted instances against an independent simulation (#689)
+
+**Evidence** in `tests/fixtures/local_fit_variants_pyfa.py` and
+`tests/dogma_pyfa_oracles.rs` covers a Rifter with Damage Control II and
+a separate rolled webifier on Pyfa v2.71.0, client build 3798390.
+
+**Mechanism** — Offlining the damage control releases 30 tf and 1 MW and
+lowers shield electromagnetic resistance from 12.5% to 0%. An unmodeled
+overheat effect has no measured result. An empty numeric cell preserves that
+distinction even where an actual zero is a valid measurement.
+
+**Generalizable rule** — Pin the measured inputs, units and engine revision
+alongside the independent outputs. Keep hand calculations as separate checks.
+
 ### Mixed directional scans need the full static inventory
 
 **Evidence.** The mixed scan regression in `src/daemon/clipboard.rs` failed on PR #716 when a gate appeared between two hulls. A second regression in `src/daemon/hotkey.rs` caught a zero process identifier.

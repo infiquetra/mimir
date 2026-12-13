@@ -8,6 +8,7 @@
 //! ordering is chronological ordering.
 
 use rusqlite::{params, OptionalExtension};
+pub mod variants;
 
 use crate::error::{AppError, AppResult};
 use crate::skills::plans::{normalize_plan_text, validate_plan, SkillPlan, SkillPlanEntry};
