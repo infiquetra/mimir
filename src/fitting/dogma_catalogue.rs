@@ -815,7 +815,7 @@ pub struct FittingShipModifiers {
     pub excluded_modules: usize,
 }
 
-fn is_slot_flag(flag: &str) -> bool {
+pub(super) fn is_slot_flag(flag: &str) -> bool {
     flag.starts_with("LoSlot")
         || flag.starts_with("MedSlot")
         || flag.starts_with("HiSlot")

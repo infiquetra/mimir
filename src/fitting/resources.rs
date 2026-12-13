@@ -449,6 +449,16 @@ pub fn fitting_resources_with_skills(
     catalogue: &FittingTypes,
     levels: Option<ResourceSkillLevels>,
 ) -> FittingResources {
+    resources_with_overrides(fitting, catalogue, levels, |_, _| None)
+}
+
+/// Apply instance-specific absolute requirements before skill reductions.
+pub(super) fn resources_with_overrides(
+    fitting: &CharacterFitting,
+    catalogue: &FittingTypes,
+    levels: Option<ResourceSkillLevels>,
+    override_value: impl Fn(&str, i64) -> Option<f64>,
+) -> FittingResources {
     let mut cpu_excluded: usize = 0;
     let mut power_excluded: usize = 0;
 
@@ -550,7 +560,7 @@ pub fn fitting_resources_with_skills(
             power_excluded = power_excluded.saturating_add(quantity_units);
             continue;
         };
-        match usable(row.cpu) {
+        match usable(override_value(&item.flag, 50).or(row.cpu)) {
             Some(value) => {
                 cpu_base_used += quantity_f * value;
                 // Unreduced (never excluded): counted at full
@@ -575,7 +585,7 @@ pub fn fitting_resources_with_skills(
             }
             None => cpu_excluded = cpu_excluded.saturating_add(quantity_units),
         }
-        match usable(row.power) {
+        match usable(override_value(&item.flag, 30).or(row.power)) {
             Some(value) => {
                 power_base_used += quantity_f * value;
                 let power_unprovable = power_relevant && row.required_skill_ids.is_none();

@@ -47,6 +47,97 @@ an already displayed route and rejects older workers by route revision.
 **Generalizable rule.** Test the age of the underlying observation and the
 age of the cache independently, including an open view with no further input.
 
+### Keep panic mute effective when a preview client exits (#709, #710)
+
+**Evidence.** The regression test in `src/app/shell.rs:11001` queued a pilot shortcut and panic mute together. Removing the pilot before the next frame left audio unmuted until the shortcut refresh at `src/app/shell.rs:5694` handled the pending mute.
+
+**Mechanism.** A change in the client list replaces the global shortcut registry before the normal event poll. The new macOS backend drains the old queue at `src/daemon/hotkey.rs:253`. The outgoing registry now checks for a pending mute in live mode. It discards actions tied to the previous client list.
+
+**Generalizable rule.** When replacing an event queue, test what happens to a pending stop request and to actions whose targets have disappeared.
+
+### Check the neighboring controls when extending Settings (#710)
+
+**Evidence.** The first full run passed the audio label tests but failed the Intel checkbox click in `tests/ui_kittest/popouts.rs:54`. The split workspace also places a narrower limit on Settings than the outer window size suggests.
+
+**Mechanism.** An accessibility node can remain in the tree below the scroll window. The provider and audio cards now share a row when the pane can fit both. The silent-demo indicator shares the heading row, keeping the Voice Forge Apply button clickable at 1280 × 800.
+
+**Generalizable rule.** Test both a new control and the existing control it displaces with real click assertions at the supported pane widths.
+
+### Give a coalesced callout its own queue clock (#710)
+
+**Evidence.** The six-report test in `src/audio/spotter.rs:220` checks the immediate tone and the single summary due at five seconds. The cancellation test in `src/audio/native.rs:217` mutes after the local listener receives a request.
+
+**Mechanism.** A four-second expiration measured from the first report would discard every summary before a five-second window could close. The summary uses its scheduled deadline as the queue timestamp. Both dispatch and playback check its age. Dropping the worker handle cancels outstanding synthesis independently of queue capacity.
+
+**Generalizable rule.** Measure queued work from when it becomes eligible, and give cancellation a separate path.
+
+### Verify both the deadline and the local audio format (#710)
+
+**Evidence.** Voice Forge revision `40bdfba4` documents raw 24 kHz mono samples in `docs/API_SPEC.md`. Its batch route also returns a wave header with `audio/L16`. The response tests in `src/audio/tts.rs:393` exercise both forms. The hung-listener test at line 536 checks socket closure and the first fallback call.
+
+**Mechanism.** One 110 millisecond deadline covers connect, request, headers and body, leaving headroom within the 150 millisecond limit. The decoder bounds the response and checks the wave format before exposing samples to the mixer.
+
+**Generalizable rule.** Test the receiver against the producer's output and time the fallback action itself.
+
+### Distinguish an empty hangar from an interrupted inventory read (#681)
+
+**Evidence.** The three-pilot test in `src/app/shell/coverage/tests.rs` checks
+the dated subtotal after a failed final page, then reopens SQLite offline.
+`src/esi/endpoints/coverage/tests.rs` checks conditional reads of both pages.
+
+**Mechanism.** Each page can have its own validator and expiry. Reusing a cached
+page is safe only for the matching credential and request. The earliest expiry
+limits the entire observation. A fresh first page alone cannot date a stock total.
+
+**Generalizable rule.** Validate the full input set before enabling an action that
+depends on complete coverage.
+
+### Separate Metal validation from the preview processor budget (#709)
+
+**Evidence.** The guest measured 5.658% of one core at `5ea6a98` with `MTL_DEBUG_LAYER=1`. The guest runner in `scripts/qa/utm-smoke.sh` now launches the same signed executable twice under one lock.
+
+**Mechanism.** The first process must confirm Metal validation in its log. The second starts with the environment variable unset and rejects a validation banner. Both exercise resize, reopening, fullscreen controls and four simultaneous surface imports, and report process time against wall time. Only the second process enforces the release budget. Timestamped submission counts distinguish a lower processor reading from a slower preview.
+
+**Generalizable rule.** Verify graphics correctness and production performance in separate processes, and record the delivered workload in both.
+
+### Measure the preview independently of the minimized dock (#709)
+
+**Evidence.** `src/multibox/native.rs`, `scripts/qa/vardis-hud-smoke.swift` and the initial guest run at `2ce7d27`. With the dock minimized, two consecutive groups of 15 submitted frames were separated by 1.90 seconds.
+
+**Mechanism.** eframe 0.37 enforces a 100 millisecond minimum repaint interval for an invisible window. Driving previews from that window's logic loop puts 15 and 30 frames per second out of reach. An AppKit timer now submits panels independently. Its weak session reference expires on teardown. The shell alone reconciles controls and writes settings.
+
+**Generalizable rule.** Count actual presentations over time with the main window minimized whenever a secondary surface has its own refresh target.
+
+### Retain the producer sample through the last submitted draw (#709)
+
+**Evidence.** `src/multibox/sck_metal/metal.rs:85`, `src/multibox/sck_metal/metal.rs:261` and `multibox_eula_lease_survives_resize_and_exit_until_submission_retires`.
+
+**Mechanism.** A resize can replace both preview slots before the graphics queue finishes reading an old frame. Each submitted draw holds its own reference until completion. The imported texture also retains the ScreenCaptureKit sample through its destruction callback. The two display slots can then rotate independently. Demo color bars use the same import path with private, prefilled surfaces.
+
+**Generalizable rule.** Tie a shared buffer's lifetime to its last consumer, including work already submitted to the graphics device.
+
+### Validate the target at the time of a focus request (#709)
+
+**Evidence.** `src/multibox/switcher.rs:147` and `src/multibox/capture.rs:440`.
+
+**Mechanism.** An application can exit while its window metadata is in flight. The switcher checks the current application, process ownership, and exact pilot title before raising one window. A stale or ambiguous target ends the action.
+
+**Generalizable rule.** Treat discovery as a snapshot. Recheck identity immediately before acting on a process.
+
+### Check fitted instances against an independent simulation (#689)
+
+**Evidence** in `tests/fixtures/local_fit_variants_pyfa.py` and
+`tests/dogma_pyfa_oracles.rs` covers a Rifter with Damage Control II and
+a separate rolled webifier on Pyfa v2.71.0, client build 3798390.
+
+**Mechanism** — Offlining the damage control releases 30 tf and 1 MW and
+lowers shield electromagnetic resistance from 12.5% to 0%. An unmodeled
+overheat effect has no measured result. An empty numeric cell preserves that
+distinction even where an actual zero is a valid measurement.
+
+**Generalizable rule** — Pin the measured inputs, units and engine revision
+alongside the independent outputs. Keep hand calculations as separate checks.
+
 ### A completed asset request can still leave station coverage unknown
 
 **Evidence.** Issue #682 regressions in `src/esi/endpoints.rs`, `src/pantry/mod.rs` and `src/pantry/station_tests.rs` cover pagination without a final page, an absent owner, a delayed refresh after removal and two competing plans.

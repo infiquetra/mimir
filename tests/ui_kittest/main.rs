@@ -8,14 +8,17 @@
 mod harness;
 
 mod ai_advisor;
+mod audio_spotter;
 mod campaigns;
 mod card_653;
 mod combat_aar;
 mod corporation;
+mod coverage;
 mod demo_startup;
 mod depth_validation;
 mod exploration;
 mod fit_training;
+mod fit_variants;
 mod hud_and_multibox;
 mod intel_overlay;
 mod mining_hud;

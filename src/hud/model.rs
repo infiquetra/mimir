@@ -525,9 +525,7 @@ impl HudState {
             )
         } else {
             match self.preset {
-                HudPreset::IntelProximity => {
-                    intel_rows(state, self.pilot_events(state), now.timestamp(), graph)
-                }
+                HudPreset::IntelProximity => intel_rows(state, now.timestamp(), graph),
                 HudPreset::SessionTimers => session_rows(state, self.pilot_events(state), now, sde),
                 HudPreset::ClipboardToast => (
                     self.preset.label().into(),
@@ -620,9 +618,32 @@ fn location_from_log(event: &LogEvent) -> Option<&str> {
     resolved_name(destination.trim_end_matches('.'))
 }
 
-fn intel_rows<'a>(
+/// Keep the visible and audible proximity instruments on the same pilot,
+/// including the latest logged jump since the last character change.
+pub(crate) fn pilot_origin(state: &AppState, graph: &UniverseGraph) -> Option<u32> {
+    let logged = state
+        .hud
+        .pilot_events(state)
+        .rev()
+        .find_map(location_from_log);
+    let fallback = state
+        .character_details
+        .as_ready()
+        .and_then(|detail| detail.location.as_ref().ok())
+        .map(|location| location.solar_system_id);
+    logged
+        .and_then(|name| {
+            graph
+                .nodes()
+                .iter()
+                .find(|node| node.name.eq_ignore_ascii_case(name))
+        })
+        .and_then(|node| graph.index_of(node.system_id))
+        .or_else(|| graph.index_of(fallback?))
+}
+
+fn intel_rows(
     state: &AppState,
-    events: impl DoubleEndedIterator<Item = &'a LogEvent>,
     now: i64,
     graph: Option<&UniverseGraph>,
 ) -> (String, String, Color32) {
@@ -633,15 +654,6 @@ fn intel_rows<'a>(
             TOKENS.text_primary,
         )
     };
-    let logged = events.rev().filter_map(location_from_log).next();
-    let fallback = state
-        .character_details
-        .as_ready()
-        .and_then(|detail| detail.location.as_ref().ok())
-        .map(|location| location.solar_system_id);
-    if logged.is_none() && fallback.is_none() {
-        return unknown();
-    }
     let bundled;
     let graph = match graph {
         Some(graph) => graph,
@@ -653,15 +665,7 @@ fn intel_rows<'a>(
             graph
         }
     };
-    let origin = logged
-        .and_then(|name| {
-            graph
-                .nodes()
-                .iter()
-                .find(|node| node.name.eq_ignore_ascii_case(name))
-        })
-        .and_then(|node| graph.index_of(node.system_id))
-        .or_else(|| graph.index_of(fallback?));
+    let origin = pilot_origin(state, graph);
     let Some((origin, node)) = origin.and_then(|index| graph.node(index).map(|node| (index, node)))
     else {
         return unknown();
@@ -756,6 +760,17 @@ fn chain_status(state: &AppState, node: &SystemNode, now: i64) -> String {
     }
 }
 
+pub(crate) fn hold_full_notice(body: &str) -> bool {
+    let body = body.strip_suffix('.').unwrap_or(body);
+    [
+        "your ore hold is full",
+        "your mining hold is full",
+        "your cargo hold is full",
+    ]
+    .iter()
+    .any(|message| body.eq_ignore_ascii_case(message))
+}
+
 fn session_rows<'a>(
     state: &AppState,
     events: impl Iterator<Item = &'a LogEvent>,
@@ -787,19 +802,7 @@ fn session_rows<'a>(
                 mining_age = Some(mining_age.map_or(age, |old: i64| old.min(age)))
             }
             LogEventKind::Notify => {
-                hold_full |= [
-                    "your ore hold is full",
-                    "your mining hold is full",
-                    "your cargo hold is full",
-                ]
-                .iter()
-                .any(|message| {
-                    event.body.eq_ignore_ascii_case(message)
-                        || event
-                            .body
-                            .strip_suffix('.')
-                            .is_some_and(|body| body.eq_ignore_ascii_case(message))
-                });
+                hold_full |= hold_full_notice(&event.body);
             }
             _ => {}
         }

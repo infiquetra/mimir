@@ -1,3 +1,4 @@
+pub mod coverage;
 pub mod fit_training;
 pub mod scout;
 pub mod shell;
@@ -6,4 +7,5 @@ pub mod state;
 pub mod station;
 pub mod tray;
 pub mod triage;
+pub mod variants;
 pub mod viewports;

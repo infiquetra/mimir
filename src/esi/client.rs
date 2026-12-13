@@ -23,10 +23,13 @@ use crate::config::{now_unix, EveConfig};
 use crate::error::{AppError, AppResult, AuthError, EsiError};
 
 /// Metadata captured from response headers alongside a decoded body.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct EsiMeta {
     /// `X-Pages` header (total pages for paged endpoints), when present.
     pub pages: Option<u32>,
+    pub expires_at: Option<i64>,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
     pub error_limit_remain: u32,
     pub error_limit_reset_secs: u32,
 }
@@ -87,6 +90,7 @@ struct CachedEtag {
     etag: String,
     body: String,
     pages: Option<u32>,
+    last_modified: Option<String>,
 }
 
 /// Bounded FIFO etag cache: insertion order evicts oldest first.
@@ -323,7 +327,7 @@ impl EsiClient {
     /// when expired/inside the buffer, persists the rotated tokens, and
     /// returns the access token. Never logs token values.
     pub async fn valid_access_token(&self, character_id: i64) -> AppResult<AccessToken> {
-        tracing::debug!("[ESI] valid_access_token character_id={}", character_id);
+        tracing::debug!("[ESI] checking stored access token");
         let store = self
             .token_store
             .as_ref()
@@ -342,10 +346,7 @@ impl EsiClient {
             .load(character_id)?
             .ok_or_else(|| AppError::from(EsiError::NoTokens(character_id)))?;
         if !tokens.needs_refresh_at(now_unix()) {
-            tracing::debug!(
-                "[AUTH] reusing freshly rotated access token character_id={}",
-                character_id
-            );
+            tracing::debug!("[AUTH] reusing freshly rotated access token");
             return Ok(tokens.access);
         }
         let original_access = tokens.access.as_str().to_string();
@@ -353,16 +354,10 @@ impl EsiClient {
         // Fail closed before the refresh (and therefore before any
         // save) when verification is not wired: never skip it.
         let verifier = self.jwt_verifier.as_ref().ok_or_else(|| {
-            tracing::warn!(
-                "[AUTH] token verification not wired; refusing refresh character_id={}",
-                character_id
-            );
+            tracing::warn!("[AUTH] token verification not wired; refusing refresh");
             AppError::from(AuthError::JwksUnavailable)
         })?;
-        tracing::info!(
-            "[AUTH] refreshing access token character_id={}",
-            character_id
-        );
+        tracing::info!("[AUTH] refreshing access token");
         let refreshed = oauth::refresh_with(
             &self.http,
             &self.token_endpoint,
@@ -389,27 +384,18 @@ impl EsiClient {
                 other => AppError::from(other),
             })?;
         if claims.character_id() != Some(character_id) {
-            tracing::warn!(
-                "[AUTH] refreshed token names a different character; refusing save character_id={}",
-                character_id
-            );
+            tracing::warn!("[AUTH] refreshed token names a different character; refusing save");
             return Err(AppError::from(AuthError::CharacterMismatch));
         }
         tokens.apply_refresh(&refreshed, &claims);
         match store.save_refreshed(&tokens, &original_access, &original_refresh)? {
             RefreshSaveResult::Saved => Ok(tokens.access),
             RefreshSaveResult::Superseded(current) => {
-                tracing::info!(
-                    "[AUTH] skipping refresh save; newer tokens already stored character_id={}",
-                    character_id
-                );
+                tracing::info!("[AUTH] skipping refresh save; newer tokens already stored");
                 Ok(current.access)
             }
             RefreshSaveResult::Deleted => {
-                tracing::info!(
-                    "[AUTH] dropping refreshed tokens for removed character_id={}",
-                    character_id
-                );
+                tracing::info!("[AUTH] dropping refreshed tokens for removed character");
                 Err(AppError::from(EsiError::NoTokens(character_id)))
             }
         }
@@ -427,9 +413,24 @@ impl EsiClient {
         self.etag_cache.lock().ok().and_then(|guard| guard.get(key))
     }
 
-    fn store_etag(&self, key: &str, etag: String, body: String, pages: Option<u32>) {
+    fn store_etag(
+        &self,
+        key: &str,
+        etag: String,
+        body: String,
+        pages: Option<u32>,
+        last_modified: Option<String>,
+    ) {
         if let Ok(mut guard) = self.etag_cache.lock() {
-            guard.insert(key.to_string(), CachedEtag { etag, body, pages });
+            guard.insert(
+                key.to_string(),
+                CachedEtag {
+                    etag,
+                    body,
+                    pages,
+                    last_modified,
+                },
+            );
         }
     }
 
@@ -460,11 +461,13 @@ impl EsiClient {
         self.check_error_limit(path)?;
         let scoped_key = cache_key.map(|k| scoped_cache_key(auth_scope, k));
         let mut request = Self::with_esi_headers(request);
-        if let Some(key) = scoped_key.as_deref() {
-            if let Some(cached) = self.cached_etag(key) {
-                tracing::debug!("[ESI] conditional GET path={} etag present", path);
-                request = request.header(reqwest::header::IF_NONE_MATCH, cached.etag);
-            }
+        let validator = scoped_key
+            .as_deref()
+            .and_then(|k| self.cached_etag(k))
+            .map(|entry| entry.etag);
+        if let Some(etag) = &validator {
+            tracing::debug!("[ESI] conditional GET path={} etag present", path);
+            request = request.header(reqwest::header::IF_NONE_MATCH, etag);
         }
         // Error Display text reaches load-state UI panels: strip the
         // request URL (which embeds numeric character IDs) at this
@@ -476,29 +479,56 @@ impl EsiClient {
         let status = response.status();
         self.update_error_limit_from_headers(response.headers());
         let retry_after = parse_retry_after(response.headers());
-        let response_etag = response
-            .headers()
-            .get(reqwest::header::ETAG)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
+        // A truncated error body cannot undo a permission denial or
+        // shorten the server's retry window.
+        match (status.as_u16(), retry_after) {
+            (401, _) => return Err(EsiError::Unauthorized.into()),
+            (403, _) => return Err(EsiError::Reauthorize.into()),
+            (420 | 429, _) | (503, Some(_)) => {
+                return Err(EsiError::RateLimited {
+                    reset_secs: retry_after.unwrap_or_else(|| self.error_limit_reset_secs()),
+                }
+                .into());
+            }
+            _ => {}
+        }
+        let header = |name| response.headers().get(name).and_then(|v| v.to_str().ok());
         let pages = response
             .headers()
             .get("x-pages")
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u32>().ok());
+        if (status.is_success() || status.as_u16() == 304)
+            && response.headers().contains_key("x-pages")
+            && pages.is_none()
+        {
+            return Err(EsiError::Decode("invalid page count".into()).into());
+        }
         let mut meta = EsiMeta {
             pages,
+            etag: header(reqwest::header::ETAG).map(str::to_owned),
+            expires_at: header(reqwest::header::EXPIRES)
+                .and_then(|s| chrono::DateTime::parse_from_rfc2822(s).ok())
+                .map(|date| date.timestamp()),
+            last_modified: header(reqwest::header::LAST_MODIFIED).map(str::to_owned),
             error_limit_remain: self.error_limit_remain(),
             error_limit_reset_secs: self.error_limit_reset_secs(),
         };
         if status.as_u16() == 304 {
             if let Some(key) = scoped_key.as_deref() {
-                if let Some(cached) = self.cached_etag(key) {
+                // A concurrent update or a cache clear must not substitute
+                // a different response for the one we actually validated.
+                if let Some(cached) = self.cached_etag(key).filter(|entry| {
+                    validator.as_ref() == Some(&entry.etag)
+                        && meta.etag.as_ref().is_none_or(|etag| etag == &entry.etag)
+                }) {
                     tracing::debug!("[ESI] 304 not modified; serving cached body path={}", path);
                     // Restore X-Pages from the cached 200: a 304 may omit it.
-                    meta.pages = cached.pages;
+                    meta.pages = meta.pages.or(cached.pages);
+                    meta.etag = Some(cached.etag);
+                    meta.last_modified = meta.last_modified.or(cached.last_modified);
                     let parsed: T = serde_json::from_str(&cached.body)
-                        .map_err(|e| AppError::from(EsiError::Decode(e.to_string())))?;
+                        .map_err(|_| EsiError::Decode("invalid cached response".into()))?;
                     return Ok((parsed, meta));
                 }
             }
@@ -518,15 +548,13 @@ impl EsiClient {
             let reset = retry_after.unwrap_or(meta.error_limit_reset_secs);
             return Err(EsiError::from_status(status.as_u16(), &body, reset).into());
         }
-        if let (Some(key), Some(etag)) = (scoped_key.as_deref(), response_etag) {
-            self.store_etag(key, etag, body.clone(), pages);
-        }
-        let parsed: T = serde_json::from_str(&body).map_err(|e| {
-            tracing::warn!("[ESI] decode failed path={}: {}", path, e);
-            // Path stays in the log line above; error text reaches UI
-            // error panels and must never carry the numeric IDs in it.
-            AppError::from(EsiError::Decode(e.to_string()))
+        let parsed: T = serde_json::from_str(&body).map_err(|_| {
+            tracing::warn!("[ESI] decode failed path={}", path);
+            EsiError::Decode("invalid response".into())
         })?;
+        if let (Some(key), Some(etag)) = (scoped_key.as_deref(), &meta.etag) {
+            self.store_etag(key, etag.clone(), body, pages, meta.last_modified.clone());
+        }
         tracing::debug!("[ESI] request ok path={} status={}", path, status.as_u16());
         Ok((parsed, meta))
     }
@@ -589,19 +617,54 @@ impl EsiClient {
         Ok(value)
     }
 
+    /// Public requests with private path parameters and a separate persistent cache.
+    /// Use the literal route template for all diagnostics and discard error bodies.
+    pub(super) async fn public_get_redacted<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        route: &'static str,
+    ) -> AppResult<T> {
+        self.check_error_limit(route)?;
+        tracing::debug!("[ESI] GET {}", route);
+        let response = Self::with_esi_headers(self.http.get(self.build_url(path)))
+            .send()
+            .await
+            .map_err(|_| EsiError::Message("public request failed".into()))?;
+        let status = response.status();
+        self.update_error_limit_from_headers(response.headers());
+        if !status.is_success() {
+            tracing::debug!("[ESI] request failed route={} status={}", route, status);
+            let reset = parse_retry_after(response.headers())
+                .unwrap_or_else(|| self.error_limit_reset_secs());
+            return Err(EsiError::from_status(status.as_u16(), "", reset).into());
+        }
+        // A single module contains a small attribute list. Bound decoded
+        // bytes too, including chunked responses with no declared length.
+        const LIMIT: usize = 256 * 1024;
+        let mut response = response;
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| EsiError::Message("could not read public response".into()))?
+        {
+            if chunk.len() > LIMIT - body.len() {
+                return Err(EsiError::Decode("oversized public response".into()).into());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let value = serde_json::from_slice(&body)
+            .map_err(|_| EsiError::Decode("invalid public response".into()))?;
+        tracing::debug!("[ESI] request ok route={} status={}", route, status);
+        Ok(value)
+    }
+
     pub async fn public_get_page<T: DeserializeOwned>(
         &self,
         path: &str,
         page: u32,
     ) -> AppResult<(T, EsiMeta)> {
-        tracing::debug!("[ESI] GET {} page={}", path, page);
-        let request = self
-            .http
-            .get(self.build_url(path))
-            .query(&[("page", page.to_string())]);
-        let cache_key = format!("{path}?page={page}");
-        self.send_cached(request, path, Some(&cache_key), "public")
-            .await
+        self.get_page(path, None, Some(page)).await
     }
 
     pub async fn public_post<T: DeserializeOwned, B: Serialize>(
@@ -631,12 +694,25 @@ impl EsiClient {
         character_id: i64,
         page: Option<u32>,
     ) -> AppResult<(T, EsiMeta)> {
-        tracing::debug!("[ESI] GET {} character_id={}", path, character_id);
         let token = self.valid_access_token(character_id).await?;
-        let mut request = self
-            .http
-            .get(self.build_url(path))
-            .bearer_auth(token.as_str());
+        self.get_page(path, Some(&token), page).await
+    }
+
+    /// Pass one credential through a whole page walk. The request path
+    /// and cache key contain private identifiers and never reach tracing.
+    pub(super) async fn get_page<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        token: Option<&AccessToken>,
+        page: Option<u32>,
+    ) -> AppResult<(T, EsiMeta)> {
+        let mut request = self.http.get(self.build_url(path));
+        let scope = if let Some(token) = token {
+            request = request.bearer_auth(token.as_str());
+            auth_scope_for_token(token.as_str())
+        } else {
+            "public".to_owned()
+        };
         let cache_key = match page {
             Some(page) => format!("{path}?page={page}"),
             None => path.to_string(),
@@ -644,10 +720,7 @@ impl EsiClient {
         if let Some(page) = page {
             request = request.query(&[("page", page.to_string())]);
         }
-        // Scope by token hash (never the token) so a future corporation
-        // path cannot replay another character's cached body.
-        let scope = auth_scope_for_token(token.as_str());
-        self.send_cached(request, path, Some(&cache_key), &scope)
+        self.send_cached(request, "GET", Some(&cache_key), &scope)
             .await
     }
 
@@ -673,14 +746,14 @@ impl EsiClient {
         character_id: i64,
         body: &B,
     ) -> AppResult<T> {
-        tracing::debug!("[ESI] POST {} character_id={}", path, character_id);
+        tracing::debug!("[ESI] authenticated POST");
         let token = self.valid_access_token(character_id).await?;
         let request = self
             .http
             .post(self.build_url(path))
             .bearer_auth(token.as_str())
             .json(body);
-        let (value, _meta) = self.send(request, path).await?;
+        let (value, _meta) = self.send(request, "POST").await?;
         Ok(value)
     }
 
@@ -1054,7 +1127,7 @@ mod tests {
         let client = EsiClient::with_http(reqwest::Client::new(), "http://x".to_string());
         for i in 0..(EtagCache::MAX_ENTRIES + 1) {
             let key = scoped_cache_key("public", &format!("/p{i}/"));
-            client.store_etag(&key, format!("\"e{i}\""), "{}".to_string(), None);
+            client.store_etag(&key, format!("\"e{i}\""), "{}".to_string(), None, None);
         }
         let len = client
             .etag_cache
@@ -1086,6 +1159,7 @@ mod tests {
             "\"v1\"".to_string(),
             "{\"a\":1}".to_string(),
             Some(2),
+            None,
         );
         assert!(client.cached_etag(&key_a).is_some());
         assert!(
@@ -1192,6 +1266,17 @@ mod tests {
             client.public_get_page("/x/", 1).await.expect("304 replay");
         assert_eq!(second, vec![1, 2]);
         assert_eq!(meta2.pages, Some(3), "304 must restore cached X-Pages");
+    }
+
+    #[tokio::test]
+    async fn decision_coverage_decode_errors_hide_response_values() {
+        let (base, _rx) = mock_server(200, "", r#"["private-value"]"#).await;
+        let client = EsiClient::with_http(reqwest::Client::new(), base);
+        let error = client
+            .public_get_page::<Vec<u32>>("/x/", 1)
+            .await
+            .unwrap_err();
+        assert!(!error.to_string().contains("private-value"));
     }
 
     #[tokio::test]

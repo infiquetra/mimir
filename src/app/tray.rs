@@ -182,6 +182,8 @@ pub enum TrayAction {
     ToggleHud,
     ToggleLayout,
     NextStrip,
+    ToggleAudioMute,
+    ToggleMultibox,
     Quit,
 }
 
@@ -192,6 +194,8 @@ fn action_for(id: &str) -> Option<TrayAction> {
         "vardis-hud" => Some(TrayAction::ToggleHud),
         "vardis-hud-layout" => Some(TrayAction::ToggleLayout),
         "vardis-hud-next" => Some(TrayAction::NextStrip),
+        "vardis-audio-mute" => Some(TrayAction::ToggleAudioMute),
+        "vardis-multibox" => Some(TrayAction::ToggleMultibox),
         "vardis-quit" => Some(TrayAction::Quit),
         _ => None,
     }
@@ -210,6 +214,8 @@ pub struct TrayHandle {
     icon: Option<tray_icon::TrayIcon>,
     #[cfg(target_os = "macos")]
     status_item: Option<tray_icon::menu::MenuItem>,
+    #[cfg(target_os = "macos")]
+    mute_item: Option<tray_icon::menu::CheckMenuItem>,
 }
 
 impl Default for TrayHandle {
@@ -228,6 +234,8 @@ impl TrayHandle {
             icon: None,
             #[cfg(target_os = "macos")]
             status_item: None,
+            #[cfg(target_os = "macos")]
+            mute_item: None,
         }
     }
 
@@ -285,6 +293,14 @@ impl TrayHandle {
         let toggle = MenuItem::with_id("vardis-hud", "Toggle HUD Pill", true, None);
         let layout = MenuItem::with_id("vardis-hud-layout", "Toggle HUD Layout Mode", true, None);
         let strip = MenuItem::with_id("vardis-hud-next", "Next HUD strip", true, None);
+        let mute = tray_icon::menu::CheckMenuItem::with_id(
+            "vardis-audio-mute",
+            "Mute Tactical Audio",
+            true,
+            false,
+            None,
+        );
+        let multibox = MenuItem::with_id("vardis-multibox", "Toggle Multibox Strip", true, None);
         let quit_item = MenuItem::with_id("vardis-quit", "Quit Vardis", true, None);
         let separator = PredefinedMenuItem::separator();
         let menu = match Menu::with_items(&[
@@ -294,6 +310,8 @@ impl TrayHandle {
             &toggle,
             &layout,
             &strip,
+            &mute,
+            &multibox,
             &quit_item,
         ]) {
             Ok(menu) => menu,
@@ -313,6 +331,7 @@ impl TrayHandle {
                 tracing::info!("[UI] macOS menu-bar tray registered");
                 self.icon = Some(tray_icon);
                 self.status_item = Some(status_item);
+                self.mute_item = Some(mute);
             }
             Err(error) => {
                 tracing::warn!("[UI] tray registration failed ({error}); app stays in Dock");
@@ -325,6 +344,12 @@ impl TrayHandle {
     /// total on every backend; only a live macOS icon
     /// touches the OS. Returns the current line.
     pub fn update(&mut self, state: &AppState) -> &str {
+        #[cfg(target_os = "macos")]
+        if let Some(item) = &self.mute_item {
+            if item.is_checked() != state.audio.settings.muted {
+                item.set_checked(state.audio.settings.muted);
+            }
+        }
         let line = TrayStatus::from_state(state).line();
         if line != self.status_line {
             tracing::debug!("[UI] tray status line updated");
@@ -401,6 +426,14 @@ mod tests {
     }
 
     #[test]
+    fn audio_spotter_tray_mute_is_a_distinct_action() {
+        assert_eq!(
+            action_for("vardis-audio-mute"),
+            Some(TrayAction::ToggleAudioMute)
+        );
+    }
+
+    #[test]
     fn hud_pill_tray_actions_are_distinct_and_unknown_items_are_ignored() {
         assert_eq!(action_for("vardis-hud"), Some(TrayAction::ToggleHud));
         assert_eq!(
@@ -408,6 +441,10 @@ mod tests {
             Some(TrayAction::ToggleLayout)
         );
         assert_eq!(action_for("vardis-hud-next"), Some(TrayAction::NextStrip));
+        assert_eq!(
+            action_for("vardis-multibox"),
+            Some(TrayAction::ToggleMultibox)
+        );
         assert_eq!(action_for("vardis-quit"), Some(TrayAction::Quit));
         assert_eq!(action_for("other"), None);
     }
