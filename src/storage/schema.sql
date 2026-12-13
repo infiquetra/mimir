@@ -203,6 +203,28 @@ CREATE INDEX IF NOT EXISTS idx_character_assets_character
 CREATE INDEX IF NOT EXISTS idx_character_assets_type
     ON character_assets (type_id);
 
+-- Latest source attempt and last complete authorized observation (#681).
+-- Region and type are zero for sources other than market books.
+CREATE TABLE IF NOT EXISTS decision_coverage (
+    character_id INTEGER NOT NULL,
+    source TEXT NOT NULL,
+    region INTEGER NOT NULL,
+    type_id INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    requested_at INTEGER NOT NULL,
+    completed_at INTEGER NOT NULL,
+    retry_at INTEGER,
+    pages INTEGER NOT NULL,
+    expected INTEGER,
+    payload_json TEXT,
+    observed_at INTEGER,
+    expires_at INTEGER,
+    etag TEXT,
+    item_count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (character_id, source, region, type_id),
+    FOREIGN KEY (character_id) REFERENCES characters(character_id) ON DELETE CASCADE
+);
+
 -- Exploration notebook (#646): character-scoped private scans.
 -- Signatures never imply edges; only exploration_connections
 -- rows (explicit Confirm) are traversable. Public/reference

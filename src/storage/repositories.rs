@@ -239,10 +239,11 @@ pub fn set_active_character(conn: &rusqlite::Connection, character_id: i64) -> A
 /// Delete a character and every cached row that belongs to it, including
 /// its token metadata. Returns false when the character did not exist.
 pub fn delete_character(conn: &rusqlite::Connection, character_id: i64) -> AppResult<bool> {
-    tracing::info!("[CHAR] delete_character character_id={}", character_id);
+    tracing::info!("[CHAR] deleting character and cached data");
     let tx = conn.unchecked_transaction()?;
     for table in [
         "character_assets",
+        "decision_coverage",
         "skill_plan_entries",
         "saved_plan_impact",
         "skill_plans",
@@ -308,12 +309,18 @@ pub fn replace_character_assets(
     character_id: i64,
     rows: &[CharacterAssetRow],
 ) -> AppResult<()> {
-    tracing::debug!(
-        "[PANTRY] replace_character_assets character_id={} count={}",
-        character_id,
-        rows.len()
-    );
     let tx = conn.unchecked_transaction()?;
+    replace_character_assets_in(&tx, character_id, rows)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(super) fn replace_character_assets_in(
+    tx: &rusqlite::Transaction<'_>,
+    character_id: i64,
+    rows: &[CharacterAssetRow],
+) -> AppResult<()> {
+    tracing::debug!("[PANTRY] replacing cached assets count={}", rows.len());
     tx.execute(
         "DELETE FROM character_assets WHERE character_id = ?1",
         params![character_id],
@@ -339,7 +346,6 @@ pub fn replace_character_assets(
             ])?;
         }
     }
-    tx.commit()?;
     Ok(())
 }
 
@@ -471,12 +477,18 @@ pub fn replace_character_skills(
     character_id: i64,
     rows: &[CharacterSkillRow],
 ) -> AppResult<()> {
-    tracing::debug!(
-        "[SKILLS] replace_character_skills character_id={} count={}",
-        character_id,
-        rows.len()
-    );
     let tx = conn.unchecked_transaction()?;
+    replace_character_skills_in(&tx, character_id, rows)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(super) fn replace_character_skills_in(
+    tx: &rusqlite::Transaction<'_>,
+    character_id: i64,
+    rows: &[CharacterSkillRow],
+) -> AppResult<()> {
+    tracing::debug!("[SKILLS] replacing cached skills count={}", rows.len());
     tx.execute(
         "DELETE FROM character_skills WHERE character_id = ?1",
         params![character_id],
@@ -497,7 +509,6 @@ pub fn replace_character_skills(
             ])?;
         }
     }
-    tx.commit()?;
     Ok(())
 }
 
