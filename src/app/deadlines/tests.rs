@@ -475,7 +475,8 @@ fn deadline_digest_after_sleep_completed_queue_differs_from_explicit_refusal() {
         assert!(subscribe(&mut d, &mut db, &app, id, Kind::Queue, evening).is_empty());
     }
     repo::replace_skill_queue(&db, 1, &[]).unwrap();
-    queue_refused(&db, 2).unwrap();
+    let grant = repo::corp_grant_generation(&db, 2).unwrap();
+    assert!(queue_refused(&db, 2, grant).unwrap());
     let due = d
         .sync(&app, Some(&mut db), time("2026-06-02T07:00:00Z"))
         .unwrap();

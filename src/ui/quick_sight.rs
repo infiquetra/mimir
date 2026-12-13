@@ -23,6 +23,7 @@ use crate::ui::tokens::TOKENS;
 /// activation plumbing only and never reach the screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuickSightAction {
+    Session,
     SwitchView(View),
     SwitchWorkspace(Workspace),
     SelectCharacter(i64),
@@ -101,6 +102,11 @@ pub fn build_index(
             QuickSightAction::SwitchView(view),
         ));
     }
+    items.push(QuickSightItem::new(
+        "What can I finish tonight?".into(),
+        "Session plan",
+        QuickSightAction::Session,
+    ));
     for (character_id, name) in characters {
         items.push(QuickSightItem::new(
             name.clone(),

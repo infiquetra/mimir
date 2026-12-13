@@ -270,6 +270,47 @@ CREATE TABLE IF NOT EXISTS station_claims (
     FOREIGN KEY (character_id, plan_number) REFERENCES station_plans ON DELETE CASCADE
 );
 
+-- A session belongs to the pilot who saved it. Only selected pilots
+-- contribute evidence, and the owner need not be one of them.
+CREATE TABLE IF NOT EXISTS session_goals (
+    goal_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id INTEGER NOT NULL REFERENCES characters(character_id) ON DELETE CASCADE,
+    payload TEXT NOT NULL CHECK(length(CAST(payload AS BLOB)) BETWEEN 1 AND 262144),
+    claim_pilot INTEGER,
+    claim_number INTEGER,
+    UNIQUE (claim_pilot, claim_number),
+    CHECK ((claim_pilot IS NULL) = (claim_number IS NULL)),
+    FOREIGN KEY (owner_id) REFERENCES token_meta(character_id) ON DELETE CASCADE,
+    -- Station edits replace the plan. A reused number must never reattach.
+    FOREIGN KEY (claim_pilot, claim_number) REFERENCES station_plans ON DELETE SET NULL
+);
+CREATE INDEX IF NOT EXISTS idx_session_goals_owner ON session_goals(owner_id, goal_id);
+CREATE TABLE IF NOT EXISTS session_pilots (
+    goal_id INTEGER NOT NULL REFERENCES session_goals(goal_id) ON DELETE CASCADE,
+    character_id INTEGER NOT NULL REFERENCES characters(character_id) ON DELETE CASCADE,
+    PRIMARY KEY (goal_id, character_id),
+    FOREIGN KEY (character_id) REFERENCES token_meta(character_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_session_pilots_character ON session_pilots(character_id);
+-- A comparison contains data from every selected pilot. Losing any one
+-- invalidates the entire saved basis, including its local reservation.
+CREATE TRIGGER IF NOT EXISTS session_pilot_removed AFTER DELETE ON session_pilots
+BEGIN
+    DELETE FROM session_goals WHERE goal_id = OLD.goal_id;
+END;
+CREATE TRIGGER IF NOT EXISTS session_goal_removed AFTER DELETE ON session_goals
+WHEN OLD.claim_pilot IS NOT NULL
+BEGIN
+    DELETE FROM station_plans
+    WHERE character_id = OLD.claim_pilot AND plan_number = OLD.claim_number;
+END;
+CREATE TRIGGER IF NOT EXISTS session_plan_edited AFTER UPDATE OF recipe ON station_plans
+WHEN OLD.recipe <> NEW.recipe
+BEGIN
+    UPDATE session_goals SET claim_pilot = NULL, claim_number = NULL
+    WHERE claim_pilot = OLD.character_id AND claim_number = OLD.plan_number;
+END;
+
 -- Exploration notebook (#646): character-scoped private scans.
 -- Signatures never imply edges; only exploration_connections
 -- rows (explicit Confirm) are traversable. Public/reference

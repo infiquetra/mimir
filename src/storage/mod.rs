@@ -4,6 +4,7 @@
 pub mod coverage;
 pub mod db;
 pub mod repositories;
+pub mod session;
 
 use std::fs::{self, File};
 use std::io::{self, ErrorKind};

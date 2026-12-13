@@ -283,6 +283,9 @@ fn present(state: &mut AppState, r: Record, payload: Option<Payload>, revision: 
     let active = state.active_character_id == Some(owner);
     let blocked = denied(r.status);
     let source = r.source;
+    if blocked && matches!(source, Source::Assets | Source::Skills) {
+        state.session.revoke(owner);
+    }
     if blocked
         && matches!(source, Source::Jobs | Source::Skills)
         && state.deadlines.pilots.contains_key(&owner)
@@ -508,6 +511,8 @@ pub(super) fn allow_queue(conn: &Connection, id: i64) -> bool {
 
 impl MimirApp {
     pub(super) fn renew_coverage(&mut self, id: i64) {
+        self.state.session.revoke(id);
+        self.reload_session_ledger();
         self.state.deadlines.invalidate();
         self.state.coverage.forget(id);
         self.refresh_generation.remove(&id);
@@ -608,6 +613,9 @@ impl MimirApp {
             return;
         }
         let revision = stock_revision(&conn, &record);
+        if denied(record.status) && matches!(record.source, Source::Skills | Source::Assets) {
+            self.state.station_ledger = repositories::station_reservations(&conn).ok();
+        }
         drop(conn);
         tracing::debug!(status=?record.status,pages=record.pages,"[ESI] decision check finished");
         if complete(record.status) {

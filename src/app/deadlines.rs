@@ -19,8 +19,13 @@ const SETTINGS: &str = "deadline_options";
 // A queue endpoint refusal is independent of the skills coverage record.
 // Remove the saved observation and pending receipts together, even while
 // the UI is asleep. No quiet-hour catch-up is allowed for a refused source.
-pub(super) fn queue_refused(db: &Connection, owner: i64) -> AppResult<()> {
+pub(super) fn queue_refused(db: &Connection, owner: i64, grant: i64) -> AppResult<bool> {
     let tx = db.unchecked_transaction()?;
+    // A delayed refusal from before a new login cannot erase a newer plan.
+    if repo::corp_grant_generation(&tx, owner)? != grant {
+        return Ok(false);
+    }
+    crate::storage::session::forget(&tx, owner)?;
     tx.execute("DELETE FROM skill_queue WHERE character_id=?1", [owner])?;
     if let Some(json) = repo::deadline_ledger(&tx, owner)? {
         let mut p: Pilot = serde_json::from_str(&json)?;
@@ -29,7 +34,7 @@ pub(super) fn queue_refused(db: &Connection, owner: i64) -> AppResult<()> {
         repo::save_deadline_ledger(&tx, owner, &serde_json::to_string(&p)?)?;
     }
     tx.commit()?;
-    Ok(())
+    Ok(true)
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]

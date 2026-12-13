@@ -456,13 +456,29 @@ pub fn reserve_station_plan(
     reconcile: bool,
 ) -> AppResult<Vec<Reservation>> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-    if station_reservations(&tx)? != expected {
+    reserve_station_plan_in(&tx, draft, snapshot, expected, names, reconcile)?;
+    let ledger = station_reservations(&tx)?;
+    tx.commit()?;
+    tracing::debug!("[PANTRY] committed station plan reconcile={}", reconcile);
+    Ok(ledger)
+}
+
+/// A session goal and its station reservation share one immediate transaction.
+pub(super) fn reserve_station_plan_in(
+    tx: &rusqlite::Transaction<'_>,
+    draft: &StationDraft,
+    snapshot: &PantrySnapshot,
+    expected: &[Reservation],
+    names: &crate::names::NameResolver,
+    reconcile: bool,
+) -> AppResult<()> {
+    if station_reservations(tx)? != expected {
         return Err(station_changed());
     }
     for &owner in &draft.owners {
-        let granted = get_token_meta(&tx, owner)?
+        let granted = get_token_meta(tx, owner)?
             .is_some_and(|meta| meta.scopes.split_whitespace().any(|s| s == ASSETS_SCOPE));
-        let (revision, stamp) = asset_observation(&tx, owner)?.ok_or_else(station_changed)?;
+        let (revision, stamp) = asset_observation(tx, owner)?.ok_or_else(station_changed)?;
         if !granted
             || snapshot.revisions.get(&owner) != Some(&revision)
             || snapshot.observed.get(&owner) != Some(&stamp)
@@ -498,10 +514,7 @@ pub fn reserve_station_plan(
             ])?;
         }
     }
-    let ledger = station_reservations(&tx)?;
-    tx.commit()?;
-    tracing::debug!("[PANTRY] committed station plan reconcile={}", reconcile);
-    Ok(ledger)
+    Ok(())
 }
 
 pub fn release_station_plan(
@@ -1754,7 +1767,7 @@ pub fn get_token_meta(
 }
 
 pub fn delete_token_meta(conn: &rusqlite::Connection, character_id: i64) -> AppResult<()> {
-    tracing::debug!("[AUTH] delete_token_meta character_id={}", character_id);
+    tracing::debug!("[AUTH] deleting token metadata");
     conn.execute(
         "DELETE FROM token_meta WHERE character_id = ?1",
         params![character_id],

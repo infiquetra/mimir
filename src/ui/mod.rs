@@ -24,6 +24,7 @@ pub mod planets;
 pub mod portraits;
 pub mod quick_sight;
 pub mod scout;
+pub mod session;
 pub mod settings;
 pub mod skills;
 pub mod starmap;

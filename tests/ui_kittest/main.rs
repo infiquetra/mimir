@@ -34,5 +34,6 @@ mod sankey_dag;
 mod saved_plan_impact;
 mod scout;
 mod sde_settings;
+mod session;
 mod shopping;
 mod starmap;
