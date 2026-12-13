@@ -1,5 +1,7 @@
+pub mod basket;
 pub mod coverage;
 pub mod deadlines;
+pub mod duel;
 pub mod fit_training;
 pub mod scout;
 pub mod shell;

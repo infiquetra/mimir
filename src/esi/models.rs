@@ -762,7 +762,7 @@ pub struct AssetName {
 /// One public regional order from `GET /markets/{region_id}/orders/`.
 /// `order_id` is an invisible sort tie-break only: never rendered,
 /// never name-resolved, never logged per-row.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct RegionalOrder {
     #[serde(default)]
     pub order_id: i64,

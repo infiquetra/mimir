@@ -93,6 +93,7 @@ pub fn show(
             .on_hover_text(encounter_label(&encounter, selected));
         if chosen != selected {
             state.combat_aar.selected_encounter = chosen;
+            state.duel_replay = None;
             state.combat_aar.scrub_seconds = 0.0;
             // Coaching results belong to the encounter they were generated for.
             state.clear_aar_ai_outcome();
@@ -104,6 +105,7 @@ pub fn show(
             (AarTab::Damage, "Damage"),
             (AarTab::Timeline, "Timeline"),
             (AarTab::FitComparison, "Fit"),
+            (AarTab::Replay, "What-If Replay"),
             (AarTab::Coaching, "AI"),
         ] {
             if ui
@@ -111,6 +113,7 @@ pub fn show(
                 .on_hover_text(tab.label())
                 .changed()
             {
+                state.duel_replay = None;
                 tracing::debug!("[AAR] report tab selected tab={}", tab.label());
             }
         }
@@ -130,6 +133,15 @@ pub fn show(
             gpu_formats,
         ),
         AarTab::FitComparison => show_fit_tab(ui, state, resolver),
+        AarTab::Replay => {
+            let range = telemetry_at(state, state.combat_aar.scrub_seconds, |s| s.range_km);
+            let baseline = state
+                .combat_aar
+                .baseline_fit
+                .as_ref()
+                .map(inventory_to_character_fitting);
+            super::duel::replay(ui, state, baseline.as_ref(), range, fitting_types, dogma);
+        }
         AarTab::Coaching => show_coaching_tab(ui, state),
     }
 }
@@ -194,6 +206,7 @@ pub(crate) fn rebuild_encounters(state: &mut AppState) {
         tracing::debug!("[AAR] initialized report on timeline");
     }
     state.combat_aar.encounters = encounters;
+    state.duel_replay = None;
     state.combat_aar.cache_key = Some(key);
     if state.combat_aar.selected_encounter >= state.combat_aar.encounters.len() {
         state.combat_aar.selected_encounter = 0;

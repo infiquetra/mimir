@@ -3,6 +3,8 @@
 //! take the character ID only; the access token (with auto-refresh) comes
 //! from the `TokenStore` attached to `EsiClient`.
 
+pub mod basket;
+
 use std::sync::{Arc, Mutex};
 
 use super::client::EsiClient;

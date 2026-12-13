@@ -9,6 +9,8 @@ mod harness;
 
 mod ai_advisor;
 mod audio_spotter;
+mod basket;
+mod bookmap;
 mod campaigns;
 mod card_653;
 mod combat_aar;
@@ -17,6 +19,7 @@ mod coverage;
 mod deadlines;
 mod demo_startup;
 mod depth_validation;
+mod duel;
 mod exploration;
 mod fit_training;
 mod fit_variants;

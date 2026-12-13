@@ -1,4 +1,5 @@
 pub mod assets;
+pub mod bookmap;
 pub mod campaigns;
 pub mod canvases;
 pub mod characters;
@@ -7,6 +8,7 @@ pub mod corporation;
 pub mod coverage;
 pub mod dashboard;
 pub mod deadlines;
+mod duel;
 pub mod exploration;
 pub mod fit_training;
 pub mod fit_variants;

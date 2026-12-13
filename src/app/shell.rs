@@ -165,6 +165,7 @@ impl BackendSender {
     }
 }
 
+mod basket;
 mod coverage;
 use crate::storage::coverage::Source;
 mod fit_training;
@@ -172,6 +173,10 @@ mod scout;
 mod variants;
 
 enum BackendMsg {
+    BasketFetched {
+        ticket: Arc<()>,
+        snapshot: crate::industry_dag::make_vs_buy::basket::Snapshot,
+    },
     RollLoaded {
         ticket: Arc<()>,
         item: Option<crate::esi::models::DynamicItem>,
@@ -818,6 +823,7 @@ pub struct MimirApp {
     pub resolver: NameResolver,
     pub log_buffer: Arc<Mutex<Vec<String>>>,
     runtime: Option<tokio::runtime::Runtime>,
+    basket_client: Option<crate::esi::endpoints::basket::BasketClient>,
     backends: Option<Backends>,
     demo_bundle: Option<DemoBundle>,
     last_active_id: Option<i64>,
@@ -2044,6 +2050,7 @@ impl MimirApp {
             resolver,
             log_buffer,
             runtime,
+            basket_client: None,
             backends,
             demo_bundle,
             last_active_id,
@@ -3052,6 +3059,7 @@ impl MimirApp {
                                 self.state.coverage.queue = Some(queue);
                             }
                         }
+                        self.state.basket.pilot_data_at = Some(self.state.now_utc().timestamp());
                         self.state.wallet = LoadState::Ready(*wallet);
                         self.state.character_details = LoadState::Ready(*detail);
                         if let LoadState::Ready(data) = &mut self.state.industry {
@@ -3761,6 +3769,11 @@ impl MimirApp {
                         );
                     }
                 }
+                BackendMsg::BasketFetched { ticket, snapshot } => {
+                    if !self.state.demo {
+                        self.state.basket.finish(&ticket, snapshot);
+                    }
+                }
                 BackendMsg::DecisionRead(outcome) => self.land_read(*outcome),
                 BackendMsg::RollLoaded { ticket, item } => {
                     if !self.state.demo {
@@ -4407,6 +4420,7 @@ impl MimirApp {
         }
         self.drain_coverage();
         self.drain_fit_training();
+        self.drain_basket();
         self.drain_variants();
         if !self.state.portrait_requests.is_empty() {
             self.start_portrait_fetches();
@@ -7948,6 +7962,9 @@ impl MimirApp {
     }
 
     fn needs_tick(&self) -> bool {
+        if !self.state.demo && self.state.basket.snapshot.is_some() {
+            return true;
+        }
         if !self.state.demo && (self.state.clipboard_opt_in || self.state.scout.enabled) {
             return true;
         }

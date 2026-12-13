@@ -4347,6 +4347,16 @@ fn fittings_draft_editor_panel(
     widgets::card(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             widgets::section_title(ui, "Working fitting draft (in memory)");
+            if ui.button("Duel draft").clicked() {
+                super::duel::launch(
+                    state,
+                    &imported.to_character_fitting(),
+                    Some(&imported),
+                    None,
+                    fitting_types,
+                    dogma,
+                );
+            }
             if ui.button("Fork draft").clicked() {
                 super::fit_variants::start(
                     state,
@@ -5292,6 +5302,9 @@ fn show_saved_fittings_section(
                                 format!("{} items", fit.items.len()),
                             );
                             super::fit_training::launch(ui, state, sde, dogma, fit, None);
+                            if ui.button("Tactical duel").clicked() {
+                                super::duel::launch(state, fit, None, None, fitting_types, dogma);
+                            }
                             if ui.button("Fork fit").clicked() {
                                 super::fit_variants::start(state, fit, None, None);
                             }
@@ -5428,6 +5441,13 @@ pub fn show(
     widgets::mode_notice(ui, state.demo, state.offline);
     if state.active_character().is_none() {
         widgets::no_character_panel(ui);
+        return;
+    }
+    if let Some(mut duel) = state.duel.take() {
+        if !ui.button("Back to fittings").clicked() {
+            super::duel::show(ui, state, &mut duel, fitting_types, dogma);
+            state.duel = Some(duel);
+        }
         return;
     }
     if state.fit_training.is_some() {
