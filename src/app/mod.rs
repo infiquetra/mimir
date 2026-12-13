@@ -5,6 +5,7 @@ pub mod deadlines;
 pub mod duel;
 pub mod fit_training;
 pub mod scout;
+pub mod session;
 pub mod shell;
 pub mod shopping;
 pub mod state;

@@ -26,6 +26,18 @@
 
 ## 2026-12-13
 
+### Compare session goals against current evidence (#688)
+
+**Decision.** Dashboard ranks one fit at a chosen trade station by feasible completion time, then purchase cost. The pilot confirms clone eligibility and departure. Preparation includes docking and buying. Travel uses ordinary gates, and each pilot uses only their own free stock at the destination. A subscribed extractor review can take priority only if the entered review time fits before expiry.
+
+**Rationale.** A queue date, an asset observation and a market book expire independently. Reopening restores the recipe, selections, assumptions and previous comparison. Only a fresh check can support a personal recommendation. The two fictional pilots exercise the same calculation without a backend.
+
+**Rejected alternatives.** Pooling linked hangars would assume consent and free transfers. Using a previous price or the cheapest ask for the whole shortage could hide an incomplete order book. Saving raw fit text would retain unnecessary private notes.
+
+**Revisit when.** Reconsider the five trade stations and personal stock restriction when an explicit transfer plan provides verified endpoints, permission and timed legs.
+
+**Refs.** `src/app/session.rs`, `src/app/shell/session.rs`, `src/storage/session.rs`, `src/ui/session.rs`.
+
 ### Authorize one pilot’s temporary Wanderer overlay (#698)
 
 **Decision.** Bind one explicit map to the active pilot. Keep the credential

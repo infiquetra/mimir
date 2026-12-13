@@ -171,9 +171,16 @@ mod coverage;
 use crate::storage::coverage::Source;
 mod fit_training;
 mod scout;
+mod session;
 mod variants;
 
 enum BackendMsg {
+    SessionChecked(Arc<()>, session::Evidence),
+    QueueRefused {
+        pilot: i64,
+        generation: u64,
+        grant: i64,
+    },
     BasketFetched {
         ticket: Arc<()>,
         snapshot: crate::industry_dag::make_vs_buy::basket::Snapshot,
@@ -204,6 +211,7 @@ enum BackendMsg {
     RefreshFailed {
         generation: u64,
         character_id: i64,
+        permission_denied: bool,
         message: String,
     },
     LoggedIn {
@@ -2260,6 +2268,10 @@ impl MimirApp {
         use ui::quick_sight::QuickSightAction;
         match action {
             QuickSightAction::SwitchView(view) => self.activate_view(view),
+            QuickSightAction::Session => {
+                self.state.session.open();
+                self.activate_view(View::Dashboard);
+            }
             QuickSightAction::SwitchWorkspace(workspace) => self.activate_workspace(workspace),
             QuickSightAction::SelectCharacter(character_id) => {
                 tracing::debug!("[UI] Quick-Sight character selected");
@@ -3292,6 +3304,7 @@ impl MimirApp {
                 BackendMsg::RefreshFailed {
                     generation,
                     character_id,
+                    permission_denied,
                     message,
                 } => {
                     if self.state.demo
@@ -3314,7 +3327,11 @@ impl MimirApp {
                         );
                     } else {
                         tracing::warn!("[ESI] refresh failed: {}", message);
-                        self.state.offline = true;
+                        // A pilot can grant only the session planner's read scopes.
+                        // A wallet refusal says nothing about connectivity.
+                        if !permission_denied {
+                            self.state.offline = true;
+                        }
                         self.state.status_message = format!("Refresh failed: {message}");
                         if !self.state.wallet.is_ready() {
                             self.state.wallet = LoadState::Error(message.clone());
@@ -3379,6 +3396,20 @@ impl MimirApp {
                         }
                     }
                     let id = row.character_id;
+                    // An unsigned first visit can stay completely offline. Run
+                    // the ordinary startup sync after the first explicit login.
+                    let unsigned = self.state.characters.is_empty();
+                    let recipe = (unsigned && self.state.session.open)
+                        .then(|| self.state.session.goal.clone());
+                    if unsigned
+                        && should_spawn_sde_sync(
+                            false,
+                            &self.state.sde_base_url,
+                            self.state.sde_sync_in_flight,
+                        )
+                    {
+                        self.state.sde_sync_requested = true;
+                    }
                     if let Some(existing) = self
                         .state
                         .characters
@@ -3399,6 +3430,11 @@ impl MimirApp {
                     }
                     self.state.set_active_character(id);
                     self.renew_coverage(id);
+                    if let Some(goal) = recipe {
+                        self.state.session.open();
+                        self.state.session.goal.hull = goal.hull;
+                        self.state.session.goal.parts = goal.parts;
+                    }
                     // request_refresh overwrites status_message, so the
                     // signed-in wording must be applied after it.
                     self.state.request_refresh("post-login");
@@ -3811,6 +3847,28 @@ impl MimirApp {
                         );
                     }
                 }
+                BackendMsg::SessionChecked(ticket, evidence) => self.land_session(ticket, evidence),
+                BackendMsg::QueueRefused {
+                    pilot,
+                    generation,
+                    grant,
+                } => {
+                    if !self.state.demo
+                        && self.refresh_generation.get(&pilot) == Some(&generation)
+                        && self.backends.as_ref().is_some_and(|b| {
+                            b.db.lock().is_ok_and(|conn| {
+                                repositories::corp_grant_generation(&conn, pilot).ok()
+                                    == Some(grant)
+                            })
+                        })
+                    {
+                        self.state
+                            .session
+                            .revoke_queue(pilot, self.state.active_character_id);
+                        self.state.session.queue_denied.insert(pilot);
+                        self.reload_session_ledger();
+                    }
+                }
                 BackendMsg::TrainingCompared { ticket, mut pilots } => {
                     for (id, pilot) in &mut pilots {
                         if self.state.source_current(*id, Source::Skills) {
@@ -4176,6 +4234,7 @@ impl MimirApp {
         // refresh or stale market fetch into live mode.
         let mut demo_mode_changed = false;
         if self.state.demo != self.last_demo_mode {
+            self.state.session = Default::default();
             demo_mode_changed = true;
             self.clear_map_caches();
             // Atomic mode transition: cached ESI bodies never cross it.
@@ -4324,13 +4383,6 @@ impl MimirApp {
                         if let Ok(snapshot) = read_snapshot(&conn) {
                             show_installed_sde(&mut self.state, snapshot);
                         }
-                        if should_spawn_sde_sync(
-                            self.state.demo,
-                            &self.state.sde_base_url,
-                            self.state.sde_sync_in_flight,
-                        ) {
-                            self.state.sde_sync_requested = true;
-                        }
                         match repositories::list_characters(&conn) {
                             Ok(rows) => {
                                 tracing::info!(
@@ -4349,6 +4401,11 @@ impl MimirApp {
                                     c.is_active = Some(c.character_id) == active;
                                 }
                                 if let Some(active_id) = active {
+                                    self.state.sde_sync_requested = should_spawn_sde_sync(
+                                        self.state.demo,
+                                        &self.state.sde_base_url,
+                                        self.state.sde_sync_in_flight,
+                                    );
                                     load_cached_state(&conn, &self.sde, &mut self.state, active_id);
                                     for id in self
                                         .state
@@ -4450,6 +4507,7 @@ impl MimirApp {
             self.drain_skill_plan_action(action);
         }
         self.drain_coverage();
+        self.drain_session();
         self.drain_fit_training();
         self.drain_basket();
         self.drain_variants();
@@ -4475,6 +4533,9 @@ impl MimirApp {
             };
             self.state
                 .apply_station_action(action, &self.resolver, conn.as_deref());
+            if !self.state.session.saved.is_empty() {
+                self.state.session.action = Some(super::session::Action::List);
+            }
             self.tx.request_repaint();
         }
         self.drain_pantry_advisor_requests();
@@ -6585,7 +6646,8 @@ impl MimirApp {
         // loop; the prior snapshot keeps rendering.
         let now = self.state.now_utc().timestamp();
         if self.state.demo
-            || (self.state.characters.is_empty() && self.state.view == View::Dashboard)
+            || (self.state.characters.is_empty()
+                && (self.state.view == View::Dashboard || self.state.session.open))
             || self.campaigns_fetch_in_flight
             || !crate::campaigns::campaigns_fetch_due(
                 self.state
@@ -6940,11 +7002,15 @@ impl MimirApp {
         let esi = backends.esi.clone();
         let db = backends.db.clone();
         let tx = self.tx.clone();
-        tracing::info!(
-            "[ESI] refresh started character_id={} generation={}",
-            id,
-            generation
-        );
+        let Some(grant) = db
+            .lock()
+            .ok()
+            .and_then(|conn| repositories::corp_grant_generation(&conn, id).ok())
+        else {
+            tracing::warn!("[ESI] unable to check refresh permissions");
+            return;
+        };
+        tracing::info!("[ESI] character refresh started");
         runtime.spawn(async move {
             let result = async {
                 let info = endpoints::get_character(&esi, id).await?;
@@ -6952,12 +7018,15 @@ impl MimirApp {
                     // Queue access is distinct from read_skills. On explicit
                     // refusal remove the cached deadlines even if the rest of
                     // this refresh never completes.
-                    if corp_authority::is_capability_denial(err) {
+                    if session::denied(err) {
                         if let Ok(conn) = db.lock() {
-                            if super::deadlines::queue_refused(&conn, id).is_err() {
-                                tracing::warn!("[UI] could not clear refused queue");
+                            match super::deadlines::queue_refused(&conn, id, grant) {
+                                Ok(false) => return,
+                                Err(_) => tracing::warn!("[UI] could not clear refused queue"),
+                                Ok(true) => {}
                             }
                         }
+                        tx.send(BackendMsg::QueueRefused { pilot: id, generation, grant });
                     }
                 })?;
                 let wallet = WalletData {
@@ -7131,6 +7200,10 @@ impl MimirApp {
                     // cached skills/wallet offline (load_cached_state), unless
                     // the character was deleted while the refresh was in flight.
                     if let Ok(conn) = db.lock() {
+                        if repositories::corp_grant_generation(&conn, id).ok() != Some(grant) {
+                            tracing::debug!("[ESI] discarded refresh after access changed");
+                            return;
+                        }
                         let existing_active = match repositories::get_character(&conn, id) {
                             Ok(Some(row)) => Some(row.is_active),
                             Ok(None) => None,
@@ -7244,10 +7317,11 @@ impl MimirApp {
                         fittings_list,
                     });
                 }
-                Err(_) => {
+                Err(error) => {
                     tx.send(BackendMsg::RefreshFailed {
                         generation,
                         character_id: id,
+                        permission_denied: session::denied(&error),
                         message: "Some character information is unavailable.".into(),
                     });
                 }
@@ -7256,6 +7330,10 @@ impl MimirApp {
     }
 
     fn start_login(&mut self) {
+        self.login_with_scopes(None);
+    }
+
+    fn login_with_scopes(&mut self, scopes: Option<&str>) {
         if self.state.demo {
             // Demo mode is fully local: no browser flow and zero
             // verification (JWKS) network calls.
@@ -7284,7 +7362,10 @@ impl MimirApp {
                 "Sign-in unavailable: token verification not wired.".to_string();
             return;
         };
-        let request = match oauth::create_authorization_request() {
+        let request = match scopes.map_or_else(
+            oauth::create_authorization_request,
+            oauth::create_authorization_request_with_scopes,
+        ) {
             Ok(r) => r,
             Err(e) => {
                 self.state.auth = AuthState::Error;
@@ -7451,10 +7532,17 @@ impl MimirApp {
                     .iter()
                     .any(|scope| set.contains(&scope.as_str()))
             };
-            self.state
-                .coverage
-                .recovering
-                .is_some_and(|(owner, _)| owner == request.character_id)
+            (self
+                .state
+                .session
+                .queue_denied
+                .contains(&request.character_id)
+                && overlaps(&[super::session::QUEUE_SCOPE]))
+                || self
+                    .state
+                    .coverage
+                    .recovering
+                    .is_some_and(|(owner, _)| owner == request.character_id)
                 || (overlaps(EveConfig::ASSETS_SCOPES) && self.state.assets_needs_reauthorize)
                 || (overlaps(EveConfig::CHARACTER_DETAIL_SCOPES)
                     && matches!(&self.state.character_details, LoadState::Ready(d) if d.needs_detail_stepup()))
@@ -7857,6 +7945,7 @@ impl MimirApp {
             }
         }
         self.state.remove_character(character_id);
+        self.reload_session_ledger();
         self.tx.request_repaint();
     }
 
@@ -7876,6 +7965,7 @@ impl MimirApp {
             }
         }
         self.state.remove_character(character_id);
+        self.reload_session_ledger();
         self.tx.request_repaint();
     }
 
@@ -8013,6 +8103,10 @@ impl MimirApp {
     }
 
     fn needs_tick(&self) -> bool {
+        if !self.state.demo && self.state.session.open && !self.state.session.goal.pilots.is_empty()
+        {
+            return true;
+        }
         if !self.state.demo && self.state.basket.snapshot.is_some() {
             return true;
         }
@@ -8058,6 +8152,7 @@ impl MimirApp {
 
     fn has_pending_work(&self) -> bool {
         !self.state.portrait_requests.is_empty()
+            || self.state.session.action.is_some()
             || self.state.coverage.action.is_some()
             || self.state.refresh_requested
             || self.state.retry_requested

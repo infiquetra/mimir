@@ -31,6 +31,14 @@
 
 ## 2026-12-13
 
+### A saved comparison can outlive its reservation number (#688)
+
+**Evidence.** The restart test in `src/app/shell/session/tests.rs:128` changes the recommendation from Sol to Vale after training finishes and a hull moves. The rollback and plan replacement test in `src/storage/session/tests.rs:123` interrupts a save, edits a station plan, then deletes the old goal.
+
+**Mechanism.** Pantry replaces the plan when reconciling it. Its number can recur. A composite foreign key with `ON DELETE SET NULL` detaches the old claim before that number can be reused. Saving a new claim and its comparison in one immediate transaction prevents orphan reservations. Losing a participating pilot invalidates the entire comparison and releases its attached claim.
+
+**Generalizable rule.** Store the link to a mutable resource separately from historical evidence. On replacement, detach the link before the identifier can be reused.
+
 ### Keep loopback feed fixtures separate from discovery traffic (#698)
 
 **Evidence.** Both Wanderer and EVE-Scout mocks received an unexpected

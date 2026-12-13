@@ -9,6 +9,8 @@ use crate::pantry::indexer::PantryItem;
 
 use super::repositories::{self, CharacterSkillRow};
 
+pub const QUEUE_SCOPE: &str = "esi-skills.read_skillqueue.v1";
+
 #[derive(Clone, Copy, Eq, PartialEq, Debug, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum Source {
     Skills,
@@ -276,10 +278,10 @@ pub(super) fn purge_lost_scopes(
     previous: &str,
     current: &str,
 ) -> AppResult<()> {
-    let queue = "esi-skills.read_skillqueue.v1";
-    if previous.split_whitespace().any(|s| s == queue)
-        && !current.split_whitespace().any(|s| s == queue)
+    if previous.split_whitespace().any(|s| s == QUEUE_SCOPE)
+        && !current.split_whitespace().any(|s| s == QUEUE_SCOPE)
     {
+        super::session::forget_selected(tx, owner)?;
         tx.execute("DELETE FROM skill_queue WHERE character_id=?1", [owner])?;
     }
     for source in [Source::Skills, Source::Assets, Source::Jobs] {
@@ -300,6 +302,9 @@ pub(super) fn purge_lost_scopes(
 }
 
 fn clear_legacy_snapshot(tx: &Transaction<'_>, owner: i64, source: Source) -> AppResult<()> {
+    if matches!(source, Source::Assets | Source::Skills) {
+        super::session::forget_selected(tx, owner)?;
+    }
     let tables: &[&str] = match source {
         Source::Assets => &["character_assets", "pantry_observations"],
         Source::Skills => &["character_skills", "skill_queue"],

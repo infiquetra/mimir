@@ -543,6 +543,10 @@ pub fn show(
     hull_catalogues: Option<(&FittingTypes, &DogmaCatalogue)>,
 ) {
     ui.spacing_mut().item_spacing.y = 3.0;
+    if state.session.open {
+        super::session::show(ui, state, sde, resolver, hull_catalogues);
+        return;
+    }
     if !state.deadlines.pilots.is_empty() || state.deadlines.open {
         super::deadlines::toggle(ui, state);
         if state.deadlines.open {
@@ -555,6 +559,9 @@ pub fn show(
     }
     if state.characters.is_empty() {
         welcome(ui, state);
+        if !state.demo && ui.button("Plan tonight · paste a fit offline").clicked() {
+            state.session.open();
+        }
         if state.campaigns.snapshot.is_some() || state.campaigns.last_error.is_some() {
             widgets::card(ui, |ui| super::campaigns::show_compact(ui, state, resolver));
         }
@@ -639,6 +646,9 @@ pub fn show(
     }
 
     state.retry_requested |= actions.retry;
+    if actions.session {
+        state.session.open();
+    }
     if let Some(id) = switch_character {
         state.set_active_character(id);
     }
@@ -650,6 +660,7 @@ pub fn show(
 
 #[derive(Default)]
 struct DashboardActions {
+    session: bool,
     open: Option<View>,
     retry: bool,
 }
@@ -1293,7 +1304,10 @@ fn show_operations(
     now: chrono::DateTime<Utc>,
     actions: &mut DashboardActions,
 ) {
-    widgets::section_title(ui, "Active operations & mining");
+    ui.horizontal_wrapped(|ui| {
+        widgets::section_title(ui, "Active operations & mining");
+        actions.session |= ui.button("Plan tonight").clicked();
+    });
     let operations = operations_snapshot(state, now);
     let rows = [
         (

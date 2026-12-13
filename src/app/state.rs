@@ -1191,6 +1191,7 @@ pub struct AppState {
     pub offline: bool,
     pub coverage: super::coverage::Coverage,
     pub deadlines: super::deadlines::Digest,
+    pub session: super::session::Planner,
     pub dashboard: LoadState<CharacterPublicInfo>,
     pub character_detail: LoadState<CharacterPublicInfo>,
     pub skills: LoadState<SkillsData>,
@@ -1812,6 +1813,7 @@ impl AppState {
         tracing::info!("[CHAR] selected active pilot");
         self.active_character_id = Some(character_id);
         if previous != Some(character_id) {
+            self.session = Default::default();
             self.basket.reset_pilot();
             self.coverage.cancel();
             self.clear_private_drafts();
@@ -2067,6 +2069,7 @@ impl AppState {
     /// removed one was active. Persistence/token cleanup is the
     /// integrator's job via `delete_requested_id`.
     pub fn remove_character(&mut self, character_id: i64) {
+        self.session = Default::default();
         self.deadlines.forget(character_id);
         if self.active_character_id == Some(character_id) {
             self.basket.reset_pilot();
@@ -2495,6 +2498,7 @@ impl AppState {
     /// character-independent static reference data (`exploration`,
     /// `skill_catalogue_type_ids`).
     pub fn reset_for_mode_switch(&mut self) {
+        self.session = Default::default();
         self.deadlines = Default::default();
         self.basket = Default::default();
         self.coverage = Default::default();
