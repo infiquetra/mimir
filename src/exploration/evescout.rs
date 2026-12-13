@@ -224,6 +224,13 @@ pub fn snapshot_edges(snapshot: &EveScoutSnapshot, now: i64, use_stale: bool) ->
                 None
             };
             edges.push(RouterEdge {
+                shared_limit: None,
+                observed_at: Some(conn.reported_at),
+                signature: if from == conn.hub_system_id {
+                    conn.hub_signature.clone()
+                } else {
+                    conn.far_signature.clone()
+                },
                 public_key: Some(conn.record_key.clone()),
                 from_id: from,
                 to_id: to,

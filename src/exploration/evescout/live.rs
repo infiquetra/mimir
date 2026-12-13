@@ -49,7 +49,16 @@ pub(crate) async fn fetch_test(url: &str, now: i64) -> Result<EveScoutSnapshot, 
 }
 
 async fn request(url: Url, test_time: Option<i64>) -> Result<EveScoutSnapshot, FeedError> {
-    let client = Client::builder()
+    let builder = Client::builder();
+    #[cfg(test)]
+    let builder = if test_time.is_some() {
+        builder.local_address(std::net::IpAddr::V4(
+            crate::exploration::feed_fixture::CLIENT,
+        ))
+    } else {
+        builder
+    };
+    let client = builder
         .no_proxy()
         .https_only(test_time.is_none())
         .redirect(redirect::Policy::none())

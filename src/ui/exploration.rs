@@ -948,8 +948,8 @@ fn show_subway_strip(ui: &mut egui::Ui, state: &AppState, reference: &Exploratio
     let t = super::tokens::TOKENS;
     let now = state.now_utc().timestamp();
     let snapshot_edges = state.public_edges(now);
-    let (nodes, connectors) =
-        ordered_chain(state.active_chain_edges(), &snapshot_edges, reference, now);
+    let chain = state.charted_edges(now, &snapshot_edges);
+    let (nodes, connectors) = ordered_chain(&chain, &snapshot_edges, reference, now);
     widgets::card(ui, |ui| {
         ui.label(
             egui::RichText::new("Wormhole subway chain")
@@ -1350,6 +1350,7 @@ pub(super) fn gate_route(
     let tokens = &super::tokens::TOKENS;
     widgets::card(ui, |ui| {
         super::scout::show(ui, state, graph);
+        super::chain::show(ui, state, graph);
         let mut changed = false;
         let mut find = false;
         ui.horizontal_wrapped(|ui| {
@@ -1448,6 +1449,7 @@ pub(super) fn gate_route(
             ui.colored_label(tokens.warning, message);
         }
         super::scout::route_summary(ui, state);
+        super::chain::comparison(ui, state, graph);
         if let Some(route) = &state.exploration_route_result {
             let Some(names) = route.ordered_names(graph) else {
                 ui.colored_label(
@@ -1481,6 +1483,7 @@ pub(super) fn gate_route(
                             let via = match &step.via {
                                 None => "Origin",
                                 Some(RouteVia::Gate) => "Stargate",
+                                Some(RouteVia::SharedWormhole) => "Wanderer · Confirm in game",
                                 Some(RouteVia::PublicWormhole) => "EVE-Scout · Confirm in game",
                                 Some(RouteVia::Wormhole { .. }) => "Wormhole",
                             };

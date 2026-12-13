@@ -84,6 +84,11 @@ impl SystemNode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouterEdge {
+    pub observed_at: Option<i64>,
+    pub signature: Option<String>,
+    /// Present only on Wanderer reports. Provider hull bands constrain
+    /// routing independently of the catalogue mass used by rolling math.
+    pub shared_limit: Option<ShipClass>,
     /// Present only for an EVE-Scout edge. Parallel notebook links
     /// between the same systems must never inherit public attribution.
     pub public_key: Option<String>,
@@ -105,6 +110,9 @@ pub struct RouterEdge {
 impl RouterEdge {
     pub fn stargate(from_id: i64, to_id: i64) -> Self {
         Self {
+            observed_at: None,
+            signature: None,
+            shared_limit: None,
             public_key: None,
             eligible_until: None,
             from_id,
@@ -125,6 +133,9 @@ impl RouterEdge {
         expires_at: Option<i64>,
     ) -> Self {
         Self {
+            observed_at: None,
+            signature: None,
+            shared_limit: None,
             public_key: None,
             eligible_until: None,
             from_id,
@@ -220,6 +231,12 @@ pub fn edge_traversable(edge: &RouterEdge, ship: Option<ShipClass>, now: i64) ->
     }
     if edge.kind == EdgeKind::Wormhole {
         if let Some(ship) = ship {
+            if edge
+                .shared_limit
+                .is_some_and(|max| ship.mass_kg() > max.mass_kg())
+            {
+                return false;
+            }
             match edge.effective_max_jump_mass_kg() {
                 // Unknown mass never guessed traversable for
                 // mass-limited (ship-specified) queries.
@@ -299,6 +316,7 @@ pub enum RouteVia {
     Gate,
     Wormhole { code: Option<String> },
     PublicWormhole,
+    SharedWormhole,
 }
 
 /// One ordered route step: the entered system plus how it
@@ -311,6 +329,8 @@ pub struct RouteStep {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Route {
+    /// Same filters, local and public reports with Wanderer disabled.
+    pub without_shared: Option<Vec<i64>>,
     pub public_keys: Vec<String>,
     pub gate_jumps: Option<u32>,
     pub system_ids: Vec<i64>,
@@ -385,6 +405,7 @@ pub fn find_route_with_threats(
     );
     if origin == destination && nodes.iter().any(|n| n.system_id == origin) {
         return Some(Route {
+            without_shared: None,
             public_keys: Vec::new(),
             gate_jumps: None,
             system_ids: vec![origin],
@@ -460,6 +481,7 @@ pub fn find_route_with_threats(
             for (system_id, edge) in chain {
                 let via = match edge.kind {
                     EdgeKind::Stargate => RouteVia::Gate,
+                    EdgeKind::Wormhole if edge.shared_limit.is_some() => RouteVia::SharedWormhole,
                     EdgeKind::Wormhole if edge.public_key.is_some() => {
                         public_keys.extend(edge.public_key);
                         RouteVia::PublicWormhole
@@ -474,6 +496,7 @@ pub fn find_route_with_threats(
                 });
             }
             return Some(Route {
+                without_shared: None,
                 public_keys,
                 gate_jumps: None,
                 system_ids: cost.path.clone(),

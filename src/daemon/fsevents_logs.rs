@@ -32,6 +32,9 @@ use super::utf16_chatlog::{
     decode_utf16le, decode_utf16le_bom, parse_chatlog_header, parse_chatlog_line, ChatlogHeader,
 };
 
+mod jump_guard;
+pub use jump_guard::{JumpGuard, JumpVerdict};
+
 /// Bytes read from the start of a pre-existing file to learn its
 /// `Listener:` / `Channel Name:` header; the body is never read.
 pub const HEADER_WINDOW_BYTES: usize = 4 * 1024;

@@ -510,14 +510,14 @@ fn wormhole_strip(ui: &mut egui::Ui, state: &AppState) {
                 && reference.system_by_id(edge.to_id).is_some()
         };
         // An unresolved endpoint must not make its neighbors look connected.
-        let local: Vec<_> = state
-            .active_chain_edges()
+        let public: Vec<_> = state
+            .public_edges(now)
             .iter()
             .filter(in_reference)
             .cloned()
             .collect();
-        let public: Vec<_> = state
-            .public_edges(now)
+        let local: Vec<_> = state
+            .charted_edges(now, &public)
             .iter()
             .filter(in_reference)
             .cloned()
