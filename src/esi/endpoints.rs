@@ -1454,13 +1454,16 @@ mod tests {
 
     #[tokio::test]
     async fn local_fit_variants_dynamic_item_fetch_is_public_and_cache_survives_reopen() {
-        let (base, request) = one_shot_server(200, DYNAMIC_ITEM_FIXTURE).await;
         let directory = tempfile::tempdir().expect("temporary directory");
         let path = directory.path().join("dynamic-item-cache.db");
         let db = Arc::new(Mutex::new(
             crate::storage::db::open_db(&path).expect("open cache"),
         ));
-        let (client, _tokens) = client_with_fresh_tokens(base);
+        let store = Arc::new(TokenStore::file_only(directory.path().join("tokens.json")));
+        let (base, request) = one_shot_server(200, DYNAMIC_ITEM_FIXTURE).await;
+        let client = EsiClient::with_base_url(base)
+            .expect("client")
+            .with_token_store(store);
         let fetched = resolve_dynamic_item(Arc::new(client), db, 47700, 1044000000023, false)
             .await
             .expect("fetch rolled item");
