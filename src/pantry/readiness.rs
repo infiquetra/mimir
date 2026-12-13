@@ -54,7 +54,7 @@ pub struct FitReadiness {
 /// name must be a real resolved type name.
 fn is_multibuy_line(missing: &MissingItem) -> bool {
     missing.quantity > 0
-        && !missing.type_name.trim().is_empty()
+        && crate::daemon::shopping::safe_multibuy_name(&missing.type_name)
         && missing.type_name != UNKNOWN_ITEM_NAME
 }
 
@@ -272,6 +272,20 @@ mod tests {
         assert_eq!(readiness.missing_for_next_copy[0].type_id, 100);
         assert_eq!(readiness.missing_for_next_copy[0].quantity, 2);
         assert_eq!(readiness.multibuy_block, "Gyrostabilizer x2");
+    }
+
+    #[test]
+    fn shopping_interchange_pantry_never_copies_active_or_multiline_names() {
+        let readiness = compute_readiness(
+            &[
+                req(1, "\t=unsafe", 4),
+                req(2, "A\nRifter x1", 1),
+                req(3, "Tritanium", 9),
+            ],
+            &avail(&[]),
+        );
+        assert_eq!(readiness.unresolved_missing_count, 2);
+        assert_eq!(readiness.multibuy_block, "Tritanium x9");
     }
 
     #[test]

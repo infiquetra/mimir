@@ -48,6 +48,31 @@ fn age_label(now_unix: i64, at_unix: i64) -> String {
 
 pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
     ui.heading("Intel");
+    if !state.demo {
+        ui.horizontal_wrapped(|ui| {
+            let paste = ui.button("Compare Local pilots");
+            if paste.clicked() {
+                paste.request_focus();
+            }
+            if paste.has_focus() {
+                state.text_input_focused = true;
+                ui.label("Paste a pilot list here with Ctrl/Cmd+V.");
+                // Consume only a paste directed to this focused control. No
+                // background reads or raw-name drafts in the Intel feed.
+                let pasted = ui.input_mut(|input| {
+                    let index = input
+                        .events
+                        .iter()
+                        .position(|e| matches!(e, egui::Event::Paste(_)))?;
+                    Some(input.events.remove(index))
+                });
+                if let Some(egui::Event::Paste(text)) = pasted {
+                    state.paste_local(&text);
+                    paste.surrender_focus();
+                }
+            }
+        });
+    }
     let now_unix = state.now_utc().timestamp();
     let feed = state.intel.feed(now_unix);
     let threats = state.intel.threat_map(now_unix);

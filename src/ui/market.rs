@@ -7,6 +7,9 @@
 
 use std::cmp::Ordering;
 
+mod shopping;
+pub use shopping::show_shopping;
+
 use super::portraits::{
     ensure_type_icon_requested, show_type_icon, PortraitImageCache, MARKET_TYPE_ICON_PX,
 };
@@ -699,14 +702,25 @@ pub fn show(
     state: &mut AppState,
     resolver: &NameResolver,
     cache: &mut PortraitImageCache,
+    types: Option<&crate::names::FittingTypes>,
 ) {
-    ui.heading("Market");
+    ui.horizontal(|ui| {
+        ui.heading("Market");
+        ui.toggle_value(&mut state.shopping.open, "Shopping list");
+    });
     widgets::mode_notice(ui, state.demo, state.offline);
     // Freed textures for no-longer-known types go first, mirroring
     // Characters and Dashboard: without this the market icon
     // texture is never pruned and a stale texture could linger past
     // a character switch or a selection change.
     cache.prune(state);
+    if state.shopping.open {
+        if let Some(types) = types {
+            show_shopping(ui, state, resolver, types);
+        } else {
+            ui.label("Inventory catalogue unavailable.");
+        }
+    }
     show_picker(ui, state, resolver);
 
     if let Some(type_id) = state.market_selected_type_id {
@@ -1079,7 +1093,7 @@ mod tests {
 
         let mut full_output = ctx.run_ui(egui::RawInput::default(), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                show(ui, &mut state, &resolver, &mut cache);
+                show(ui, &mut state, &resolver, &mut cache, None);
             });
         });
         full_output.textures_delta.clear();
@@ -1095,7 +1109,7 @@ mod tests {
         // A second frame queues nothing new (already Loading).
         let mut full_output = ctx.run_ui(egui::RawInput::default(), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                show(ui, &mut state, &resolver, &mut cache);
+                show(ui, &mut state, &resolver, &mut cache, None);
             });
         });
         full_output.textures_delta.clear();
@@ -1106,7 +1120,7 @@ mod tests {
         assert_eq!(unselected.market_selected_type_id, None);
         let mut full_output = ctx.run_ui(egui::RawInput::default(), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                show(ui, &mut unselected, &resolver, &mut cache);
+                show(ui, &mut unselected, &resolver, &mut cache, None);
             });
         });
         full_output.textures_delta.clear();

@@ -353,7 +353,7 @@ fn ensure_pantry_cache(state: &mut AppState, resolver: &NameResolver) {
     );
 }
 
-fn readiness_panel(ui: &mut egui::Ui, state: &AppState, resolver: &NameResolver) {
+fn readiness_panel(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResolver) {
     let LoadState::Ready(fittings_data) = &state.fittings else {
         return;
     };
@@ -371,6 +371,7 @@ fn readiness_panel(ui: &mut egui::Ui, state: &AppState, resolver: &NameResolver)
     // Cached available-stock totals (fitted gear and ship bays
     // excluded at cache build) — never a per-frame aggregate.
     let readiness = compute_readiness(&requirements, &state.pantry_cache.available_by_type);
+    let mut review = false;
     widgets::card(ui, |ui| {
         widgets::section_title(ui, "Fit readiness");
         ui.horizontal(|ui| {
@@ -451,15 +452,34 @@ fn readiness_panel(ui: &mut egui::Ui, state: &AppState, resolver: &NameResolver)
                     |ui| {
                         ui.set_max_width(320.0);
                         ui.label(widgets::numeric_text(&readiness.multibuy_block));
+                        review = ui
+                            .add_enabled(
+                                state.shopping.draft.is_empty(),
+                                egui::Button::new("Review shortage in Market"),
+                            )
+                            .on_disabled_hover_text(
+                                "Clear your current shopping draft in Market first.",
+                            )
+                            .clicked();
                     },
                 );
                 if ui.button("Copy Multibuy block").clicked() {
-                    tracing::info!("[PANTRY] copied Multibuy block for fit readiness");
+                    tracing::info!("[MARKET] copied Multibuy block for fit readiness");
                     ui.ctx().copy_text(readiness.multibuy_block.clone());
                 }
             });
         }
     });
+    if review {
+        state.shopping.clear_draft();
+        state.shopping.format = crate::daemon::shopping::TableFormat::Multibuy;
+        state.shopping.draft = readiness.multibuy_block;
+        // Fit readiness already subtracted accessible cross-character stock.
+        state.shopping.already_shortage = true;
+        state.shopping.open = true;
+        state.switch_view(View::Market);
+        tracing::debug!("[MARKET] opened Pantry shortage for review");
+    }
 }
 
 /// AI Pantry Advisor surface (#644) in the Pantry rail.

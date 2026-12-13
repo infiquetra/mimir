@@ -1207,6 +1207,7 @@ pub struct AppState {
     pub structures_needs_reauthorize: bool,
     pub character_details: LoadState<CharacterDetailData>,
     pub market: LoadState<MarketData>,
+    pub shopping: super::shopping::ShoppingState,
     pub industry: LoadState<IndustryData>,
     pub planetary: LoadState<PlanetaryData>,
     pub fittings: LoadState<FittingsData>,
@@ -1605,6 +1606,9 @@ pub struct AppState {
     /// has no such flag: it stays session-only and defaults off.
     pub daemon_logs_enabled_persist_requested: bool,
     pub clipboard_opt_in: bool,
+    pub clipboard_shortcut: super::triage::ClipboardShortcut,
+    pub shortcut_unavailable: bool,
+    pub triage: super::triage::TriageState,
     pub eve_logs_dir: String,
     pub eve_logs_dir_persist_requested: bool,
     pub daemon_status: String,
@@ -1772,6 +1776,7 @@ impl AppState {
         };
         tracing::info!("[MARKET] selected region name={}", name);
         self.market_region_id = region_id;
+        self.shopping.change_region(region_id);
         self.clear_market_lookup();
         self.market_generation = self.market_generation.wrapping_add(1);
         if self.market_selected_type_id.is_some() {
@@ -1796,6 +1801,7 @@ impl AppState {
         tracing::info!("[CHAR] set active character_id={}", character_id);
         self.active_character_id = Some(character_id);
         if previous != Some(character_id) {
+            self.clear_private_drafts();
             self.active_character_generation = self.active_character_generation.wrapping_add(1);
             self.fit_training = None;
             self.training_import = None;
@@ -2052,6 +2058,7 @@ impl AppState {
     /// removed one was active. Persistence/token cleanup is the
     /// integrator's job via `delete_requested_id`.
     pub fn remove_character(&mut self, character_id: i64) {
+        self.clear_private_drafts();
         tracing::info!("[CHAR] remove character_id={}", character_id);
         self.characters.retain(|c| c.character_id != character_id);
         self.fit_training = None;
@@ -2427,6 +2434,7 @@ impl AppState {
     /// character-independent static reference data (`exploration`,
     /// `skill_catalogue_type_ids`).
     pub fn reset_for_mode_switch(&mut self) {
+        self.clear_private_drafts();
         tracing::debug!("[DEMO] reset_for_mode_switch");
         self.fit_training = None;
         self.training_import = None;

@@ -12,6 +12,7 @@
 
 pub mod ai;
 pub mod app;
+pub mod audio;
 pub mod auth;
 pub mod campaigns;
 pub mod combat_aar;
@@ -23,9 +24,11 @@ pub mod error;
 pub mod esi;
 pub mod exploration;
 pub mod fitting;
+pub mod hud;
 pub mod industry_dag;
 pub mod invention_calculator;
 pub mod mining;
+pub mod multibox;
 pub mod names;
 pub mod pantry;
 pub mod portraits;
