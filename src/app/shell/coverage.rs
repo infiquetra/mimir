@@ -283,6 +283,12 @@ fn present(state: &mut AppState, r: Record, payload: Option<Payload>, revision: 
     let active = state.active_character_id == Some(owner);
     let blocked = denied(r.status);
     let source = r.source;
+    if blocked
+        && matches!(source, Source::Jobs | Source::Skills)
+        && state.deadlines.pilots.contains_key(&owner)
+    {
+        state.deadlines.invalidate();
+    }
     let observed = r
         .observed_at
         .and_then(|s| chrono::DateTime::from_timestamp(s, 0));
@@ -485,6 +491,14 @@ pub(super) fn restore(db: &Connection, state: &mut AppState, owner: i64) {
 
 pub(super) fn allow_queue(conn: &Connection, id: i64) -> bool {
     granted(conn, id, Source::Skills)
+        && repositories::get_token_meta(conn, id)
+            .ok()
+            .flatten()
+            .is_some_and(|meta| {
+                meta.scopes
+                    .split_whitespace()
+                    .any(|s| s == "esi-skills.read_skillqueue.v1")
+            })
         && store::list(conn, id).is_ok_and(|records| {
             !records
                 .iter()
@@ -494,6 +508,7 @@ pub(super) fn allow_queue(conn: &Connection, id: i64) -> bool {
 
 impl MimirApp {
     pub(super) fn renew_coverage(&mut self, id: i64) {
+        self.state.deadlines.invalidate();
         self.state.coverage.forget(id);
         self.refresh_generation.remove(&id);
         self.state.fit_training = None;

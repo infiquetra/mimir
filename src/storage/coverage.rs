@@ -276,6 +276,12 @@ pub(super) fn purge_lost_scopes(
     previous: &str,
     current: &str,
 ) -> AppResult<()> {
+    let queue = "esi-skills.read_skillqueue.v1";
+    if previous.split_whitespace().any(|s| s == queue)
+        && !current.split_whitespace().any(|s| s == queue)
+    {
+        tx.execute("DELETE FROM skill_queue WHERE character_id=?1", [owner])?;
+    }
     for source in [Source::Skills, Source::Assets, Source::Jobs] {
         let Some(scope) = source.scope() else {
             continue;

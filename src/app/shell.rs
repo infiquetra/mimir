@@ -1889,8 +1889,7 @@ impl MimirApp {
                             if let Some(active_id) = active {
                                 if !had_explicit_active {
                                     tracing::info!(
-                                        "[CHAR] defaulting active character on live startup character_id={}",
-                                        active_id
+                                        "[CHAR] defaulting active pilot on live startup"
                                     );
                                     let _ = repositories::set_active_character(&conn, active_id);
                                 }
@@ -2990,9 +2989,7 @@ impl MimirApp {
                         existing.corporation_id = info.corporation_id;
                         existing.alliance_id = info.alliance_id;
                         tracing::debug!(
-                            "[CHAR] updated roster corp/alliance character_id={} corp_id={} has_alliance={}",
-                            character_id,
-                            info.corporation_id,
+                            "[CHAR] updated roster affiliation has_alliance={}",
                             info.alliance_id.is_some()
                         );
                         true
@@ -3032,10 +3029,7 @@ impl MimirApp {
                             },
                         );
                     } else {
-                        tracing::warn!(
-                            "[CHAR] ignoring summary for removed character_id={}",
-                            character_id
-                        );
+                        tracing::warn!("[CHAR] ignoring summary for removed pilot");
                     }
                     if self.state.active_character_id != Some(character_id) {
                         // Refresh started for a character the user switched
@@ -6889,7 +6883,18 @@ impl MimirApp {
         runtime.spawn(async move {
             let result = async {
                 let info = endpoints::get_character(&esi, id).await?;
-                let queue = endpoints::get_skill_queue(&esi, id).await?;
+                let queue = endpoints::get_skill_queue(&esi, id).await.inspect_err(|err| {
+                    // Queue access is distinct from read_skills. On explicit
+                    // refusal remove the cached deadlines even if the rest of
+                    // this refresh never completes.
+                    if corp_authority::is_capability_denial(err) {
+                        if let Ok(conn) = db.lock() {
+                            if super::deadlines::queue_refused(&conn, id).is_err() {
+                                tracing::warn!("[UI] could not clear refused queue");
+                            }
+                        }
+                    }
+                })?;
                 let wallet = WalletData {
                     balance: endpoints::get_wallet_balance(&esi, id).await?,
                     journal: endpoints::get_wallet_journal(&esi, id).await?,
@@ -6902,11 +6907,10 @@ impl MimirApp {
                 // `?`): a section failure degrades only that section and
                 // never fails the character/skills/wallet/assets refresh.
                 // SectionError messages render verbatim in section
-                // panels, so they are fixed wording here; full error
-                // detail stays in the [CHAR] warn logs above each.
+                // panels. Log only the section and permission status.
                 let attributes = endpoints::get_attributes(&esi, id).await.map_err(|e| {
                     let needs_reauthorize = endpoints::needs_reauthorize(&e);
-                    tracing::warn!("[CHAR] character detail section failed character_id={} section=attributes needs_reauthorize={} error={}", id, needs_reauthorize, e);
+                    tracing::warn!(needs_reauthorize, "[CHAR] attributes request failed");
                     SectionError {
                         message: "attributes request failed".to_string(),
                         needs_reauthorize,
@@ -6914,7 +6918,7 @@ impl MimirApp {
                 });
                 let implants = endpoints::get_implants(&esi, id).await.map_err(|e| {
                     let needs_reauthorize = endpoints::needs_reauthorize(&e);
-                    tracing::warn!("[CHAR] character detail section failed character_id={} section=implants needs_reauthorize={} error={}", id, needs_reauthorize, e);
+                    tracing::warn!(needs_reauthorize, "[CHAR] implants request failed");
                     SectionError {
                         message: "implants request failed".to_string(),
                         needs_reauthorize,
@@ -6922,7 +6926,7 @@ impl MimirApp {
                 });
                 let clones = endpoints::get_clones(&esi, id).await.map_err(|e| {
                     let needs_reauthorize = endpoints::needs_reauthorize(&e);
-                    tracing::warn!("[CHAR] character detail section failed character_id={} section=clones needs_reauthorize={} error={}", id, needs_reauthorize, e);
+                    tracing::warn!(needs_reauthorize, "[CHAR] clones request failed");
                     SectionError {
                         message: "clones request failed".to_string(),
                         needs_reauthorize,
@@ -6930,7 +6934,7 @@ impl MimirApp {
                 });
                 let standings = endpoints::get_standings(&esi, id).await.map_err(|e| {
                     let needs_reauthorize = endpoints::needs_reauthorize(&e);
-                    tracing::warn!("[CHAR] character detail section failed character_id={} section=standings needs_reauthorize={} error={}", id, needs_reauthorize, e);
+                    tracing::warn!(needs_reauthorize, "[CHAR] standings request failed");
                     SectionError {
                         message: "standings request failed".to_string(),
                         needs_reauthorize,
@@ -6938,7 +6942,7 @@ impl MimirApp {
                 });
                 let location = endpoints::get_location(&esi, id).await.map_err(|e| {
                     let needs_reauthorize = endpoints::needs_reauthorize(&e);
-                    tracing::warn!("[CHAR] character detail section failed character_id={} section=location needs_reauthorize={} error={}", id, needs_reauthorize, e);
+                    tracing::warn!(needs_reauthorize, "[CHAR] location request failed");
                     SectionError {
                         message: "location request failed".to_string(),
                         needs_reauthorize,
@@ -6946,7 +6950,7 @@ impl MimirApp {
                 });
                 let ship = endpoints::get_ship(&esi, id).await.map_err(|e| {
                     let needs_reauthorize = endpoints::needs_reauthorize(&e);
-                    tracing::warn!("[CHAR] character detail section failed character_id={} section=ship needs_reauthorize={} error={}", id, needs_reauthorize, e);
+                    tracing::warn!(needs_reauthorize, "[CHAR] ship request failed");
                     SectionError {
                         message: "ship request failed".to_string(),
                         needs_reauthorize,
@@ -6954,7 +6958,7 @@ impl MimirApp {
                 });
                 let online = endpoints::get_online(&esi, id).await.map_err(|e| {
                     let needs_reauthorize = endpoints::needs_reauthorize(&e);
-                    tracing::warn!("[CHAR] character detail section failed character_id={} section=online needs_reauthorize={} error={}", id, needs_reauthorize, e);
+                    tracing::warn!(needs_reauthorize, "[CHAR] online request failed");
                     SectionError {
                         message: "online status request failed".to_string(),
                         needs_reauthorize,
@@ -6970,8 +6974,7 @@ impl MimirApp {
                     online,
                 };
                 tracing::info!(
-                    "[CHAR] character details ready character_id={} implants={} clones={} standings={}",
-                    id,
+                    "[CHAR] character details ready implants={} clones={} standings={}",
                     detail.implants.as_ref().map_or(0, Vec::len),
                     detail
                         .clones
@@ -8574,6 +8577,11 @@ impl MimirApp {
         self.demo_mode = self.state.demo;
         let catalogue_landed = self.poll_dogma_catalogue();
         let background_landed = self.drain_requests() || catalogue_landed;
+        self.state.update_deadlines(
+            self.backends.as_ref().map(|b| &b.db),
+            background_landed,
+            ctx,
+        );
         self.demo_mode = self.state.demo;
         // Deferred pop-outs repaint only on their own
         // events: wake each detached window explicitly

@@ -98,7 +98,7 @@ pub async fn get_character(
     client: &EsiClient,
     character_id: i64,
 ) -> AppResult<CharacterPublicInfo> {
-    tracing::debug!("[CHAR] GET /characters/{}/", character_id);
+    tracing::debug!("[CHAR] requesting pilot profile");
     client
         .public_get(&format!("/characters/{character_id}/"))
         .await
@@ -754,7 +754,7 @@ pub async fn set_autopilot_waypoint(
 }
 
 pub async fn get_location(client: &EsiClient, character_id: i64) -> AppResult<CharacterLocation> {
-    tracing::debug!("[CHAR] GET /characters/{}/location/", character_id);
+    tracing::debug!("[CHAR] requesting pilot location");
     client
         .auth_get(
             &format!("/characters/{character_id}/location/"),
@@ -764,28 +764,28 @@ pub async fn get_location(client: &EsiClient, character_id: i64) -> AppResult<Ch
 }
 
 pub async fn get_ship(client: &EsiClient, character_id: i64) -> AppResult<CharacterShip> {
-    tracing::debug!("[CHAR] GET /characters/{}/ship/", character_id);
+    tracing::debug!("[CHAR] requesting pilot ship");
     client
         .auth_get(&format!("/characters/{character_id}/ship/"), character_id)
         .await
 }
 
 pub async fn get_online(client: &EsiClient, character_id: i64) -> AppResult<CharacterOnline> {
-    tracing::debug!("[CHAR] GET /characters/{}/online/", character_id);
+    tracing::debug!("[CHAR] requesting pilot online");
     client
         .auth_get(&format!("/characters/{character_id}/online/"), character_id)
         .await
 }
 
 pub async fn get_clones(client: &EsiClient, character_id: i64) -> AppResult<CharacterClones> {
-    tracing::debug!("[CHAR] GET /characters/{}/clones/", character_id);
+    tracing::debug!("[CHAR] requesting pilot clones");
     client
         .auth_get(&format!("/characters/{character_id}/clones/"), character_id)
         .await
 }
 
 pub async fn get_implants(client: &EsiClient, character_id: i64) -> AppResult<Vec<i64>> {
-    tracing::debug!("[CHAR] GET /characters/{}/implants/", character_id);
+    tracing::debug!("[CHAR] requesting pilot implants");
     client
         .auth_get(
             &format!("/characters/{character_id}/implants/"),
@@ -795,7 +795,7 @@ pub async fn get_implants(client: &EsiClient, character_id: i64) -> AppResult<Ve
 }
 
 pub async fn get_standings(client: &EsiClient, character_id: i64) -> AppResult<Vec<Standing>> {
-    tracing::debug!("[CHAR] GET /characters/{}/standings/", character_id);
+    tracing::debug!("[CHAR] requesting pilot standings");
     client
         .auth_get(
             &format!("/characters/{character_id}/standings/"),
