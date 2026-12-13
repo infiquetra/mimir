@@ -165,12 +165,18 @@ impl BackendSender {
     }
 }
 
+mod basket;
 mod coverage;
 use crate::storage::coverage::Source;
 mod fit_training;
+mod scout;
 mod variants;
 
 enum BackendMsg {
+    BasketFetched {
+        ticket: Arc<()>,
+        snapshot: crate::industry_dag::make_vs_buy::basket::Snapshot,
+    },
     RollLoaded {
         ticket: Arc<()>,
         item: Option<crate::esi::models::DynamicItem>,
@@ -269,6 +275,13 @@ enum BackendMsg {
         signatures: Vec<crate::exploration::notebook::TrackedSignature>,
         signatures_system_id: Option<i64>,
         status: String,
+    },
+    ScoutFetched {
+        ticket: Arc<()>,
+        result: Result<
+            crate::exploration::evescout::EveScoutSnapshot,
+            crate::exploration::evescout::live::FeedError,
+        >,
     },
     /// Background route result (#646 repair).
     ExplorationRouteResult {
@@ -810,6 +823,7 @@ pub struct MimirApp {
     pub resolver: NameResolver,
     pub log_buffer: Arc<Mutex<Vec<String>>>,
     runtime: Option<tokio::runtime::Runtime>,
+    basket_client: Option<crate::esi::endpoints::basket::BasketClient>,
     backends: Option<Backends>,
     demo_bundle: Option<DemoBundle>,
     last_active_id: Option<i64>,
@@ -852,6 +866,7 @@ pub struct MimirApp {
     persisted_sde_base_url: Option<String>,
     persisted_eve_logs_dir: Option<String>,
     persisted_daemon_logs_enabled: Option<String>,
+    persisted_audio: crate::audio::AudioSettings,
     /// Live EVE log worker thread (card #655). `None` in demo mode,
     /// when log watching is disabled, or before the first start.
     /// Owns the watcher on its own thread; holds no DB lock.
@@ -864,7 +879,7 @@ pub struct MimirApp {
     /// the clipboard guard may poll (live + opt-in), never in demo.
     clipboard: Option<arboard::Clipboard>,
     hotkeys: Option<HotkeyRegistry>,
-    bound_shortcut: Option<(super::triage::ClipboardShortcut, bool)>,
+    bound_shortcut: Option<(super::triage::ClipboardShortcut, bool, bool)>,
     client_bindings: crate::multibox::Bindings,
     #[cfg(target_os = "macos")]
     client_deck: crate::multibox::Deck,
@@ -1916,6 +1931,11 @@ impl MimirApp {
                     state.view = view;
                 }
                 if !demo {
+                    if let Ok(saved) = repositories::get_setting(&conn, crate::audio::SETTINGS_KEY)
+                    {
+                        state.audio.settings =
+                            crate::audio::AudioSettings::restore(saved.as_deref());
+                    }
                     if let Ok(saved) = repositories::get_setting(&conn, "sde_base_url") {
                         persisted_sde_base_url = saved.clone();
                         if let Some(saved) = saved {
@@ -2018,6 +2038,7 @@ impl MimirApp {
         let last_active_id = state.active_character_id;
         let last_active_generation = state.active_character_generation;
         let mut app = Self {
+            persisted_audio: state.audio.settings.clone(),
             state,
             sde,
             fitting_types,
@@ -2030,6 +2051,7 @@ impl MimirApp {
             resolver,
             log_buffer,
             runtime,
+            basket_client: None,
             backends,
             demo_bundle,
             last_active_id,
@@ -3043,6 +3065,7 @@ impl MimirApp {
                                 self.state.coverage.queue = Some(queue);
                             }
                         }
+                        self.state.basket.pilot_data_at = Some(self.state.now_utc().timestamp());
                         self.state.wallet = LoadState::Ready(*wallet);
                         self.state.character_details = LoadState::Ready(*detail);
                         if let LoadState::Ready(data) = &mut self.state.industry {
@@ -3752,6 +3775,11 @@ impl MimirApp {
                         );
                     }
                 }
+                BackendMsg::BasketFetched { ticket, snapshot } => {
+                    if !self.state.demo {
+                        self.state.basket.finish(&ticket, snapshot);
+                    }
+                }
                 BackendMsg::DecisionRead(outcome) => self.land_read(*outcome),
                 BackendMsg::RollLoaded { ticket, item } => {
                     if !self.state.demo {
@@ -3868,6 +3896,7 @@ impl MimirApp {
                     self.state.exploration_loaded_for = Some(character_id);
                     self.state.exploration_status = Some(status);
                 }
+                BackendMsg::ScoutFetched { ticket, result } => self.finish_scout(ticket, result),
                 BackendMsg::ExplorationRouteResult {
                     pilot,
                     generation,
@@ -4139,6 +4168,8 @@ impl MimirApp {
             self.hud_backend = None;
             self.persisted_hud = None;
             self.state.hud = Default::default();
+            self.state.audio = Default::default();
+            self.persisted_audio = Default::default();
             self.state.multibox = Default::default();
             if self.state.demo {
                 self.state.multibox.seed_demo();
@@ -4195,6 +4226,13 @@ impl MimirApp {
                         if let Ok(saved) = repositories::get_setting(&conn, "sde_base_url") {
                             self.persisted_sde_base_url = saved.clone();
                             self.state.sde_base_url = saved.unwrap_or_default();
+                        }
+                        if let Ok(saved) =
+                            repositories::get_setting(&conn, crate::audio::SETTINGS_KEY)
+                        {
+                            self.state.audio.settings =
+                                crate::audio::AudioSettings::restore(saved.as_deref());
+                            self.persisted_audio = self.state.audio.settings.clone();
                         }
                         if let Ok(saved) = repositories::get_setting(&conn, "eve_logs_dir") {
                             self.persisted_eve_logs_dir = saved.clone();
@@ -4388,6 +4426,7 @@ impl MimirApp {
         }
         self.drain_coverage();
         self.drain_fit_training();
+        self.drain_basket();
         self.drain_variants();
         if !self.state.portrait_requests.is_empty() {
             self.start_portrait_fetches();
@@ -4398,6 +4437,7 @@ impl MimirApp {
         if let Some(build) = self.state.impact_save.take() {
             self.save_plan_inputs(None, Some(build));
         }
+        self.tick_scout();
         self.drain_exploration_requests();
         self.drain_aar_ai_requests();
         if let Some(action) = self.state.station.action.take() {
@@ -5102,8 +5142,9 @@ impl MimirApp {
     }
 
     fn start_gate_route(&mut self, request: crate::app::state::ExplorationRouteRequest) {
-        use crate::exploration::{evescout, notebook, router};
+        use crate::exploration::{notebook, router};
         self.state.invalidate_gate_route();
+        self.state.scout.last_route = Some(request);
         let Some(graph) = self.state.gate_graph() else {
             self.state.exploration_route_message = Some("Gate data unavailable".into());
             return;
@@ -5119,12 +5160,7 @@ impl MimirApp {
             .map(|d| Arc::clone(&d.reference));
         let threats = self.state.intel.threat_map(now);
         let avoid = self.state.intel.avoid_threatened;
-        let mut extra = self
-            .state
-            .exploration_snapshot
-            .as_ref()
-            .map(|s| evescout::snapshot_edges(s, now, false))
-            .unwrap_or_default();
+        let mut extra = self.state.public_edges(now);
         let notebook = if self.state.demo {
             extra.extend_from_slice(&self.state.exploration_chain_edges);
             None
@@ -5134,6 +5170,7 @@ impl MimirApp {
         let compute = move || {
             let nodes = router::system_nodes(&graph, reference.as_deref());
             let mut edges = router::stargate_edges(&graph);
+            let gates = edges.len();
             edges.extend(extra);
             if let Some((id, db)) = notebook {
                 // Recheck verification/expiry on each request. Never attach
@@ -5148,17 +5185,24 @@ impl MimirApp {
                     tracing::debug!("[EXPLORE] notebook unavailable, using public connections");
                 }
             }
-            router::find_route_with_threats(
-                &nodes,
-                &edges,
-                request.origin_id,
-                request.destination_id,
-                request.mode,
-                request.ship,
-                now,
-                &threats,
-                avoid,
-            )
+            let find = |links: &[router::RouterEdge]| {
+                router::find_route_with_threats(
+                    &nodes,
+                    links,
+                    request.origin_id,
+                    request.destination_id,
+                    request.mode,
+                    request.ship,
+                    now,
+                    &threats,
+                    avoid,
+                )
+            };
+            let mut route = find(&edges)?;
+            if !route.public_keys.is_empty() {
+                route.gate_jumps = find(&edges[..gates]).map(|ordinary| ordinary.jumps());
+            }
+            Some(route)
         };
         if let Some(runtime) = self.runtime.as_ref().filter(|_| !self.state.demo) {
             self.state.exploration_route_message = Some("Finding route…".into());
@@ -5508,6 +5552,15 @@ impl MimirApp {
             return;
         };
         let hostile = !report.clear;
+        if self.state.audible_event(event) {
+            if let Some(graph) = self.state.gate_graph() {
+                if let Some(origin) = crate::hud::model::pilot_origin(&self.state, &graph) {
+                    self.state
+                        .audio
+                        .intel(&graph, origin, &report, Instant::now());
+                }
+            }
+        }
         self.state.intel.ingest(report);
         if hostile {
             self.try_spawn_intel_kills();
@@ -5612,6 +5665,7 @@ impl MimirApp {
                 match action {
                     HotkeyAction::ClipboardTriage => invoked = true,
                     HotkeyAction::ToggleHudLayout => self.state.hud.toggle_layout_mode(),
+                    HotkeyAction::PanicMute => self.state.audio.panic_mute(),
                     HotkeyAction::ActivateClients(pids) => {
                         if let [pid] = pids.as_slice() {
                             crate::multibox::activate(&self.state.multibox, *pid);
@@ -5658,30 +5712,43 @@ impl MimirApp {
         let selection = (
             self.state.clipboard_shortcut,
             self.state.hud.enable_layout_shortcut,
+            self.state.audio.settings.enabled,
         );
         let clients = crate::multibox::Bindings::for_dock(&self.state.multibox, self.state.demo);
         if self.bound_shortcut == Some(selection) && clients == self.client_bindings {
             return;
         }
         self.client_bindings = clients;
-        self.hotkeys = None;
+        // Replacing the native registry drains its event queue. Honor a
+        // pending mute without replaying shortcuts for the old client list.
+        if let Some(mut keys) = self.hotkeys.take() {
+            if !self.state.demo && keys.poll_pressed().contains(&HotkeyAction::PanicMute) {
+                self.state.audio.panic_mute();
+            }
+        }
         self.bound_shortcut = Some(selection);
         self.state.shortcut_unavailable = false;
         self.state.hud.layout_shortcut_unavailable = false;
+        self.state.audio.shortcut_unavailable = false;
         self.state.multibox.shortcuts_unavailable = false;
         if !cfg!(target_os = "macos") || self.state.demo || super::tray::runtime_headless() {
             return;
         }
-        let (clipboard, layout) = (selection.0.chord(), selection.1);
-        if clipboard.is_none() && !layout && self.client_bindings.actions().next().is_none() {
+        let (clipboard, layout, audio) = (selection.0.chord(), selection.1, selection.2);
+        if clipboard.is_none()
+            && !layout
+            && !audio
+            && self.client_bindings.actions().next().is_none()
+        {
             return;
         }
-        // One owner of the global event queue. A conflict must not disable
-        // the other, independently opted-in action.
+        // Keep independently registered actions available if one conflicts.
         let mut keys = platform_backend(false).ok().map(HotkeyRegistry::new);
         let mut bind = |chord, action| keys.as_mut().is_some_and(|k| k.bind(chord, action).is_ok());
         let clip_bound = clipboard.is_some_and(|c| bind(c, HotkeyAction::ClipboardTriage));
         let hud_bound = layout && bind(HotkeyChord::hud_layout(), HotkeyAction::ToggleHudLayout);
+        let mute_bound = audio && bind(HotkeyChord::panic_mute(), HotkeyAction::PanicMute);
+        self.state.audio.shortcut_unavailable = audio && !mute_bound;
         let mut client_bound = false;
         for (chord, action) in self.client_bindings.actions() {
             if bind(chord, action) {
@@ -5694,11 +5761,12 @@ impl MimirApp {
         self.state.hud.layout_shortcut_unavailable = layout && !hud_bound;
         if self.state.shortcut_unavailable
             || self.state.hud.layout_shortcut_unavailable
+            || self.state.audio.shortcut_unavailable
             || self.state.multibox.shortcuts_unavailable
         {
             tracing::warn!("[DAEMON] one or more global shortcuts unavailable");
         }
-        if clip_bound || hud_bound || client_bound {
+        if clip_bound || hud_bound || mute_bound || client_bound {
             self.hotkeys = keys;
         }
     }
@@ -7891,7 +7959,10 @@ impl MimirApp {
     }
 
     fn needs_tick(&self) -> bool {
-        if !self.state.demo && self.state.clipboard_opt_in {
+        if !self.state.demo && self.state.basket.snapshot.is_some() {
+            return true;
+        }
+        if !self.state.demo && (self.state.clipboard_opt_in || self.state.scout.enabled) {
             return true;
         }
         if self.state.auth.is_busy() {
@@ -8544,8 +8615,9 @@ impl MimirApp {
         self.persist_sde_base_url_if_changed();
         self.persist_eve_logs_dir_if_changed();
         self.persist_daemon_logs_enabled_if_changed();
-        self.tray.update(&self.state);
         self.update_flight_controls(ctx);
+        self.tray.update(&self.state);
+        self.update_audio(ctx);
         if self.needs_tick() || self.state.hud.visible {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
@@ -8553,6 +8625,25 @@ impl MimirApp {
             || (!self.state.demo && (self.state.clipboard_opt_in || self.hotkeys.is_some()))
         {
             ctx.request_repaint_after(Duration::from_millis(250));
+        }
+    }
+
+    fn update_audio(&mut self, ctx: &egui::Context) {
+        let demo = self.state.demo || self.last_demo_mode;
+        if let Some(delay) = self.state.audio.tick(demo || self.quitting, Instant::now()) {
+            ctx.request_repaint_after(delay);
+        }
+        let settings = &self.state.audio.settings;
+        if demo || settings == &self.persisted_audio {
+            return;
+        }
+        if let (Some(backends), Ok(json)) = (&self.backends, serde_json::to_string(settings)) {
+            if let Ok(conn) = backends.db.lock() {
+                if repositories::set_setting(&conn, crate::audio::SETTINGS_KEY, &json).is_ok() {
+                    tracing::debug!("[DAEMON] saved tactical audio preferences");
+                    self.persisted_audio = settings.clone();
+                }
+            }
         }
     }
 
@@ -8574,6 +8665,7 @@ impl MimirApp {
                     self.state.multibox.visible = !self.state.multibox.visible
                 }
                 TrayAction::ToggleLayout => self.state.hud.toggle_layout_mode(),
+                TrayAction::ToggleAudioMute => self.state.audio.toggle_mute(),
                 TrayAction::NextStrip => {
                     self.state.hud.preset = match self.state.hud.preset {
                         HudPreset::IntelProximity => HudPreset::SessionTimers,
@@ -10878,6 +10970,137 @@ mod tests {
         app.state.daemon_logs_enabled = false;
         app.sync_daemon_state();
         assert!(app.log_worker.is_none(), "disable must stop worker");
+    }
+
+    #[test]
+    fn audio_spotter_intel_is_live_and_panic_mute_drops_the_pending_summary() {
+        use crate::daemon::hotkey::{GlobalHotkeyBackend, HotkeyBindError};
+        use crate::daemon::{LogEventKind, LogSource};
+        struct Mute;
+        impl GlobalHotkeyBackend for Mute {
+            fn register(&mut self, _: HotkeyChord) -> Result<(), HotkeyBindError> {
+                Ok(())
+            }
+            fn poll_pressed(&mut self) -> Vec<HotkeyChord> {
+                vec![HotkeyChord::panic_mute()]
+            }
+        }
+        let mut app = MimirApp::new(false, Arc::default(), None, None);
+        app.state.daemon_logs_enabled = false;
+        app.state.audio.settings.enabled = true;
+        app.state.characters.push(CharacterRow {
+            character_id: 1,
+            name: "Scout".into(),
+            ..Default::default()
+        });
+        app.state.set_active_character(1);
+        let mut event = LogEvent {
+            source: LogSource::GameLog,
+            kind: LogEventKind::Notify,
+            listener: Some("Scout".into()),
+            timestamp: Some(app.state.now_utc().format("%Y.%m.%d %H:%M:%S").to_string()),
+            channel: None,
+            speaker: None,
+            body: "Jumping from Perimeter to Jita.".into(),
+        };
+        app.state.push_log_event(event.clone());
+        event.source = LogSource::ChatLog;
+        event.kind = LogEventKind::Chat;
+        event.channel = Some("Scout Intel".into());
+        event.body = "Sabre +1 Perimeter".into();
+        app.ingest_intel_event(&event);
+        assert_eq!(app.state.intel.reports().len(), 1);
+        assert!(app.state.audio.pending());
+        let mut keys = HotkeyRegistry::new(Box::new(Mute));
+        keys.bind(HotkeyChord::panic_mute(), HotkeyAction::PanicMute)
+            .unwrap();
+        app.hotkeys = Some(keys);
+        app.sync_daemon_state();
+        assert!(app.state.audio.settings.muted);
+        assert!(!app.state.audio.pending());
+        app.sync_daemon_state();
+        assert!(
+            app.state.audio.settings.muted,
+            "repeat presses never unmute"
+        );
+        app.state.audio.toggle_mute();
+        assert!(!app.state.audio.settings.muted);
+        assert!(!app.state.audio.pending());
+    }
+
+    #[test]
+    fn audio_spotter_preserves_pending_mute_when_multibox_client_exits() {
+        use crate::daemon::hotkey::{GlobalHotkeyBackend, HotkeyBindError};
+        use crate::multibox::{TccStatus, WindowInfo};
+        struct Pending;
+        impl GlobalHotkeyBackend for Pending {
+            fn register(&mut self, _: HotkeyChord) -> Result<(), HotkeyBindError> {
+                Ok(())
+            }
+            fn poll_pressed(&mut self) -> Vec<HotkeyChord> {
+                vec![HotkeyChord::pilot(0).unwrap(), HotkeyChord::panic_mute()]
+            }
+        }
+        let mut app = MimirApp::new(false, Arc::default(), None, None);
+        app.state.audio.settings.enabled = true;
+        let dock = &mut app.state.multibox;
+        dock.visible = true;
+        dock.status = TccStatus::Granted;
+        dock.update_windows(
+            &[WindowInfo {
+                pid: 101,
+                window_id: 1,
+                title: "EVE - Scout".into(),
+            }],
+            &[],
+        );
+        dock.set_pilot_enabled("Scout", true);
+        assert!(dock.set_hotkey("Scout", Some(13)));
+        app.sync_shortcuts();
+        let mut keys = HotkeyRegistry::new(Box::new(Pending));
+        let (chord, action) = app.client_bindings.actions().next().unwrap();
+        keys.bind(chord, action).unwrap();
+        keys.bind(HotkeyChord::panic_mute(), HotkeyAction::PanicMute)
+            .unwrap();
+        app.hotkeys = Some(keys);
+
+        app.state.multibox.update_windows(&[], &[]);
+        app.sync_shortcuts();
+        assert!(app.client_bindings.actions().next().is_none());
+        assert!(app.state.audio.settings.muted);
+    }
+
+    #[test]
+    fn audio_spotter_only_persists_live_preferences() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Mutex::new(db::open_in_memory().unwrap()));
+        let services = Backends {
+            esi: Arc::new(EsiClient::default()),
+            token_store: Arc::new(TokenStore::file_only(dir.path().join("tokens.json"))),
+            db: db.clone(),
+            jwt_verifier: None,
+            portraits: Arc::new(PortraitService::new(dir.path().into())),
+        };
+        let mut app = MimirApp::new(false, Arc::default(), None, Some(services));
+        let ctx = egui::Context::default();
+        let saved =
+            || repositories::get_setting(&db.lock().unwrap(), crate::audio::SETTINGS_KEY).unwrap();
+        assert!(saved().is_none());
+        app.state.audio.settings.enabled = true;
+        app.state.audio.settings.master = 0.45;
+        app.update_audio(&ctx);
+        let live = saved().unwrap();
+        assert_eq!(
+            crate::audio::AudioSettings::restore(Some(&live)),
+            app.state.audio.settings
+        );
+        app.state.demo = true;
+        app.state.audio.settings.master = 0.25;
+        app.update_audio(&ctx);
+        app.last_demo_mode = true;
+        app.state.demo = false;
+        app.update_audio(&ctx);
+        assert_eq!(saved(), Some(live));
     }
 
     #[test]

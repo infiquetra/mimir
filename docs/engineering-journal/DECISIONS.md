@@ -36,6 +36,50 @@
 
 **Revisit when** the fitting catalogue supplies reliable magazine capacity, ammunition endurance or electronic warfare effects beyond the current web and scram controls.
 
+### Price a production plan independently of the Market selection (#684)
+
+**Decision.** One explicit refresh requests the distinct product, intermediate alternatives and materials for a station. Publish the result once. Each book keeps its oldest observation and earliest expiry. A changed destination cancels the task and invalidates its reply even on a return trip to the same station.
+
+**Rationale.** Identical inputs compete for one set of orders. A short fill can contribute a subtotal while the comparison remains incomplete. Local stock is optional and costs the net proceeds the pilot forgoes. Job fees estimate replacement value times the manual system and facility rates. Separate direct sales from a posted order at the same gross value. Use the [sales tax rules](https://support.eveonline.com/hc/en-us/articles/203218962-Broker-Fee-and-Sales-Tax) and [relist discount](https://www.eveonline.com/news/view/patch-notes-version-19-06) with explicit assumptions about skill levels and remaining quantity.
+
+**Rejected alternatives.** Reading the current Market item ties a multi-item price to navigation. Using the cheapest ask for every unit hides shortfalls. Adding an order fee to a direct sale understates its proceeds.
+
+**Revisit when.** Revisit the five hub stations, 32 types and 64 pages per refresh when wider coverage is needed. Replace the disclosed job estimate when official adjusted material prices are available for every job.
+
+### Share public wormhole reports for one opted-in session (#686)
+
+**Decision.** Exploration and Star Map use a single in-memory EVE-Scout list.
+The session starts with the feed off. A separate anonymous client reads only
+the [public signatures endpoint](https://api.eve-scout.com/ui/paths/public/signatures.yaml).
+It accepts no redirect and caps each download at 512 KiB. The
+[public API terms](https://api.eve-scout.com/ui/openapi.yaml) permit use in
+third-party EVE tools. The minimized fixture follows the signature schema
+observed on 2026-12-13 UTC. It contains synthetic identifiers and omits contributors.
+
+**Rationale.** A complete list can remove a hole. A failed update leaves dated
+reports available for inspection and withdraws public edges. Route calculation
+still checks the current pilot's local notebook. The gate comparison uses the
+same origin, destination, mode, mass filter and threat policy. A reported size
+category supplies no numeric mass guarantee.
+
+**Rejected alternatives.** Merging lists can resurrect a closed hole. Saving
+public edges as private discoveries would silently give them the lifetime and
+verification status of a local observation. Per-view polling duplicates requests.
+
+**Revisit when.** The provider changes its public permission, observation time
+semantics, cache window or mass fields. See `src/exploration/evescout/live.rs`
+and `src/app/shell/scout.rs`.
+
+### Keep tactical speech local and interruptible (#710)
+
+**Decision.** Audio starts disabled. Enabling it selects the installed macOS synthesizer. A pilot may opt into Voice Forge through a validated loopback address or a local Unix socket. Only fixed phrases leave the queue. The Control + Option + M shortcut always mutes. Only the tray or Settings can unmute.
+
+**Rationale.** A single worker owns the mixer and native speech. Cancelling a session bypasses the bounded playback queue, so a hung voice request cannot keep the previous pilot talking. The first report sounds immediately. Speech summarizes the next five seconds for that system.
+
+**Rejected alternatives.** General web requests can inherit proxies or redirects. A hostname lookup also lets local resolver policy change the destination. The client instead constructs literal loopback addresses and uses a fixed request path. Queueing a stop command behind ordinary alerts would delay mute under heavy load.
+
+**Revisit when.** Review the 1,000 hit point single-hit damage threshold when pilots can configure ship-specific thresholds. Revisit critical mass detection if a source provides remaining mass. The maximum mass of one jump cannot establish that a wormhole is about to collapse.
+
 ### Separate a source's last attempt from its last complete observation (#681)
 
 **Decision.** Keep the character, source and market selection together. A complete

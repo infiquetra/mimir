@@ -1,4 +1,5 @@
 pub mod assets;
+pub mod bookmap;
 pub mod campaigns;
 pub mod canvases;
 pub mod characters;
@@ -21,6 +22,7 @@ pub mod pantry;
 pub mod planets;
 pub mod portraits;
 pub mod quick_sight;
+pub mod scout;
 pub mod settings;
 pub mod skills;
 pub mod starmap;

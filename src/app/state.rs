@@ -1353,6 +1353,8 @@ pub struct AppState {
     // index for the system they build in; demo seeding sets a
     // realistic in-memory value. Nothing is stored.
     pub industry_sci_percent: String,
+    pub basket: super::basket::BasketState,
+    pub market_book_quantity: String,
     // View-local planetary UI state. The selected planet lives
     // outside `LoadState<PlanetaryData>` so a failed detail fetch
     // cannot lose the selection.
@@ -1502,12 +1504,10 @@ pub struct AppState {
     pub exploration_selected_system_id: Option<i64>,
     pub exploration_selected_family: Option<EffectFamily>,
     pub exploration_selected_strength: u8,
-    // Exploration domain state (#646 repair): real chain edges
-    // (confirmed notebook connections for the active character
-    // plus Eve-Scout snapshot edges), the latest snapshot, and
-    // view drafts. Reset on character switch/removal and mode
-    // switches via `reset_exploration_domain`.
+    // Notebook edges and drafts belong to the active pilot. Anonymous
+    // EVE-Scout reports are shared for the duration of a live opt-in.
     pub exploration_chain_edges: Vec<crate::exploration::router::RouterEdge>,
+    pub scout: super::scout::ScoutFeed,
     pub exploration_snapshot: Option<crate::exploration::evescout::EveScoutSnapshot>,
     pub exploration_signatures: Vec<crate::exploration::notebook::TrackedSignature>,
     pub exploration_signatures_system_id: Option<i64>,
@@ -1616,6 +1616,7 @@ pub struct AppState {
     pub clipboard_suggestion: Option<ClipboardKind>,
     pub clipboard_last_hash: u64,
     pub hud: crate::hud::model::HudState,
+    pub audio: crate::audio::AudioSpotter,
     pub multibox: crate::multibox::dock_strip::DockStrip,
     // Multi-viewport pop-out state (#656): detach flags
     // and saved `[x, y, width, height]` geometry for
@@ -1681,6 +1682,7 @@ impl AppState {
             // cleared it", not the starting state. Search starts empty
             // and selection starts empty under Default.
             industry_chain_quantity: DEFAULT_QUANTITY.to_string(),
+            market_book_quantity: DEFAULT_QUANTITY.to_string(),
             // Effect strength defaults to 1 (design section 7.1) and
             // is clamped to 1..=6 by the view on every use.
             exploration_selected_strength: 1,
@@ -1810,8 +1812,10 @@ impl AppState {
         tracing::info!("[CHAR] set active character_id={}", character_id);
         self.active_character_id = Some(character_id);
         if previous != Some(character_id) {
+            self.basket.reset_pilot();
             self.coverage.cancel();
             self.clear_private_drafts();
+            self.audio.clear_pilot();
             self.hud.clear_pilot_payload(self.hud_log_event_count());
             self.multibox.clear_alerts();
             self.active_character_generation = self.active_character_generation.wrapping_add(1);
@@ -2071,6 +2075,9 @@ impl AppState {
     /// removed one was active. Persistence/token cleanup is the
     /// integrator's job via `delete_requested_id`.
     pub fn remove_character(&mut self, character_id: i64) {
+        if self.active_character_id == Some(character_id) {
+            self.basket.reset_pilot();
+        }
         self.coverage.forget(character_id);
         self.clear_private_drafts();
         if let Some(ledger) = &mut self.station_ledger {
@@ -2307,6 +2314,7 @@ impl AppState {
             // ownership change itself.
             tracing::debug!("[AAR] clearing combat aar of removed active character");
             self.clear_combat_aar_state();
+            self.audio.clear_pilot();
             self.hud.clear_pilot_payload(self.hud_log_event_count());
             self.multibox.clear_alerts();
             tracing::debug!("[INTEL] clearing intel of removed active character");
@@ -2441,6 +2449,7 @@ impl AppState {
     }
 
     pub fn invalidate_gate_route(&mut self) {
+        self.scout.last_route = None;
         if self.show_gate_route {
             self.starmap.cache_key = None;
             self.starmap.cached_route = Arc::default();
@@ -2462,13 +2471,13 @@ impl AppState {
         self.starmap.route_message = None;
     }
 
-    /// Clear every exploration domain field (#646 repair):
-    /// chain edges, snapshot, signatures, drafts, requests and
-    /// route results never bleed across characters or modes.
+    /// Only anonymous live reports may survive a pilot switch.
     pub fn reset_exploration_domain(&mut self) {
         tracing::debug!("[EXPLORE] reset exploration domain state");
         self.exploration_chain_edges.clear();
-        self.exploration_snapshot = None;
+        if self.demo || !self.scout.enabled {
+            self.exploration_snapshot = None;
+        }
         self.exploration_signatures.clear();
         self.exploration_signatures_system_id = None;
         self.exploration_paste.clear();
@@ -2496,6 +2505,7 @@ impl AppState {
     /// character-independent static reference data (`exploration`,
     /// `skill_catalogue_type_ids`).
     pub fn reset_for_mode_switch(&mut self) {
+        self.basket = Default::default();
         self.coverage = Default::default();
         self.clear_private_drafts();
         self.demo_variants = Default::default();
@@ -2612,6 +2622,7 @@ impl AppState {
         // demo (or back into live) across a mode switch.
         self.recent_log_events.clear();
         self.daemon_event_count = 0;
+        self.audio = Default::default();
         self.hud.clear_pilot_payload(0);
         self.multibox = Default::default();
         self.clear_combat_aar_state();
@@ -2628,6 +2639,7 @@ impl AppState {
         self.intel.clear();
         self.intel_channel_filter = None;
         self.focus_search = false;
+        self.scout = Default::default();
         self.reset_exploration_domain();
     }
 
@@ -2721,9 +2733,33 @@ impl AppState {
         self.mining_ore_price_per_unit.clear();
     }
 
+    /// The shared log ring also contains other pilots and historical lines.
+    /// Audio accepts only fresh receipts for the currently selected listener.
+    pub(crate) fn audible_event(&self, event: &LogEvent) -> bool {
+        if self.demo || !self.audio.settings.active() || self.audio.unavailable {
+            return false;
+        }
+        let Some(pilot) = self.active_character() else {
+            return false;
+        };
+        if event.listener.as_deref() != Some(pilot.name.as_str()) {
+            return false;
+        }
+        event
+            .timestamp
+            .as_deref()
+            .and_then(crate::starmap::intel_fusion::parse_log_timestamp)
+            .is_some_and(|stamp| {
+                (0..=4).contains(&self.now_utc().timestamp().saturating_sub(stamp))
+            })
+    }
+
     /// Record one daemon log event in the capped session-only ring.
     /// Counts and variants only are ever logged by callers.
     pub fn push_log_event(&mut self, event: LogEvent) {
+        if self.audible_event(&event) {
+            self.audio.game_event(&event, std::time::Instant::now());
+        }
         if !self.demo {
             let now = self.now_utc();
             self.multibox.observe_log(&event, now);
@@ -2784,6 +2820,10 @@ impl AppState {
     /// uses the real clock. Network/auth code must keep
     /// using real time directly, never this helper.
     pub fn now_utc(&self) -> chrono::DateTime<chrono::Utc> {
+        #[cfg(test)]
+        if let Some(now) = self.scout.clock {
+            return chrono::DateTime::from_timestamp(now, 0).unwrap();
+        }
         if self.demo {
             use chrono::TimeZone;
             chrono::Utc
@@ -3875,8 +3915,8 @@ mod tests {
                 state.market_trade_sales_tax_percent,
                 format!("{:.1}", DEFAULT_SALES_TAX_PERCENT)
             );
-            assert_eq!(state.market_trade_broker_fee_percent, "1.0");
-            assert_eq!(state.market_trade_sales_tax_percent, "2.0");
+            assert_eq!(state.market_trade_broker_fee_percent, "3.0");
+            assert_eq!(state.market_trade_sales_tax_percent, "7.5");
         }
     }
 
@@ -4420,6 +4460,58 @@ mod tests {
             trained_skill_level: trained,
             skillpoints_in_skill: 0,
         }
+    }
+
+    #[test]
+    fn plan_quote_basket_active_skills_and_free_stock_are_scoped_to_one_pilot() {
+        use crate::industry_dag::make_vs_buy::basket::Requirements;
+        use crate::pantry::{indexer::StockKey, readiness::Reservation, PantrySnapshot};
+        let mut state = AppState::new(false);
+        state.characters = vec![row(1, "One"), row(2, "Two")];
+        state.set_active_character(1);
+        let mut accounting = skill_row(16622, 5);
+        accounting.active_skill_level = 3;
+        state.skills = LoadState::Ready(skills_bundle_with(vec![accounting, skill_row(16597, 4)]));
+        assert_eq!(state.basket_fees().accounting_level, 3);
+        assert_eq!(state.basket_fees().advanced_broker_relations, 4);
+        let needs = Requirements {
+            product: 35,
+            quantities: [(34, 5), (35, 1)].into(),
+            purchases: [(34, 5)].into(),
+            incomplete: false,
+        };
+        let key = StockKey {
+            owner: 1,
+            kind: 34,
+            station: state.basket.hub.destination.station,
+        };
+        let mut pantry = PantrySnapshot::default();
+        pantry.observed.insert(1, 100);
+        pantry.station_stock.units.insert(key, 6);
+        pantry
+            .station_stock
+            .units
+            .insert(StockKey { owner: 2, ..key }, 100);
+        pantry
+            .station_stock
+            .units
+            .insert(StockKey { station: 2, ..key }, 100);
+        state.pantry = LoadState::Ready(pantry);
+        let mut held = Reservation::default();
+        held.plan.pilot = 1;
+        held.plan.destination = key.station;
+        held.plan.protected.insert(34, 1);
+        held.claims.insert(key, 3);
+        state.station_ledger = Some(vec![held]);
+        assert!(state.basket_stock(&needs, 101).unwrap().is_empty());
+        state.basket.use_stock = true;
+        assert_eq!(state.basket_stock(&needs, 101).unwrap()[&34], 2);
+        assert!(state.basket_stock(&needs, 86_500).is_none());
+        state.basket.override_skills = true;
+        state.set_active_character(2);
+        assert!(!state.basket.override_skills && !state.basket.use_stock);
+        state.basket.use_stock = true;
+        assert!(state.basket_stock(&needs, 101).is_none());
     }
 
     #[test]

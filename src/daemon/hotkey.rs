@@ -24,6 +24,7 @@ pub enum HotkeyKey {
     Space,
     C,
     H,
+    M,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -41,6 +42,17 @@ pub struct HotkeyChord {
 }
 
 impl HotkeyChord {
+    pub fn panic_mute() -> Self {
+        Self {
+            key: HotkeyKey::M,
+            modifiers: HotkeyModifiers {
+                control: true,
+                alt: true,
+                ..Default::default()
+            },
+        }
+    }
+
     pub fn pilot(slot: u8) -> Option<Self> {
         let keys = [
             HotkeyKey::F13,
@@ -109,6 +121,7 @@ impl HotkeyChord {
 pub enum HotkeyAction {
     ClipboardTriage,
     ToggleHudLayout,
+    PanicMute,
     ActivateClients(Vec<u32>),
     CycleClient { previous: bool },
 }
@@ -286,6 +299,7 @@ mod native {
                 HotkeyKey::Space => Code::Space,
                 HotkeyKey::C => Code::KeyC,
                 HotkeyKey::H => Code::KeyH,
+                HotkeyKey::M => Code::KeyM,
             };
             // Holding a cycle key must never generate additional switches.
             let hotkey = HotKey::new_with_repeat(Some(modifiers), key, false);

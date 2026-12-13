@@ -2,6 +2,7 @@
 //! the structured in-app log view. Tokens are never shown or logged here.
 
 use crate::app::state::{AppState, AuthState, View};
+use crate::audio::tts::{valid_endpoint, valid_voice};
 use crate::multibox::dock_strip::{
     DockStrip, MultiboxLayoutMode, FRAME_RATES, PILOT_HOTKEYS, THUMBNAIL_WIDTHS,
 };
@@ -354,6 +355,24 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
         }
     });
 
+    // Keep the pop-out toggles within reach on laptop screens. Narrow
+    // workspaces retain a single column with normal vertical scrolling.
+    if ui.available_width() >= 660.0 {
+        ui.columns(2, |columns| {
+            show_provider(&mut columns[0], state);
+            show_tactical_audio(&mut columns[1], state);
+        });
+    } else {
+        show_provider(ui, state);
+        show_tactical_audio(ui, state);
+    }
+    show_popouts(ui, state);
+    show_multibox(ui, state);
+    show_static_data(ui, state);
+    show_telemetry_and_logs(ui, state);
+}
+
+fn show_provider(ui: &mut egui::Ui, state: &mut AppState) {
     // --- AI provider (local / keychain BYOK; shared #641 seam) ---
     // The advisor surfaces' "Configure Local / Keychain AI" CTA
     // lands here (#644). These controls edit the SAME drafts
@@ -362,7 +381,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
     // in the OS keyring and is never shown or logged.
     super::widgets::card(ui, |ui| {
         super::widgets::section_title(ui, "AI provider (local / keychain)");
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Route:");
             ui.selectable_value(
                 &mut state.combat_aar.ai_mode,
@@ -396,7 +415,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
         };
         ui.label(format!("Provider status: {status}"));
         if state.combat_aar.ai_mode == crate::ai::AiMode::Byok {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let label = ui.label("API key:");
                 let response = ui.add(
                     egui::TextEdit::singleline(&mut state.combat_aar.ai_key_draft)
@@ -426,7 +445,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
             }
         }
     });
+}
 
+fn show_popouts(ui: &mut egui::Ui, state: &mut AppState) {
     // --- Pop-out windows & tray (#656) ---
     super::widgets::card(ui, |ui| {
         super::widgets::section_title(ui, "Pop-out windows");
@@ -464,12 +485,165 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
             ui.label("Pop-out placement is remembered only in live mode.");
         }
     });
+}
 
-    show_multibox(ui, state);
-    show_static_data(ui, state);
+fn show_tactical_audio(ui: &mut egui::Ui, state: &mut AppState) {
+    super::widgets::card(ui, |ui| {
+        let audio = &mut state.audio;
+        ui.horizontal_wrapped(|ui| {
+            super::widgets::section_title(ui, "Tactical audio");
+            if state.demo {
+                ui.colored_label(super::theme::TEXT_SECONDARY, "Demo mode is silent.");
+            } else if !cfg!(target_os = "macos") {
+                ui.colored_label(super::theme::TEXT_SECONDARY, "Playback requires macOS.");
+            } else if audio.unavailable {
+                ui.colored_label(super::theme::WARNING, "Audio output unavailable.");
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .checkbox(&mut audio.settings.enabled, "Enable tactical audio")
+                .changed()
+            {
+                tracing::debug!(
+                    enabled = audio.settings.enabled,
+                    "[UI] tactical audio changed"
+                );
+            }
+            let mut muted = audio.settings.muted;
+            if ui.checkbox(&mut muted, "Mute tactical audio").changed() {
+                audio.toggle_mute();
+                tracing::debug!(muted, "[UI] tactical audio mute changed");
+            }
+        });
+        if cfg!(target_os = "macos") && !state.demo {
+            if audio.shortcut_unavailable {
+                ui.colored_label(
+                    super::theme::WARNING,
+                    "Panic mute shortcut unavailable. Use the menu bar to mute.",
+                );
+            } else {
+                ui.colored_label(
+                    super::theme::TEXT_SECONDARY,
+                    "Control + Option + M mutes tactical audio.",
+                );
+            }
+        }
+        for (volume, label) in [
+            (&mut audio.settings.master, "Master volume"),
+            (&mut audio.settings.earcon, "Earcon volume"),
+            (&mut audio.settings.voice, "Voice volume"),
+        ] {
+            if ui
+                .add(
+                    egui::Slider::new(volume, 0.0..=1.0)
+                        .text(label)
+                        .step_by(0.01)
+                        .custom_formatter(|value, _| format!("{:.0}%", value * 100.0))
+                        .custom_parser(|text| {
+                            text.trim()
+                                .trim_end_matches('%')
+                                .parse::<f64>()
+                                .ok()
+                                .map(|percent| percent / 100.0)
+                        }),
+                )
+                .changed()
+            {
+                tracing::debug!(control = label, "[UI] tactical audio volume changed");
+            }
+        }
+        if ui
+            .add(
+                egui::Slider::new(&mut audio.settings.cooldown_secs, 1..=60)
+                    .text("Cue cooldown")
+                    .suffix(" s"),
+            )
+            .on_hover_text("Hostile intel uses a fixed five-second cooldown.")
+            .changed()
+        {
+            tracing::debug!("[UI] tactical audio cooldown changed");
+        }
+        show_voice_forge(ui, state);
+    });
+}
 
-    // --- Local telemetry (daemon, card #655) ---
-    show_telemetry_and_logs(ui, state);
+fn show_voice_forge(ui: &mut egui::Ui, state: &mut AppState) {
+    let audio = &mut state.audio;
+    let settings = &mut audio.settings;
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .checkbox(&mut settings.voice_forge, "Use local Voice Forge")
+            .changed()
+        {
+            tracing::debug!(
+                enabled = settings.voice_forge,
+                "[UI] Voice Forge preference changed"
+            );
+        }
+        if !settings.voice_forge {
+            ui.colored_label(super::theme::TEXT_SECONDARY, "Native speech");
+        } else if !valid_endpoint(&settings.endpoint) || !valid_voice(&settings.voice_id) {
+            ui.colored_label(
+                super::theme::WARNING,
+                "Voice Forge inactive. Using native speech.",
+            );
+        } else if audio.degraded {
+            ui.colored_label(
+                super::theme::WARNING,
+                "Voice Forge unavailable. Using native speech.",
+            );
+        }
+    });
+    if !settings.voice_forge {
+        return;
+    }
+
+    // Keep edits out of the active configuration until the pair is valid and applied.
+    let draft_id = ui.make_persistent_id(("voice_forge_draft", state.demo));
+    let (mut endpoint, mut voice) = ui
+        .data(|data| data.get_temp::<(String, String)>(draft_id))
+        .unwrap_or_else(|| (settings.endpoint.clone(), settings.voice_id.clone()));
+    for (label, text) in [
+        ("Voice Forge endpoint", &mut endpoint),
+        ("Voice Forge voice", &mut voice),
+    ] {
+        ui.horizontal(|ui| {
+            let label = ui.label(label);
+            let response = ui
+                .add(egui::TextEdit::singleline(text).desired_width(ui.available_width()))
+                .labelled_by(label.id);
+            state.text_input_focused |= response.has_focus();
+        });
+    }
+
+    let endpoint_valid = valid_endpoint(&endpoint);
+    let voice_valid = valid_voice(&voice);
+    if !endpoint_valid {
+        ui.colored_label(
+            super::theme::WARNING,
+            "Use a loopback speech URL or local Unix socket.",
+        );
+    }
+    if !voice_valid {
+        ui.colored_label(super::theme::WARNING, "Enter a valid voice identifier.");
+    }
+    let changed = endpoint != settings.endpoint || voice != settings.voice_id;
+    if ui
+        .add_enabled(
+            changed && endpoint_valid && voice_valid,
+            egui::Button::new("Apply Voice Forge settings"),
+        )
+        .clicked()
+    {
+        settings.endpoint = endpoint;
+        settings.voice_id = voice;
+        tracing::debug!("[UI] Voice Forge settings applied");
+    } else if changed {
+        ui.data_mut(|data| data.insert_temp(draft_id, (endpoint, voice)));
+        return;
+    }
+    ui.data_mut(|data| data.remove::<(String, String)>(draft_id));
 }
 
 /// Installed static data and sync controls, also rendered independently in headless tests.

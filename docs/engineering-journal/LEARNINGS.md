@@ -41,6 +41,62 @@
 
 **Generalizable rule.** Test both the entry into an empty state and the first tick out of it.
 
+### A complete market page can still leave a production plan unpriced (#684)
+
+**Evidence.** Before the change, the regression in `src/ui/industry.rs` picked up a 10 ISK ask from Market without an Industry request. The fixture in `src/industry_dag/make_vs_buy/basket/tests.rs` now prices two units at 10 and three at 15 for 65 ISK. Requesting six keeps that subtotal, shows one unfilled unit and withholds profit. The interface test in `tests/ui_kittest/basket.rs` changes the Market item and region while checking the displayed amounts.
+
+**Mechanism.** The selected Market book covered just one type. Even a complete regional book can contain unreachable bids or orders with minimum lots. The station walk in `src/industry_dag/make_vs_buy.rs` checks each remaining quantity. The comparison also requires valid pages, replacement prices for job inputs, and a bid for any stock the pilot would consume.
+
+**Generalizable rule.** Keep evidence for a partial cost separate from the evidence needed to recommend a purchase.
+
+### Retrieval time cannot establish when a wormhole was observed (#686)
+
+**Evidence.** The first run of
+`public_connection_feed_new_retrieval_cannot_refresh_a_past_report` returned
+edges when the observation was already five minutes old. The downloaded
+list itself was brand new.
+
+**Mechanism.** EVE-Scout tracks creation, completion and edits independently.
+An edit can postdate the scan. Vardis uses completion time with creation time
+as the conservative fallback. The earliest of provider expiry, observation
+deadline and retrieval deadline governs each edge. The shell also expires
+an already displayed route and rejects older workers by route revision.
+
+**Generalizable rule.** Test the age of the underlying observation and the
+age of the cache independently, including an open view with no further input.
+
+### Keep panic mute effective when a preview client exits (#709, #710)
+
+**Evidence.** The regression test in `src/app/shell.rs:11001` queued a pilot shortcut and panic mute together. Removing the pilot before the next frame left audio unmuted until the shortcut refresh at `src/app/shell.rs:5694` handled the pending mute.
+
+**Mechanism.** A change in the client list replaces the global shortcut registry before the normal event poll. The new macOS backend drains the old queue at `src/daemon/hotkey.rs:253`. The outgoing registry now checks for a pending mute in live mode. It discards actions tied to the previous client list.
+
+**Generalizable rule.** When replacing an event queue, test what happens to a pending stop request and to actions whose targets have disappeared.
+
+### Check the neighboring controls when extending Settings (#710)
+
+**Evidence.** The first full run passed the audio label tests but failed the Intel checkbox click in `tests/ui_kittest/popouts.rs:54`. The split workspace also places a narrower limit on Settings than the outer window size suggests.
+
+**Mechanism.** An accessibility node can remain in the tree below the scroll window. The provider and audio cards now share a row when the pane can fit both. The silent-demo indicator shares the heading row, keeping the Voice Forge Apply button clickable at 1280 × 800.
+
+**Generalizable rule.** Test both a new control and the existing control it displaces with real click assertions at the supported pane widths.
+
+### Give a coalesced callout its own queue clock (#710)
+
+**Evidence.** The six-report test in `src/audio/spotter.rs:220` checks the immediate tone and the single summary due at five seconds. The cancellation test in `src/audio/native.rs:217` mutes after the local listener receives a request.
+
+**Mechanism.** A four-second expiration measured from the first report would discard every summary before a five-second window could close. The summary uses its scheduled deadline as the queue timestamp. Both dispatch and playback check its age. Dropping the worker handle cancels outstanding synthesis independently of queue capacity.
+
+**Generalizable rule.** Measure queued work from when it becomes eligible, and give cancellation a separate path.
+
+### Verify both the deadline and the local audio format (#710)
+
+**Evidence.** Voice Forge revision `40bdfba4` documents raw 24 kHz mono samples in `docs/API_SPEC.md`. Its batch route also returns a wave header with `audio/L16`. The response tests in `src/audio/tts.rs:393` exercise both forms. The hung-listener test at line 536 checks socket closure and the first fallback call.
+
+**Mechanism.** One 110 millisecond deadline covers connect, request, headers and body, leaving headroom within the 150 millisecond limit. The decoder bounds the response and checks the wave format before exposing samples to the mixer.
+
+**Generalizable rule.** Test the receiver against the producer's output and time the fallback action itself.
+
 ### Distinguish an empty hangar from an interrupted inventory read (#681)
 
 **Evidence.** The three-pilot test in `src/app/shell/coverage/tests.rs` checks

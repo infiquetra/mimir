@@ -1,0 +1,50 @@
+[
+  {
+    "id": "101",
+    "signature_type": "wormhole",
+    "created_at": "2026-12-12T23:58:00.000Z",
+    "completed": true,
+    "completed_at": "2026-12-13T00:00:00.000Z",
+    "updated_at": "2026-12-13T00:00:30.000Z",
+    "expires_at": "2026-12-13T16:00:00.000Z",
+    "out_system_id": 31000005,
+    "out_signature": "ABC-123",
+    "in_system_id": 30000142,
+    "in_signature": "DEF-456",
+    "wh_type": "Q063",
+    "wh_exits_outward": true,
+    "max_ship_size": "medium"
+  },
+  {
+    "id": "102",
+    "signature_type": "wormhole",
+    "created_at": "2026-12-12T23:59:00.000Z",
+    "completed": true,
+    "completed_at": "2026-12-13T00:00:00.000Z",
+    "updated_at": "2026-12-13T00:00:00.000Z",
+    "expires_at": "2026-12-13T16:00:00.000Z",
+    "out_system_id": 31000005,
+    "out_signature": "GHI-789",
+    "in_system_id": 30000135,
+    "in_signature": "JKL-012",
+    "wh_type": "L031",
+    "wh_exits_outward": false,
+    "max_ship_size": "xlarge"
+  },
+  {
+    "id": "103",
+    "signature_type": "wormhole",
+    "created_at": "2026-12-12T23:59:30.000Z",
+    "completed": true,
+    "completed_at": "2026-12-13T00:00:00.000Z",
+    "updated_at": "2026-12-13T00:00:00.000Z",
+    "expires_at": "2026-12-13T16:00:00.000Z",
+    "out_system_id": 30002086,
+    "out_signature": "MNO-345",
+    "in_system_id": 30002234,
+    "in_signature": "PQR-678",
+    "wh_type": "N944",
+    "wh_exits_outward": false,
+    "max_ship_size": "large"
+  }
+]

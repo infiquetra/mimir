@@ -84,6 +84,11 @@ impl SystemNode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouterEdge {
+    /// Present only for an EVE-Scout edge. Parallel notebook links
+    /// between the same systems must never inherit public attribution.
+    pub public_key: Option<String>,
+    /// Public report cutoff, separate from physical wormhole expiry.
+    pub eligible_until: Option<i64>,
     pub from_id: i64,
     pub to_id: i64,
     pub kind: EdgeKind,
@@ -100,6 +105,8 @@ pub struct RouterEdge {
 impl RouterEdge {
     pub fn stargate(from_id: i64, to_id: i64) -> Self {
         Self {
+            public_key: None,
+            eligible_until: None,
             from_id,
             to_id,
             kind: EdgeKind::Stargate,
@@ -118,6 +125,8 @@ impl RouterEdge {
         expires_at: Option<i64>,
     ) -> Self {
         Self {
+            public_key: None,
+            eligible_until: None,
             from_id,
             to_id,
             kind: EdgeKind::Wormhole,
@@ -147,6 +156,7 @@ impl RouterEdge {
     }
     pub fn is_expired(&self, now: i64) -> bool {
         self.expires_at.is_some_and(|exp| now >= exp)
+            || self.eligible_until.is_some_and(|end| now >= end)
     }
 }
 
@@ -288,6 +298,7 @@ impl RouteCost {
 pub enum RouteVia {
     Gate,
     Wormhole { code: Option<String> },
+    PublicWormhole,
 }
 
 /// One ordered route step: the entered system plus how it
@@ -300,6 +311,8 @@ pub struct RouteStep {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Route {
+    pub public_keys: Vec<String>,
+    pub gate_jumps: Option<u32>,
     pub system_ids: Vec<i64>,
     /// Per-step detail parallel to `system_ids` (additive;
     /// `system_ids` remains the compatibility view).
@@ -372,6 +385,8 @@ pub fn find_route_with_threats(
     );
     if origin == destination && nodes.iter().any(|n| n.system_id == origin) {
         return Some(Route {
+            public_keys: Vec::new(),
+            gate_jumps: None,
             system_ids: vec![origin],
             steps: vec![RouteStep {
                 system_id: origin,
@@ -441,9 +456,14 @@ pub fn find_route_with_threats(
                 cursor = *prev;
             }
             chain.reverse();
+            let mut public_keys = Vec::new();
             for (system_id, edge) in chain {
                 let via = match edge.kind {
                     EdgeKind::Stargate => RouteVia::Gate,
+                    EdgeKind::Wormhole if edge.public_key.is_some() => {
+                        public_keys.extend(edge.public_key);
+                        RouteVia::PublicWormhole
+                    }
                     EdgeKind::Wormhole => RouteVia::Wormhole {
                         code: edge.wormhole_code.clone(),
                     },
@@ -454,6 +474,8 @@ pub fn find_route_with_threats(
                 });
             }
             return Some(Route {
+                public_keys,
+                gate_jumps: None,
                 system_ids: cost.path.clone(),
                 steps,
                 cost,
@@ -467,6 +489,7 @@ pub fn find_route_with_threats(
         outgoing.sort_by(|a, b| {
             a.to_id
                 .cmp(&b.to_id)
+                .then_with(|| a.public_key.cmp(&b.public_key))
                 .then_with(|| format!("{:?}", a.kind).cmp(&format!("{:?}", b.kind)))
                 .then_with(|| a.wormhole_code.cmp(&b.wormhole_code))
         });
