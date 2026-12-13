@@ -8,6 +8,8 @@ use super::models::*;
 use crate::auth::token_store::AccessToken;
 use crate::error::{AppResult, EsiError};
 
+pub mod coverage;
+
 pub async fn get_character(
     client: &EsiClient,
     character_id: i64,
