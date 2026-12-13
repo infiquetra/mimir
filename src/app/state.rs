@@ -1355,6 +1355,8 @@ pub struct AppState {
     // index for the system they build in; demo seeding sets a
     // realistic in-memory value. Nothing is stored.
     pub industry_sci_percent: String,
+    pub basket: super::basket::BasketState,
+    pub market_book_quantity: String,
     // View-local planetary UI state. The selected planet lives
     // outside `LoadState<PlanetaryData>` so a failed detail fetch
     // cannot lose the selection.
@@ -1684,6 +1686,7 @@ impl AppState {
             // cleared it", not the starting state. Search starts empty
             // and selection starts empty under Default.
             industry_chain_quantity: DEFAULT_QUANTITY.to_string(),
+            market_book_quantity: DEFAULT_QUANTITY.to_string(),
             // Effect strength defaults to 1 (design section 7.1) and
             // is clamped to 1..=6 by the view on every use.
             exploration_selected_strength: 1,
@@ -1813,6 +1816,7 @@ impl AppState {
         tracing::info!("[CHAR] set active character_id={}", character_id);
         self.active_character_id = Some(character_id);
         if previous != Some(character_id) {
+            self.basket.reset_pilot();
             self.clear_private_drafts();
             self.hud.clear_pilot_payload(self.hud_log_event_count());
             self.active_character_generation = self.active_character_generation.wrapping_add(1);
@@ -2071,6 +2075,9 @@ impl AppState {
     /// removed one was active. Persistence/token cleanup is the
     /// integrator's job via `delete_requested_id`.
     pub fn remove_character(&mut self, character_id: i64) {
+        if self.active_character_id == Some(character_id) {
+            self.basket.reset_pilot();
+        }
         self.clear_private_drafts();
         if let Some(ledger) = &mut self.station_ledger {
             ledger.retain(|r| r.plan.pilot != character_id);
@@ -2494,6 +2501,7 @@ impl AppState {
     /// character-independent static reference data (`exploration`,
     /// `skill_catalogue_type_ids`).
     pub fn reset_for_mode_switch(&mut self) {
+        self.basket = Default::default();
         self.clear_private_drafts();
         tracing::debug!("[DEMO] reset_for_mode_switch");
         self.fit_training = None;
@@ -3864,8 +3872,8 @@ mod tests {
                 state.market_trade_sales_tax_percent,
                 format!("{:.1}", DEFAULT_SALES_TAX_PERCENT)
             );
-            assert_eq!(state.market_trade_broker_fee_percent, "1.0");
-            assert_eq!(state.market_trade_sales_tax_percent, "2.0");
+            assert_eq!(state.market_trade_broker_fee_percent, "3.0");
+            assert_eq!(state.market_trade_sales_tax_percent, "7.5");
         }
     }
 
@@ -4409,6 +4417,58 @@ mod tests {
             trained_skill_level: trained,
             skillpoints_in_skill: 0,
         }
+    }
+
+    #[test]
+    fn plan_quote_basket_active_skills_and_free_stock_are_scoped_to_one_pilot() {
+        use crate::industry_dag::make_vs_buy::basket::Requirements;
+        use crate::pantry::{indexer::StockKey, readiness::Reservation, PantrySnapshot};
+        let mut state = AppState::new(false);
+        state.characters = vec![row(1, "One"), row(2, "Two")];
+        state.set_active_character(1);
+        let mut accounting = skill_row(16622, 5);
+        accounting.active_skill_level = 3;
+        state.skills = LoadState::Ready(skills_bundle_with(vec![accounting, skill_row(16597, 4)]));
+        assert_eq!(state.basket_fees().accounting_level, 3);
+        assert_eq!(state.basket_fees().advanced_broker_relations, 4);
+        let needs = Requirements {
+            product: 35,
+            quantities: [(34, 5), (35, 1)].into(),
+            purchases: [(34, 5)].into(),
+            incomplete: false,
+        };
+        let key = StockKey {
+            owner: 1,
+            kind: 34,
+            station: state.basket.hub.destination.station,
+        };
+        let mut pantry = PantrySnapshot::default();
+        pantry.observed.insert(1, 100);
+        pantry.station_stock.units.insert(key, 6);
+        pantry
+            .station_stock
+            .units
+            .insert(StockKey { owner: 2, ..key }, 100);
+        pantry
+            .station_stock
+            .units
+            .insert(StockKey { station: 2, ..key }, 100);
+        state.pantry = LoadState::Ready(pantry);
+        let mut held = Reservation::default();
+        held.plan.pilot = 1;
+        held.plan.destination = key.station;
+        held.plan.protected.insert(34, 1);
+        held.claims.insert(key, 3);
+        state.station_ledger = Some(vec![held]);
+        assert!(state.basket_stock(&needs, 101).unwrap().is_empty());
+        state.basket.use_stock = true;
+        assert_eq!(state.basket_stock(&needs, 101).unwrap()[&34], 2);
+        assert!(state.basket_stock(&needs, 86_500).is_none());
+        state.basket.override_skills = true;
+        state.set_active_character(2);
+        assert!(!state.basket.override_skills && !state.basket.use_stock);
+        state.basket.use_stock = true;
+        assert!(state.basket_stock(&needs, 101).is_none());
     }
 
     #[test]

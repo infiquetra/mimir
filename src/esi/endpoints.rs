@@ -3,6 +3,7 @@
 //! take the character ID only; the access token (with auto-refresh) comes
 //! from the `TokenStore` attached to `EsiClient`.
 
+pub mod basket;
 use super::client::EsiClient;
 use super::models::*;
 use crate::auth::token_store::AccessToken;

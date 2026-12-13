@@ -41,7 +41,7 @@ pub const TRADE_CALCULATOR_INPUT_LABELS: [&str; 4] = [
 pub const TRADE_CALCULATOR_INPUT_GUIDANCE: &str =
     "Enter a buy price and a sell price above 0 ISK, and fee percents from 0 to 100, to see the result.";
 pub const TRADE_CALCULATOR_NO_RESULT_GUIDANCE: &str = "No result: the broker fee and sales tax together must be below 100%, and the prices must be small enough to calculate with.";
-pub const TRADE_CALCULATOR_DISCLOSURE: &str = "Per-unit estimate using only the prices and percents you entered. The broker fee is charged on both the buy and sell orders; sales tax is charged on the sell order only. The starting percents (broker fee 1.0%, sales tax 2.0%) are starting values to replace with your own rates: Vardis does not read them from your character's skills, standings, or the station or structure, and they may not be the rates you actually pay. Relist fees and any quantity total are not included. Figures are rounded only for display, so these numbers can differ from EVE.";
+pub const TRADE_CALCULATOR_DISCLOSURE: &str = "Per-unit estimate using your manual rates. Broker fees apply to both posted orders and sales tax applies to the sale. Defaults before skills or standings are 3.0% broker and 7.5% sales tax. For order minimums, pilot skills and relist costs, use the Industry basket.";
 
 #[derive(Debug, Clone, Default)]
 pub struct OrderBookSummary {
@@ -767,6 +767,49 @@ pub fn show(
                 }
             }),
             LoadState::Ready(bundle) => {
+                if let (Ok(data), Some(hub)) = (
+                    &bundle.public_orders,
+                    crate::app::basket::HUBS
+                        .iter()
+                        .find(|hub| hub.destination.region == bundle.selection.region_id),
+                ) {
+                    egui::CollapsingHeader::new("Order depth · Bookmap").show(ui, |ui| {
+                        ui.label(hub.name);
+                        if data.truncated {
+                            ui.colored_label(
+                                crate::ui::tokens::TOKENS.warning,
+                                "Incomplete market pages · refresh before quoting",
+                            );
+                            return;
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            let label = ui.label("Order quantity");
+                            let input = ui
+                                .text_edit_singleline(&mut state.market_book_quantity)
+                                .labelled_by(label.id);
+                            state.text_input_focused |= input.has_focus();
+                        });
+                        if let Some(quantity) =
+                            crate::production_chain::parse_quantity(&state.market_book_quantity)
+                        {
+                            let orders = crate::app::basket::executable_orders(
+                                &data.orders,
+                                *hub,
+                                state.gate_graph().as_deref(),
+                            );
+                            super::bookmap::show(
+                                ui,
+                                &bundle.selection.type_name,
+                                &orders,
+                                hub.destination.station,
+                                bundle.selection.type_id,
+                                quantity,
+                            );
+                        } else {
+                            ui.label("Enter a positive quantity");
+                        }
+                    });
+                }
                 ui.columns(2, |cols| {
                     widgets::card(&mut cols[0], |ui| {
                         show_public_orders(ui, &bundle, resolver);
@@ -1181,12 +1224,7 @@ mod tests {
         );
         assert_eq!(
             TRADE_CALCULATOR_DISCLOSURE,
-            "Per-unit estimate using only the prices and percents you entered. \
-             The broker fee is charged on both the buy and sell orders; sales tax is charged on the sell order only. \
-             The starting percents (broker fee 1.0%, sales tax 2.0%) are starting values to replace with your own rates: \
-             Vardis does not read them from your character's skills, standings, or the station or structure, and they may not be the rates you actually pay. \
-             Relist fees and any quantity total are not included. \
-             Figures are rounded only for display, so these numbers can differ from EVE."
+            "Per-unit estimate using your manual rates. Broker fees apply to both posted orders and sales tax applies to the sale. Defaults before skills or standings are 3.0% broker and 7.5% sales tax. For order minimums, pilot skills and relist costs, use the Industry basket."
         );
     }
 

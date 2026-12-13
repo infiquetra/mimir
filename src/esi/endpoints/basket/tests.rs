@@ -74,6 +74,10 @@ async fn plan_quote_basket_three_types_share_components_and_valid_pages() {
         assert!(request.contains(&format!("type_id={}", index / 2 + 1)));
         assert!(request.contains(&format!("page={}", index % 2 + 1)));
         assert!(request.contains("order_type=all"));
+        assert!(request.to_lowercase().contains(&format!(
+            "x-compatibility-date: {}",
+            EveConfig::esi_compatibility_date()
+        )));
         assert!(!request.to_lowercase().contains("authorization"));
     }
 }
@@ -105,6 +109,15 @@ async fn plan_quote_basket_retries_only_missing_page_and_respects_cooldown_acros
     );
     assert_eq!(client.fetch(10, &[1]).await[&1], retry[&1]);
     assert_eq!(calls.lock().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn plan_quote_basket_stops_on_exhausted_rate_window_even_on_success() {
+    let (client, calls) = mock(vec![page(1, &order(1, 10), "X-Ratelimit-Remaining: 0\r\n")]).await;
+    let books = client.fetch(10, &[1, 2]).await;
+    assert_eq!(books[&1].issue, None);
+    assert_eq!(books[&2].issue, Some(BookIssue::RateLimited));
+    assert_eq!(calls.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

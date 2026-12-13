@@ -1,3 +1,4 @@
+pub mod basket;
 pub mod fit_training;
 pub mod shell;
 pub mod shopping;

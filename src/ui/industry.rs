@@ -6,15 +6,18 @@
 //! blueprint sentinel values render as words.
 
 use super::widgets;
+mod basket;
 use crate::app::state::{
     AppState, BlueprintKindFilter, BlueprintsData, IndustryData, IndustryJobsData, LoadState,
     SectionError, StepUpRequest, View,
 };
 use crate::config::EveConfig;
 use crate::esi::models::{CharacterBlueprint, IndustryJob};
+use crate::industry_dag::make_vs_buy::basket::{
+    price, Assumptions, Report, Requirements, Snapshot,
+};
 use crate::industry_dag::make_vs_buy::{
-    adjusted_purchases, orders_fingerprint, plan_slot_hours, value_plan, EfficiencyProfile,
-    OrderBooks, PlanValuation, ValuationParams,
+    adjusted_requirements, plan_slot_hours, EfficiencyProfile, OrderBooks,
 };
 use crate::industry_dag::{graph_from_chain, DagGraph};
 use crate::invention_calculator::{
@@ -88,7 +91,7 @@ pub const PRODUCTION_CHAIN_NO_RESULT_GUIDANCE: &str =
     "No result: the entered values are too large to calculate with.";
 pub const SANKEY_CHOOSE_GUIDANCE: &str = "Choose an item above to see its production flow.";
 pub const SANKEY_SCI_INPUT_LABEL: &str = "Cost index (%)";
-pub const SANKEY_DISCLOSURE: &str = "Flow estimate for the selected product and quantity. Buy prices use the loaded Market view order book for the full batch. Items without a deep enough order book show Market Quote Needed. Revenue assumes an instant sell into buy orders, with sales tax at the 7.5% base rate for Accounting level 0 and no broker fee. Purchase quantities apply material efficiency from loaded blueprints owned by the active character, default to unresearched blueprints, and exclude structure rig bonuses. Job fees require a System Cost Index. Slot hours use bundled job times and apply time efficiency from owned blueprints. Pantry rings compare demand for purchased items with loaded stock across characters. These numbers can differ from EVE.";
+pub const SANKEY_DISCLOSURE: &str = "The station basket prices the whole batch and its build or buy alternatives. Quantities use the best loaded blueprint efficiency or an unresearched blueprint, without rig bonuses. Job fees estimate replacement cost of direct materials times the system index and facility rate. A listed sale models the visible bid value after tax, broker charges and any relists. Only the instant sale uses executable bids without listing charges. Pantry rings cover loaded pilots. Local stock is opt-in and valued at lost net sale proceeds.";
 pub const PRODUCTION_CHAIN_DISCLOSURE: &str = "Estimate for the item and quantity you chose, using the per-run materials and products in Vardis's bundled industry data. Each item the bundled data can make is expanded into the materials for the whole runs needed to make at least the quantity shown, so a run that makes more than the chain needs can leave items over, and leftovers are not subtracted from other lines. Quantities are the bundled per-run amounts with no efficiency adjustment: Vardis does not apply blueprint material efficiency, facility bonuses, or skills, and it does not check that you own the blueprints or materials or can run the jobs. The starting quantity (1) is a starting value to replace with your own. An item with no name in Vardis's bundled item data, or made by more than one bundled blueprint, cannot be chosen, and where such an item appears inside a chain it is shown without expansion. An item that appears inside its own chain is shown once without being expanded again. These numbers can differ from EVE.";
 
 // Small Blaster Battery has raw inputs and a component the user can build or buy.
@@ -1055,17 +1058,24 @@ fn show_reaction_calculator(
     }
 }
 
-/// Order books from whatever the Market view has actually
-/// loaded. Types without loaded orders stay absent downstream,
-/// which the valuation reads as Market Quote Needed.
+/// Canvas price hints include only complete station books. Exclude orders
+/// with larger minimum lots from these unqualified price hints. The basket
+/// itself walks exact quantities and minimum lots.
 fn sankey_order_books(state: &AppState) -> OrderBooks {
-    let Some(bundle) = state.market.as_ready() else {
+    let Some(snapshot) = state.basket.snapshot.as_ref() else {
         return OrderBooks::default();
     };
-    match &bundle.public_orders {
-        Ok(data) => OrderBooks::from_orders(&data.orders),
-        Err(_) => OrderBooks::default(),
-    }
+    let now = state.now_utc().timestamp();
+    let destination = state.basket.hub.destination;
+    let orders = snapshot
+        .books
+        .keys()
+        .filter_map(|&kind| snapshot.book(destination, kind, now).ok())
+        .flat_map(|book| book.orders.iter())
+        .filter(|o| o.location_id == destination.station && o.min_volume <= 1)
+        .cloned()
+        .collect::<Vec<_>>();
+    OrderBooks::from_orders(&orders)
 }
 
 /// Cross-character available-stock totals, or `None` when no
@@ -1124,7 +1134,7 @@ fn sankey_efficiency_profiles(state: &AppState) -> BTreeMap<i64, EfficiencyProfi
 struct SankeyValued {
     plan: BuildPlan,
     purchase_type_ids: HashSet<i64>,
-    valuation: PlanValuation,
+    requirements: Requirements,
     coverage: Option<sankey_dag::PlanCoverage>,
     slot_hours: Option<f64>,
 }
@@ -1141,33 +1151,24 @@ fn sankey_sci_fraction(state: &AppState) -> Option<f64> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn sankey_valued_plan(
     industry_data: &IndustryRef,
     tree: &ChainNode,
     buy_type_ids: &HashSet<i64>,
-    books: &OrderBooks,
     pantry_totals: Option<&BTreeMap<i64, i64>>,
     profiles: &BTreeMap<i64, EfficiencyProfile>,
-    sci_fraction: Option<f64>,
     name_for: &dyn Fn(i64) -> String,
 ) -> Option<SankeyValued> {
     let plan = build_plan(industry_data, tree, buy_type_ids)?;
-    let purchases = adjusted_purchases(industry_data, tree, buy_type_ids, &|blueprint| {
+    let requirements = adjusted_requirements(industry_data, tree, buy_type_ids, &|blueprint| {
         profiles.get(&blueprint).copied().unwrap_or_default()
     })?;
+    let purchases: Vec<_> = requirements
+        .purchases
+        .iter()
+        .map(|(&kind, &qty)| (kind, qty))
+        .collect();
     let purchase_type_ids: HashSet<i64> = purchases.iter().map(|&(type_id, _)| type_id).collect();
-    let valuation = value_plan(
-        &plan,
-        &purchases,
-        tree.type_id,
-        tree.quantity_required,
-        books,
-        ValuationParams {
-            accounting_level: 0,
-            sci_fraction,
-        },
-    );
     let coverage =
         pantry_totals.map(|totals| sankey_dag::plan_coverage(&purchases, totals, name_for));
     // Real per-run job times from the bundled extract, keyed by
@@ -1184,7 +1185,7 @@ fn sankey_valued_plan(
     Some(SankeyValued {
         plan,
         purchase_type_ids,
-        valuation,
+        requirements,
         coverage,
         slot_hours,
     })
@@ -1197,14 +1198,13 @@ fn sankey_valued_plan(
 /// rebuilds nothing and logs nothing. Kept in egui temp data
 /// with the same move-out/move-back discipline as the canvas
 /// state. Keys: `(selected type, quantity text)` for the chain;
-/// market selection + order-content fingerprint for books; the
-/// Pantry snapshot's own fingerprint; a blueprint-content fold
-/// for profiles; and the tuple of all of those plus the buy
-/// set and SCI draft for the valuation.
+/// station snapshot plus valid pages for depth, and stock, recipes,
+/// efficiency profiles and fee assumptions for the batch comparison.
 #[derive(Clone, Default)]
 struct IndustryFlowCache {
     chain: sankey_dag::Memo<ChainKey, Option<(ChainNode, DagGraph)>>,
-    books: sankey_dag::Memo<Option<(i64, i64, u64)>, OrderBooks>,
+    books: sankey_dag::Memo<BooksKey, OrderBooks>,
+    report: sankey_dag::Memo<(Requirements, BooksKey, Assumptions), Report>,
     pantry: sankey_dag::Memo<Option<u64>, Option<BTreeMap<i64, i64>>>,
     profiles: sankey_dag::Memo<u64, BTreeMap<i64, EfficiencyProfile>>,
     valued: sankey_dag::Memo<IndustryValuedKey, Option<SankeyValued>>,
@@ -1218,10 +1218,8 @@ type ChainKey = (i64, String, String);
 struct IndustryValuedKey {
     chain: ChainKey,
     buy_fingerprint: u64,
-    books: Option<(i64, i64, u64)>,
     pantry: Option<u64>,
     profiles: u64,
-    sci_percent: String,
 }
 
 fn take_flow_cache(ctx: &egui::Context, id: egui::Id) -> IndustryFlowCache {
@@ -1232,16 +1230,34 @@ fn put_flow_cache(ctx: &egui::Context, id: egui::Id, cache: IndustryFlowCache) {
     ctx.data_mut(|data| data.insert_temp(id, cache));
 }
 
-/// Market snapshot identity for the books memo: the Market
-/// selection plus the loaded orders' content fingerprint.
-fn sankey_books_key(state: &AppState) -> Option<(i64, i64, u64)> {
-    let bundle = state.market.as_ready()?;
-    let data = bundle.public_orders.as_ref().ok()?;
-    Some((
-        bundle.selection.type_id,
-        bundle.selection.region_id,
-        orders_fingerprint(&data.orders),
-    ))
+/// Retain the immutable snapshot to prevent pointer reuse between revisions.
+/// Only expired lines change the key between refreshes.
+#[derive(Clone)]
+struct BooksKey(Option<std::sync::Arc<Snapshot>>, Vec<i64>);
+impl PartialEq for BooksKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.1 == other.1
+            && match (&self.0, &other.0) {
+                (None, None) => true,
+                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+                _ => false,
+            }
+    }
+}
+
+fn sankey_books_key(state: &AppState) -> BooksKey {
+    let now = state.now_utc().timestamp();
+    let snapshot = state.basket.snapshot.clone();
+    let valid = snapshot
+        .iter()
+        .flat_map(|s| {
+            s.books
+                .keys()
+                .copied()
+                .filter(|&kind| s.book(state.basket.hub.destination, kind, now).is_ok())
+        })
+        .collect();
+    BooksKey(snapshot, valid)
 }
 
 /// Owned-blueprint content fold for the profiles memo.
@@ -1277,8 +1293,7 @@ fn buy_set_fingerprint(buy_type_ids: &HashSet<i64>) -> u64 {
 /// The Sankey-DAG flow for the Production Chain selection:
 /// canvas, valuation summary, and Multibuy export. Quantities
 /// come from `production_chain` (never re-derived here), prices
-/// from `industry_dag::make_vs_buy` over the loaded Market
-/// books, coverage from the loaded Pantry snapshot.
+/// from the independent basket snapshot and coverage from Pantry.
 fn show_sankey_flow(
     ui: &mut egui::Ui,
     state: &mut AppState,
@@ -1287,10 +1302,12 @@ fn show_sankey_flow(
     fitting_types: &FittingTypes,
 ) {
     let Some(selected) = state.industry_chain_selected_type_id else {
+        state.basket.cancel();
         ui.label(SANKEY_CHOOSE_GUIDANCE);
         return;
     };
     if parse_quantity(&state.industry_chain_quantity).is_none() {
+        state.basket.cancel();
         ui.label(PRODUCTION_CHAIN_INPUT_GUIDANCE);
         return;
     }
@@ -1321,10 +1338,17 @@ fn show_sankey_flow(
     if chain_rebuilt {
         tracing::debug!("[INDUSTRY] sankey chain rebuilt for selection change");
     }
+    if let Some((tree, graph)) = cache.chain.get().and_then(|entry| entry.as_ref()) {
+        basket::controls(ui, state, tree, graph);
+    } else {
+        state.basket.cancel();
+    }
     let books_key = sankey_books_key(state);
-    let (_books, books_rebuilt) = cache.books.ensure(books_key, || sankey_order_books(state));
+    let (_books, books_rebuilt) = cache
+        .books
+        .ensure(books_key.clone(), || sankey_order_books(state));
     if books_rebuilt {
-        tracing::debug!("[INDUSTRY] sankey order books rebuilt for market snapshot");
+        tracing::debug!("[INDUSTRY] rebuilt station depth from basket");
     }
     let pantry_key = state.pantry.as_ready().map(|snapshot| snapshot.fingerprint);
     let (_pantry, pantry_rebuilt) = cache
@@ -1344,10 +1368,8 @@ fn show_sankey_flow(
     let valued_key = |buy_type_ids: &HashSet<i64>| IndustryValuedKey {
         chain: chain_key.clone(),
         buy_fingerprint: buy_set_fingerprint(buy_type_ids),
-        books: books_key,
         pantry: pantry_key,
         profiles: profiles_key,
-        sci_percent: state.industry_sci_percent.clone(),
     };
     let refresh_valued = |cache: &mut IndustryFlowCache, buy_type_ids: &HashSet<i64>| {
         let key = valued_key(buy_type_ids);
@@ -1360,10 +1382,8 @@ fn show_sankey_flow(
                 industry_data,
                 tree,
                 buy_type_ids,
-                cache.books.get()?,
                 cache.pantry.get().and_then(|totals| totals.as_ref()),
                 cache.profiles.get()?,
-                sci_fraction,
                 &name_for,
             )
         })();
@@ -1372,7 +1392,9 @@ fn show_sankey_flow(
     };
     refresh_valued(&mut cache, &canvas.buy_type_ids);
 
-    let toggles = {
+    let toggles = if state.basket.open {
+        Vec::new()
+    } else {
         let Some((tree, graph)) = cache.chain.get().and_then(|chain| chain.as_ref()) else {
             put_flow_cache(ui.ctx(), cache_id, cache);
             sankey_dag::put_canvas_state(ui.ctx(), canvas_id, canvas);
@@ -1410,7 +1432,6 @@ fn show_sankey_flow(
     if !toggles.is_empty() {
         refresh_valued(&mut cache, &canvas.buy_type_ids);
     }
-    let stock_loaded = pantry_key.is_some();
     let valued = cache.valued.get().and_then(|valued| valued.as_ref());
     let Some(valued) = valued else {
         put_flow_cache(ui.ctx(), cache_id, cache);
@@ -1433,6 +1454,32 @@ fn show_sankey_flow(
             if let Some(notice)=state.impact_notice {ui.label(notice);}
         });
     }
+    let now = state.now_utc().timestamp();
+    let assumptions = Assumptions {
+        sale: (state.basket.override_skills || state.skills.is_ready())
+            .then(|| state.basket_fees()),
+        system_index: sci_fraction,
+        facility: state
+            .basket
+            .facility_percent
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .map(|value| value / 100.),
+        available: state.basket_stock(&valued.requirements, now),
+    };
+    let (report, _) = cache.report.ensure(
+        (valued.requirements.clone(), books_key, assumptions.clone()),
+        || {
+            price(
+                &valued.requirements,
+                state.basket.hub.destination,
+                state.basket.snapshot.as_deref(),
+                &assumptions,
+                now,
+            )
+        },
+    );
     // Keep cost readouts on the same instrument surface as their flow graph.
     egui::Frame::new()
         .fill(TOKENS.bg_abyss)
@@ -1441,15 +1488,12 @@ fn show_sankey_flow(
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                let net = match valued.valuation.net_profit_isk {
+                let net = match report.profit {
                     Some(net) => widgets::format_isk_signed(net),
                     None if sci_fraction.is_none() => "Cost index needed".into(),
                     None => "Quote needed".into(),
                 };
-                let (buy_label, buy_cost) = valued.valuation.buy_cost_isk.map_or_else(
-                    || ("Priced subtotal", valued.valuation.priced_buy_subtotal_isk),
-                    |cost| ("Buy cost", cost),
-                );
+                let (buy_label, buy_cost) = if report.build.is_some() {("Purchases", report.subtotal)} else {("Priced subtotal",report.subtotal)};
                 let stock = valued.coverage.as_ref().map_or_else(
                     || "Stock unavailable".into(),
                     |coverage| format!("{}%", sankey_dag::coverage_percent_display(coverage.ratio)),
@@ -1475,16 +1519,8 @@ fn show_sankey_flow(
                     });
                 }
                 ui.menu_button("Cost details", |ui| {
-                    for line in sankey_dag::sankey_summary_lines(
-                        &valued.valuation,
-                        &valued.plan,
-                        valued.slot_hours,
-                        sci_fraction.is_some(),
-                        stock_loaded,
-                        valued.coverage.as_ref(),
-                    ) {
-                        ui.label(egui::RichText::new(line).font(TOKENS.typography.small_font()));
-                    }
+                    ui.label(format!("Job runs · {}",valued.plan.total_runs));
+                    ui.label("Pantry rings include all loaded pilots. Basket cash uses only the chosen station.");
                     if let Some(coverage) = &valued.coverage {
                         if coverage.unresolved_missing_count > 0
                             || !coverage.multibuy_block.is_empty()
@@ -1496,6 +1532,11 @@ fn show_sankey_flow(
                 });
             });
         });
+    if state.basket.open {
+        basket::details(ui, state, report, &name_for);
+    } else if report.relist_risk {
+        ui.colored_label(TOKENS.danger, "One relist erases the margin");
+    }
     put_flow_cache(ui.ctx(), cache_id, cache);
     sankey_dag::put_canvas_state(ui.ctx(), canvas_id, canvas);
 }
@@ -1551,6 +1592,7 @@ fn show_production_chain_calculator(
         egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
         |ui| {
             widgets::section_title(ui, sankey_dag::SANKEY_HEADING);
+            ui.toggle_value(&mut state.basket.open, "Price basket");
             ui.add_space(TOKENS.spacing_item_x);
             for (label, color) in [
                 ("Stocked", TOKENS.positive),
@@ -1565,6 +1607,7 @@ fn show_production_chain_calculator(
             }
         },
     );
+    let edited_at = state.now_utc().timestamp();
     ui.horizontal_wrapped(|ui| {
         ui.horizontal(|ui| show_product_picker(ui, state, industry_data, fitting_types));
         for (label, draft, width) in [
@@ -1590,6 +1633,7 @@ fn show_production_chain_calculator(
                     .labelled_by(label.id);
                 state.text_input_focused |= response.has_focus();
                 if response.changed() {
+                    state.basket.assumptions_at = Some(edited_at);
                     tracing::debug!("[INDUSTRY] production chain calculator input changed");
                 }
             });
@@ -2996,6 +3040,34 @@ mod tests {
     }
 
     #[test]
+    fn plan_quote_basket_market_selection_does_not_change_industry() {
+        use crate::app::state::{MarketData, MarketSelection, PublicOrdersData};
+        let mut state = AppState::new(false);
+        let before = sankey_order_books(&state);
+        state.market = LoadState::Ready(MarketData {
+            selection: MarketSelection {
+                type_id: 34,
+                type_name: "Tritanium".into(),
+                region_id: 10000002,
+                character_id: None,
+            },
+            public_orders: Ok(PublicOrdersData {
+                orders: vec![crate::esi::models::RegionalOrder {
+                    type_id: 34,
+                    location_id: 60003760,
+                    price: 10.0,
+                    volume_remain: 100,
+                    ..Default::default()
+                }],
+                truncated: false,
+            }),
+            history: Ok(vec![]),
+            character_orders: Ok(Default::default()),
+        });
+        assert_eq!(sankey_order_books(&state), before);
+    }
+
+    #[test]
     fn sankey_valued_plan_quotes_nothing_without_loaded_books() {
         // Real bundled chain (Small Blaster Battery x1) with no
         // Market orders and no Pantry snapshot loaded: every
@@ -3015,10 +3087,8 @@ mod tests {
             &industry,
             &tree,
             &HashSet::new(),
-            &books,
             None,
             &BTreeMap::new(),
-            None,
             &|type_id| format!("Type {type_id}"),
         )
         .expect("valued plan");
@@ -3029,9 +3099,16 @@ mod tests {
             vec![(34, 1596), (35, 690), (36, 144), (2872, 1)]
         );
         assert_eq!(valued.plan.total_runs, 2);
-        assert_eq!(valued.valuation.buy_cost_isk, None);
-        assert_eq!(valued.valuation.unquoted_type_ids, vec![34, 35, 36, 2872]);
-        assert_eq!(valued.valuation.net_profit_isk, None);
+        assert_eq!(
+            valued
+                .requirements
+                .purchases
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![34, 35, 36, 2872]
+        );
+        assert_eq!(valued.requirements.quantities.len(), 6);
         assert!(valued.coverage.is_none());
         let hours = valued.slot_hours.expect("bundled job times are real");
         assert!((hours - 6900.0 / 3600.0).abs() < 1e-9, "hours={hours}");

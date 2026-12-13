@@ -165,9 +165,14 @@ impl BackendSender {
     }
 }
 
+mod basket;
 mod fit_training;
 
 enum BackendMsg {
+    BasketFetched {
+        ticket: Arc<()>,
+        snapshot: crate::industry_dag::make_vs_buy::basket::Snapshot,
+    },
     TrainingCompared {
         ticket: Arc<()>,
         pilots: std::collections::BTreeMap<i64, super::fit_training::PilotSnapshot>,
@@ -812,6 +817,7 @@ pub struct MimirApp {
     pub resolver: NameResolver,
     pub log_buffer: Arc<Mutex<Vec<String>>>,
     runtime: Option<tokio::runtime::Runtime>,
+    basket_client: Option<crate::esi::endpoints::basket::BasketClient>,
     backends: Option<Backends>,
     demo_bundle: Option<DemoBundle>,
     last_active_id: Option<i64>,
@@ -2017,6 +2023,7 @@ impl MimirApp {
             resolver,
             log_buffer,
             runtime,
+            basket_client: None,
             backends,
             demo_bundle,
             last_active_id,
@@ -3014,6 +3021,7 @@ impl MimirApp {
                         self.state.dashboard = LoadState::Ready((*info).clone());
                         self.state.character_detail = LoadState::Ready(*info);
                         self.state.skills = LoadState::Ready(*skills);
+                        self.state.basket.pilot_data_at = Some(self.state.now_utc().timestamp());
                         self.state.wallet = LoadState::Ready(*wallet);
                         self.state.character_details = LoadState::Ready(*detail);
                         self.state.industry = LoadState::Ready(*industry);
@@ -3824,6 +3832,11 @@ impl MimirApp {
                         }
                     }
                 }
+                BackendMsg::BasketFetched { ticket, snapshot } => {
+                    if !self.state.demo {
+                        self.state.basket.finish(&ticket, snapshot);
+                    }
+                }
                 BackendMsg::TrainingCompared { ticket, pilots } => {
                     if let Some(review) = self
                         .state
@@ -4425,6 +4438,7 @@ impl MimirApp {
             self.drain_skill_plan_action(action);
         }
         self.drain_fit_training();
+        self.drain_basket();
         if !self.state.portrait_requests.is_empty() {
             self.start_portrait_fetches();
         }
@@ -7975,6 +7989,9 @@ impl MimirApp {
     }
 
     fn needs_tick(&self) -> bool {
+        if !self.state.demo && self.state.basket.snapshot.is_some() {
+            return true;
+        }
         if !self.state.demo && self.state.clipboard_opt_in {
             return true;
         }

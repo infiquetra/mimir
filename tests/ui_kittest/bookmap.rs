@@ -1,5 +1,8 @@
 use crate::harness;
-use egui_kittest::{kittest::Queryable, Harness};
+use egui_kittest::{
+    kittest::{NodeT, Queryable},
+    Harness,
+};
 use mimir::esi::models::RegionalOrder;
 
 fn bookmap(quantity: i64, size: (f32, f32)) -> Harness<'static, ()> {
@@ -55,7 +58,7 @@ fn plan_quote_basket_bookmap_labels_show_complete_fill_and_shortfall() {
             for node in h.root().children_recursive() {
                 let ak = node.accesskit_node();
                 for text in [ak.label(), ak.value()].into_iter().flatten() {
-                    assert!(!harness::contains_raw_eve_id(text));
+                    assert!(!harness::contains_raw_eve_id(&text));
                 }
             }
         }

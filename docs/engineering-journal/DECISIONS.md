@@ -26,6 +26,16 @@
 
 ## 2026-12-12
 
+### Price a production plan independently of the Market selection (#684)
+
+**Decision.** One explicit refresh requests the distinct product, intermediate alternatives and materials for a station. Publish the result once. Each book keeps its oldest observation and earliest expiry. A changed destination cancels the task and invalidates its reply even on a return trip to the same station.
+
+**Rationale.** Identical inputs compete for one set of orders. A short fill can contribute a subtotal while the comparison remains incomplete. Local stock is optional and costs the net proceeds the pilot forgoes. Job fees estimate replacement value times the manual system and facility rates. Separate direct sales from a posted order at the same gross value. Use the [sales tax rules](https://support.eveonline.com/hc/en-us/articles/203218962-Broker-Fee-and-Sales-Tax) and [relist discount](https://www.eveonline.com/news/view/patch-notes-version-19-06) with explicit assumptions about skill levels and remaining quantity.
+
+**Rejected alternatives.** Reading the current Market item ties a multi-item price to navigation. Using the cheapest ask for every unit hides shortfalls. Adding an order fee to a direct sale understates its proceeds.
+
+**Revisit when.** Revisit the five hub stations, 32 types and 64 pages per refresh when wider coverage is needed. Replace the disclosed job estimate when official adjusted material prices are available for every job.
+
 ### Keep assembly promises against a pilot's parts at one station (#682)
 
 **Decision.** Keep the cross-character stockpile for browsing. Assembly starts with an explicit fit, count and destination. Only the active pilot starts approved. Each pool of identical parts belongs to one owner at one station. A plan uses local units first and can claim remote units only for selected moves. Protected minimums for the same pool overlap, so the largest floor applies. Other plans' claims add together.

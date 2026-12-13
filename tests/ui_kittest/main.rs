@@ -8,6 +8,8 @@
 mod harness;
 
 mod ai_advisor;
+mod basket;
+mod bookmap;
 mod campaigns;
 mod card_653;
 mod combat_aar;

@@ -71,6 +71,7 @@ pub struct BasketClient {
 impl BasketClient {
     pub fn new() -> Option<Self> {
         let http = reqwest::Client::builder()
+            .no_proxy()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
@@ -203,6 +204,8 @@ impl BasketClient {
             .esi
             .http()
             .get(url)
+            .header("X-Compatibility-Date", EveConfig::esi_compatibility_date())
+            .header("User-Agent", EveConfig::USER_AGENT)
             .send()
             .await
             .map_err(|_| BookIssue::Unavailable)?;
@@ -212,7 +215,8 @@ impl BasketClient {
         let limited = matches!(status, 420 | 429);
         let retry = header(headers, "retry-after");
         let low = number_header(headers, "x-esi-error-limit-remain")
-            .is_some_and(|n| n <= EveConfig::ERROR_LIMIT_WARN_REMAIN);
+            .is_some_and(|n| n <= EveConfig::ERROR_LIMIT_WARN_REMAIN)
+            || number_header(headers, "x-ratelimit-remaining") == Some(0);
         if limited || low || retry.is_some() {
             let after = retry.and_then(|s| {
                 s.parse()
@@ -246,6 +250,8 @@ impl BasketClient {
         let modified = header(headers, "last-modified")
             .map(|s| http_date(s).ok_or(BookIssue::Invalid))
             .transpose()?;
+        let observed_at = observed_at.min(modified.unwrap_or(observed_at));
+        expires_at = expires_at.min(observed_at.saturating_add(MAX_AGE_SECS));
         if response
             .content_length()
             .is_some_and(|bytes| bytes > MAX_BYTES as u64)
@@ -281,6 +287,8 @@ impl BasketClient {
                 || order.location_id <= 0
                 || order.system_id <= 0
                 || !order.price.is_finite()
+                || order.price > 1e18
+                || order.volume_total > i64::from(i32::MAX)
                 || order.price <= 0.0
                 || order.volume_remain <= 0
                 || order.volume_total < order.volume_remain

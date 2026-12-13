@@ -64,6 +64,16 @@ pub struct SaleProceeds {
 }
 
 impl SaleFees {
+    pub(crate) fn valid(self) -> bool {
+        let commission = self.broker_percent + self.scc_percent;
+        (0..=5).contains(&self.accounting_level)
+            && (0..=5).contains(&self.advanced_broker_relations)
+            && self.broker_percent >= 0.0
+            && self.scc_percent >= 0.0
+            && commission > 0.0
+            && commission < 100.0
+    }
+
     /// Selling directly into visible bids creates no resting order.
     pub fn instant_proceeds(self, gross: f64) -> Option<SaleProceeds> {
         if !gross.is_finite() || gross <= 0.0 || !(0..=5).contains(&self.accounting_level) {
@@ -88,13 +98,7 @@ impl SaleFees {
         const MINIMUM_FEE: f64 = 100.0;
         let sale = self.instant_proceeds(gross)?;
         let commission = self.broker_percent + self.scc_percent;
-        if !(0..=5).contains(&self.advanced_broker_relations)
-            || self.broker_percent < 0.0
-            || self.scc_percent < 0.0
-            || !commission.is_finite()
-            || commission <= 0.0
-            || commission >= 100.0
-        {
+        if !self.valid() {
             return None;
         }
         let scc = gross * (self.scc_percent / 100.0);
