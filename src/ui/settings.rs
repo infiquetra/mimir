@@ -509,6 +509,54 @@ fn show_telemetry_and_logs(ui: &mut egui::Ui, state: &mut AppState) {
             "Monitoring is session-only. It keeps recognized summaries in memory and skips Local pilot lists. Watch EVE logs is saved.");
     });
 
+    // --- In-flight display ---
+    #[cfg(target_os = "macos")]
+    super::widgets::card(ui, |ui| {
+        use crate::hud::model::{HudPreset, HUD_MIN_OPACITY};
+        super::widgets::section_title(ui, "Tactical heads-up display");
+        let hud = &mut state.hud;
+        ui.horizontal_wrapped(|ui| {
+            if ui.selectable_label(hud.visible, "Show HUD pill").clicked() {
+                hud.toggle_visible();
+            }
+            if ui
+                .selectable_label(hud.layout_mode, "HUD layout mode")
+                .clicked()
+            {
+                hud.toggle_layout_mode();
+            }
+            if hud.layout_mode {
+                ui.colored_label(
+                    super::tokens::TOKENS.brass_sight,
+                    "Drag to position. Turn off to pin.",
+                );
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            for preset in HudPreset::ALL {
+                ui.selectable_value(&mut hud.preset, preset, preset.label());
+            }
+        });
+        ui.add(egui::Slider::new(&mut hud.opacity, HUD_MIN_OPACITY..=1.0).text("Opacity"));
+        if let Some(width) = hud.layout_width() {
+            let tokens = super::tokens::TOKENS;
+            ui.add(
+                egui::Slider::new(width, tokens.hud_min_width..=tokens.hud_width * 2.0)
+                    .integer()
+                    .text("Pill width"),
+            );
+        }
+        if !state.demo {
+            ui.checkbox(
+                &mut hud.enable_layout_shortcut,
+                "Control + Option + H toggles layout mode this session",
+            );
+            if hud.layout_shortcut_unavailable {
+                ui.label("Shortcut unavailable. Use the menu bar to toggle layout mode.");
+            }
+        }
+    });
+
     // --- Keyboard help ---
     super::widgets::card(ui, |ui| {
         super::widgets::section_title(ui, "Keyboard");

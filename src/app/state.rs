@@ -1606,6 +1606,7 @@ pub struct AppState {
     pub recent_log_events: Vec<LogEvent>,
     pub clipboard_suggestion: Option<ClipboardKind>,
     pub clipboard_last_hash: u64,
+    pub hud: crate::hud::model::HudState,
     // Multi-viewport pop-out state (#656): detach flags
     // and saved `[x, y, width, height]` geometry for
     // Fittings, Combat AAR, Star Map, and Intel. This is
@@ -1792,6 +1793,7 @@ impl AppState {
         self.active_character_id = Some(character_id);
         if previous != Some(character_id) {
             self.clear_private_drafts();
+            self.hud.clear_pilot_payload(self.hud_log_event_count());
             self.active_character_generation = self.active_character_generation.wrapping_add(1);
             self.fit_training = None;
             self.training_import = None;
@@ -2274,6 +2276,7 @@ impl AppState {
             // ownership change itself.
             tracing::debug!("[AAR] clearing combat aar of removed active character");
             self.clear_combat_aar_state();
+            self.hud.clear_pilot_payload(self.hud_log_event_count());
             tracing::debug!("[INTEL] clearing intel of removed active character");
             self.intel.clear();
             self.intel_channel_filter = None;
@@ -2533,6 +2536,7 @@ impl AppState {
         // demo (or back into live) across a mode switch.
         self.recent_log_events.clear();
         self.daemon_event_count = 0;
+        self.hud.clear_pilot_payload(0);
         self.clear_combat_aar_state();
         // AI Pantry advisor (#644): one mode's recommendations
         // and highlight never render in the other mode.
@@ -2654,6 +2658,30 @@ impl AppState {
             let excess = self.recent_log_events.len() - RECENT_LOG_EVENTS_CAP;
             self.recent_log_events.drain(..excess);
         }
+    }
+
+    /// Receive one new classification from an authorized clipboard read.
+    pub fn show_hud_clipboard_toast(
+        &mut self,
+        kind: &ClipboardKind,
+        now: chrono::DateTime<chrono::Utc>,
+    ) {
+        self.hud.show_clipboard_toast(kind, now);
+    }
+
+    pub(crate) fn hud_log_event_count(&self) -> usize {
+        // Demo populates the ring directly. In live mode the monotonic daemon
+        // count keeps this fence advancing when the ring is at capacity.
+        self.daemon_event_count.max(self.recent_log_events.len())
+    }
+
+    pub fn hud_presentation(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+        sde: &crate::names::sde::Sde,
+        graph: Option<&crate::starmap::UniverseGraph>,
+    ) -> crate::hud::model::HudPresentation {
+        self.hud.presentation(self, now, sde, graph)
     }
 
     /// Reset all demo characters, per-character caches, and drafts when
@@ -5983,5 +6011,85 @@ mod tests {
         assert_eq!(state.daemon_event_count, 0);
         assert!(state.clipboard_suggestion.is_none());
         assert_eq!(state.clipboard_last_hash, 0);
+    }
+
+    #[test]
+    fn hud_pill_preserves_geometry_and_clears_receipts_on_pilot_and_mode_changes() {
+        let mut state = AppState::new(true);
+        for (character_id, name) in [(1, "Pilot A"), (2, "Pilot B")] {
+            state.characters.push(CharacterRow {
+                character_id,
+                name: name.into(),
+                ..Default::default()
+            });
+        }
+        state.set_active_character(1);
+        state.hud.toggle_visible();
+        let monitor = crate::app::viewports::MonitorBounds::FALLBACK_PRIMARY;
+        let geometry = crate::app::viewports::ViewportGeometry::new(480.0, 90.0, 440.0, 56.0);
+        state.hud.set_geometry(geometry, monitor);
+        let kind = ClipboardKind::ShipDna {
+            ship: "Rifter".into(),
+        };
+        let now = state.now_utc();
+        state.show_hud_clipboard_toast(&kind, now);
+        state.set_active_character(2);
+        assert_eq!(state.hud.active_toast_deadline(now), None);
+        state.show_hud_clipboard_toast(&kind, now);
+        state.remove_character(2);
+        assert_eq!(state.hud.active_toast_deadline(now), None);
+        state.show_hud_clipboard_toast(&kind, now);
+        state.clear_for_demo_exit();
+        assert_eq!(state.hud.active_toast_deadline(now), None);
+        assert_eq!(state.hud.geometry(monitor), geometry);
+        assert!(state.hud.visible);
+    }
+
+    #[test]
+    fn hud_pill_combat_does_not_replay_old_or_unrelated_pilot_log_events() {
+        use crate::hud::model::HudPreset;
+
+        let mut state = AppState::new(true);
+        for (character_id, name) in [(1, "Pilot A"), (2, "Pilot B")] {
+            state.characters.push(CharacterRow {
+                character_id,
+                name: name.into(),
+                ..Default::default()
+            });
+        }
+        state.set_active_character(1);
+        state.hud.preset = HudPreset::SessionTimers;
+        let sde = crate::names::sde::Sde::load_bundled().unwrap();
+        let now = state.now_utc();
+        let hit = |pilot: &str, body: &str| LogEvent {
+            source: crate::daemon::LogSource::GameLog,
+            kind: LogEventKind::Combat,
+            timestamp: Some(now.format("%Y.%m.%d %H:%M:%S").to_string()),
+            listener: Some(pilot.into()),
+            channel: None,
+            speaker: None,
+            body: body.into(),
+        };
+
+        for _ in 0..RECENT_LOG_EVENTS_CAP {
+            state.push_log_event(hit("Pilot A", "100 to Capsule - Hits"));
+        }
+        assert_eq!(
+            state.hud_presentation(now, &sde, None).detail,
+            "1000 DPS out · 0 DPS in"
+        );
+        state.set_active_character(2);
+        state.set_active_character(1);
+        state.push_log_event(hit("Pilot B", "9000 from Capsule - Hits"));
+        assert_eq!(
+            state.hud_presentation(now, &sde, None).detail,
+            "No active timer"
+        );
+        state.push_log_event(hit("Pilot A", "220 from Capsule - Hits"));
+        assert_eq!(state.recent_log_events.len(), RECENT_LOG_EVENTS_CAP);
+        assert_eq!(
+            state.hud_presentation(now, &sde, None).detail,
+            "0 DPS out · 22 DPS in"
+        );
     }
 }

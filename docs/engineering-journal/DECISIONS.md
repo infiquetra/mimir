@@ -35,6 +35,16 @@ would change both copies of a module, and following the current game fit would
 silently change the baseline after a refresh. Revisit when historical catalogues
 are available for replay across releases.
 
+### Give the tactical heads-up display its own AppKit panel (#708)
+
+**Decision.** Vardis creates a nonactivating `NSPanel` on the main thread. Native text fields and the headless egui view share one two-row presentation and the same design tokens. The panel starts hidden. Layout mode and the optional Control + Option + H shortcut last only for the session. The existing hotkey registry owns both clipboard and layout actions.
+
+**Rationale.** AppKit applies nonactivation to a panel at creation. Keeping the panel outside the deferred viewport list prevents later window patches from changing input handling. Vardis reads back the previous style, Space behavior, level, key state and mouse policy before each update. A mismatch disables the panel. Only position, width, opacity and strip choice reach live settings.
+
+**Rejected alternatives.** Changing the runtime class of a borrowed window cannot establish its object layout or ownership. A second process would need a separate way to transfer pilot and clipboard data. The native controls do require separate visual checks alongside the egui tests.
+
+**Revisit when.** Reconsider a deferred viewport if the window backend supports constructing a nonactivating panel and preserving its settings as part of its public API.
+
 ### Separate clipboard suggestions from shopping approval (#700)
 
 **Decision.** The daemon accepts one action per shortcut and one process per activation. The macOS shortcut can read once while monitoring is off. Passive checks skip Local lists. Only a deliberate shortcut can queue a validated probe scan for the active character and known system. The notebook keeps existing details on a partial rescan. Intel compares session-only hashes of pilot names.

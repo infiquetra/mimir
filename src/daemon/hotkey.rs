@@ -14,6 +14,7 @@ pub enum HotkeyKey {
     F8,
     Space,
     C,
+    H,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -31,6 +32,17 @@ pub struct HotkeyChord {
 }
 
 impl HotkeyChord {
+    pub fn hud_layout() -> Self {
+        Self {
+            key: HotkeyKey::H,
+            modifiers: HotkeyModifiers {
+                control: true,
+                alt: true,
+                ..Default::default()
+            },
+        }
+    }
+
     pub fn clipboard_triage() -> Self {
         Self {
             key: HotkeyKey::C,
@@ -56,6 +68,7 @@ impl HotkeyChord {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HotkeyAction {
     ClipboardTriage,
+    ToggleHudLayout,
     ActivateClients(Vec<u32>),
 }
 
@@ -216,6 +229,7 @@ mod native {
                 HotkeyKey::F8 => Code::F8,
                 HotkeyKey::Space => Code::Space,
                 HotkeyKey::C => Code::KeyC,
+                HotkeyKey::H => Code::KeyH,
             };
             let hotkey = HotKey::new(Some(modifiers), key);
             self.manager
@@ -251,6 +265,24 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hud_pill_layout_uses_one_distinct_binding_alongside_clipboard() {
+        let mut registry = HotkeyRegistry::new(Box::new(NoOpHotkeyBackend));
+        let chord = HotkeyChord::hud_layout();
+        assert_ne!(chord, HotkeyChord::clipboard_triage_alternate());
+        registry
+            .bind(
+                HotkeyChord::clipboard_triage(),
+                HotkeyAction::ClipboardTriage,
+            )
+            .unwrap();
+        registry.bind(chord, HotkeyAction::ToggleHudLayout).unwrap();
+        assert_eq!(
+            registry.bind(chord, HotkeyAction::ActivateClients(vec![1])),
+            Err(HotkeyBindError::PolicyViolation)
+        );
+    }
 
     #[test]
     fn shopping_interchange_hotkey_policy_rejects_reserved_and_duplicate_bindings() {
