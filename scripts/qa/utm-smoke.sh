@@ -4,7 +4,7 @@
 set -euo pipefail
 
 usage() {
-    echo "usage: $0 [--host macos-test-02|macos-test-03] [--dry-run] [--view NAME] [--window-size WxH] [--app LOCAL_BUNDLE] [--out-dir DIR] [--git-sha SHA] [--git-branch BRANCH]" >&2
+    echo "usage: $0 [--host macos-test-02|macos-test-03] [--dry-run] [--hud-pill] [--view NAME] [--window-size WxH] [--app LOCAL_BUNDLE] [--out-dir DIR] [--git-sha SHA] [--git-branch BRANCH]" >&2
     echo 'Guest selection checks VARDIS_UTM_HOST, ALIDADE_UTM_HOST and UTM_HOST in order, then uses macos-test-03.' >&2
 }
 
@@ -12,6 +12,7 @@ refuse() { echo "[UTM-SMOKE] refusing $*" >&2; exit 2; }
 
 host="${VARDIS_UTM_HOST:-${ALIDADE_UTM_HOST:-${UTM_HOST:-macos-test-03}}}"
 dry_run=0
+hud_pill=0
 view=dashboard
 window_size=1440x900
 app_path=""
@@ -21,6 +22,7 @@ git_branch=""
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --dry-run) dry_run=1; shift ;;
+        --hud-pill) hud_pill=1; shift ;;
         --window-size=*) window_size="${1#*=}"; shift ;;
         --host|--view|--window-size|--app|--out-dir|--git-sha|--git-branch)
             [[ $# -ge 2 && -n $2 && $2 != --* ]] || { usage; exit 2; }
@@ -60,6 +62,9 @@ case "$host" in
     *) refuse "host target '$host': allowlist is macos-test-02|macos-test-03" ;;
 esac
 
+if [ "$hud_pill" = 1 ] && [ "$host" != macos-test-03 ]; then
+    refuse "HUD click checks require macos-test-03"
+fi
 if [ "$host" = macos-test-02 ]; then
     lock_path="${ALIDADE_HEIMDALL_LOCK_PATH:-$HOME/native-test-workspace/infiquetra-company/.guest-runner.lock}"
     python3 - "$lock_path" <<'PY'
@@ -88,6 +93,9 @@ guest_lock=/tmp/alidade-visual-qa.lock
 app_cmd=/tmp/vardis-utm-app/Vardis.app/Contents/MacOS/vardis
 candidate="$view-$window_size"
 if [ "$dry_run" -eq 1 ]; then
+    if [ "$hud_pill" = 1 ]; then
+        echo "verify the HUD above the guest's fullscreen dummy window and count clicks and focus changes"
+    fi
     printf 'ssh -4 -o BatchMode=yes %s: verify guest hostname, create a temporary staging directory\n' "$guest"
     if [ -n "$app_path" ]; then
         printf 'scp -4 -r %q %s:<stage>/Vardis.app\n' "$app_path" "$guest"
@@ -181,6 +189,9 @@ local_stage="$(mktemp -d "$out_dir/.capture.XXXXXX")"
 # visual-review checks first. Only validated files are ever published.
 rm -f -- "$out_dir/$candidate.png" "$out_dir/$candidate.capture.json" \
     "$out_dir/$candidate.png.capture.json" "$out_dir/$view-accessibility.txt" "$out_dir/$view-bounds.json"
+if [ "$hud_pill" = 1 ]; then
+    rm -f -- "$out_dir/hud-layout.png" "$out_dir/hud-flight.png"
+fi
 
 stage_reply="$(run_on_guest <<'GUEST'
 umask 077
@@ -190,12 +201,15 @@ GUEST
 [[ "$stage_reply" =~ ^/tmp/vardis-utm-smoke\.[a-zA-Z0-9]{6}$ ]] || refuse "unexpected guest staging path"
 remote_stage="$stage_reply"
 scp "${transport_options[@]}" "$helper" "$guest:$remote_stage/"
+if [ "$hud_pill" = 1 ]; then
+    scp "${transport_options[@]}" "$script_dir/vardis-hud-smoke.swift" "$guest:$remote_stage/"
+fi
 if [ -n "$app_path" ]; then
     scp "${transport_options[@]}" -r "$app_path" "$guest:$remote_stage/Vardis.app"
     app_cmd="$remote_stage/Vardis.app/Contents/MacOS/vardis"
 fi
 
-binary_sha256="$(run_on_guest "$remote_stage" "$guest_lock" "$app_cmd" "$view" "$window_size" "$candidate" "$git_sha" <<'GUEST'
+binary_sha256="$(run_on_guest "$remote_stage" "$guest_lock" "$app_cmd" "$view" "$window_size" "$candidate" "$git_sha" "$hud_pill" <<'GUEST'
 set -euo pipefail
 umask 077
 cd -- "$1"
@@ -205,6 +219,7 @@ view="$4"
 window_size="$5"
 candidate="$6"
 expected_sha="$7"
+hud_pill="$8"
 if ! mkdir -- "$lock"; then
     echo "[UTM-SMOKE] guest lock is unavailable: $lock" >&2
     exit 1
@@ -323,12 +338,22 @@ verify_window() {
 verify_window
 /usr/sbin/screencapture -x -o -l "$wid" "$candidate.png"
 verify_window
+if [ "$hud_pill" = 1 ]; then
+    xcrun swiftc vardis-hud-smoke.swift -o vardis-hud-smoke
+    if ! ./vardis-hud-smoke "$app_pid" >&2; then
+        grep -F '[UI] HUD panel' app.log >&2 || true
+        exit 1
+    fi
+fi
 printf '%s' "${digest%% *}"
 GUEST
 )"
 
 [[ "$binary_sha256" =~ ^[0-9a-f]{64}$ ]] || refuse "invalid guest binary digest"
 files=("$candidate.png" "$view-accessibility.txt" "$view-bounds.json" window.json)
+if [ "$hud_pill" = 1 ]; then
+    files+=(hud-layout.png hud-flight.png)
+fi
 sources=()
 for file in "${files[@]}"; do
     sources+=("$guest:$remote_stage/$file")
@@ -389,6 +414,9 @@ sidecar = {
 PY
 
 mv -f -- "$local_stage/$view-bounds.json" "$out_dir/"
+if [ "$hud_pill" = 1 ]; then
+    mv -f -- "$local_stage/hud-layout.png" "$local_stage/hud-flight.png" "$out_dir/"
+fi
 mv -f -- "$local_stage/$view-accessibility.txt" "$local_stage/$candidate.png" "$out_dir/"
 mv -f -- "$local_stage/$candidate.capture.json" "$out_dir/"
 echo "[UTM-SMOKE] captured $out_dir/$candidate.png from $guest"

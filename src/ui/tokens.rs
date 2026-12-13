@@ -257,6 +257,14 @@ pub struct DesignTokens {
     // Campaigns geometry (#650): Command Deck progress
     // bar width resolves through this field.
     pub campaigns_bar_width: f32,
+    // Floating tactical HUD geometry, shared with the native panel.
+    pub hud_width: f32,
+    pub hud_min_width: f32,
+    pub hud_height: f32,
+    pub hud_padding_x: f32,
+    pub hud_row_height: f32,
+    pub hud_border_width: f32,
+    pub hud_radius: u8,
 }
 
 impl DesignTokens {
@@ -264,6 +272,13 @@ impl DesignTokens {
     /// crate where `Color32::from_rgb` literals may exist.
     pub const fn astrometric() -> Self {
         Self {
+            hud_width: 360.0,
+            hud_min_width: 260.0,
+            hud_height: 56.0,
+            hud_padding_x: 12.0,
+            hud_row_height: 20.0,
+            hud_border_width: 1.0,
+            hud_radius: 8,
             bg_abyss: Color32::from_rgb(0x07, 0x0A, 0x10),
             bg_deck: Color32::from_rgb(0x0D, 0x12, 0x1B),
             bg_panel: Color32::from_rgb(0x12, 0x19, 0x26),
@@ -450,6 +465,28 @@ pub fn contrast_ratio(a: Color32, b: Color32) -> f64 {
 mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn hud_pill_contrast_survives_dark_text_backdrop_and_bright_panel_backdrop() {
+        let alpha = crate::hud::model::HUD_MIN_OPACITY;
+        let composite = |color: Color32, behind: f32| {
+            let [r, g, b, _] = color
+                .to_array()
+                .map(|v| (f32::from(v) * alpha + behind * (1.0 - alpha)).round() as u8);
+            Color32::from_rgb(r, g, b)
+        };
+        let background = composite(TOKENS.bg_panel, 255.0);
+        for ink in [
+            TOKENS.text_muted,
+            TOKENS.text_primary,
+            TOKENS.cyan_telemetry,
+            TOKENS.warning,
+            TOKENS.brass_sight,
+        ] {
+            let ratio = contrast_ratio(composite(ink, 0.0), background);
+            assert!(ratio >= 4.5, "HUD contrast {ratio:.2} below 4.5");
+        }
+    }
 
     #[test]
     fn wcag_aa_contrast_for_body_text_on_surfaces() {

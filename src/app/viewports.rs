@@ -66,6 +66,12 @@ pub const MENU_BAR_INSET: f32 = 28.0;
 /// conventions in the shell.
 pub const SETTINGS_KEY: &str = "viewport_popouts";
 
+/// An unknown initial visibility must still produce the first frame. A hidden
+/// root can have visible children, so eframe may still invoke its UI.
+pub(crate) fn paint_root(root: &egui::ViewportInfo, in_tray: bool, hud_visible: bool) -> bool {
+    !in_tray && (!hud_visible || root.visible() != Some(false))
+}
+
 const POPOUTS_VERSION: u32 = 1;
 
 /// Whether `view` is one of the four pop-out workspaces.
@@ -984,6 +990,21 @@ mod tests {
             Some(egui::pos2(PRIMARY.width - 900.0, 100.0)),
             "next detach re-clamps the then-saved rect once"
         );
+    }
+
+    #[test]
+    fn hud_pill_suppresses_only_a_hidden_dock_while_overlay_is_visible() {
+        let mut root = egui::ViewportInfo::default();
+        assert!(paint_root(&root, false, true));
+        root.minimized = Some(true);
+        assert!(!paint_root(&root, false, true));
+        assert!(paint_root(&root, false, false));
+        root.minimized = Some(false);
+        root.occluded = Some(true);
+        assert!(!paint_root(&root, false, true));
+        root.occluded = Some(false);
+        assert!(!paint_root(&root, true, true));
+        assert!(paint_root(&root, false, true));
     }
 
     #[test]

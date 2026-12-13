@@ -36,6 +36,16 @@
 
 **Revisit when.** Reconsider the 24-hour freshness cutoff when the asset service exposes a reliable observation age per owner. Extend eligible roots when per-owner structure access is verifiable.
 
+### Give the tactical heads-up display its own AppKit panel (#708)
+
+**Decision.** Vardis creates a nonactivating `NSPanel` on the main thread. Native text fields and the headless egui view share one two-row presentation and the same design tokens. The panel starts hidden. Layout mode and the optional Control + Option + H shortcut last only for the session. The existing hotkey registry owns both clipboard and layout actions.
+
+**Rationale.** AppKit applies nonactivation to a panel at creation. Keeping the panel outside the deferred viewport list prevents later window patches from changing input handling. Vardis reads back the previous style, Space behavior, level, key state and mouse policy before each update. A mismatch disables the panel. Only position, width, opacity and strip choice reach live settings.
+
+**Rejected alternatives.** Changing the runtime class of a borrowed window cannot establish its object layout or ownership. A second process would need a separate way to transfer pilot and clipboard data. The native controls do require separate visual checks alongside the egui tests.
+
+**Revisit when.** Reconsider a deferred viewport if the window backend supports constructing a nonactivating panel and preserving its settings as part of its public API.
+
 ### Separate clipboard suggestions from shopping approval (#700)
 
 **Decision.** The daemon accepts one action per shortcut and one process per activation. The macOS shortcut can read once while monitoring is off. Passive checks skip Local lists. Only a deliberate shortcut can queue a validated probe scan for the active character and known system. The notebook keeps existing details on a partial rescan. Intel compares session-only hashes of pilot names.
@@ -79,6 +89,16 @@
 **Revisit when.** Reconsider table replacement if the publisher adds complete, versioned row patches or the table sizes approach the download limits.
 
 **Refs.** [Release contract](https://developers.eveonline.com/blog/the-sde-over-http-static-data-dynamically), `src/sde/http_sync/{official,publish}.rs`, `src/sde/release_tests.rs`.
+
+### Share a public gate graph across routing and the map (#685)
+
+**Decision.** Exploration and Star Map use the same immutable graph. The bundled graph works without a pilot. A complete Static Data Export release replaces it after the publication transaction verifies reciprocal gates. Legacy mirror slices have no completeness marker and leave the current graph intact.
+
+**Rationale.** A gate removed from a release must also disappear from the map, route search and cached route geometry. A notebook connection belongs to one pilot. The worker adds it only to that pilot’s current query.
+
+**Rejected alternatives.** Unioning gates restores deleted connections. Querying the database independently in each view can mix two releases. Storing a private shortcut on the shared graph risks exposing another pilot’s route.
+
+**Revisit when.** A mirror provides a verifiable complete topology, or the game introduces directional gates.
 
 ### Bind visual review captures to the executable that ran (#706)
 

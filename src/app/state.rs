@@ -1451,6 +1451,10 @@ pub struct AppState {
     // the view, confirmed explicitly, scope-checked and
     // drained by the shell; never auto-fires).
     pub starmap: StarMapUiState,
+    /// The live release never contains pilot-specific connections. Demo
+    /// always selects the bundled graph, even with an open live backend.
+    pub synced_universe: Option<Arc<crate::starmap::UniverseGraph>>,
+    pub show_gate_route: bool,
     pub starmap_waypoint_requested: Option<WaypointWriteRequest>,
     pub starmap_waypoint_in_flight: Option<WaypointWriteInFlight>,
     pub starmap_waypoint_generation: u64,
@@ -1529,6 +1533,7 @@ pub struct AppState {
     pub exploration_route_ship: Option<crate::exploration::router::ShipClass>,
     pub exploration_route_result: Option<crate::exploration::router::Route>,
     pub exploration_route_message: Option<String>,
+    pub route_revision: u64,
     pub exploration_origin_confirmed: bool,
     pub exploration_origin_system_id: Option<i64>,
     pub exploration_pending_import: Option<(i64, Vec<crate::exploration::notebook::ParsedScanRow>)>,
@@ -1619,6 +1624,7 @@ pub struct AppState {
     pub recent_log_events: Vec<LogEvent>,
     pub clipboard_suggestion: Option<ClipboardKind>,
     pub clipboard_last_hash: u64,
+    pub hud: crate::hud::model::HudState,
     // Multi-viewport pop-out state (#656): detach flags
     // and saved `[x, y, width, height]` geometry for
     // Fittings, Combat AAR, Star Map, and Intel. This is
@@ -1801,10 +1807,14 @@ impl AppState {
             return;
         }
         let previous = self.active_character_id;
+        if previous.is_none() {
+            self.invalidate_gate_route();
+        }
         tracing::info!("[CHAR] set active character_id={}", character_id);
         self.active_character_id = Some(character_id);
         if previous != Some(character_id) {
             self.clear_private_drafts();
+            self.hud.clear_pilot_payload(self.hud_log_event_count());
             self.active_character_generation = self.active_character_generation.wrapping_add(1);
             self.fit_training = None;
             self.training_import = None;
@@ -2295,6 +2305,7 @@ impl AppState {
             // ownership change itself.
             tracing::debug!("[AAR] clearing combat aar of removed active character");
             self.clear_combat_aar_state();
+            self.hud.clear_pilot_payload(self.hud_log_event_count());
             tracing::debug!("[INTEL] clearing intel of removed active character");
             self.intel.clear();
             self.intel_channel_filter = None;
@@ -2407,6 +2418,48 @@ impl AppState {
         }
     }
 
+    pub fn gate_graph(&self) -> Option<Arc<crate::starmap::UniverseGraph>> {
+        if !self.demo {
+            if let Some(graph) = &self.synced_universe {
+                return Some(Arc::clone(graph));
+            }
+        }
+        crate::starmap::UniverseGraph::shared_bundled()
+    }
+
+    pub fn active_chain_edges(&self) -> &[crate::exploration::router::RouterEdge] {
+        if self.demo
+            || (self.active_character_id.is_some()
+                && self.exploration_loaded_for == self.active_character_id)
+        {
+            &self.exploration_chain_edges
+        } else {
+            &[]
+        }
+    }
+
+    pub fn invalidate_gate_route(&mut self) {
+        if self.show_gate_route {
+            self.starmap.cache_key = None;
+            self.starmap.cached_route = Arc::default();
+        }
+        self.route_revision = self.route_revision.wrapping_add(1);
+        self.exploration_route_request = None;
+        self.exploration_route_result = None;
+        self.exploration_route_message = None;
+    }
+
+    pub(crate) fn invalidate_map_geometry(&mut self) {
+        self.invalidate_gate_route();
+        // The release can reorder nodes or remove gates without changing
+        // node count. Neither cached instances nor jump indices survive.
+        self.starmap.cache_key = None;
+        self.starmap.camera_seeded = false;
+        self.starmap.route = None;
+        self.starmap.route_inputs = None;
+        self.starmap.route_message = None;
+    }
+
     /// Clear every exploration domain field (#646 repair):
     /// chain edges, snapshot, signatures, drafts, requests and
     /// route results never bleed across characters or modes.
@@ -2427,13 +2480,11 @@ impl AppState {
         self.exploration_route_destination.clear();
         self.exploration_route_mode = crate::exploration::router::RouteMode::Shortest;
         self.exploration_route_ship = None;
-        self.exploration_route_result = None;
-        self.exploration_route_message = None;
+        self.invalidate_gate_route();
         self.exploration_origin_confirmed = false;
         self.exploration_origin_system_id = None;
         self.exploration_pending_import = None;
         self.exploration_confirm_request = None;
-        self.exploration_route_request = None;
         self.exploration_loaded_for = None;
         self.exploration_load_requested = false;
     }
@@ -2556,6 +2607,7 @@ impl AppState {
         // demo (or back into live) across a mode switch.
         self.recent_log_events.clear();
         self.daemon_event_count = 0;
+        self.hud.clear_pilot_payload(0);
         self.clear_combat_aar_state();
         // AI Pantry advisor (#644): one mode's recommendations
         // and highlight never render in the other mode.
@@ -2677,6 +2729,30 @@ impl AppState {
             let excess = self.recent_log_events.len() - RECENT_LOG_EVENTS_CAP;
             self.recent_log_events.drain(..excess);
         }
+    }
+
+    /// Receive one new classification from an authorized clipboard read.
+    pub fn show_hud_clipboard_toast(
+        &mut self,
+        kind: &ClipboardKind,
+        now: chrono::DateTime<chrono::Utc>,
+    ) {
+        self.hud.show_clipboard_toast(kind, now);
+    }
+
+    pub(crate) fn hud_log_event_count(&self) -> usize {
+        // Demo populates the ring directly. In live mode the monotonic daemon
+        // count keeps this fence advancing when the ring is at capacity.
+        self.daemon_event_count.max(self.recent_log_events.len())
+    }
+
+    pub fn hud_presentation(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+        sde: &crate::names::sde::Sde,
+        graph: Option<&crate::starmap::UniverseGraph>,
+    ) -> crate::hud::model::HudPresentation {
+        self.hud.presentation(self, now, sde, graph)
     }
 
     /// Reset all demo characters, per-character caches, and drafts when
@@ -6006,5 +6082,85 @@ mod tests {
         assert_eq!(state.daemon_event_count, 0);
         assert!(state.clipboard_suggestion.is_none());
         assert_eq!(state.clipboard_last_hash, 0);
+    }
+
+    #[test]
+    fn hud_pill_preserves_geometry_and_clears_receipts_on_pilot_and_mode_changes() {
+        let mut state = AppState::new(true);
+        for (character_id, name) in [(1, "Pilot A"), (2, "Pilot B")] {
+            state.characters.push(CharacterRow {
+                character_id,
+                name: name.into(),
+                ..Default::default()
+            });
+        }
+        state.set_active_character(1);
+        state.hud.toggle_visible();
+        let monitor = crate::app::viewports::MonitorBounds::FALLBACK_PRIMARY;
+        let geometry = crate::app::viewports::ViewportGeometry::new(480.0, 90.0, 440.0, 56.0);
+        state.hud.set_geometry(geometry, monitor);
+        let kind = ClipboardKind::ShipDna {
+            ship: "Rifter".into(),
+        };
+        let now = state.now_utc();
+        state.show_hud_clipboard_toast(&kind, now);
+        state.set_active_character(2);
+        assert_eq!(state.hud.active_toast_deadline(now), None);
+        state.show_hud_clipboard_toast(&kind, now);
+        state.remove_character(2);
+        assert_eq!(state.hud.active_toast_deadline(now), None);
+        state.show_hud_clipboard_toast(&kind, now);
+        state.clear_for_demo_exit();
+        assert_eq!(state.hud.active_toast_deadline(now), None);
+        assert_eq!(state.hud.geometry(monitor), geometry);
+        assert!(state.hud.visible);
+    }
+
+    #[test]
+    fn hud_pill_combat_does_not_replay_old_or_unrelated_pilot_log_events() {
+        use crate::hud::model::HudPreset;
+
+        let mut state = AppState::new(true);
+        for (character_id, name) in [(1, "Pilot A"), (2, "Pilot B")] {
+            state.characters.push(CharacterRow {
+                character_id,
+                name: name.into(),
+                ..Default::default()
+            });
+        }
+        state.set_active_character(1);
+        state.hud.preset = HudPreset::SessionTimers;
+        let sde = crate::names::sde::Sde::load_bundled().unwrap();
+        let now = state.now_utc();
+        let hit = |pilot: &str, body: &str| LogEvent {
+            source: crate::daemon::LogSource::GameLog,
+            kind: LogEventKind::Combat,
+            timestamp: Some(now.format("%Y.%m.%d %H:%M:%S").to_string()),
+            listener: Some(pilot.into()),
+            channel: None,
+            speaker: None,
+            body: body.into(),
+        };
+
+        for _ in 0..RECENT_LOG_EVENTS_CAP {
+            state.push_log_event(hit("Pilot A", "100 to Capsule - Hits"));
+        }
+        assert_eq!(
+            state.hud_presentation(now, &sde, None).detail,
+            "1000 DPS out · 0 DPS in"
+        );
+        state.set_active_character(2);
+        state.set_active_character(1);
+        state.push_log_event(hit("Pilot B", "9000 from Capsule - Hits"));
+        assert_eq!(
+            state.hud_presentation(now, &sde, None).detail,
+            "No active timer"
+        );
+        state.push_log_event(hit("Pilot A", "220 from Capsule - Hits"));
+        assert_eq!(state.recent_log_events.len(), RECENT_LOG_EVENTS_CAP);
+        assert_eq!(
+            state.hud_presentation(now, &sde, None).detail,
+            "0 DPS out · 22 DPS in"
+        );
     }
 }

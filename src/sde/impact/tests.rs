@@ -153,6 +153,7 @@ fn saved_plan_impact_incomplete_mirror_keeps_verified_baseline() {
     )
     .unwrap();
     let reference = crate::sde::reference::ReferenceData {
+        universe: None,
         items: after.names,
         locations: Default::default(),
         skills: crate::names::Sde::load_bundled().unwrap(),

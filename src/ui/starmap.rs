@@ -78,7 +78,7 @@ fn select_and_center(state: &mut AppState, graph: &UniverseGraph, index: u32) {
     let Some(node) = graph.node(index) else {
         return;
     };
-    tracing::info!("[STARMAP] selected system {}", node.name);
+    tracing::debug!("[STARMAP] centered on selected system");
     state.starmap.selected_system_id = Some(node.system_id);
     state.starmap.camera.set_goal_target(node.position_ly());
 }
@@ -98,7 +98,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, data: Option<StarMapData<'_
         return;
     };
     let graph = data.graph;
-    let pane_height = ui.available_height().min(ui.clip_rect().height());
+    let mut pane_height = ui.available_height().min(ui.clip_rect().height());
     // Seed the camera framed on known space once
     // (#645 repair, P1-1: the whole-universe centroid
     // sits in empty space between New Eden and the
@@ -121,23 +121,42 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, data: Option<StarMapData<'_
     let now_unix = state.now_utc().timestamp();
     let threats = state.intel.threat_map(now_unix);
     toolbar(ui, state, graph, data.location_link, threats.len());
+    if state.show_gate_route {
+        let top = ui.cursor().top();
+        super::exploration::gate_route(ui, state, graph);
+        pane_height -= ui.cursor().top() - top;
+    }
     state.starmap.invalidate_route_if_stale();
 
     // --- Canvas ---
     let ship = current_ship(state);
     let range_ly = ship.max_range_ly();
-    let route_legs: Vec<(u32, u32)> = state
-        .starmap
-        .route
-        .as_ref()
-        .map(|route| {
-            route
-                .legs
-                .iter()
-                .map(|leg| (leg.from, leg.to))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let route_legs: Vec<(u32, u32)> = if state.show_gate_route {
+        state
+            .exploration_route_result
+            .as_ref()
+            .and_then(|route| {
+                route
+                    .system_ids
+                    .windows(2)
+                    .map(|pair| Some((graph.index_of(pair[0])?, graph.index_of(pair[1])?)))
+                    .collect::<Option<Vec<_>>>()
+            })
+            .unwrap_or_default()
+    } else {
+        state
+            .starmap
+            .route
+            .as_ref()
+            .map(|route| {
+                route
+                    .legs
+                    .iter()
+                    .map(|leg| (leg.from, leg.to))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
     // Preview a real origin in demo without putting it into the live planner draft.
     let sphere_origin = node_index(graph, state.starmap.origin_system_id)
         .or_else(|| node_index(graph, state.starmap.selected_system_id))
@@ -275,7 +294,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, data: Option<StarMapData<'_
         .map(|node| node.system_id);
     if let Some(index) = outcome.clicked {
         if let Some(node) = graph.node(index) {
-            tracing::info!("[STARMAP] canvas click selected {}", node.name);
+            tracing::debug!("[STARMAP] selected system on canvas");
             state.starmap.selected_system_id = Some(node.system_id);
         }
     }
@@ -356,6 +375,20 @@ fn toolbar(
         }
         ui.separator();
         map_find(ui, state, graph, compact_pane);
+        let caption = if graph.release().is_some() {
+            "Gate route · Synced"
+        } else {
+            "Gate route · Bundled"
+        };
+        let button = ui
+            .toggle_value(
+                &mut state.show_gate_route,
+                egui::RichText::new(caption).font(TOKENS.typography.small_font()),
+            )
+            .on_hover_text(graph.source_label());
+        let _ = ui
+            .ctx()
+            .accesskit_node_builder(button.id, |node| node.set_label("Gate route"));
         let location = location_status(state, graph, location_link);
         let (status, color) = match location {
             LocationPill::Demo => ("Demo", TOKENS.text_muted),
@@ -478,7 +511,7 @@ fn wormhole_strip(ui: &mut egui::Ui, state: &AppState) {
         };
         // An unresolved endpoint must not make its neighbors look connected.
         let local: Vec<_> = state
-            .exploration_chain_edges
+            .active_chain_edges()
             .iter()
             .filter(in_reference)
             .cloned()
