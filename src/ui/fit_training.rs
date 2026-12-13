@@ -60,6 +60,20 @@ fn finish(t: &FitTimeline, now: DateTime<Utc>) -> String {
 /// scenario changes only the rate after the last live queue item.
 pub fn show(ui: &mut egui::Ui, state: &mut AppState, sde: &Sde) {
     let now = state.now_utc();
+    if !state.demo && state.fit_training.is_some() {
+        super::coverage::show_training(ui, state);
+        for pilot in &state.characters {
+            if !state.source_current(pilot.character_id, crate::storage::coverage::Source::Skills) {
+                if let Some(snapshot) = state
+                    .fit_training
+                    .as_mut()
+                    .and_then(|r| r.pilots.get_mut(&pilot.character_id))
+                {
+                    snapshot.skills = None;
+                }
+            }
+        }
+    }
     let Some(review) = state.fit_training.as_mut() else {
         return;
     };

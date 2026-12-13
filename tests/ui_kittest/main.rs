@@ -8,12 +8,14 @@
 mod harness;
 
 mod ai_advisor;
+mod audio_spotter;
 mod basket;
 mod bookmap;
 mod campaigns;
 mod card_653;
 mod combat_aar;
 mod corporation;
+mod coverage;
 mod demo_startup;
 mod depth_validation;
 mod exploration;
@@ -27,6 +29,7 @@ mod popouts;
 mod radial_fit;
 mod sankey_dag;
 mod saved_plan_impact;
+mod scout;
 mod sde_settings;
 mod shopping;
 mod starmap;

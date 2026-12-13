@@ -36,6 +36,69 @@
 
 **Revisit when.** Revisit the five hub stations, 32 types and 64 pages per refresh when wider coverage is needed. Replace the disclosed job estimate when official adjusted material prices are available for every job.
 
+### Share public wormhole reports for one opted-in session (#686)
+
+**Decision.** Exploration and Star Map use a single in-memory EVE-Scout list.
+The session starts with the feed off. A separate anonymous client reads only
+the [public signatures endpoint](https://api.eve-scout.com/ui/paths/public/signatures.yaml).
+It accepts no redirect and caps each download at 512 KiB. The
+[public API terms](https://api.eve-scout.com/ui/openapi.yaml) permit use in
+third-party EVE tools. The minimized fixture follows the signature schema
+observed on 2026-12-13 UTC. It contains synthetic identifiers and omits contributors.
+
+**Rationale.** A complete list can remove a hole. A failed update leaves dated
+reports available for inspection and withdraws public edges. Route calculation
+still checks the current pilot's local notebook. The gate comparison uses the
+same origin, destination, mode, mass filter and threat policy. A reported size
+category supplies no numeric mass guarantee.
+
+**Rejected alternatives.** Merging lists can resurrect a closed hole. Saving
+public edges as private discoveries would silently give them the lifetime and
+verification status of a local observation. Per-view polling duplicates requests.
+
+**Revisit when.** The provider changes its public permission, observation time
+semantics, cache window or mass fields. See `src/exploration/evescout/live.rs`
+and `src/app/shell/scout.rs`.
+
+### Keep tactical speech local and interruptible (#710)
+
+**Decision.** Audio starts disabled. Enabling it selects the installed macOS synthesizer. A pilot may opt into Voice Forge through a validated loopback address or a local Unix socket. Only fixed phrases leave the queue. The Control + Option + M shortcut always mutes. Only the tray or Settings can unmute.
+
+**Rationale.** A single worker owns the mixer and native speech. Cancelling a session bypasses the bounded playback queue, so a hung voice request cannot keep the previous pilot talking. The first report sounds immediately. Speech summarizes the next five seconds for that system.
+
+**Rejected alternatives.** General web requests can inherit proxies or redirects. A hostname lookup also lets local resolver policy change the destination. The client instead constructs literal loopback addresses and uses a fixed request path. Queueing a stop command behind ordinary alerts would delay mute under heavy load.
+
+**Revisit when.** Review the 1,000 hit point single-hit damage threshold when pilots can configure ship-specific thresholds. Revisit critical mass detection if a source provides remaining mass. The maximum mass of one jump cannot establish that a wormhole is about to collapse.
+
+### Separate a source's last attempt from its last complete observation (#681)
+
+**Decision.** Keep the character, source and market selection together. A complete
+read commits its rows and observation time together. A failed page records progress
+while retaining the authorized snapshot. Permission loss purges private rows.
+Only an explicit action can request a new grant.
+
+**Rationale.** A single refresh timestamp would let a successful wallet request
+make incomplete inventory look current. Replacing inventory on each page would
+turn interrupted downloads into believable shortages. Check both request identity
+and grant generation before writing and before showing a result.
+
+Station reservations use the same asset revision. An incomplete check retains
+the dated subtotal and invalidates the revision used to authorize reservations.
+Releasing a local reservation remains available without fresh inventory.
+
+**Revisit when** EVE supplies a snapshot identifier shared by all pages or a
+separate process starts writing the same local cache.
+
+### Keep client previews and client switching independent (#709)
+
+**Decision.** The Magnetic Dock Strip groups pilots on one nonactivating panel. Detaching a pilot creates a second panel using the same window policy. ScreenCaptureKit supplies whole windows to the graphics device. Only local game logs can drive alert borders. A shortcut or click selects at most one verified client.
+
+**Rationale.** Capture permission, ownership of a graphics buffer and permission to focus a window have different lifetimes. The client process and pilot title must still agree when a user acts. A missing permission clears video and disables switching while retaining pilot cards.
+
+**Rejected alternatives.** A standard activating viewport can change the foreground application. Reading pixels back introduces extra copies and creates a path to deriving alerts from video. A shortcut that retries another client after an activation error can focus an unintended pilot.
+
+**Revisit when** the graphics library offers a safe native import that retains the producer sample through queue completion, or macOS changes the rules for nonactivating panels.
+
 ### Freeze the fit and pilot inputs for local comparisons (#689)
 
 Store the original fit, loaded charges, reference revision and pilot levels with each

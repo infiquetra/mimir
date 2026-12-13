@@ -490,6 +490,7 @@ fn readiness_panel(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResol
     let mut expanded = false;
     widgets::card(ui, |ui| {
         plan_controls(ui, state, resolver, pilot);
+        let verified = state.station_sources_current();
         let Some(ledger) = state.station_ledger.as_deref() else {
             ui.colored_label(TOKENS.warning, "Reservations unavailable");
             return;
@@ -500,6 +501,13 @@ fn readiness_panel(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResol
         let Some(snapshot) = state.pantry.as_ready() else {
             return;
         };
+        if !verified && request.plan.hull != 0 {
+            ui.label("Recheck selected pilots before counting ready fits or buying parts.");
+            if saved && ui.button("Release").clicked() {
+                editor.action = Some(StationAction::Release);
+            }
+            return;
+        }
         let Some(report) = request.evaluate(snapshot, ledger, resolver, now) else {
             if request.plan.destination != 0 && request.plan.hull != 0 {
                 ui.colored_label(TOKENS.warning, "Check the fit, station and quantity");
@@ -967,11 +975,21 @@ pub fn show(
 ) {
     ui.heading("Pantry");
     widgets::mode_notice(ui, state.demo, state.offline);
+    super::coverage::show(ui, state, true);
+    let exact = state.assets_exact();
+    if !exact && !state.characters.is_empty() {
+        ui.colored_label(
+            crate::ui::tokens::TOKENS.warning,
+            "Known stock subtotal · Check each pilot before planning purchases.",
+        );
+    }
     cache.prune(state);
     if state.pantry.is_ready() && readiness_panel(ui, state, resolver) {
         return;
     }
-    advisor_panel(ui, state);
+    ui.add_enabled_ui(exact || state.characters.is_empty(), |ui| {
+        advisor_panel(ui, state)
+    });
     if state.characters.is_empty() {
         widgets::no_character_panel(ui);
         return;

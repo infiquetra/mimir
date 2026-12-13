@@ -1081,6 +1081,9 @@ fn sankey_order_books(state: &AppState) -> OrderBooks {
 /// Cross-character available-stock totals, or `None` when no
 /// Pantry snapshot is loaded (rings then render unknown).
 fn sankey_pantry_totals(state: &AppState) -> Option<BTreeMap<i64, i64>> {
+    if !state.assets_exact() {
+        return None;
+    }
     state
         .pantry
         .as_ready()
@@ -1350,7 +1353,11 @@ fn show_sankey_flow(
     if books_rebuilt {
         tracing::debug!("[INDUSTRY] rebuilt station depth from basket");
     }
-    let pantry_key = state.pantry.as_ready().map(|snapshot| snapshot.fingerprint);
+    let pantry_key = state
+        .pantry
+        .as_ready()
+        .filter(|_| state.assets_exact())
+        .map(|snapshot| snapshot.fingerprint);
     let (_pantry, pantry_rebuilt) = cache
         .pantry
         .ensure(pantry_key, || sankey_pantry_totals(state));
@@ -1724,6 +1731,7 @@ pub fn show(
     fitting_types: Option<&FittingTypes>,
 ) {
     widgets::mode_notice(ui, state.demo, state.offline);
+    super::coverage::show(ui, state, false);
     show_production_chain_calculator(ui, state, resolver, industry_data, fitting_types);
 
     let calculators = |ui: &mut egui::Ui, state: &mut AppState| {
