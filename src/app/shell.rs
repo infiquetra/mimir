@@ -847,7 +847,7 @@ pub struct MimirApp {
     /// `persist_egui_memory` and the parked placeholder
     /// stay truthful while the real state is parked.
     demo_mode: bool,
-    demo_in_memory_backends: bool,
+    open_live_on_demo_exit: bool,
     refresh_generation: HashMap<i64, u64>,
     tx: BackendSender,
     rx: Receiver<BackendMsg>,
@@ -1801,6 +1801,24 @@ fn load_cached_state(
 }
 
 impl MimirApp {
+    /// The installed demo uses embedded data only. Construct the live service
+    /// graph lazily if the pilot explicitly leaves demo in Settings.
+    pub fn for_desktop(
+        demo: bool,
+        log_buffer: Arc<Mutex<Vec<String>>>,
+        runtime: Option<tokio::runtime::Runtime>,
+    ) -> Self {
+        let backends = if demo {
+            tracing::info!("[STARTUP] offline demo, skipping live storage and network clients");
+            None
+        } else {
+            Backends::open_live()
+        };
+        let mut app = Self::new(demo, log_buffer, runtime, backends);
+        app.open_live_on_demo_exit = demo;
+        app
+    }
+
     pub fn new(
         demo: bool,
         log_buffer: Arc<Mutex<Vec<String>>>,
@@ -1821,7 +1839,7 @@ impl MimirApp {
         let planet_schematics = PlanetSchematicsRef::shared_bundled();
         let (raw_tx, rx) = std::sync::mpsc::channel();
         let tx = BackendSender::new(raw_tx);
-        let demo_in_memory_backends =
+        let open_live_on_demo_exit =
             demo && backends.as_ref().is_some_and(|b| b.jwt_verifier.is_none());
         let mut state = AppState::new(demo);
         // Bundled offline reference, loaded exactly once (design
@@ -1900,8 +1918,7 @@ impl MimirApp {
                             if let Some(active_id) = active {
                                 if !had_explicit_active {
                                     tracing::info!(
-                                        "[CHAR] defaulting active character on live startup character_id={}",
-                                        active_id
+                                        "[CHAR] defaulting active pilot on live startup"
                                     );
                                     let _ = repositories::set_active_character(&conn, active_id);
                                 }
@@ -2003,7 +2020,11 @@ impl MimirApp {
                     match ensure_embedded_baseline(&mut conn).and_then(|_| read_snapshot(&conn)) {
                         Ok(snapshot) => {
                             show_installed_sde(&mut state, snapshot);
-                            state.sde_status = "Local data loaded. Checking for updates.".into();
+                            state.sde_status = if state.characters.is_empty() {
+                                "Local data loaded. Check for updates in Settings.".into()
+                            } else {
+                                "Local data loaded. Checking for updates.".into()
+                            };
                         }
                         Err(_) => tracing::warn!("[SDE] could not load local reference data"),
                     }
@@ -2013,12 +2034,8 @@ impl MimirApp {
         }
         if demo {
             tracing::info!("[DEMO] seeding demo state");
-            match crate::demo::data::load_demo_bundle() {
-                Ok(bundle) => demo_bundle = Some(bundle),
-                Err(e) => tracing::warn!("[DEMO] bundle load failed: {}", e),
-            }
-            crate::demo::data::seed_demo_state(&mut state);
-        } else {
+            demo_bundle = crate::demo::data::seed_and_load(&mut state);
+        } else if !state.characters.is_empty() {
             // One keyring presence probe at startup (#641):
             // presence boolean only, never the key value.
             use crate::ai::SecretStore as _;
@@ -2063,7 +2080,7 @@ impl MimirApp {
             last_active_generation,
             last_demo_mode: demo,
             demo_mode: demo,
-            demo_in_memory_backends,
+            open_live_on_demo_exit,
             refresh_generation: HashMap::new(),
             tx,
             rx,
@@ -2122,7 +2139,10 @@ impl MimirApp {
         if !demo && app.state.active_character_id.is_some() {
             app.state.request_refresh("startup");
         }
-        if app.backends.is_some()
+        // The empty dashboard offers a first offline task. Keep the update
+        // check available in Settings without starting it before a pilot links.
+        if !app.state.characters.is_empty()
+            && app.backends.is_some()
             && app.runtime.is_some()
             && should_spawn_sde_sync(demo, &app.state.sde_base_url, app.state.sde_sync_in_flight)
         {
@@ -3002,9 +3022,7 @@ impl MimirApp {
                         existing.corporation_id = info.corporation_id;
                         existing.alliance_id = info.alliance_id;
                         tracing::debug!(
-                            "[CHAR] updated roster corp/alliance character_id={} corp_id={} has_alliance={}",
-                            character_id,
-                            info.corporation_id,
+                            "[CHAR] updated roster affiliation has_alliance={}",
                             info.alliance_id.is_some()
                         );
                         true
@@ -3044,10 +3062,7 @@ impl MimirApp {
                             },
                         );
                     } else {
-                        tracing::warn!(
-                            "[CHAR] ignoring summary for removed character_id={}",
-                            character_id
-                        );
+                        tracing::warn!("[CHAR] ignoring summary for removed pilot");
                     }
                     if self.state.active_character_id != Some(character_id) {
                         // Refresh started for a character the user switched
@@ -4202,9 +4217,9 @@ impl MimirApp {
                     }
                     tracing::debug!("[UI] reset demo startup workspace {}", workspace.label());
                 }
-                if self.demo_in_memory_backends {
+                if self.open_live_on_demo_exit {
                     self.backends = Backends::open_live();
-                    self.demo_in_memory_backends = false;
+                    self.open_live_on_demo_exit = false;
                 }
                 self.resolver = NameResolver::new();
                 self.demo_names_loaded = false;
@@ -6570,6 +6585,7 @@ impl MimirApp {
         // loop; the prior snapshot keeps rendering.
         let now = self.state.now_utc().timestamp();
         if self.state.demo
+            || (self.state.characters.is_empty() && self.state.view == View::Dashboard)
             || self.campaigns_fetch_in_flight
             || !crate::campaigns::campaigns_fetch_due(
                 self.state
@@ -6932,7 +6948,18 @@ impl MimirApp {
         runtime.spawn(async move {
             let result = async {
                 let info = endpoints::get_character(&esi, id).await?;
-                let queue = endpoints::get_skill_queue(&esi, id).await?;
+                let queue = endpoints::get_skill_queue(&esi, id).await.inspect_err(|err| {
+                    // Queue access is distinct from read_skills. On explicit
+                    // refusal remove the cached deadlines even if the rest of
+                    // this refresh never completes.
+                    if corp_authority::is_capability_denial(err) {
+                        if let Ok(conn) = db.lock() {
+                            if super::deadlines::queue_refused(&conn, id).is_err() {
+                                tracing::warn!("[UI] could not clear refused queue");
+                            }
+                        }
+                    }
+                })?;
                 let wallet = WalletData {
                     balance: endpoints::get_wallet_balance(&esi, id).await?,
                     journal: endpoints::get_wallet_journal(&esi, id).await?,
@@ -6945,11 +6972,10 @@ impl MimirApp {
                 // `?`): a section failure degrades only that section and
                 // never fails the character/skills/wallet/assets refresh.
                 // SectionError messages render verbatim in section
-                // panels, so they are fixed wording here; full error
-                // detail stays in the [CHAR] warn logs above each.
+                // panels. Log only the section and permission status.
                 let attributes = endpoints::get_attributes(&esi, id).await.map_err(|e| {
                     let needs_reauthorize = endpoints::needs_reauthorize(&e);
-                    tracing::warn!("[CHAR] character detail section failed character_id={} section=attributes needs_reauthorize={} error={}", id, needs_reauthorize, e);
+                    tracing::warn!(needs_reauthorize, "[CHAR] attributes request failed");
                     SectionError {
                         message: "attributes request failed".to_string(),
                         needs_reauthorize,
@@ -6957,7 +6983,7 @@ impl MimirApp {
                 });
                 let implants = endpoints::get_implants(&esi, id).await.map_err(|e| {
                     let needs_reauthorize = endpoints::needs_reauthorize(&e);
-                    tracing::warn!("[CHAR] character detail section failed character_id={} section=implants needs_reauthorize={} error={}", id, needs_reauthorize, e);
+                    tracing::warn!(needs_reauthorize, "[CHAR] implants request failed");
                     SectionError {
                         message: "implants request failed".to_string(),
                         needs_reauthorize,
@@ -6965,7 +6991,7 @@ impl MimirApp {
                 });
                 let clones = endpoints::get_clones(&esi, id).await.map_err(|e| {
                     let needs_reauthorize = endpoints::needs_reauthorize(&e);
-                    tracing::warn!("[CHAR] character detail section failed character_id={} section=clones needs_reauthorize={} error={}", id, needs_reauthorize, e);
+                    tracing::warn!(needs_reauthorize, "[CHAR] clones request failed");
                     SectionError {
                         message: "clones request failed".to_string(),
                         needs_reauthorize,
@@ -6973,7 +6999,7 @@ impl MimirApp {
                 });
                 let standings = endpoints::get_standings(&esi, id).await.map_err(|e| {
                     let needs_reauthorize = endpoints::needs_reauthorize(&e);
-                    tracing::warn!("[CHAR] character detail section failed character_id={} section=standings needs_reauthorize={} error={}", id, needs_reauthorize, e);
+                    tracing::warn!(needs_reauthorize, "[CHAR] standings request failed");
                     SectionError {
                         message: "standings request failed".to_string(),
                         needs_reauthorize,
@@ -6981,7 +7007,7 @@ impl MimirApp {
                 });
                 let location = endpoints::get_location(&esi, id).await.map_err(|e| {
                     let needs_reauthorize = endpoints::needs_reauthorize(&e);
-                    tracing::warn!("[CHAR] character detail section failed character_id={} section=location needs_reauthorize={} error={}", id, needs_reauthorize, e);
+                    tracing::warn!(needs_reauthorize, "[CHAR] location request failed");
                     SectionError {
                         message: "location request failed".to_string(),
                         needs_reauthorize,
@@ -6989,7 +7015,7 @@ impl MimirApp {
                 });
                 let ship = endpoints::get_ship(&esi, id).await.map_err(|e| {
                     let needs_reauthorize = endpoints::needs_reauthorize(&e);
-                    tracing::warn!("[CHAR] character detail section failed character_id={} section=ship needs_reauthorize={} error={}", id, needs_reauthorize, e);
+                    tracing::warn!(needs_reauthorize, "[CHAR] ship request failed");
                     SectionError {
                         message: "ship request failed".to_string(),
                         needs_reauthorize,
@@ -6997,7 +7023,7 @@ impl MimirApp {
                 });
                 let online = endpoints::get_online(&esi, id).await.map_err(|e| {
                     let needs_reauthorize = endpoints::needs_reauthorize(&e);
-                    tracing::warn!("[CHAR] character detail section failed character_id={} section=online needs_reauthorize={} error={}", id, needs_reauthorize, e);
+                    tracing::warn!(needs_reauthorize, "[CHAR] online request failed");
                     SectionError {
                         message: "online status request failed".to_string(),
                         needs_reauthorize,
@@ -7013,8 +7039,7 @@ impl MimirApp {
                     online,
                 };
                 tracing::info!(
-                    "[CHAR] character details ready character_id={} implants={} clones={} standings={}",
-                    id,
+                    "[CHAR] character details ready implants={} clones={} standings={}",
                     detail.implants.as_ref().map_or(0, Vec::len),
                     detail
                         .clones
@@ -8624,6 +8649,11 @@ impl MimirApp {
         self.demo_mode = self.state.demo;
         let catalogue_landed = self.poll_dogma_catalogue();
         let background_landed = self.drain_requests() || catalogue_landed;
+        self.state.update_deadlines(
+            self.backends.as_ref().map(|b| &b.db),
+            background_landed,
+            ctx,
+        );
         self.demo_mode = self.state.demo;
         // Deferred pop-outs repaint only on their own
         // events: wake each detached window explicitly
@@ -12224,6 +12254,21 @@ mod tests {
         assert_eq!(app.state.active_character_id, Some(11));
         assert!(app.state.characters[0].is_active);
         assert!(!app.state.characters[1].is_active);
+    }
+
+    #[test]
+    fn packaged_demo_desktop_needs_no_live_storage_runtime_or_credentials() {
+        let mut app = MimirApp::for_desktop(true, Arc::default(), None);
+        assert!(app.backends.is_none());
+        assert!(app.open_live_on_demo_exit);
+        assert!(!app.state.sde_sync_requested);
+        assert!(!app.state.login_requested);
+        assert!(!app.state.combat_aar.ai_key_present);
+        app.apply_initial_view(View::Fittings);
+        assert!(app.state.fittings_selected_fitting_id.is_some());
+        app.apply_initial_view(View::Pantry);
+        assert!(app.state.pantry.as_ready().is_some());
+        assert!(app.demo_bundle.is_some());
     }
 
     #[test]

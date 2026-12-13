@@ -14,12 +14,13 @@ struct Options {
     var pid: pid_t?
     var json = false
     var boundsOut: String?
+    var press: String?
 }
 
 func options() -> Options {
     let args = Array(CommandLine.arguments.dropFirst())
     guard let command = args.first, command == "windows" || command == "tree" else {
-        fail("usage: windows|tree --app Vardis [--pid PID] [--json|--bounds-out PATH]")
+        fail("usage: windows|tree --app Vardis [--pid PID] [--json|--bounds-out PATH] [--press LABEL]")
     }
     var result = Options(command: command)
     var app: String?
@@ -28,7 +29,7 @@ func options() -> Options {
         let arg = args[index]
         if arg == "--json" && command == "windows" {
             result.json = true
-        } else if ["--app", "--pid", "--bounds-out"].contains(arg), index + 1 < args.count {
+        } else if ["--app", "--pid", "--bounds-out", "--press"].contains(arg), index + 1 < args.count {
             index += 1
             switch arg {
             case "--app": app = args[index]
@@ -38,12 +39,20 @@ func options() -> Options {
             case "--bounds-out":
                 guard command == "tree", !args[index].isEmpty else { fail("invalid bounds output") }
                 result.boundsOut = args[index]
+            case "--press":
+                guard command == "tree", !args[index].isEmpty else { fail("missing test control") }
+                result.press = args[index]
             default: break
             }
         } else { fail("invalid or incomplete argument: \(arg)") }
         index += 1
     }
     guard app == "Vardis" else { fail("--app must be Vardis") }
+    if result.press != nil {
+        guard result.pid != nil,
+              ["macos-test-03", "macos-test-03.local"].contains(ProcessInfo.processInfo.hostName)
+        else { fail("control checks require a specific process in macos-test-03") }
+    }
     return result
 }
 
@@ -140,7 +149,7 @@ func designRole(_ role: String) -> String {
     }
 }
 
-func tree(_ window: Window, boundsOut: String?) {
+func tree(_ window: Window, boundsOut: String?, press: String?) {
     guard AXIsProcessTrusted() else { fail("Accessibility permission is required") }
     let app = AXUIElementCreateApplication(window.pid)
     // AppKit may ignore either hint. The first children query activates
@@ -158,6 +167,7 @@ func tree(_ window: Window, boundsOut: String?) {
     var lines: [String] = []
     var elements: [[String: Any]] = []
     var visited: [AXUIElement] = []
+    var matches: [AXUIElement] = []
     var hasWidgetLabel = false
     func visit(_ node: AXUIElement, _ depth: Int) {
         guard depth <= 100, lines.count < 10000, !visited.contains(where: { CFEqual($0, node) }) else { return }
@@ -173,6 +183,7 @@ func tree(_ window: Window, boundsOut: String?) {
         if depth > 0, !chrome.contains(subrole), let rect = frame(node),
            rect.width > 0, rect.height > 0, rect.intersects(window.rect) {
             if !clean.isEmpty && !designRole(role).hasPrefix("AX") { hasWidgetLabel = true }
+            if clean == press { matches.append(node) }
             let relative = rect.intersection(window.rect).offsetBy(dx: -window.rect.minX, dy: -window.rect.minY)
             elements.append(["id": clean.isEmpty ? "element-\(lines.count)" : clean, "role": designRole(role),
                              "bounds": ["x": relative.minX, "y": relative.minY, "width": relative.width, "height": relative.height]])
@@ -184,9 +195,10 @@ func tree(_ window: Window, boundsOut: String?) {
         lines.removeAll()
         elements.removeAll()
         visited.removeAll()
+        matches.removeAll()
         hasWidgetLabel = false
         if let root = matchedWindow() { visit(root, 0) }
-        if elements.count > 15 && hasWidgetLabel { break }
+        if elements.count > 15 && hasWidgetLabel && (press == nil || !matches.isEmpty) { break }
     }
     guard elements.count > 15 && hasWidgetLabel else {
         fail("expected labeled app content and >15 bounded elements, got \(elements.count)")
@@ -198,6 +210,11 @@ func tree(_ window: Window, boundsOut: String?) {
             try data.write(to: URL(fileURLWithPath: path), options: .atomic)
         } catch { fail("cannot write bounds: \(error)") }
     }
+    if let press {
+        guard matches.count == 1,
+              AXUIElementPerformAction(matches[0], kAXPressAction as CFString) == .success
+        else { fail("expected one actionable control: \(press), found \(matches.count)") }
+    }
     print(lines.joined(separator: "\n"))
 }
 
@@ -205,7 +222,7 @@ let args = options()
 if args.command == "tree" && !AXIsProcessTrusted() { fail("Accessibility permission is required") }
 let window = targetWindow(args.pid)
 if args.command == "tree" {
-    tree(window, boundsOut: args.boundsOut)
+    tree(window, boundsOut: args.boundsOut, press: args.press)
 } else if args.json {
     let output: [String: Any] = ["wid": window.id, "pid": window.pid, "width": window.rect.width, "height": window.rect.height, "backing_scale": window.scale]
     guard let data = try? JSONSerialization.data(withJSONObject: output, options: [.sortedKeys]), let text = String(data: data, encoding: .utf8) else { fail("cannot encode window metadata") }

@@ -220,7 +220,7 @@ pub fn load_snapshot(
     character_id: i64,
     corporation_id: Option<i64>,
 ) -> crate::error::AppResult<AuthoritySnapshot> {
-    tracing::debug!("[CORP] load_snapshot character_id={}", character_id);
+    tracing::debug!("[CORP] checking pilot access");
     let grant_generation = repositories::corp_grant_generation(conn, character_id)?;
     let granted_scopes: HashSet<String> = repositories::get_token_meta(conn, character_id)?
         .map(|meta| {
@@ -256,8 +256,7 @@ pub fn read_cached_payload(
     now: i64,
 ) -> crate::error::AppResult<Option<(PanelPayload, i64, i64)>> {
     tracing::debug!(
-        "[CORP] read_cached_payload character_id={} generation={} capability={}",
-        snapshot.character_id,
+        "[CORP] read_cached_payload generation={} capability={}",
         snapshot.grant_generation,
         capability.storage_key()
     );

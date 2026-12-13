@@ -8,6 +8,8 @@ pub mod combat_aar;
 pub mod corporation;
 pub mod coverage;
 pub mod dashboard;
+pub mod deadlines;
+mod duel;
 pub mod exploration;
 pub mod fit_training;
 pub mod fit_variants;

@@ -82,6 +82,24 @@ Require separate evidence for the path between them.
 
 ## 2026-12-12
 
+### Quiet hours cross missing and repeated local hours (#687)
+
+**Evidence.** The isolated New York clock test in `src/app/deadlines/tests.rs:168` checks the spring gap and both instances of the autumn hour. The restart test at `src/app/deadlines/tests.rs:48` reopens SQLite with two simultaneous jobs already in the inbox.
+
+**Mechanism.** A local quiet period ending at 02:00 can have no such wall time on the spring transition. Walking forward over real minutes lets the first permitted instant land at 03:00. Both autumn 01:30 readings stay quiet until the same 02:00. The due check runs again on wake. A completed skill can have disappeared by then, so a recent dated completion stays eligible while a refused queue loses its pending receipts.
+
+**Generalizable rule.** Evaluate quiet hours in the user's clock, store instants in universal time and distinguish a completed observation from lost permission before waking a user.
+
+### A depleted capacitor needs a finite recharge interval (#711)
+
+**Evidence.** The first release run of `duel_crossover_full_drain_recovers_and_large_charge_can_fire` left a 500 GJ capacitor at zero on the tick after a full drain. For a 100 second recharge time, the expected recovery is `500 × (1 − exp(−0.05))²` GJ.
+
+**Mechanism.** Sampling the instantaneous recharge rate at zero gives zero forever. Waiting until after recharge to check room for an oversized injection creates a second error. Even the first small gain prevents a charge as large as the capacitor from ever fitting.
+
+**Fix and validation.** The duel reuses the closed form from `src/fitting/ship_cap_stability.rs` for shield and capacitor recovery. It checks room at the tick boundary and clamps the injected total to capacity. The regression covers passive recovery and an 800 GJ charge in the same depleted hull.
+
+**Generalizable rule.** Test both the entry into an empty state and the first tick out of it.
+
 ### A complete market page can still leave a production plan unpriced (#684)
 
 **Evidence.** Before the change, the regression in `src/ui/industry.rs` picked up a 10 ISK ask from Market without an Industry request. The fixture in `src/industry_dag/make_vs_buy/basket/tests.rs` now prices two units at 10 and three at 15 for 65 ISK. Requesting six keeps that subtotal, shows one unfilled unit and withholds profit. The interface test in `tests/ui_kittest/basket.rs` changes the Market item and region while checking the displayed amounts.
@@ -113,6 +131,22 @@ age of the cache independently, including an open view with no further input.
 **Mechanism.** A change in the client list replaces the global shortcut registry before the normal event poll. The new macOS backend drains the old queue at `src/daemon/hotkey.rs:253`. The outgoing registry now checks for a pending mute in live mode. It discards actions tied to the previous client list.
 
 **Generalizable rule.** When replacing an event queue, test what happens to a pending stop request and to actions whose targets have disappeared.
+
+### Exercise a disk image with a different user (#699)
+
+**Evidence.** The first install under the guest's non-administrator account could not traverse the mounted image. With the payload directory explicitly created at mode 0755 in `scripts/release-macos.sh:86`, the same account copied and verified the bundle in a path with spaces. The local ad-hoc build passed strict code signature verification and Gatekeeper rejected it with exit 3.
+
+**Mechanism.** The disk image inherits its source directory permissions. A private staging directory protects temporary files, but copying those permissions to the volume root can make a valid app unreachable to another account.
+
+**Generalizable rule.** Check permissions from a second account and record signature integrity separately from distribution trust.
+
+### Test the installed demo with live storage inaccessible (#699)
+
+**Evidence.** `scripts/qa/packaged-demo.sh` exercises the installed copy with network access denied. The demo sandbox also denies access to the synthetic application support directory. The Mission Runner fit reached Pantry with ten missing units of Isogen, and both database digests stayed unchanged.
+
+**Mechanism.** `MimirApp::for_desktop` in `src/app/shell.rs` skips construction of the live backends on a demo launch. The shell keeps the validated embedded bundle for pilot switches. Leaving demo explicitly opens the live profile. A separate live launch verifies that legacy plans survive the SQLite backup and that the current profile takes precedence.
+
+**Generalizable rule.** Pair a before-and-after digest with a denied-read test. An unchanged file alone cannot prove that private data was never consulted.
 
 ### Check the neighboring controls when extending Settings (#710)
 

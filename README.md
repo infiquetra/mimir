@@ -61,7 +61,18 @@ See the [mimir-context-library](https://github.com/infiquetra/mimir-context-libr
 
 ## Getting Started
 
-### Prerequisites
+### Try a fit offline on macOS
+
+**Distribution status.** The Apple silicon disk image and Homebrew Cask are release candidates. This repository change does not publish a notarized download or a tap. An ad-hoc build can pass signature integrity checks and still fail Gatekeeper. Never override that decision for a download. Windows and Linux packaging are deferred.
+
+Once a signed release is available, use the application tag `vardis-vX.Y.Z` in [Releases](https://github.com/infiquetra/mimir/releases). Static Data Export (SDE) tags contain game data. They cannot install Vardis.
+
+1. Download `Vardis-X.Y.Z-arm64.dmg` and compare `shasum -a 256 "Vardis-X.Y.Z-arm64.dmg"` with the digest from the trusted release. For an expired link, wrong version or mismatch, discard the file and return to that release. Stop if the digest cannot be verified.
+2. Open the disk image in Finder. Drag `Vardis.app` to `~/Applications` for a personal install, then eject the image. Check the installed copy with `codesign --verify --deep --strict "$HOME/Applications/Vardis.app"` and `spctl --assess --type execute --verbose "$HOME/Applications/Vardis.app"`. Both must pass for a distributed build.
+3. Open Vardis and select **Try offline demo** on the empty Dashboard. No game client, account, network, checkout or Rust toolchain is needed. To start with sample data even on a returning profile, quit Vardis first and run `open "$HOME/Applications/Vardis.app" --args --demo --view fittings`.
+4. Under **Saved fittings**, select **Mission Runner**. Choose **Fit actions → Plan in Pantry**, then **Jita IV - Moon 4 - Caldari Navy Assembly Plant**. The Rifter hull is available but the fit lacks 10 units of Isogen. No order is placed. An incomplete bundle offers **Retry offline demo**. If it still fails, reinstall from a verified release.
+
+### Building from source
 
 - Rust toolchain (stable, with `rustfmt` and `clippy`)
 - Linux GUI build libraries for egui (xcb/wayland/xkbcommon development packages)
@@ -83,7 +94,9 @@ cargo run
 
 ### Upgrading an existing installation
 
-On the first live launch, Vardis looks for `vardis.db` in its application data directory. If only the older `mimir.db` exists, Vardis takes a SQLite backup that includes committed changes in the write-ahead log. On macOS the directories are `~/Library/Application Support/com.infiquetra.vardis` and `~/Library/Application Support/com.infiquetra.mimir`. Keep the old directory for rollback. Later changes in the two databases do not synchronize. Demo mode uses an in-memory database and skips migration.
+Quit Vardis. Back up the existing app and both profile directories before replacing the bundle with a verified version. On macOS the profiles are `~/Library/Application Support/com.infiquetra.vardis` and `~/Library/Application Support/com.infiquetra.mimir`. If only the older `mimir.db` exists, the first live launch copies a SQLite snapshot, including committed write-ahead log changes, into `vardis.db`. An existing Vardis database takes precedence. Check character names and saved skill plans after upgrading. The two databases do not synchronize. Starting with `--demo` skips live storage and migration entirely.
+
+To roll back, quit the app and restore the previous verified bundle. If its schema requires the earlier profile, save a copy of the newer profile first, then restore the matching backup while the app is closed. To uninstall, move only the app to Trash. This preserves profiles and keychain entries.
 
 Vardis looks for saved sign-ins and provider keys under the new names first. It reads older credentials when needed and saves changes under the new names. On hosts without a persistent keyring, sign-ins use an owner-only `tokens.json` file. Provider keys require a keyring. Explicitly removing a character or clearing a provider key also clears its legacy credential.
 
@@ -125,7 +138,7 @@ cargo fmt --check
 cargo build --release   # binary at target/release/vardis
 ```
 
-### Installing on macOS 13 or later
+### Local macOS developer build
 
 ```bash
 ./scripts/bundle-macos.sh --install --open          # build release Vardis.app, install, and launch
@@ -133,6 +146,29 @@ cargo build --release   # binary at target/release/vardis
 ```
 
 Use `VARDIS_CODESIGN_IDENTITY` to select a signing identity, `VARDIS_DISABLE_TRAY=1` to disable the menu bar item, and `VARDIS_UTM_HOST` to select the macOS test guest. The previous variables `MIMIR_CODESIGN_IDENTITY`, `ALIDADE_DISABLE_TRAY` and `ALIDADE_UTM_HOST` remain available as fallbacks.
+
+### Rehearse a release without publishing
+
+Use a clean Apple silicon checkout. The version must match `Cargo.toml`. The local build always uses ad-hoc signing. Neither script contacts Apple's notary service, publishes releases or edits any tap.
+
+```bash
+tag="vardis-v$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[0].version')"
+out="$(mktemp -d)/Vardis candidate"
+scripts/release-macos.sh build "$tag" "$out"
+scripts/qa/release-macos-test.sh "$tag" "$out"
+ruby scripts/qa/release-workflow-test.rb
+cargo test --locked packaged_demo
+```
+
+The output contains the app, disk image, `SHA256SUMS`, `provenance.json` and `vardis.rb`. Provenance binds the commit and version to the executable, image and Cask. The offline tests recompute these values and reject modified copies. A local checksum only verifies integrity against known bytes. It cannot establish publisher identity.
+
+For the [manual workflow](.github/workflows/macos-release.yml), select protected `main`, supply its reviewed full commit hash and tag, and leave **dry-run** selected for a rehearsal. The separate candidate path requires two protected GitHub environments, `vardis-macos-signing` and `vardis-macos-notarization`. Restrict each to the branch `main`, require reviewers, prevent self-review and disable administrator bypass. Store the Developer ID certificate, password and fingerprint only in the signing environment. Store the App Store Connect team key and its identifiers only in the notarization environment. Use the secret names in the workflow. Review the revision and image digest before each approval. A new attempt requires a new dispatch. Stapling changes the image bytes, so only the final artifact has the distribution checksum. Release publication and Cask submission each require a separate manual decision.
+
+For a local upgrade rehearsal, start the hidden `macos-test-03` guest with the standard accessibility permissions. Use a second, independently built ad-hoc image and its trusted digest. The guest test uses disposable profiles, drops privileges for the personal install check, blocks network access for the app, records Gatekeeper's actual verdict, exercises the fit and Pantry controls, and compares both profile databases. The test removes its installs and releases the guest lock. Shut down the guest cleanly after the run.
+
+```bash
+scripts/qa/packaged-demo.sh "$out" "$previous_dmg" "$previous_sha256" "$(mktemp -d)"
+```
 
 ## Contributing
 

@@ -350,7 +350,11 @@ impl TrayHandle {
                 item.set_checked(state.audio.settings.muted);
             }
         }
-        let line = TrayStatus::from_state(state).line();
+        let mut line = TrayStatus::from_state(state).line();
+        let count = state.deadlines.inbox_count();
+        if count > 0 {
+            line.push_str(&format!(" · {count} reminders"));
+        }
         if line != self.status_line {
             tracing::debug!("[UI] tray status line updated");
             self.status_line = line;

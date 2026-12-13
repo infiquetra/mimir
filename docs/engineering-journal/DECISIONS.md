@@ -57,6 +57,26 @@ enables another native credential backend.
 
 ## 2026-12-12
 
+### Claim a digest before requesting a system alert (#687)
+
+**Decision.** One immediate SQLite transaction reads the pilot subscriptions, checks current access, reconciles observations and records every due member in the in-app inbox. Only then may a worker request an immediate macOS alert. The worker checks the receipt, current permissions and fuel leases after the system settings callback. Snooze creates another attempt. Acknowledgement applies to the displayed revision.
+
+**Rationale.** A crash between a system request and a database write could otherwise repeat a notification after restart. With the inbox committed first, a crash can cost a banner while the reminder remains available in Vardis. No process needs to run after Vardis quits.
+
+**Rejected alternatives.** Future system timers could outlive a pilot's authorization. Automatic retry after a notification timeout could duplicate a request macOS already accepted. Calendar exports are explicit snapshots, so each write requires a current preview and uses a new private file. Pilot names require a separate choice for each surface.
+
+**Revisit when.** Reassess if the platform offers durable, queryable delivery receipts, or if the product adds a revocable calendar subscription.
+
+### Freeze fitting inputs and advance both sides on the same clock (#711)
+
+**Decision.** Fittings and Combat What-If Replay take a local snapshot of the selected fit and active pilot data. Both use `fitting::duel_sim::solve` at a fixed distance. Up to five opponents focus fire while the pilot attacks in listed order. Every second, regeneration and charge injection precede capacitor costs, neutralizer pulses, repairs and simultaneous damage. Stop when either side breaks. Retain that sample through the end of the chart.
+
+**Rationale.** A steady repair rate hides the 60 seconds between ancillary magazines. Sequential damage would let the first ship avoid a simultaneous loss. Each range sample uses the same event order as the selected distance. The interface computes at most one projection per frame and reuses the sweep while the user changes only the selected distance within the same range scale.
+
+**Rejected alternatives.** Inferring enemy fits from log damage would disguise missing charges and skills. Replay uses recorded range when available and explicitly marks the opponent as hypothetical. Full orbital motion and fleet time dilation are outside this model.
+
+**Revisit when** the fitting catalogue supplies reliable magazine capacity, ammunition endurance or electronic warfare effects beyond the current web and scram controls.
+
 ### Price a production plan independently of the Market selection (#684)
 
 **Decision.** One explicit refresh requests the distinct product, intermediate alternatives and materials for a station. Publish the result once. Each book keeps its oldest observation and earliest expiry. A changed destination cancels the task and invalidates its reply even on a return trip to the same station.
@@ -100,6 +120,16 @@ and `src/app/shell/scout.rs`.
 **Rejected alternatives.** General web requests can inherit proxies or redirects. A hostname lookup also lets local resolver policy change the destination. The client instead constructs literal loopback addresses and uses a fixed request path. Queueing a stop command behind ordinary alerts would delay mute under heavy load.
 
 **Revisit when.** Review the 1,000 hit point single-hit damage threshold when pilots can configure ship-specific thresholds. Revisit critical mass detection if a source provides remaining mass. The maximum mass of one jump cannot establish that a wormhole is about to collapse.
+
+### Approve signing and notarization separately (#699)
+
+**Decision.** The Apple silicon candidate starts at a reviewed commit on protected main. Application tags use `vardis-vX.Y.Z` and match the Rust package version. The manual workflow defaults to an ad-hoc rehearsal. Signing and notarization use separate protected environments and require recorded approvals for the current run. Each job checks the preceding image digest. Publication and Homebrew tap changes remain manual.
+
+**Rationale.** Developer ID signing and submission to Apple confer different authority. Reviewers can check the precise input to each step. The final checksum, provenance record and Cask describe the image after stapling.
+
+**Rejected alternatives.** A shared release trigger could mistake a data export for an app release. Using one approval for both Apple operations would prevent a reviewer from stopping after signing. An ad-hoc integrity check alone cannot establish Gatekeeper acceptance.
+
+**Revisit when.** Reconsider the architecture and approval path when an Intel or another desktop package has its own clean installation and upgrade evidence.
 
 ### Separate a source's last attempt from its last complete observation (#681)
 

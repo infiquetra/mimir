@@ -141,7 +141,7 @@ fn usable_cycle(value: Option<f64>) -> Option<f64> {
 /// section 2.2). A present-but-unusable component yields
 /// `None` so the caller excludes that item (fixture
 /// catalogues only; the shipped catalogue never carries one).
-fn damage_sum(row: &FittingType) -> Option<f64> {
+pub(super) fn damage_sum(row: &FittingType) -> Option<f64> {
     let mut sum = 0.0;
     for component in [
         row.em_damage,

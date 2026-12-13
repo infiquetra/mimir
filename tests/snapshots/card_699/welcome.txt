@@ -1,0 +1,6 @@
+Label Check a Rifter fit
+Label Select Mission Runner from Saved fittings.
+Label Open Fit actions, select Plan in Pantry, then choose Jita.
+Label No sign-in or game client needed.
+Button Try offline demo
+Button Add character (EVE SSO)

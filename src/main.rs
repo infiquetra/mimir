@@ -7,12 +7,8 @@ use std::io::Write;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
-use mimir::app::shell::{Backends, MimirApp};
+use mimir::app::shell::MimirApp;
 use mimir::app::state::View;
-use mimir::auth::token_store::TokenStore;
-use mimir::portraits::PortraitService;
-use mimir::storage::db;
-use mimir::EsiClient;
 
 /// The executable is `vardis`. The library and repository remain `mimir`.
 const APP_DISPLAY_NAME: &str = "Vardis";
@@ -219,8 +215,12 @@ fn main() -> eframe::Result<ExitCode> {
         ));
         return Ok(ExitCode::SUCCESS);
     }
-    let demo =
-        mimir::demo::data::is_demo_requested(&args, std::env::var("MIMIR_DEMO").ok().as_deref());
+    let demo = mimir::demo::data::is_demo_requested(
+        &args,
+        std::env::var(mimir::demo::data::DEMO_ENV_VAR)
+            .ok()
+            .as_deref(),
+    );
     let initial_view = parse_view_arg(&args);
     let log_buffer: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     init_tracing(log_buffer.clone());
@@ -239,42 +239,6 @@ fn main() -> eframe::Result<ExitCode> {
         tracing::warn!("[STARTUP] tokio runtime failed to build; continuing UI-only");
     }
 
-    // Open the database eagerly so schema errors surface at startup, then
-    // hand the shared connection plus token store and ESI client to the app.
-    // Demo mode uses an isolated in-memory database so live storage is untouched.
-    // Token values are never logged.
-    let backends = if demo {
-        tracing::info!("[DEMO] using in-memory database; live database path untouched");
-        match db::open_for_mode(demo) {
-            Ok(conn) => {
-                let token_store = Arc::new(TokenStore::file_only(
-                    std::env::temp_dir().join("vardis-demo-unused-tokens.json"),
-                ));
-                let portraits = Arc::new(PortraitService::new(db::app_cache_dir()));
-                let esi = match EsiClient::new() {
-                    Ok(client) => client.with_token_store(token_store.clone()),
-                    Err(e) => {
-                        tracing::warn!("[ESI] client construction failed: {}", e);
-                        EsiClient::default().with_token_store(token_store.clone())
-                    }
-                };
-                Some(Backends {
-                    esi: Arc::new(esi),
-                    token_store,
-                    db: Arc::new(Mutex::new(conn)),
-                    jwt_verifier: None,
-                    portraits,
-                })
-            }
-            Err(e) => {
-                tracing::warn!("[DB] in-memory demo database open failed: {}", e);
-                None
-            }
-        }
-    } else {
-        Backends::open_live()
-    };
-
     let (window_size, explicit_size) = parse_window_size_arg(&args);
     let mut viewport = apply_platform_chrome(
         egui::ViewportBuilder::default()
@@ -292,7 +256,7 @@ fn main() -> eframe::Result<ExitCode> {
         Box::new(move |cc| {
             tracing::info!("[STARTUP] egui frame created");
             mimir::ui::theme::apply(&cc.egui_ctx);
-            let mut app = MimirApp::new(demo, log_buffer, runtime, backends);
+            let mut app = MimirApp::for_desktop(demo, log_buffer, runtime);
             app.attach_egui_ctx(cc.egui_ctx.clone());
             if let Some(view) = initial_view {
                 app.apply_initial_view(view);
