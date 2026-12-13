@@ -4374,6 +4374,9 @@ fn fittings_draft_editor_panel(
             state.fittings_import_edited,
         ));
         ui.label(draft_label(imported.format));
+        if ui.button("Plan draft in Pantry").clicked() {
+            state.plan_fitting(&imported.to_character_fitting(), Some(&imported));
+        }
         if let Some(note) = placeholder_note(imported.report.placeholder_lines) {
             ui.label(note);
         }
@@ -5023,6 +5026,9 @@ fn saved_fit_actions(
         }
     }
     ui.horizontal_wrapped(|ui| {
+        if ui.button("Plan in Pantry").clicked() {
+            state.plan_fitting(selected, None);
+        }
         if ui.button("Copy as EFT").clicked() {
             tracing::info!(
                 "[FITTING] copy as EFT requested for fitting name={}",

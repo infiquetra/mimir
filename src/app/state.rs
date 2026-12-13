@@ -1217,6 +1217,9 @@ pub struct AppState {
     /// switches; `remove_character` drops the removed character's
     /// rows so deleted holdings never bleed into the stockpile.
     pub pantry: LoadState<crate::pantry::PantrySnapshot>,
+    pub station: super::station::StationEditor,
+    /// None means storage was unavailable. Never assume zero commitments.
+    pub station_ledger: Option<Vec<crate::pantry::readiness::Reservation>>,
     /// Derived Pantry display data (rows, buckets, available
     /// totals, filtered indices), rebuilt only when the
     /// snapshot, name cache, or roster changes — a cache-hit
@@ -2055,6 +2058,12 @@ impl AppState {
     /// integrator's job via `delete_requested_id`.
     pub fn remove_character(&mut self, character_id: i64) {
         self.clear_private_drafts();
+        if let Some(ledger) = &mut self.station_ledger {
+            ledger.retain(|r| r.plan.pilot != character_id);
+            for reservation in ledger {
+                reservation.claims.retain(|k, _| k.owner != character_id);
+            }
+        }
         tracing::info!("[CHAR] remove character_id={}", character_id);
         self.characters.retain(|c| c.character_id != character_id);
         self.summaries.remove(&character_id);
@@ -2445,6 +2454,7 @@ impl AppState {
         self.wallet = LoadState::Empty;
         self.assets = LoadState::Empty;
         self.pantry = LoadState::Empty;
+        self.station_ledger = None;
         self.pantry_cache = crate::pantry::indexer::PantryCache::default();
         self.pantry_search.clear();
         self.assets_needs_reauthorize = false;
