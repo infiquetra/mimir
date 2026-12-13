@@ -26,6 +26,16 @@
 
 ## 2026-12-12
 
+### Give the tactical heads-up display its own AppKit panel (#708)
+
+**Decision.** Vardis creates a nonactivating `NSPanel` on the main thread. Native text fields and the headless egui view share one two-row presentation and the same design tokens. The panel starts hidden. Layout mode and the optional Control + Option + H shortcut last only for the session. The existing hotkey registry owns both clipboard and layout actions.
+
+**Rationale.** AppKit applies nonactivation to a panel at creation. Keeping the panel outside the deferred viewport list prevents later window patches from changing input handling. Vardis reads back the previous style, Space behavior, level, key state and mouse policy before each update. A mismatch disables the panel. Only position, width, opacity and strip choice reach live settings.
+
+**Rejected alternatives.** Changing the runtime class of a borrowed window cannot establish its object layout or ownership. A second process would need a separate way to transfer pilot and clipboard data. The native controls do require separate visual checks alongside the egui tests.
+
+**Revisit when.** Reconsider a deferred viewport if the window backend supports constructing a nonactivating panel and preserving its settings as part of its public API.
+
 ### Separate clipboard suggestions from shopping approval (#700)
 
 **Decision.** The daemon accepts one action per shortcut and one process per activation. The macOS shortcut can read once while monitoring is off. Passive checks skip Local lists. Only a deliberate shortcut can queue a validated probe scan for the active character and known system. The notebook keeps existing details on a partial rescan. Intel compares session-only hashes of pilot names.
@@ -47,6 +57,16 @@
 **Revisit when.** Add versioned assumptions when supporting trained skills, facilities or priced comparisons. Keep those results distinct from rule changes.
 
 **Refs.** `src/sde/impact/`, `src/sde/http_sync/publish.rs`, `tests/saved_plan_impact.rs`.
+
+### Keep the game queue fixed when comparing linked pilots (#683)
+
+**Decision.** Opening a fit comparison requests skills, the queue and attributes for each linked pilot. A comparison has its own selection and keeps its data in memory. Each pilot needs explicit confirmation that their clone can train and use the required levels. A refresh clears confirmations. A new comparison, character change or reference update invalidates outstanding results.
+
+**Rationale.** An inactive trained level can reveal a restriction. An active level alone cannot establish access to a higher level. Omitting a date leaves the known prerequisites useful without promising an unavailable hull. The comparison uses the active fitting catalogue for prerequisite edges and the bundled skill extract for ranks and training attributes.
+
+**Alternatives.** Cycling the active pilot would disrupt other views. Reordering queued levels or applying hypothetical attributes to work already scheduled would invalidate the game's finish times. Saving a local plan leaves the game queue untouched.
+
+**Revisit when** the game supplies authoritative per-level eligibility or changes how queued finish times are reported.
 
 ### Publish one complete Static Data Export release at a time (#680)
 

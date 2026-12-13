@@ -566,7 +566,7 @@ pub fn create_skill_plan(
     description: &str,
     now: &str,
 ) -> AppResult<i64> {
-    tracing::debug!("[PLANS] create_skill_plan character_id={}", character_id);
+    tracing::debug!("[PLANS] creating local skill plan");
     let (name, description) =
         normalize_plan_text(name, description).map_err(|msg| AppError::Message(msg.to_string()))?;
     conn.execute(
@@ -575,6 +575,47 @@ pub fn create_skill_plan(
         params![character_id, name, description, now, now],
     )?;
     Ok(conn.last_insert_rowid())
+}
+
+/// Save a complete local plan for the chosen linked pilot. Repeating an
+/// identical save returns the existing plan without changing its timestamp.
+pub fn save_fit_plan(
+    conn: &rusqlite::Connection,
+    character_id: i64,
+    name: &str,
+    entries: &[SkillPlanEntry],
+    now: &str,
+) -> AppResult<i64> {
+    let tx = conn.unchecked_transaction()?;
+    let plan = SkillPlan {
+        character_id,
+        name: name.to_owned(),
+        entries: entries.to_vec(),
+        ..Default::default()
+    };
+    validate_plan(&plan).map_err(|err| AppError::Message(err.to_string()))?;
+    if entries.is_empty()
+        || !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM characters WHERE character_id=?1)",
+            [character_id],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Err(AppError::Message(
+            "No linked pilot or remaining training".into(),
+        ));
+    }
+    if let Some(existing) = list_skill_plans(&tx, character_id)?
+        .into_iter()
+        .find(|p| p.entries == entries)
+    {
+        return Ok(existing.plan_id);
+    }
+    let id = create_skill_plan(&tx, character_id, name, "", now)?;
+    insert_plan_entries(&tx, character_id, id, entries)?;
+    tx.commit()?;
+    tracing::debug!("[SKILLS] saved local fit plan entries={}", entries.len());
+    Ok(id)
 }
 
 /// Rename one plan, stamping `updated_at`. Both keys must match
@@ -655,27 +696,35 @@ pub fn replace_skill_plan_entries(
         "DELETE FROM skill_plan_entries WHERE character_id = ?1 AND plan_id = ?2",
         params![character_id, plan_id],
     )?;
-    {
-        let mut stmt = tx.prepare(
-            "INSERT INTO skill_plan_entries (character_id, plan_id, sort_position, skill_id, target_level) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-        )?;
-        for (index, entry) in entries.iter().enumerate() {
-            stmt.execute(params![
-                character_id,
-                plan_id,
-                index as i64,
-                entry.skill_id,
-                entry.target_level
-            ])?;
-        }
-    }
+    insert_plan_entries(&tx, character_id, plan_id, entries)?;
     tx.execute(
         "UPDATE skill_plans SET updated_at = ?3 WHERE character_id = ?1 AND plan_id = ?2",
         params![character_id, plan_id, now],
     )?;
     tx.commit()?;
     Ok(true)
+}
+
+fn insert_plan_entries(
+    tx: &rusqlite::Transaction<'_>,
+    character_id: i64,
+    plan_id: i64,
+    entries: &[SkillPlanEntry],
+) -> AppResult<()> {
+    let mut stmt = tx.prepare(
+            "INSERT INTO skill_plan_entries (character_id, plan_id, sort_position, skill_id, target_level) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+    for (index, entry) in entries.iter().enumerate() {
+        stmt.execute(params![
+            character_id,
+            plan_id,
+            index as i64,
+            entry.skill_id,
+            entry.target_level
+        ])?;
+    }
+    Ok(())
 }
 
 /// Delete one plan and its entries in one transaction (entries first,
@@ -713,7 +762,7 @@ pub fn list_skill_plans(
     conn: &rusqlite::Connection,
     character_id: i64,
 ) -> AppResult<Vec<SkillPlan>> {
-    tracing::debug!("[PLANS] list_skill_plans character_id={}", character_id);
+    tracing::debug!("[PLANS] listing local skill plans");
     let mut plans: Vec<SkillPlan> = Vec::new();
     {
         let mut stmt = conn.prepare(
@@ -2431,6 +2480,46 @@ mod tests {
     }
 
     // T14: skill_plan_writes_validate_before_storing (design section 12).
+    #[test]
+    fn fit_training_gap_local_save_is_atomic_idempotent_and_keeps_queue_and_pilot() {
+        let conn = crate::storage::db::open_in_memory().unwrap();
+        for id in [1, 2] {
+            upsert_character(
+                &conn,
+                &CharacterRow {
+                    character_id: id,
+                    is_active: id == 1,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let queued = [SkillQueueRow {
+            character_id: 2,
+            skill_id: 7,
+            finished_level: 3,
+            ..Default::default()
+        }];
+        replace_skill_queue(&conn, 2, &queued).unwrap();
+        let missing = SkillPlanEntry {
+            skill_id: 8,
+            target_level: 3,
+        };
+        let save = |entries: &[SkillPlanEntry]| {
+            save_fit_plan(&conn, 2, "Scout", entries, "2026-11-15T12:00:00Z")
+        };
+        assert!(save(&[missing.clone(), missing.clone()]).is_err());
+        assert!(list_skill_plans(&conn, 2).unwrap().is_empty());
+        let first = save(std::slice::from_ref(&missing)).unwrap();
+        assert_eq!(save(std::slice::from_ref(&missing)).unwrap(), first);
+        let saved = list_skill_plans(&conn, 2).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].entries, [missing]);
+        assert!(list_skill_plans(&conn, 1).unwrap().is_empty());
+        assert_eq!(list_skill_queue(&conn, 2).unwrap(), queued);
+        assert_eq!(active_character(&conn).unwrap().unwrap().character_id, 1);
+    }
+
     #[test]
     fn skill_plan_writes_validate_before_storing() {
         let conn = db::open_in_memory().expect("db opens");

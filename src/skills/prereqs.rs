@@ -1,14 +1,16 @@
-// Pure skill-prerequisite evaluation (design sections 3 and 5).
-//
-// Trained-only, direct-only: an edge `(p, r)` is unmet exactly when the
-// clamped trained level of `p` is below `r`, with a missing trained
-// row reading as 0. No target level, no recursion, no plan crediting.
+//! Existing plan warnings compare direct prerequisites with trained levels
+//! alone. Fit planning expands all dependencies before comparing pilots.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use crate::fitting::dogma_catalogue::{DogmaCatalogue, DogmaType};
+use crate::fitting::eft::{
+    CATEGORY_CHARGE, CATEGORY_DRONE, CATEGORY_FIGHTER, CATEGORY_MODULE, CATEGORY_SHIP,
+    CATEGORY_SUBSYSTEM,
+};
 use crate::names::sde::Sde;
 
-use super::plans::SkillPlan;
+use super::plans::{SkillPlan, SkillPlanEntry};
 use super::training::TrainedSkill;
 
 /// One direct prerequisite the character has not
@@ -62,10 +64,158 @@ pub fn plan_prerequisite_warnings(
         .collect()
 }
 
+/// The same targets apply to every pilot, including skills already trained.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FitRequirements {
+    /// Each known skill once at its highest level, prerequisites first.
+    pub entries: Vec<SkillPlanEntry>,
+    /// Any gap prevents a readiness claim. Cycles also preclude a valid order.
+    pub gaps: Vec<String>,
+}
+
+enum Visit {
+    Require(i64, i32),
+    Finish(i64),
+}
+
+const INVALID_REQUIREMENT: &str = "A skill requirement is incomplete or invalid.";
+
+// Synced inventory records supply mass and volume even without a typeDogma
+// record. A real rig or charge can have other attributes but no skill slots.
+fn has_dogma(row: &DogmaType) -> bool {
+    row.attributes
+        .keys()
+        .any(|&id| id > 0 && id != 4 && id != 38)
+}
+
+fn push_requirements(row: &DogmaType, stack: &mut Vec<Visit>, gaps: &mut BTreeSet<&'static str>) {
+    // CCP requiredSkillN and requiredSkillNLevel. Slots five and six are
+    // nonconsecutive. Push in reverse so traversal follows the slot order.
+    const SLOTS: [(i64, i64); 6] = [
+        (182, 277),
+        (183, 278),
+        (184, 279),
+        (1285, 1286),
+        (1289, 1287),
+        (1290, 1288),
+    ];
+    for (skill, level) in SLOTS.into_iter().rev() {
+        match (row.attribute(skill), row.attribute(level)) {
+            (None, None) => {}
+            (Some(id), Some(level))
+                if (1.0..=f64::from(i32::MAX)).contains(&id)
+                    && id.fract() == 0.0
+                    && (1.0..=5.0).contains(&level)
+                    && level.fract() == 0.0 =>
+            {
+                stack.push(Visit::Require(id as i64, level as i32));
+            }
+            _ => {
+                gaps.insert(INVALID_REQUIREMENT);
+            }
+        }
+    }
+}
+
+/// Expand the hull and required item types from one fit. The active Dogma
+/// catalogue includes later skill slots omitted by the compact skill extract.
+pub fn fit_requirements(sde: &Sde, dogma: &DogmaCatalogue, item_ids: &[i64]) -> FitRequirements {
+    let mut gaps = BTreeSet::new();
+    let mut stack = Vec::new();
+    if item_ids.is_empty() {
+        gaps.insert("No fit items to check.");
+    }
+    let items: BTreeSet<_> = item_ids.iter().copied().collect();
+    for &id in items.iter().rev() {
+        let Some(row) = dogma.type_by_id(id).filter(|row| {
+            id > 0
+                && has_dogma(row)
+                && matches!(
+                    row.category_id,
+                    CATEGORY_SHIP
+                        | CATEGORY_MODULE
+                        | CATEGORY_CHARGE
+                        | CATEGORY_DRONE
+                        | CATEGORY_SUBSYSTEM
+                        | CATEGORY_FIGHTER
+                )
+        }) else {
+            gaps.insert("A fit item has no usable requirements data.");
+            continue;
+        };
+        push_requirements(row, &mut stack, &mut gaps);
+    }
+
+    // Finish each skill after its children. A later path can raise its
+    // target without revisiting the same level-independent prerequisites.
+    let mut levels = BTreeMap::<i64, i32>::new();
+    let mut visiting = BTreeSet::new();
+    let mut order = Vec::new();
+    while let Some(step) = stack.pop() {
+        let (id, level) = match step {
+            Visit::Require(id, level) => (id, level),
+            Visit::Finish(id) => {
+                visiting.remove(&id);
+                order.push(id);
+                continue;
+            }
+        };
+        if !(1..=i64::from(i32::MAX)).contains(&id) || !(1..=5).contains(&level) {
+            gaps.insert(INVALID_REQUIREMENT);
+            continue;
+        }
+        if let Some(target) = levels.get_mut(&id) {
+            *target = (*target).max(level);
+            if visiting.contains(&id) {
+                gaps.insert("Skill prerequisites contain a cycle.");
+            }
+            continue;
+        }
+        levels.insert(id, level);
+        visiting.insert(id);
+        stack.push(Visit::Finish(id));
+        if let Some(row) = dogma
+            .type_by_id(id)
+            .filter(|row| row.category_id == 16 && has_dogma(row))
+        {
+            push_requirements(row, &mut stack, &mut gaps);
+        } else if let Some(skill) = sde.skill(id) {
+            gaps.insert("Full prerequisite data is unavailable for a skill.");
+            for edge in skill.prerequisites.iter().rev() {
+                stack.push(Visit::Require(edge.skill_id, edge.level));
+            }
+        }
+    }
+    let mut entries = Vec::new();
+    for skill_id in order {
+        if sde
+            .skill(skill_id)
+            .is_none_or(|skill| skill.type_name.trim().is_empty())
+        {
+            gaps.insert("The fit requires an unknown skill.");
+            continue;
+        }
+        entries.push(SkillPlanEntry {
+            skill_id,
+            target_level: levels[&skill_id],
+        });
+    }
+    tracing::debug!(
+        "[SKILLS] fit requirements items={} skills={} gaps={}",
+        items.len(),
+        entries.len(),
+        gaps.len()
+    );
+    FitRequirements {
+        entries,
+        gaps: gaps.into_iter().map(str::to_owned).collect(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::skills::plans::SkillPlanEntry;
+    use crate::fitting::dogma_catalogue::shared_bundled_dogma;
 
     fn trained_map(entries: Vec<(i64, i32)>) -> BTreeMap<i64, TrainedSkill> {
         entries
@@ -99,6 +249,179 @@ mod tests {
             skill_id,
             target_level,
         }
+    }
+
+    #[test]
+    fn fit_training_gap_shared_targets_are_unique_and_prerequisite_first() {
+        let sde = Sde::load_bundled().unwrap();
+        let dogma = shared_bundled_dogma().unwrap();
+        // Rifter, two guns with overlapping requirements, a drone, a rig
+        // and a charge. The rig and charge have no skill slots.
+        let fit = [587, 486, 3170, 2183, 4395, 178, 3170];
+        let result = fit_requirements(&sde, &dogma, &fit);
+        assert!(result.gaps.is_empty(), "{:?}", result.gaps);
+        let expected = [
+            entry(3300, 2),
+            entry(3302, 1),
+            entry(3327, 1),
+            entry(3329, 1),
+            entry(3436, 3),
+            entry(33699, 1),
+            entry(3301, 5),
+            entry(3312, 3),
+            entry(12210, 1),
+        ];
+        assert_eq!(result.entries.len(), expected.len());
+        for target in expected {
+            assert!(result.entries.contains(&target));
+        }
+        for (index, target) in result.entries.iter().enumerate() {
+            for edge in &sde.skill(target.skill_id).unwrap().prerequisites {
+                assert!(result.entries[..index].iter().any(|prior| prior.skill_id
+                    == edge.skill_id
+                    && prior.target_level >= edge.level));
+            }
+        }
+        let mut reversed = fit;
+        reversed.reverse();
+        assert_eq!(fit_requirements(&sde, &dogma, &reversed), result);
+    }
+
+    #[test]
+    fn fit_training_gap_carrier_includes_later_skill_slots() {
+        let sde = Sde::load_bundled().unwrap();
+        let dogma = shared_bundled_dogma().unwrap();
+        let result = fit_requirements(&sde, &dogma, &[23757]); // Archon
+        assert!(result.gaps.is_empty(), "{:?}", result.gaps);
+        let carrier = result
+            .entries
+            .iter()
+            .position(|e| e.skill_id == 24311)
+            .unwrap();
+        // Skills four and five are absent from the compact skill extract.
+        assert!(result.entries[..carrier].contains(&entry(21610, 4)));
+        assert!(result.entries[..carrier].contains(&entry(21611, 3)));
+    }
+
+    #[test]
+    fn fit_training_gap_unknown_item_preserves_known_requirements() {
+        let sde = Sde::load_bundled().unwrap();
+        let dogma = shared_bundled_dogma().unwrap();
+        let result = fit_requirements(&sde, &dogma, &[587, 999999, 999999]);
+        assert_eq!(result.entries, [entry(3327, 1), entry(3329, 1)]);
+        assert_eq!(result.gaps.len(), 1);
+        assert!(result.gaps[0].contains("item"));
+        assert!(!result.gaps[0].contains("999999"));
+        assert!(!fit_requirements(&sde, &dogma, &[]).gaps.is_empty());
+    }
+
+    #[test]
+    fn fit_training_gap_unknown_skill_retains_its_known_dependencies() {
+        // A newer release can include a skill missing from the training
+        // extract, while still describing that skill's prerequisites.
+        let sde = Sde::from_json(r#"{"types":[{"typeId":3327,"typeName":"Spaceship Command"}]}"#)
+            .unwrap();
+        let dogma = shared_bundled_dogma().unwrap();
+        let result = fit_requirements(&sde, &dogma, &[587]);
+        assert_eq!(result.entries, [entry(3327, 1)]);
+        assert_eq!(result.gaps.len(), 1);
+        assert!(result.gaps[0].contains("unknown skill"));
+        assert!(!result.gaps[0].contains("3329"));
+    }
+
+    #[test]
+    fn fit_training_gap_cycle_and_malformed_slots_keep_valid_edges() {
+        let sde = Sde::from_json(
+            r#"{"types":[
+            {"typeId":1,"typeName":"One","prerequisites":[{"skillId":2,"level":1}]},
+            {"typeId":2,"typeName":"Two","prerequisites":[{"skillId":1,"level":3}]}
+        ]}"#,
+        )
+        .unwrap();
+        let dogma = DogmaCatalogue::from_json(
+            r#"{
+            "groups":[{"groupId":1,"categoryId":6}],
+            "types":[{"typeId":10,"groupId":1,"dogmaAttributes":[
+                {"attributeId":182,"value":1},{"attributeId":277,"value":2},
+                {"attributeId":183,"value":1.5},{"attributeId":278,"value":5},
+                {"attributeId":184,"value":1},{"attributeId":279,"value":6},
+                {"attributeId":1285,"value":2},
+                {"attributeId":1287,"value":5},
+                {"attributeId":1290,"value":999999},{"attributeId":1288,"value":1}
+            ]}]
+        }"#,
+            "{}",
+        )
+        .unwrap();
+        let result = fit_requirements(&sde, &dogma, &[10]);
+        assert_eq!(result.entries, [entry(2, 1), entry(1, 3)]);
+        let gaps = result.gaps.join(" ").to_lowercase();
+        assert!(gaps.contains("cycle"));
+        assert!(gaps.contains("invalid"));
+        assert!(gaps.contains("unknown skill"));
+        assert!(!gaps.contains("999999"));
+    }
+
+    #[test]
+    fn fit_training_gap_synced_edges_take_precedence_and_expose_missing_rows() {
+        let conn = crate::sde::catalogue::test_records(&[
+            ("categories", 6, r#"{"categoryID":6}"#),
+            ("categories", 16, r#"{"categoryID":16}"#),
+            ("groups", 25, r#"{"groupID":25,"categoryID":6}"#),
+            ("groups", 255, r#"{"groupID":255,"categoryID":16}"#),
+            ("types", 587, r#"{"typeID":587,"groupID":25}"#),
+            (
+                "types",
+                588,
+                r#"{"typeID":588,"groupID":25,"mass":3,"volume":5}"#,
+            ),
+            ("types", 3301, r#"{"typeID":3301,"groupID":255}"#),
+            ("types", 3300, r#"{"typeID":3300,"groupID":255}"#),
+            (
+                "dogmaAttributes",
+                1290,
+                r#"{"attributeID":1290,"name":"requiredSkill6"}"#,
+            ),
+            (
+                "dogmaAttributes",
+                1288,
+                r#"{"attributeID":1288,"name":"requiredSkill6Level"}"#,
+            ),
+            (
+                "dogmaAttributes",
+                275,
+                r#"{"attributeID":275,"name":"skillTimeConstant"}"#,
+            ),
+            (
+                "dogmaEffects",
+                4,
+                r#"{"effectID":4,"name":"shieldBoosting"}"#,
+            ),
+            (
+                "typeDogma",
+                587,
+                r#"{"typeID":587,"dogmaEffects":[],"dogmaAttributes":[
+                {"attributeID":1290,"value":3301},{"attributeID":1288,"value":2}]}"#,
+            ),
+            (
+                "typeDogma",
+                3301,
+                r#"{"typeID":3301,"dogmaEffects":[],"dogmaAttributes":[
+                {"attributeID":1290,"value":3300},{"attributeID":1288,"value":4}]}"#,
+            ),
+            (
+                "typeDogma",
+                3300,
+                r#"{"typeID":3300,"dogmaEffects":[],"dogmaAttributes":[
+                {"attributeID":275,"value":1}]}"#,
+            ),
+        ]);
+        let dogma = DogmaCatalogue::from_synced(&conn).unwrap();
+        let sde = Sde::load_bundled().unwrap();
+        let result = fit_requirements(&sde, &dogma, &[587]);
+        assert!(result.gaps.is_empty(), "{:?}", result.gaps);
+        assert_eq!(result.entries, [entry(3300, 4), entry(3301, 2)]);
+        assert!(!fit_requirements(&sde, &dogma, &[588]).gaps.is_empty());
     }
 
     // E1: unmet_lists_both_edges_in_file_order (design section 12.2).
