@@ -16,6 +16,7 @@ mod demo_startup;
 mod depth_validation;
 mod exploration;
 mod fit_training;
+mod hud_and_multibox;
 mod intel_overlay;
 mod mining_hud;
 mod pantry;

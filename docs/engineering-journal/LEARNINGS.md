@@ -31,6 +31,22 @@
 
 ## 2026-12-12
 
+### Check the panel over the desktop and the input target below it (#708)
+
+**Evidence.** At 85% opacity the mixed-background contrast test in `src/ui/tokens.rs` measured 2.95 to 1 for muted text. At 95% every tested ink passes 4.5 to 1. In `scripts/qa/utm-smoke.sh --hud-pill`, the guest test window counted a right click and three fullscreen left clicks. The native panel stayed at status level through the Space change.
+
+**Mechanism.** Window opacity blends the text and panel with potentially different pixels. The test puts dark pixels behind the ink and white behind the panel. The guest driver also checks delivered clicks rather than relying on a successful accessibility action. Its process time calculation converts Mach ticks with the guest timebase and verifies continued tray updates during the sample.
+
+**Generalizable rule.** Test a translucent overlay against the background it covers, including where input lands.
+
+### Keep telemetry running when the main window stops painting (#708)
+
+**Evidence.** `src/app/shell.rs` implements `eframe::App::logic`. The test `hud_pill_hidden_dock_drains_events_and_hotkeys_without_building_tiles` delivers a log event and layout shortcut with the dock minimized. The root visibility cases live in `src/app/viewports.rs`.
+
+**Mechanism.** When all egui windows are hidden, eframe 0.37 can call only the logic callback. A visible detached child can still cause the hidden root to receive a paint pass. The shell drains work before painting, skips the dock in that second case and continues registering the detached child. The native panel shares the active pilot's state and needs no second event loop.
+
+**Generalizable rule.** Test both a hidden root with no paint callback and a hidden root that still owns visible windows.
+
 ### Mixed directional scans need the full static inventory
 
 **Evidence.** The mixed scan regression in `src/daemon/clipboard.rs` failed on PR #716 when a gate appeared between two hulls. A second regression in `src/daemon/hotkey.rs` caught a zero process identifier.

@@ -25,7 +25,7 @@ use crate::corporation::authority::{self as corp_authority, AccessDecision};
 use crate::corporation::{
     reduce_wallet_balances, CorpCapability, CorpPanelState, CorpWorkspaceData, PanelPayload,
 };
-use crate::daemon::hotkey::{platform_backend, HotkeyAction, HotkeyRegistry};
+use crate::daemon::hotkey::{platform_backend, HotkeyAction, HotkeyChord, HotkeyRegistry};
 #[cfg(test)]
 use crate::daemon::{clipboard_text_hash, poll_clipboard_once, ClipboardGuard};
 use crate::daemon::{ClipboardKind, LogEvent, LogWatcher, TriggerSource};
@@ -863,7 +863,7 @@ pub struct MimirApp {
     /// the clipboard guard may poll (live + opt-in), never in demo.
     clipboard: Option<arboard::Clipboard>,
     hotkeys: Option<HotkeyRegistry>,
-    bound_shortcut: Option<super::triage::ClipboardShortcut>,
+    bound_shortcut: Option<(super::triage::ClipboardShortcut, bool)>,
     last_clipboard_poll: Option<Instant>,
     /// Handle to an in-flight EVE SSO login or step-up callback task so demo
     /// entry can abort it promptly and release `127.0.0.1:54321`.
@@ -908,6 +908,10 @@ pub struct MimirApp {
     /// macOS menu-bar tray (#656); a headless-safe
     /// no-op on every other run (see `app::tray`).
     tray: crate::app::tray::TrayHandle,
+    hud_backend: Option<crate::hud::HudBackend>,
+    persisted_hud: Option<String>,
+    dock_in_tray: bool,
+    quitting: bool,
 }
 
 /// State parked for the deferred pop-out callbacks
@@ -2076,6 +2080,10 @@ impl MimirApp {
             persisted_viewport_popouts,
             viewport_persist_pending_since: None,
             tray: crate::app::tray::TrayHandle::new(),
+            hud_backend: None,
+            persisted_hud: None,
+            dock_in_tray: false,
+            quitting: false,
         };
         // The explicit startup view (saved preference or
         // --view applied later) decides the first workspace;
@@ -4174,6 +4182,11 @@ impl MimirApp {
                 self.state.auth = AuthState::Idle;
             }
             let exiting_demo = self.last_demo_mode && !self.state.demo;
+            // Drop the old native frame as well as the model. A demo drag
+            // must never be sampled as the first live placement.
+            self.hud_backend = None;
+            self.persisted_hud = None;
+            self.state.hud = Default::default();
             self.last_demo_mode = self.state.demo;
             self.demo_mode = self.state.demo;
             if exiting_demo {
@@ -5568,10 +5581,16 @@ impl MimirApp {
             self.state.daemon_status = "Log watcher off.".to_string();
         }
         self.state.scope_local_pilots();
-        let invoked = self
-            .hotkeys
-            .as_mut()
-            .is_some_and(|keys| keys.poll_pressed().contains(&HotkeyAction::ClipboardTriage));
+        let mut invoked = false;
+        if let Some(keys) = &mut self.hotkeys {
+            for action in keys.poll_pressed() {
+                match action {
+                    HotkeyAction::ClipboardTriage => invoked = true,
+                    HotkeyAction::ToggleHudLayout => self.state.hud.toggle_layout_mode(),
+                    HotkeyAction::ActivateClients(_) => {}
+                }
+            }
+        }
         let due = self.state.clipboard_opt_in
             && self
                 .last_clipboard_poll
@@ -5603,30 +5622,38 @@ impl MimirApp {
         }
     }
 
-    fn sync_clipboard_shortcut(&mut self) {
-        let selection = self.state.clipboard_shortcut;
+    fn sync_shortcuts(&mut self) {
+        let selection = (
+            self.state.clipboard_shortcut,
+            self.state.hud.enable_layout_shortcut,
+        );
         if self.bound_shortcut == Some(selection) {
             return;
         }
         self.hotkeys = None;
         self.bound_shortcut = Some(selection);
         self.state.shortcut_unavailable = false;
+        self.state.hud.layout_shortcut_unavailable = false;
         if !cfg!(target_os = "macos") || self.state.demo || super::tray::runtime_headless() {
             return;
         }
-        let Some(chord) = selection.chord() else {
+        let (clipboard, layout) = (selection.0.chord(), selection.1);
+        if clipboard.is_none() && !layout {
             return;
-        };
-        match platform_backend(self.state.demo).and_then(|backend| {
-            let mut registry = HotkeyRegistry::new(backend);
-            registry.bind(chord, HotkeyAction::ClipboardTriage)?;
-            Ok(registry)
-        }) {
-            Ok(keys) => self.hotkeys = Some(keys),
-            Err(_) => {
-                tracing::warn!("[DAEMON] clipboard shortcut unavailable");
-                self.state.shortcut_unavailable = true;
-            }
+        }
+        // One owner of the global event queue. A conflict must not disable
+        // the other, independently opted-in action.
+        let mut keys = platform_backend(false).ok().map(HotkeyRegistry::new);
+        let mut bind = |chord, action| keys.as_mut().is_some_and(|k| k.bind(chord, action).is_ok());
+        let clip_bound = clipboard.is_some_and(|c| bind(c, HotkeyAction::ClipboardTriage));
+        let hud_bound = layout && bind(HotkeyChord::hud_layout(), HotkeyAction::ToggleHudLayout);
+        self.state.shortcut_unavailable = clipboard.is_some() && !clip_bound;
+        self.state.hud.layout_shortcut_unavailable = layout && !hud_bound;
+        if self.state.shortcut_unavailable || self.state.hud.layout_shortcut_unavailable {
+            tracing::warn!("[DAEMON] one or more global shortcuts unavailable");
+        }
+        if clip_bound || hud_bound {
+            self.hotkeys = keys;
         }
     }
 
@@ -8509,8 +8536,14 @@ impl MimirApp {
     /// Whole-shell frame body; extracted so headless tests can drive it
     /// without constructing an `eframe::Frame` (its fields are crate-private).
     fn show_shell(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
-        self.tx.attach_ctx_if_unset(&ctx);
+        self.begin_frame(ui.ctx());
+        self.paint_shell(ui);
+    }
+
+    /// eframe can call only App::logic while the dock is hidden. Keep
+    /// message handling, tray recovery and HUD updates independent of paint.
+    fn begin_frame(&mut self, ctx: &egui::Context) {
+        self.tx.attach_ctx_if_unset(ctx);
         // Deferred pop-outs (#656) rendered against the
         // parked shared state after the last root frame;
         // reclaim it before anything reads state.
@@ -8542,20 +8575,140 @@ impl MimirApp {
         self.persist_sde_base_url_if_changed();
         self.persist_eve_logs_dir_if_changed();
         self.persist_daemon_logs_enabled_if_changed();
+        self.tray.update(&self.state);
+        self.update_flight_controls(ctx);
+        if self.needs_tick() || self.state.hud.visible {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+        if self.tray.is_active()
+            || (!self.state.demo && (self.state.clipboard_opt_in || self.hotkeys.is_some()))
+        {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+    }
+
+    fn update_flight_controls(&mut self, ctx: &egui::Context) {
+        use super::tray::TrayAction;
+        use crate::hud::model::HudPreset;
+        use egui::ViewportCommand;
+        for action in self.tray.poll_actions() {
+            tracing::debug!("[UI] tray action {action:?}");
+            match action {
+                TrayAction::Show => {
+                    self.dock_in_tray = false;
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+                TrayAction::ToggleHud => self.state.hud.toggle_visible(),
+                TrayAction::ToggleLayout => self.state.hud.toggle_layout_mode(),
+                TrayAction::NextStrip => {
+                    self.state.hud.preset = match self.state.hud.preset {
+                        HudPreset::IntelProximity => HudPreset::SessionTimers,
+                        HudPreset::SessionTimers => HudPreset::ClipboardToast,
+                        HudPreset::ClipboardToast => HudPreset::IntelProximity,
+                    };
+                }
+                TrayAction::Quit => {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+            }
+        }
+        let now = self.state.now_utc();
+        self.state.hud.expire_clipboard_toast(now);
+        if let Some(backend) = &mut self.hud_backend {
+            if self.state.hud.visible {
+                if let Some(deadline) = self.state.hud.active_toast_deadline(now) {
+                    if let Ok(delay) = (deadline - now).to_std() {
+                        ctx.request_repaint_after(delay);
+                    }
+                }
+                let data =
+                    self.state
+                        .hud_presentation(now, &self.sde, self.starmap_universe.as_deref());
+                backend.update(&mut self.state.hud, data);
+                if self.state.hud.visible {
+                    self.persist_hud_if_changed();
+                }
+            } else {
+                backend.hide();
+            }
+        }
+        if !self.quitting
+            && self.state.hud.visible
+            && self.tray.may_hide()
+            && ctx.input(|i| i.viewport().close_requested())
+        {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            self.dock_in_tray = true;
+            tracing::debug!("[UI] dock hidden behind tray while HUD is visible");
+        }
+    }
+
+    fn start_hud_backend(&mut self) {
+        if self.hud_backend.is_some() {
+            return;
+        }
+        let backend = crate::hud::HudBackend::new();
+        if !self.state.demo && !self.last_demo_mode {
+            if let (Some(areas), Some(backends)) = (backend.monitors(), &self.backends) {
+                if let Ok(conn) = backends.db.lock() {
+                    match repositories::get_setting(&conn, crate::hud::SETTINGS_KEY) {
+                        Ok(saved) => {
+                            self.state
+                                .hud
+                                .restore_json_on_monitors(saved.as_deref(), &areas);
+                            self.persisted_hud = saved;
+                        }
+                        Err(_) => tracing::warn!("[UI] could not restore HUD position"),
+                    }
+                }
+            }
+        }
+        self.hud_backend = Some(backend);
+    }
+
+    fn persist_hud_if_changed(&mut self) {
+        let Some(json) = self
+            .state
+            .hud
+            .persisted_json_for(self.state.demo || self.last_demo_mode)
+        else {
+            return;
+        };
+        if self.persisted_hud.as_ref() == Some(&json) {
+            return;
+        }
+        if let Some(backends) = &self.backends {
+            if let Ok(conn) = backends.db.lock() {
+                match repositories::set_setting(&conn, crate::hud::SETTINGS_KEY, &json) {
+                    Ok(_) => {
+                        self.persisted_hud = Some(json);
+                        tracing::debug!("[UI] saved HUD placement");
+                    }
+                    Err(_) => tracing::warn!("[UI] could not save HUD placement"),
+                }
+            }
+        }
+    }
+
+    fn paint_shell(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        if !ctx.input(|i| {
+            super::viewports::paint_root(i.viewport(), self.dock_in_tray, self.state.hud.visible)
+        }) {
+            // A detached child still needs its callback and shared state.
+            self.show_popout_viewports(&ctx);
+            return;
+        }
         let actions = self.collect_keys(&ctx);
         self.apply_keys(actions);
         // Reset after key handling; views re-set it while rendering so the
         // next frame knows whether a text box owns the keyboard.
         self.state.text_input_focused = false;
         self.ensure_demo_names();
-        if self.needs_tick() {
-            ctx.request_repaint_after(Duration::from_secs(1));
-        }
-        // The native hotkey queue can wake a one-shot check without
-        // enabling clipboard monitoring.
-        if !self.state.demo && (self.state.clipboard_opt_in || self.hotkeys.is_some()) {
-            ctx.request_repaint_after(Duration::from_millis(250));
-        }
 
         // Mirror the captured tracing output for the settings log view.
         if let Ok(buf) = self.log_buffer.lock() {
@@ -8733,13 +8886,6 @@ impl MimirApp {
         {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
-        // Tray status + Quit (#656): formatting is pure
-        // and the handle is a no-op without a live
-        // macOS icon, so this is safe headlessly. Read
-        // pending work before the pop-out pass parks
-        // the shared state for its callbacks.
-        self.tray.update(&self.state);
-        let tray_quit = self.tray.poll_quit_requested();
         let pending_work = self.has_pending_work();
         // Deferred pop-out windows last: showing them
         // parks `state` into the bridge (reclaimed at
@@ -8751,9 +8897,6 @@ impl MimirApp {
         // parked this reads the same-mode placeholder,
         // which is the same truth).
         self.demo_mode = self.state.demo;
-        if tray_quit {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        }
         if pending_work {
             ctx.request_repaint();
         }
@@ -9338,6 +9481,14 @@ impl Drop for MimirApp {
 }
 
 impl eframe::App for MimirApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.reclaim_popout_state();
+        self.tray.ensure_started();
+        self.start_hud_backend();
+        self.sync_shortcuts();
+        self.begin_frame(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         // #640/#645: GPU canvases render through egui_wgpu
         // paint callbacks only when this frame carries a
@@ -9355,19 +9506,7 @@ impl eframe::App for MimirApp {
                     color: state.target_format,
                     depth: eframe::egui_wgpu::depth_format_from_bits(32, 0),
                 });
-        // Tray OS registration only ever starts here -
-        // the real eframe frame on the main thread with
-        // the event loop running (#656). Headless
-        // harnesses drive `show_shell` directly and keep
-        // the no-op backend.
-        self.tray.ensure_started();
-        // Like the tray, only register from a native main-thread frame.
-        // Deferred windows can leave a placeholder in self.state.
-        if cfg!(target_os = "macos") {
-            self.reclaim_popout_state();
-            self.sync_clipboard_shortcut();
-        }
-        self.show_shell(ui);
+        self.paint_shell(ui);
     }
 
     fn persist_egui_memory(&self) -> bool {
@@ -10734,6 +10873,84 @@ mod tests {
         app.state.daemon_logs_enabled = false;
         app.sync_daemon_state();
         assert!(app.log_worker.is_none(), "disable must stop worker");
+    }
+
+    #[test]
+    fn hud_pill_hidden_dock_drains_events_and_hotkeys_without_building_tiles() {
+        use crate::daemon::hotkey::{GlobalHotkeyBackend, HotkeyBindError};
+        struct LayoutPress;
+        impl GlobalHotkeyBackend for LayoutPress {
+            fn register(&mut self, _: HotkeyChord) -> Result<(), HotkeyBindError> {
+                Ok(())
+            }
+            fn poll_pressed(&mut self) -> Vec<HotkeyChord> {
+                vec![HotkeyChord::hud_layout()]
+            }
+        }
+        let mut app = MimirApp::new(false, Arc::new(Mutex::new(Vec::new())), None, None);
+        app.state.daemon_logs_enabled = false;
+        app.state.hud.visible = true;
+        let mut keys = HotkeyRegistry::new(Box::new(LayoutPress));
+        keys.bind(HotkeyChord::hud_layout(), HotkeyAction::ToggleHudLayout)
+            .unwrap();
+        app.hotkeys = Some(keys);
+        app.tx.send(BackendMsg::LogEvent(LogEvent {
+            source: crate::daemon::LogSource::GameLog,
+            kind: crate::daemon::LogEventKind::Notify,
+            timestamp: None,
+            listener: None,
+            channel: None,
+            speaker: None,
+            body: "Test receipt".into(),
+        }));
+        let mut input = shell_test_input(Vec::new());
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .minimized = Some(true);
+        let ctx = egui::Context::default();
+        let _ = ctx.run_logic(&input, |ctx| app.begin_frame(ctx));
+        assert!(app.state.hud.layout_mode);
+        assert_eq!(app.state.daemon_event_count, 1);
+        assert!(app.clipboard.is_none());
+        let mut output = ctx.run_ui(input, |ui| app.paint_shell(ui));
+        output.textures_delta.clear();
+        assert!(app.tiles_trees.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn hud_pill_only_writes_live_geometry_and_never_demo_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Mutex::new(db::open_in_memory().unwrap()));
+        let backends = Backends {
+            esi: Arc::new(EsiClient::default()),
+            token_store: Arc::new(TokenStore::file_only(dir.path().join("tokens.json"))),
+            db: db.clone(),
+            jwt_verifier: None,
+            portraits: Arc::new(PortraitService::new(dir.path().to_path_buf())),
+        };
+        let mut app = MimirApp::new(
+            false,
+            Arc::new(Mutex::new(Vec::new())),
+            None,
+            Some(backends),
+        );
+        app.state.daemon_logs_enabled = false;
+        let saved =
+            || repositories::get_setting(&db.lock().unwrap(), crate::hud::SETTINGS_KEY).unwrap();
+        assert_eq!(saved(), None);
+        app.state.hud.toggle_layout_mode();
+        app.persist_hud_if_changed();
+        let live = saved().unwrap();
+        assert!(!live.contains("layout_mode"));
+        app.state.demo = true;
+        app.state.hud.preset = crate::hud::model::HudPreset::SessionTimers;
+        app.persist_hud_if_changed();
+        app.last_demo_mode = true;
+        app.state.demo = false;
+        app.persist_hud_if_changed();
+        assert_eq!(saved().as_deref(), Some(live.as_str()));
     }
 
     #[test]
