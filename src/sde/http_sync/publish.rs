@@ -248,7 +248,7 @@ fn publish(
     snapshot: &LocalSdeSnapshot,
     build: &FetchedBuild,
     changed: &[&str],
-    data: ReferenceData,
+    mut data: ReferenceData,
 ) -> AppResult<(SyncOutcome, Option<Box<ReferenceData>>)> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let current = read_snapshot(&tx)?;
@@ -301,6 +301,9 @@ fn publish(
     set(&tx, "source", &build.source)?;
     set(&tx, "updated", &serde_json::to_string(changed)?)?;
     checked(&tx)?;
+    // Construct the graph from exactly the rows that are about to commit.
+    // Invalid reciprocal links abort publication, retaining the previous graph.
+    data.universe = crate::starmap::UniverseGraph::installed(&tx)?;
     tx.commit()?;
     tracing::info!("[SDE] published validated release tables={}", changed.len());
     Ok((

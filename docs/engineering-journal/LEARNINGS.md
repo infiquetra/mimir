@@ -89,6 +89,14 @@
 
 **Generalizable rule.** Check each redirect against the resource selected by the index and budget for the expanded data.
 
+### A wormhole catalogue cannot resolve an ordinary gate itinerary (#685)
+
+**Evidence.** The fresh-store test in `src/app/shell/offline_gate_route.rs` failed to return the bundled Jita to Perimeter path. The release test in `src/sde/release_tests.rs` exercises a change from North–East to North–West with an interrupted update and restart in between.
+
+**Mechanism.** The map already has the gate endpoints and their names. Exploration used a smaller wormhole catalogue and required a character before looking for gates. The router now uses the map for endpoints, enriches security costs with known wormhole classes and checks the pilot generation and route revision before accepting a result.
+
+**Generalizable rule.** Resolve names, adjacency and copied steps from one version of the public graph. Recheck ownership after asynchronous work.
+
 ### Check the requested pane and its widgets after the first accessibility query (#706)
 
 **Evidence.** The headless startup test in `tests/ui_kittest/demo_startup.rs` initially

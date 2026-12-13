@@ -266,7 +266,7 @@ fn check_release(conn: &rusqlite::Connection, release: &str, item: &str, destina
     let neighbors = map.gate_neighbors(from);
     assert_eq!(neighbors.len(), 1);
     assert_eq!(map.node(neighbors[0]).unwrap().name, destination);
-    let edges = crate::exploration::router::stargate_edges_from_db(conn);
+    let edges = crate::exploration::router::stargate_edges(&map);
     assert!(edges
         .iter()
         .any(|e| e.from_id == 11 && map.index_of(e.to_id) == Some(neighbors[0])));
@@ -281,6 +281,72 @@ fn same_build_release_official_default() {
             .trim_end_matches('/'),
         "https://sde.evetech.net/tranquility/latest"
     );
+}
+
+#[tokio::test]
+async fn offline_gate_route_release_removal_and_interrupted_update_are_atomic() {
+    use crate::exploration::router::{find_route, stargate_edges, system_nodes, RouteMode};
+    use crate::starmap::UniverseGraph;
+    let (client, server) = fixture().await;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("routes.db");
+    let mut conn = db::open_db(&path).unwrap();
+    let verify = |graph: &UniverseGraph, release: &str, destination: &str, disconnected: &str| {
+        assert_eq!(graph.source_label(), format!("Synced gates · {release}"));
+        let start = graph.resolve_system("North").unwrap();
+        let map = graph
+            .gate_neighbors(graph.index_of(start).unwrap())
+            .iter()
+            .map(|&index| ("North", graph.node(index).unwrap().name.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(map, [("North", destination)]);
+        let nodes = system_nodes(graph, None);
+        let edges = stargate_edges(graph);
+        let route = |end| {
+            find_route(
+                &nodes,
+                &edges,
+                start,
+                graph.resolve_system(end).unwrap(),
+                RouteMode::Shortest,
+                None,
+                0,
+            )
+        };
+        let ordered = route(destination).unwrap();
+        assert_eq!(
+            ordered.ordered_names(graph).unwrap(),
+            ["North", destination]
+        );
+        assert!(route(disconnected).is_none());
+    };
+    let before = read_snapshot(&conn).unwrap();
+    let FetchOutcome::Ready(first) = client.fetch_build(&before).await.unwrap() else {
+        panic!("missing first release")
+    };
+    let (_, data) = publish::commit(&mut conn, &before, *first).unwrap();
+    let current = data.unwrap().universe.unwrap();
+    verify(&current, FIRST, "East", "West");
+    {
+        let mut state = server.lock().unwrap();
+        state.second = true;
+        state.fault = "interrupt";
+    }
+    assert!(sync(&client, &mut conn).await.is_err());
+    verify(&current, FIRST, "East", "West");
+    drop(conn);
+    let mut conn = db::open_db(&path).unwrap();
+    let restored = super::reference::ReferenceData::installed(&conn).unwrap();
+    verify(&restored.universe.unwrap(), FIRST, "East", "West");
+    server.lock().unwrap().fault = "";
+    let before = read_snapshot(&conn).unwrap();
+    let FetchOutcome::Ready(next) = client.fetch_build(&before).await.unwrap() else {
+        panic!("missing next release")
+    };
+    let (_, data) = publish::commit(&mut conn, &before, *next).unwrap();
+    verify(&data.unwrap().universe.unwrap(), SECOND, "West", "East");
+    let restored = super::reference::ReferenceData::installed(&conn).unwrap();
+    verify(&restored.universe.unwrap(), SECOND, "West", "East");
 }
 
 #[tokio::test]

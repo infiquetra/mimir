@@ -308,6 +308,17 @@ pub struct Route {
 }
 
 impl Route {
+    /// Do not emit a partial route if any name is no longer resolved.
+    pub fn ordered_names<'a>(
+        &self,
+        map: &'a crate::starmap::UniverseGraph,
+    ) -> Option<Vec<&'a str>> {
+        self.system_ids
+            .iter()
+            .map(|&id| map.system_name(id))
+            .collect()
+    }
+
     pub fn jumps(&self) -> u32 {
         self.cost.jumps
     }
@@ -495,38 +506,35 @@ pub fn find_route_with_threats(
     None
 }
 
-/// Build stargate edges from `sde_stargates` (#654 tables).
-/// Empty when SDE sync has not populated the tables — caller
-/// falls back to wormhole-only routing; never fabricated.
-pub fn stargate_edges_from_db(conn: &rusqlite::Connection) -> Vec<RouterEdge> {
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT system_id, destination_system_id FROM sde_stargates \
-         WHERE system_id IS NOT NULL AND destination_system_id IS NOT NULL",
-    ) else {
-        tracing::debug!("[EXPLORE] sde_stargates unavailable; gate graph empty");
-        return Vec::new();
-    };
-    let rows = stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)));
-    let mut edges = Vec::new();
-    let mut dropped = 0usize;
-    if let Ok(rows) = rows {
-        for row in rows {
-            match row {
-                Ok((from, to)) => {
-                    if from != to {
-                        edges.push(RouterEdge::stargate(from, to));
-                    }
-                }
-                Err(_) => dropped += 1,
-            }
-        }
+/// The map stores each public gate once, by node index. The directed
+/// routing graph needs both directions, using the very same snapshot.
+pub fn stargate_edges(graph: &crate::starmap::UniverseGraph) -> Vec<RouterEdge> {
+    let mut edges = Vec::with_capacity(graph.gates().len() * 2);
+    for &(a, b) in graph.gates() {
+        let from = graph.nodes()[a as usize].system_id;
+        let to = graph.nodes()[b as usize].system_id;
+        edges.push(RouterEdge::stargate(from, to));
+        edges.push(RouterEdge::stargate(to, from));
     }
-    tracing::debug!(
-        "[EXPLORE] stargate edges loaded count={} dropped={}",
-        edges.len(),
-        dropped
-    );
     edges
+}
+
+pub fn system_nodes(
+    graph: &crate::starmap::UniverseGraph,
+    reference: Option<&crate::names::exploration_ref::ExplorationRef>,
+) -> Vec<SystemNode> {
+    graph
+        .nodes()
+        .iter()
+        .map(|s| SystemNode {
+            system_id: s.system_id,
+            name: s.name.clone(),
+            security: Some(f64::from(s.security)),
+            wormhole_class: reference
+                .and_then(|r| r.system_by_id(s.system_id))
+                .and_then(|r| r.inherited_class.or(r.raw_class)),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -762,13 +770,19 @@ mod tests {
     }
 
     #[test]
-    fn stargate_edges_from_empty_db_is_empty_not_fabricated() {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.execute_batch(crate::storage::db::SCHEMA_SQL).unwrap();
-        assert!(stargate_edges_from_db(&conn).is_empty());
-        conn.execute("INSERT INTO sde_stargates (stargate_id,name,system_id,destination_stargate_id,destination_system_id) VALUES (1,'g',100,2,200)", []).unwrap();
-        let edges = stargate_edges_from_db(&conn);
-        assert_eq!(edges.len(), 1);
-        assert_eq!((edges[0].from_id, edges[0].to_id), (100, 200));
+    fn offline_gate_route_all_bundled_edges_match_map_in_both_directions() {
+        let map = crate::starmap::UniverseGraph::shared_bundled().unwrap();
+        let edges = stargate_edges(&map);
+        assert_eq!(edges.len(), map.gates().len() * 2);
+        for pair in edges.as_chunks::<2>().0 {
+            assert_eq!(pair[0].to_id, pair[1].from_id);
+            assert_eq!(pair[0].from_id, pair[1].to_id);
+            for e in pair {
+                let from = map.index_of(e.from_id).unwrap();
+                assert!(map
+                    .gate_neighbors(from)
+                    .contains(&map.index_of(e.to_id).unwrap()));
+            }
+        }
     }
 }
