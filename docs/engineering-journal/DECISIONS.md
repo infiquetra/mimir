@@ -58,6 +58,16 @@
 
 **Refs.** `src/sde/impact/`, `src/sde/http_sync/publish.rs`, `tests/saved_plan_impact.rs`.
 
+### Keep the game queue fixed when comparing linked pilots (#683)
+
+**Decision.** Opening a fit comparison requests skills, the queue and attributes for each linked pilot. A comparison has its own selection and keeps its data in memory. Each pilot needs explicit confirmation that their clone can train and use the required levels. A refresh clears confirmations. A new comparison, character change or reference update invalidates outstanding results.
+
+**Rationale.** An inactive trained level can reveal a restriction. An active level alone cannot establish access to a higher level. Omitting a date leaves the known prerequisites useful without promising an unavailable hull. The comparison uses the active fitting catalogue for prerequisite edges and the bundled skill extract for ranks and training attributes.
+
+**Alternatives.** Cycling the active pilot would disrupt other views. Reordering queued levels or applying hypothetical attributes to work already scheduled would invalidate the game's finish times. Saving a local plan leaves the game queue untouched.
+
+**Revisit when** the game supplies authoritative per-level eligibility or changes how queued finish times are reported.
+
 ### Publish one complete Static Data Export release at a time (#680)
 
 **Decision.** With no mirror configured, resolve the [official index](https://sde.evetech.net/tranquility/latest/) once. Store the source, dated release, build and table versions separately. Use `_changes` for the installed release and `_schemaChangelog` to select entire tables to refresh. Also fetch any table whose version changed. A missing comparison triggers a full download. A legacy manifest owns only items, solar systems and stargates.

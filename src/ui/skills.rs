@@ -419,6 +419,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, sde: &Sde, cache: &mut Port
         return;
     }
     let snapshot = state.skills.clone();
+    if state.fit_training.is_some() {
+        egui::CollapsingHeader::new("Fit training comparison").show(ui, |ui| {
+            super::fit_training::show(ui, state, sde);
+        });
+    }
     match snapshot {
         LoadState::Ready(data) => {
             let now = state.now_utc();
@@ -820,6 +825,9 @@ fn show_plan_detail(
             if ui.button(picker_label).clicked() {
                 state.skill_plan_picker_open = !state.skill_plan_picker_open;
             }
+            if ui.button("Import skill list").clicked() {
+                state.training_import = Some((plan.plan_id, String::new()));
+            }
             if ui.button("Delete plan...").clicked() {
                 // Arming a confirmation closes the editor:
                 // one pending intent at a time.
@@ -832,6 +840,9 @@ fn show_plan_detail(
         });
     }
 
+    if !delete_armed {
+        show_training_import(ui, state, sde, active_id, plan);
+    }
     if state.skill_plan_picker_open {
         show_skill_picker(ui, state, sde, cache, active_id, plan, trained);
     }
@@ -955,6 +966,73 @@ fn show_plan_detail(
     // already says estimates are absent.
     if !plan.entries.is_empty() && trained.is_some() {
         ui.label(SKILL_PLANS_DISCLOSURE);
+    }
+}
+
+/// Only explicitly pasted text enters the local plan editor.
+fn show_training_import(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    sde: &Sde,
+    active_id: i64,
+    plan: &SkillPlan,
+) {
+    use crate::skills::plans::{import_training, merge_training};
+    let Some((id, text)) = &mut state.training_import else {
+        return;
+    };
+    if *id != plan.plan_id {
+        state.training_import = None;
+        return;
+    }
+    let label = ui.label("Paste skill names and target levels");
+    let edit = ui
+        .add(
+            egui::TextEdit::multiline(text)
+                .char_limit(65537)
+                .desired_rows(3),
+        )
+        .labelled_by(label.id);
+    state.text_input_focused |= edit.has_focus();
+    let mut close = false;
+    ui.horizontal_wrapped(|ui| {
+        if ui.button("Cancel import").clicked() {
+            close = true;
+        }
+        if text.trim().is_empty() {
+            return;
+        }
+        let Some(data) = state.skills.as_ready() else {
+            ui.label("Load this pilot’s skills and queue first");
+            return;
+        };
+        match import_training(sde, text) {
+            Err(reason) => {
+                ui.colored_label(super::tokens::TOKENS.warning, reason);
+            }
+            Ok(entries) => {
+                let next = merge_training(&plan.entries, &entries, &data.skills, &data.queue);
+                if next == plan.entries {
+                    ui.label("Already trained, queued or listed");
+                } else if ui
+                    .add_enabled(
+                        state.skill_plan_action.is_none(),
+                        egui::Button::new("Merge missing levels"),
+                    )
+                    .clicked()
+                {
+                    state.skill_plan_action = Some(SkillPlanAction::ReplaceEntries {
+                        character_id: active_id,
+                        plan_id: plan.plan_id,
+                        entries: next,
+                    });
+                    close = true;
+                }
+            }
+        }
+    });
+    if close {
+        state.training_import = None;
     }
 }
 

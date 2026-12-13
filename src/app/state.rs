@@ -1485,6 +1485,8 @@ pub struct AppState {
     pub skill_plan_description_draft: String,
     pub skill_plan_confirm: Option<SkillPlanConfirm>,
     pub skill_plan_action: Option<SkillPlanAction>,
+    pub fit_training: Option<super::fit_training::FitTraining>,
+    pub training_import: Option<(i64, String)>,
     pub skill_plan_picker_open: bool,
     pub skill_plan_picker_search: String,
     pub demo_skill_plans: HashMap<i64, Vec<SkillPlan>>,
@@ -1803,6 +1805,8 @@ impl AppState {
             self.clear_private_drafts();
             self.hud.clear_pilot_payload(self.hud_log_event_count());
             self.active_character_generation = self.active_character_generation.wrapping_add(1);
+            self.fit_training = None;
+            self.training_import = None;
         }
         for c in &mut self.characters {
             c.is_active = c.character_id == character_id;
@@ -2059,6 +2063,8 @@ impl AppState {
         self.clear_private_drafts();
         tracing::info!("[CHAR] remove character_id={}", character_id);
         self.characters.retain(|c| c.character_id != character_id);
+        self.fit_training = None;
+        self.training_import = None;
         self.summaries.remove(&character_id);
         // Pantry is cross-character: drop exactly the removed
         // character's holdings and step-up badge, keep the rest.
@@ -2433,6 +2439,8 @@ impl AppState {
     pub fn reset_for_mode_switch(&mut self) {
         self.clear_private_drafts();
         tracing::debug!("[DEMO] reset_for_mode_switch");
+        self.fit_training = None;
+        self.training_import = None;
         self.auth = AuthState::Idle;
         self.characters.clear();
         self.active_character_id = None;
