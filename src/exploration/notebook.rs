@@ -372,11 +372,7 @@ pub fn confirm_connection(conn: &Connection, req: &ConfirmConnection) -> AppResu
             "connection expiry must be in the future".to_string(),
         ));
     }
-    tracing::info!(
-        "[EXPLORE] confirm_connection character_id={} signature_id={}",
-        character_id,
-        signature_id
-    );
+    tracing::debug!("[EXPLORE] confirming notebook connection");
     let tx = conn.unchecked_transaction()?;
     // R20 inside the transaction: only an active Wormhole
     // signature may own a connection.

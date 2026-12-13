@@ -8,6 +8,82 @@ use mimir::app::state::View;
 
 use crate::harness;
 
+use egui_kittest::kittest::Queryable;
+use mimir::app::shell::MimirApp;
+
+fn unsigned_route(
+    view: View,
+    destination: &str,
+    size: (f32, f32),
+) -> egui_kittest::Harness<'static, MimirApp> {
+    let mut app = MimirApp::new(false, Default::default(), None, None);
+    app.state.exploration_route_origin = "Jita".into();
+    app.state.exploration_route_destination = destination.into();
+    let mut h = harness::shell_harness(app, size);
+    harness::show_view(&mut h, view);
+    if view == View::StarMap {
+        h.get_by_label("Gate route").click();
+        h.run_steps(3);
+    }
+    h.get_by_label("Find route").click();
+    h.run_steps(4);
+    h
+}
+
+#[test]
+fn offline_gate_route_names_source_and_disconnection_in_both_views() {
+    for view in [View::Exploration, View::StarMap] {
+        for size in harness::VIEWPORTS {
+            let mut h = unsigned_route(view, "Perimeter", size);
+            harness::assert_structural(&h, view, size);
+            for label in [
+                "Bundled gates",
+                "Shortest",
+                "Safest",
+                "Jita · Origin",
+                "Perimeter · Stargate",
+                "Copy route",
+            ] {
+                assert!(
+                    h.query_all_by_label(label).next().is_some(),
+                    "{view:?} missing {label}"
+                );
+            }
+            h.get_by_label("Copy route").click();
+            h.step();
+            assert!(h.output().platform_output.commands.iter().any(|command| {
+                matches!(command, egui::OutputCommand::CopyText(text) if text == "Jita\nPerimeter")
+            }));
+            let h = unsigned_route(view, "Sentinel MZ", size);
+            assert!(h
+                .query_by_label("No path through known connections with these filters")
+                .is_some());
+            assert!(h.query_by_label("Copy route").is_none());
+            assert!(h.state().state.exploration_route_result.is_none());
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn offline_gate_route_ready_and_disconnected_snapshots() {
+    if !harness::adapter_available_or_skip("Offline routing") {
+        return;
+    }
+    let mut results = egui_kittest::SnapshotResults::default();
+    for (case, destination) in [("connected", "Perimeter"), ("disconnected", "Sentinel MZ")] {
+        for size in harness::VIEWPORTS {
+            let mut h = unsigned_route(View::Exploration, destination, size);
+            h.snapshot_options(
+                format!("card_685/{case}_{}x{}", size.0 as u32, size.1 as u32),
+                &harness::snapshot_options(),
+            );
+            results.extend(h.take_snapshot_results());
+        }
+    }
+    drop(results);
+}
+
 #[test]
 fn exploration_structural_contract_at_both_viewports() {
     for size in harness::VIEWPORTS {

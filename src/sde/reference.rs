@@ -10,6 +10,8 @@ use rusqlite::Connection;
 use std::{collections::HashMap, sync::Arc};
 
 pub(crate) struct ReferenceData {
+    /// Only a complete release can replace a previously published topology.
+    pub universe: Option<Arc<crate::starmap::UniverseGraph>>,
     pub items: HashMap<i64, String>,
     pub locations: HashMap<i64, String>,
     pub skills: Sde,
@@ -31,7 +33,8 @@ impl ReferenceData {
         };
         let items = names("SELECT type_id,name FROM sde_types")?;
         let systems = names("SELECT system_id,name FROM sde_solar_systems")?;
-        let data = Self::prepare(&tx, official, items, systems)?;
+        let mut data = Self::prepare(&tx, official, items, systems)?;
+        data.universe = crate::starmap::UniverseGraph::installed(&tx)?;
         tx.commit()?;
         Ok(data)
     }
@@ -68,6 +71,7 @@ impl ReferenceData {
             derived.packaged_volumes,
         )?);
         Ok(Self {
+            universe: None,
             items,
             locations: derived.locations,
             skills,
