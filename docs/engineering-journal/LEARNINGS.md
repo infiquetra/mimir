@@ -31,6 +31,22 @@
 
 ## 2026-12-12
 
+### Retain the producer sample through the last submitted draw (#709)
+
+**Evidence.** `src/multibox/sck_metal/metal.rs:68`, `src/multibox/sck_metal/metal.rs:240` and `multibox_eula_lease_survives_resize_and_exit_until_submission_retires`.
+
+**Mechanism.** A resize can replace both preview slots before the graphics queue finishes reading an old frame. Each submitted draw holds its own reference until completion. The imported texture also retains the ScreenCaptureKit sample through its destruction callback. The two display slots can then rotate independently. Demo color bars use the same import path with private, prefilled surfaces.
+
+**Generalizable rule.** Tie a shared buffer's lifetime to its last consumer, including work already submitted to the graphics device.
+
+### Validate the target at the time of a focus request (#709)
+
+**Evidence.** `src/multibox/switcher.rs:147` and `src/multibox/capture.rs:440`.
+
+**Mechanism.** An application can exit while its window metadata is in flight. The switcher checks the current application, process ownership, and exact pilot title before raising one window. A stale or ambiguous target ends the action.
+
+**Generalizable rule.** Treat discovery as a snapshot. Recheck identity immediately before acting on a process.
+
 ### Check the panel over the desktop and the input target below it (#708)
 
 **Evidence.** At 85% opacity the mixed-background contrast test in `src/ui/tokens.rs` measured 2.95 to 1 for muted text. At 95% every tested ink passes 4.5 to 1. In `scripts/qa/utm-smoke.sh --hud-pill`, the guest test window counted a right click and three fullscreen left clicks. The native panel stayed at status level through the Space change.

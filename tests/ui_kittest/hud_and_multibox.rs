@@ -7,8 +7,10 @@ use mimir::daemon::clipboard_triage::DirectionalScan;
 use mimir::daemon::shopping::ShoppingItem;
 use mimir::daemon::ClipboardKind;
 use mimir::hud::model::{HudPresentation, HudPreset};
+use mimir::multibox::dock_strip::MultiboxLayoutMode;
+use mimir::multibox::TccStatus;
 use mimir::names::sde::Sde;
-use mimir::ui::{hud_pill, tokens::TOKENS};
+use mimir::ui::{hud_pill, settings, tokens::TOKENS};
 
 fn assert_pill_labels(presentation: HudPresentation, size: (f32, f32)) {
     let title = presentation.title.clone();
@@ -78,5 +80,92 @@ fn hud_pill_renders_three_presets_at_both_viewports() {
             state.hud.preset = preset;
             assert_pill_labels(state.hud_presentation(now, &sde, None), size);
         }
+    }
+}
+
+fn flight_deck(state: AppState, size: (f32, f32)) -> Harness<'static, AppState> {
+    Harness::builder()
+        .with_context_setup(mimir::ui::theme::apply)
+        .with_size(egui::vec2(size.0, size.1))
+        .with_step_dt(crate::harness::STEP_DT)
+        .build_ui_state(settings::show_multibox, state)
+}
+
+#[test]
+fn multibox_eula_demo_controls_and_tiles_are_accessible_and_unclipped() {
+    for size in crate::harness::VIEWPORTS {
+        let mut harness = flight_deck(AppState::new(true), size);
+        let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size.0, size.1));
+        for label in [
+            "Flight deck",
+            "Enable multibox client previews",
+            "15 fps",
+            "240 px",
+            "Click a tile to focus its client",
+            "Cycle clients with Control–Option–Left or Right",
+            "Dim previews when EVE is inactive",
+            "Open Screen Recording settings",
+            "Open Accessibility settings",
+            "Omega multiboxing",
+            "Simultaneous EVE Online clients require Omega on every account.",
+            "Magnetic Dock Strip",
+            "Enable Aster Vale preview",
+            "Detach Aster Vale",
+            "Aster Vale",
+            "Calder Nyx",
+            "Mara Orin",
+            "Sable Rook",
+        ] {
+            let rect = harness.get_by_label(label).rect();
+            assert!(rect.is_positive(), "{label} has empty bounds");
+            assert!(viewport.contains_rect(rect), "{label} clipped: {rect:?}");
+            assert!(!crate::harness::contains_raw_eve_id(label));
+        }
+        harness
+            .get_by_label("Enable multibox client previews")
+            .click();
+        harness.get_by_label("Detach Aster Vale").click();
+        harness.get_by_label("320 px").click();
+        harness.run_steps(2);
+        assert!(harness.state().multibox.visible);
+        assert_eq!(harness.state().multibox.width, 320);
+        assert_eq!(
+            harness.state().multibox.pilot_settings("Aster Vale").layout,
+            MultiboxLayoutMode::FreeFloatingTiles,
+        );
+        let rect = harness.get_by_label("Sable Rook").rect();
+        assert!(
+            viewport.contains_rect(rect),
+            "wrapped preview clipped: {rect:?}"
+        );
+        harness.get_by_label("Snap Aster Vale to strip").click();
+        harness.run_steps(1);
+        assert_eq!(
+            harness.state().multibox.pilot_settings("Aster Vale").layout,
+            MultiboxLayoutMode::MagneticDockStrip,
+        );
+        assert!(harness.state().multibox.encode_settings(true).is_none());
+    }
+}
+
+#[test]
+fn multibox_eula_permission_status_and_settings_links_remain_visible() {
+    for (status, label) in [
+        (
+            TccStatus::ScreenRecordingDenied,
+            "Screen Recording required · pilot cards only",
+        ),
+        (
+            TccStatus::AccessibilityDenied,
+            "Accessibility required · pilot cards only",
+        ),
+    ] {
+        let mut state = AppState::new(false);
+        state.multibox.status = status;
+        state.multibox.visible = true;
+        let harness = flight_deck(state, (1280.0, 800.0));
+        harness.get_by_label(label);
+        harness.get_by_label("Open Screen Recording settings");
+        harness.get_by_label("Open Accessibility settings");
     }
 }

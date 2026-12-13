@@ -265,6 +265,9 @@ pub struct DesignTokens {
     pub hud_row_height: f32,
     pub hud_border_width: f32,
     pub hud_radius: u8,
+    pub strip_caption: f32,
+    pub strip_grip: f32,
+    pub strip_action: f32,
 }
 
 impl DesignTokens {
@@ -273,6 +276,9 @@ impl DesignTokens {
     pub const fn astrometric() -> Self {
         Self {
             hud_width: 360.0,
+            strip_caption: 32.0,
+            strip_grip: 12.0,
+            strip_action: 56.0,
             hud_min_width: 260.0,
             hud_height: 56.0,
             hud_padding_x: 12.0,

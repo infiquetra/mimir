@@ -182,6 +182,7 @@ pub enum TrayAction {
     ToggleHud,
     ToggleLayout,
     NextStrip,
+    ToggleMultibox,
     Quit,
 }
 
@@ -192,6 +193,7 @@ fn action_for(id: &str) -> Option<TrayAction> {
         "vardis-hud" => Some(TrayAction::ToggleHud),
         "vardis-hud-layout" => Some(TrayAction::ToggleLayout),
         "vardis-hud-next" => Some(TrayAction::NextStrip),
+        "vardis-multibox" => Some(TrayAction::ToggleMultibox),
         "vardis-quit" => Some(TrayAction::Quit),
         _ => None,
     }
@@ -285,6 +287,7 @@ impl TrayHandle {
         let toggle = MenuItem::with_id("vardis-hud", "Toggle HUD Pill", true, None);
         let layout = MenuItem::with_id("vardis-hud-layout", "Toggle HUD Layout Mode", true, None);
         let strip = MenuItem::with_id("vardis-hud-next", "Next HUD strip", true, None);
+        let multibox = MenuItem::with_id("vardis-multibox", "Toggle Multibox Strip", true, None);
         let quit_item = MenuItem::with_id("vardis-quit", "Quit Vardis", true, None);
         let separator = PredefinedMenuItem::separator();
         let menu = match Menu::with_items(&[
@@ -294,6 +297,7 @@ impl TrayHandle {
             &toggle,
             &layout,
             &strip,
+            &multibox,
             &quit_item,
         ]) {
             Ok(menu) => menu,
@@ -408,6 +412,10 @@ mod tests {
             Some(TrayAction::ToggleLayout)
         );
         assert_eq!(action_for("vardis-hud-next"), Some(TrayAction::NextStrip));
+        assert_eq!(
+            action_for("vardis-multibox"),
+            Some(TrayAction::ToggleMultibox)
+        );
         assert_eq!(action_for("vardis-quit"), Some(TrayAction::Quit));
         assert_eq!(action_for("other"), None);
     }

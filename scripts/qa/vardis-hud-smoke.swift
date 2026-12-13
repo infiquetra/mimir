@@ -1,5 +1,5 @@
 // Only run by utm-smoke.sh in the locked, dedicated test guest. The window
-// underneath the pill belongs to this test process. No game is launched.
+// underneath the overlay belongs to this test process. No game is launched.
 import AppKit
 import ApplicationServices
 
@@ -13,12 +13,13 @@ func fail(_ reason: String) -> Never {
 let args = CommandLine.arguments
 guard ["macos-test-03", "macos-test-03.local"].contains(ProcessInfo.processInfo.hostName),
       FileManager.default.fileExists(atPath: "/tmp/alidade-visual-qa.lock"),
-      args.count == 2, let pid = pid_t(args[1]), pid > 0,
+      (2...3).contains(args.count), let pid = pid_t(args[1]), pid > 0,
       let vardis = NSRunningApplication(processIdentifier: pid),
       vardis.bundleIdentifier == "com.infiquetra.vardis",
       vardis.executableURL?.lastPathComponent == "vardis",
       AXIsProcessTrusted() else { fail("expected the locked guest and a verified Vardis process") }
 
+let multibox = args.count == 3 && args[2] == "1"
 func settle(_ seconds: Double) {
     let end = Date().addingTimeInterval(seconds)
     guard let app = NSApp else {
@@ -97,7 +98,7 @@ func choose(_ title: String) {
     settle(0.6)
 }
 
-func panel() -> (id: Int, bounds: CGRect)? {
+func panel(width: CGFloat = 240) -> (id: Int, bounds: CGRect)? {
     let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                           kCGNullWindowID) as? [[String: Any]] ?? []
     let matches = list.filter {
@@ -108,7 +109,8 @@ func panel() -> (id: Int, bounds: CGRect)? {
           let id = info[kCGWindowNumber as String] as? Int,
           let raw = info[kCGWindowBounds as String] as? [String: Any],
           let rect = CGRect(dictionaryRepresentation: raw as CFDictionary),
-          rect.size == CGSize(width: 360, height: 56) else { return nil }
+          rect.size == (multibox ? CGSize(width: width*4, height: width*9/16+44)
+                                : CGSize(width: 360, height: 56)) else { return nil }
     return (id, rect)
 }
 
@@ -119,8 +121,8 @@ func panelLog(_ passthrough: Bool) -> Bool {
     return last.contains("style=128 behavior=273 level=25 passthrough=\(passthrough) key=false")
 }
 
-func capture(_ name: String) {
-    guard let visible = panel() else { fail("no visible panel") }
+func capture(_ name: String, width: CGFloat = 240) {
+    guard let visible = panel(width: width) else { fail("no visible panel") }
     let shot = Process()
     shot.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
     shot.arguments = ["-xo", "-l", String(visible.id), name + ".png"]
@@ -170,24 +172,82 @@ if CGDisplayBounds(display).width > 1920 {
     }
     settle(1)
 }
-choose("Toggle HUD Pill")
-waitFor("click-through panel") { panel() != nil && panelLog(true) }
-choose("Toggle HUD Layout Mode")
-waitFor("interactive panel") { panelLog(false) }
-let windows = attribute(target, "AXWindows") as? [AXUIElement] ?? []
-guard let hud = windows.first(where: { attribute($0, "AXTitle") as? String == "Vardis HUD" }),
-      labelCount(hud) >= 2 else { fail("missing native panel labels") }
-capture("hud-layout")
-guard let editing = panel() else { fail("missing interactive panel") }
-let startX = Int(editing.bounds.midX)
-let startY = Int(editing.bounds.midY)
-guestInput(vardis, ["drag", String(startX), String(startY), String(startX-60), String(startY+12), "0.35"])
-settle(0.6)
-guard let moved = panel(), moved.bounds.minX < editing.bounds.minX - 20 else {
-    fail("layout mode did not move the pill")
+func control(_ title: String, in node: AXUIElement, depth: Int = 0) -> AXUIElement? {
+    if attribute(node, "AXTitle") as? String == title || attribute(node, "AXDescription") as? String == title {
+        return node
+    }
+    if depth < 18 {
+        for child in children(node) {
+            if let match = control(title, in: child, depth: depth+1) { return match }
+        }
+    }
+    return nil
 }
-choose("Toggle HUD Layout Mode")
-waitFor("return to flight") { panelLog(true) }
+
+func resizeStrip(_ width: Int) {
+    guard let item = control("\(width) px", in: root),
+          AXUIElementPerformAction(item, "AXPress" as CFString) == .success else {
+        fail("missing thumbnail width control \(width)")
+    }
+    waitFor("four resized previews") { panel(width: CGFloat(width)) != nil }
+    settle(0.6)
+}
+
+func stripWindow() -> AXUIElement? {
+    (attribute(target, "AXWindows") as? [AXUIElement])?.first {
+        attribute($0,"AXTitle") as? String == "Vardis Magnetic Dock Strip"
+    }
+}
+
+func batches() -> Int {
+    let log = (try? String(contentsOfFile: "app.log", encoding: .utf8)) ?? ""
+    let rows = log.split(separator: "\n").filter {
+        $0.contains("[DEMO] multibox IOSurface submissions frames=") && $0.contains("clients=4 width=240 panels=1")
+    }
+    return rows.count
+}
+
+var labels = 0
+if multibox {
+    choose("Toggle Multibox Strip")
+    waitFor("four previews") { panel() != nil && batches() > 0 }
+    resizeStrip(160)
+    capture("multibox-resized", width: 160)
+    resizeStrip(320)
+    resizeStrip(240)
+    guard let strip = stripWindow(), labelCount(strip) >= 4 else { fail("missing pilot labels") }
+    choose("Toggle Multibox Strip")
+    waitFor("strip teardown") {
+        let log = (try? String(contentsOfFile: "app.log", encoding: .utf8)) ?? ""
+        return panel() == nil && log.contains("[UI] multibox streams and panels closed")
+    }
+    let previous = batches()
+    choose("Toggle Multibox Strip")
+    waitFor("reopened preview streams") { panel() != nil && batches() > previous }
+    guard let reopened = stripWindow() else { fail("no reopened strip") }
+    labels = labelCount(reopened)
+    guard labels >= 4 else { fail("pilot labels disappeared") }
+} else {
+    choose("Toggle HUD Pill")
+    waitFor("click-through panel") { panel() != nil && panelLog(true) }
+    choose("Toggle HUD Layout Mode")
+    waitFor("interactive panel") { panelLog(false) }
+    let windows = attribute(target, "AXWindows") as? [AXUIElement] ?? []
+    guard let hud = windows.first(where: { attribute($0, "AXTitle") as? String == "Vardis HUD" }),
+          labelCount(hud) >= 2 else { fail("missing native panel labels") }
+    capture("hud-layout")
+    guard let editing = panel() else { fail("missing interactive panel") }
+    let startX = Int(editing.bounds.midX)
+    let startY = Int(editing.bounds.midY)
+    guestInput(vardis, ["drag", String(startX), String(startY), String(startX-60), String(startY+12), "0.35"])
+    settle(0.6)
+    guard let moved = panel(), moved.bounds.minX < editing.bounds.minX - 20 else {
+        fail("layout mode did not move the pill")
+    }
+    choose("Toggle HUD Layout Mode")
+    waitFor("return to flight") { panelLog(true) }
+    labels = labelCount(hud)
+}
 guard let original = panel(), AXUIElementSetAttributeValue(root, "AXMinimized" as CFString,
                                                           kCFBooleanTrue) == .success else {
     fail("could not minimize dock")
@@ -226,12 +286,14 @@ let activation = NSWorkspace.shared.notificationCenter.addObserver(
     if let other = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
        other.processIdentifier != own { steals += 1 }
 }
-guard original.bounds.contains(CGPoint(x: window.frame.midX,
-    y: CGDisplayBounds(display).height - window.frame.midY)), panel()?.id == original.id else {
-    fail("dummy center outside the pill")
+if !multibox {
+    guard original.bounds.contains(CGPoint(x: window.frame.midX,
+        y: CGDisplayBounds(display).height - window.frame.midY)), panel()?.id == original.id else {
+        fail("dummy center outside the pill")
+    }
+    guestInput(.current, ["--event", "click", "--code", "1", "--seconds", "0.05"], tool: "native-input")
+    waitFor("right click under the pill") { surface.rightClicks == 1 && focused() }
 }
-guestInput(.current, ["--event", "click", "--code", "1", "--seconds", "0.05"], tool: "native-input")
-waitFor("right click under the pill") { surface.rightClicks == 1 && focused() }
 var entered = false
 let full = NotificationCenter.default.addObserver(forName: NSWindow.didEnterFullScreenNotification,
     object: window, queue: .main) { _ in entered = true }
@@ -239,39 +301,68 @@ window.toggleFullScreen(nil)
 waitFor("native fullscreen Space") { entered && window.isOnActiveSpace && focused() }
 settle(1)
 guard let overlay = panel(), overlay.id == original.id else { fail("lost panel in fullscreen") }
-capture("hud-flight")
-for n in 1...3 {
-    guard focused(), window.isKeyWindow, window.isOnActiveSpace, panel()?.id == original.id else {
-        fail("unexpected target before click")
+if multibox {
+    capture("multibox-strip")
+    for n in 0..<4 {
+        let x = Int(overlay.bounds.minX) + n*240 + 120
+        guestInput(.current, ["click", String(x), String(Int(overlay.bounds.midY))])
+        settle(0.2)
+        guard focused(), window.isKeyWindow, window.isOnActiveSpace, panel()?.id == original.id,
+              surface.clicks == 0, steals == 0 else { fail("preview click changed the target or passed through") }
     }
-    let x = Int(overlay.bounds.minX + overlay.bounds.width * CGFloat(n) / 4)
-    let y = Int(overlay.bounds.midY)
-    guestInput(.current, ["click", String(x), String(y)])
-    waitFor("click on the dummy window") { surface.clicks == n }
-    guard focused(), window.isKeyWindow, steals == 0 else {
-        fail("dummy lost focus")
+    // Count only complete groups presented to the Metal surface. A group
+    // summary is logged every 15 submissions at the default frame rate.
+    let initial = batches()
+    waitFor("steady four-client rendering") { batches() > initial }
+    let before = batches()
+    let start = ProcessInfo.processInfo.systemUptime
+    let cpuStart = cpuSeconds()
+    settle(10.2)
+    let used = cpuSeconds() - cpuStart
+    let seconds = ProcessInfo.processInfo.systemUptime - start
+    let percent = used * 100 / seconds
+    guard used >= 0, percent < 5 else { fail("four-stream CPU \(percent)%") }
+    let groups = (batches() - before) * 15
+    guard groups >= 150, groups <= 165,
+          attribute(root, "AXMinimized") as? Bool == true,
+          focused(), steals == 0, panel()?.id == original.id else { fail("frame count \(groups), focus or panel changed") }
+    print("four clients at 15 fps, batches=\(groups), CPU=\(percent)% (\(used) processor seconds over \(seconds)s)")
+    print("widths=240/160/320/240 close/reopen=true fullscreen=true labels=\(labels) clicks=4 steals=\(steals)")
+} else {
+    capture("hud-flight")
+    for n in 1...3 {
+        guard focused(), window.isKeyWindow, window.isOnActiveSpace, panel()?.id == original.id else {
+            fail("unexpected target before click")
+        }
+        let x = Int(overlay.bounds.minX + overlay.bounds.width * CGFloat(n) / 4)
+        let y = Int(overlay.bounds.midY)
+        guestInput(.current, ["click", String(x), String(y)])
+        waitFor("click on the dummy window") { surface.clicks == n }
+        guard focused(), window.isKeyWindow, steals == 0 else {
+            fail("dummy lost focus")
+        }
     }
+    settle(1)
+    let start = ProcessInfo.processInfo.systemUptime
+    func ticks() -> Int {
+        let log = (try? String(contentsOfFile: "app.log", encoding: .utf8)) ?? ""
+        return log.split(separator: "\n").filter { $0.contains("[UI] tray status derived") }.count
+    }
+    let before = ticks()
+    let cpuStart = cpuSeconds()
+    settle(10)
+    let used = cpuSeconds() - cpuStart
+    let duration = ProcessInfo.processInfo.systemUptime - start
+    let percent = used * 100 / duration
+    guard used >= 0, percent < 2 else { fail("HUD-only CPU \(percent)%") }
+    let updates = ticks() - before
+    guard updates > 1, attribute(root, "AXMinimized") as? Bool == true else { fail("no minimized updates") }
+    guard steals == 0, focused(), panel()?.id == original.id, panelLog(true) else {
+        fail("final panel state or focus changed")
+    }
+    print("style=128 behavior=273 level=25 labels=\(labels) layout=off/on/off moved=true fullscreen=true left=\(surface.clicks) right=\(surface.rightClicks) steals=\(steals) updates=\(updates)")
+    print("minimized CPU \(percent)% (\(used) processor seconds in \(duration) wall seconds)")
 }
-settle(1)
-let start = ProcessInfo.processInfo.systemUptime
-func ticks() -> Int {
-    let log = (try? String(contentsOfFile: "app.log", encoding: .utf8)) ?? ""
-    return log.split(separator: "\n").filter { $0.contains("[UI] tray status derived") }.count
-}
-let before = ticks()
-let cpuStart = cpuSeconds()
-settle(10)
-let used = cpuSeconds() - cpuStart
-let duration = ProcessInfo.processInfo.systemUptime - start
-let percent = used * 100 / duration
-guard used >= 0, percent < 2 else { fail("HUD-only CPU \(percent)%") }
-let updates = ticks() - before
-guard updates > 1, attribute(root, "AXMinimized") as? Bool == true else { fail("no minimized updates") }
-guard steals == 0, focused(), panel()?.id == original.id, panelLog(true) else {
-    fail("final panel state or focus changed")
-}
-print("style=128 behavior=273 level=25 labels=\(labelCount(hud)) layout=off/on/off moved=true fullscreen=true left=\(surface.clicks) right=\(surface.rightClicks) steals=\(steals) updates=\(updates)")
-print("minimized CPU \(percent)% (\(used) processor seconds in \(duration) wall seconds)")
 window.toggleFullScreen(nil)
 settle(1)
 restoreDisplay?()

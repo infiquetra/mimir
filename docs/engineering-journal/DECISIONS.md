@@ -26,6 +26,16 @@
 
 ## 2026-12-12
 
+### Keep client previews and client switching independent (#709)
+
+**Decision.** The Magnetic Dock Strip groups pilots on one nonactivating panel. Detaching a pilot creates a second panel using the same window policy. ScreenCaptureKit supplies whole windows to the graphics device. Only local game logs can drive alert borders. A shortcut or click selects at most one verified client.
+
+**Rationale.** Capture permission, ownership of a graphics buffer and permission to focus a window have different lifetimes. The client process and pilot title must still agree when a user acts. A missing permission clears video and disables switching while retaining pilot cards.
+
+**Rejected alternatives.** A standard activating viewport can change the foreground application. Reading pixels back introduces extra copies and creates a path to deriving alerts from video. A shortcut that retries another client after an activation error can focus an unintended pilot.
+
+**Revisit when** the graphics library offers a safe native import that retains the producer sample through queue completion, or macOS changes the rules for nonactivating panels.
+
 ### Give the tactical heads-up display its own AppKit panel (#708)
 
 **Decision.** Vardis creates a nonactivating `NSPanel` on the main thread. Native text fields and the headless egui view share one two-row presentation and the same design tokens. The panel starts hidden. Layout mode and the optional Control + Option + H shortcut last only for the session. The existing hotkey registry owns both clipboard and layout actions.
