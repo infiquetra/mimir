@@ -31,6 +31,14 @@
 
 ## 2026-12-12
 
+### Measure the preview independently of the minimized dock (#709)
+
+**Evidence.** `src/multibox/native.rs`, `scripts/qa/vardis-hud-smoke.swift` and the initial guest run at `2ce7d27`. With the dock minimized, two consecutive groups of 15 submitted frames were separated by 1.90 seconds.
+
+**Mechanism.** eframe 0.37 enforces a 100 millisecond minimum repaint interval for an invisible window. Driving previews from that window's logic loop puts 15 and 30 frames per second out of reach. An AppKit timer now submits panels independently. Its weak session reference expires on teardown. The shell alone reconciles controls and writes settings.
+
+**Generalizable rule.** Count actual presentations over time with the main window minimized whenever a secondary surface has its own refresh target.
+
 ### Retain the producer sample through the last submitted draw (#709)
 
 **Evidence.** `src/multibox/sck_metal/metal.rs:68`, `src/multibox/sck_metal/metal.rs:240` and `multibox_eula_lease_survives_resize_and_exit_until_submission_retires`.

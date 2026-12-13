@@ -354,8 +354,6 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
         }
     });
 
-    show_multibox(ui, state);
-
     // --- AI provider (local / keychain BYOK; shared #641 seam) ---
     // The advisor surfaces' "Configure Local / Keychain AI" CTA
     // lands here (#644). These controls edit the SAME drafts
@@ -467,6 +465,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
         }
     });
 
+    show_multibox(ui, state);
     show_static_data(ui, state);
 
     // --- Local telemetry (daemon, card #655) ---

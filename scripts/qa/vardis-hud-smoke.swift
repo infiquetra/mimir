@@ -67,10 +67,15 @@ func guestInput(_ owner: NSRunningApplication, _ args: [String], tool: String = 
     let click = Process()
     click.executableURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/" + tool)
     click.arguments = ["--pid", String(owner.processIdentifier), "--executable", path] + args
-    click.standardOutput = FileHandle.nullDevice
+    let output = Pipe()
+    click.standardOutput = output
     do { try click.run() } catch { fail("\(tool) unavailable") }
     waitFor("guest click") { !click.isRunning }
-    guard click.terminationStatus == 0 else { fail("guest click failed") }
+    guard click.terminationStatus == 0 else {
+        let result = output.fileHandleForReading.readDataToEndOfFile()
+        let error = (try? JSONSerialization.jsonObject(with: result) as? [String:Any])?["error"] as? String
+        fail("guest click failed \(error ?? "unknown")")
+    }
 }
 
 func choose(_ title: String) {
@@ -305,7 +310,7 @@ if multibox {
     capture("multibox-strip")
     for n in 0..<4 {
         let x = Int(overlay.bounds.minX) + n*240 + 120
-        guestInput(.current, ["click", String(x), String(Int(overlay.bounds.midY))])
+        guestInput(vardis, ["click", String(x), String(Int(overlay.bounds.midY))])
         settle(0.2)
         guard focused(), window.isKeyWindow, window.isOnActiveSpace, panel()?.id == original.id,
               surface.clicks == 0, steals == 0 else { fail("preview click changed the target or passed through") }

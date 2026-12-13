@@ -65,7 +65,7 @@ struct Settings {
     pilots: BTreeMap<String, PilotSettings>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DockStrip {
     pub visible: bool,
     pub status: TccStatus,
@@ -101,6 +101,12 @@ impl Default for DockStrip {
 }
 
 impl DockStrip {
+    #[cfg(target_os = "macos")]
+    pub(super) fn receive_clients(&mut self, native: &Self) {
+        self.status = native.status;
+        self.pilots.clone_from(&native.pilots);
+    }
+
     pub fn pilots(&self) -> &[PilotTile] {
         &self.pilots
     }

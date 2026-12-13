@@ -87,7 +87,7 @@ rustix = { version = "1", features = ["fs"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 global-hotkey = "0.11"
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSGeometry", "NSString", "NSError", "objc2-core-foundation"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSGeometry", "NSString", "NSError", "objc2-core-foundation", "NSTimer", "NSDate", "block2"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std", "NSBox", "NSColor", "NSControl", "NSFont", "NSFontDescriptor", "NSGraphics",
     "NSPanel", "NSParagraphStyle", "NSResponder", "NSScreen", "NSTextField", "NSView",

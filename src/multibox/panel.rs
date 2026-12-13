@@ -145,6 +145,7 @@ pub(super) struct StripWindow {
     cards: Vec<Card>,
     canvas: Option<Canvas>,
     ids: Vec<u32>,
+    placement: Option<ViewportGeometry>,
 }
 
 impl Drop for StripWindow {
@@ -179,6 +180,21 @@ pub(super) struct Desktop<'a> {
 }
 
 impl StripWindow {
+    pub fn sync_controls(&self, dock: &mut DockStrip) {
+        let demo = dock.status == TccStatus::Demo;
+        if let Some(g) = self.placement {
+            if self.group.detached {
+                dock.record_pilot_geometry(&self.group.clients[0].name, g, demo);
+            } else {
+                dock.record_dock_geometry(g, demo);
+            }
+        }
+        for (card, c) in self.cards.iter().zip(&self.group.clients) {
+            if card.detach.ivars().replace(false) {
+                dock.set_detached(&c.name, !self.group.detached);
+            }
+        }
+    }
     pub fn matches(&self, group: &Group) -> bool {
         &self.group == group
     }
@@ -260,6 +276,7 @@ impl StripWindow {
             cards,
             canvas,
             ids,
+            placement: None,
         };
         if !panel_matches(&result.window, false) || !result.window.isVisible() {
             return None;
@@ -297,11 +314,7 @@ impl StripWindow {
                 .setFrame_display(to_native(g, desktop.top), true);
         }
         let demo = dock.status == TccStatus::Demo;
-        if self.group.detached {
-            dock.record_pilot_geometry(&self.group.clients[0].name, g, demo);
-        } else {
-            dock.record_dock_geometry(g, demo);
-        }
+        self.placement = Some(g);
         let alpha = if desktop.dim { 0.65 } else { 1.0 };
         if self.window.alphaValue() != alpha {
             self.window.setAlphaValue(alpha);
@@ -320,9 +333,6 @@ impl StripWindow {
                 card.border.setBorderColor(&color(ink));
                 card.border.setBorderWidth(if pulse { 4. } else { 2. });
                 card.last = Some((ink, pulse));
-            }
-            if card.detach.ivars().replace(false) {
-                dock.set_detached(&c.name, !self.group.detached);
             }
             if card.focus.ivars().replace(false) && dock.click_to_focus && !demo {
                 super::activate(dock, c.pid);

@@ -1,10 +1,13 @@
 //! Main-thread coordinator. Frames never pass through AppState, logs, or storage.
 
 use eframe::egui_wgpu::RenderState;
-use objc2::MainThreadMarker;
+use objc2::{rc::Retained, MainThreadMarker};
 use objc2_app_kit::{NSRunningApplication, NSWorkspace};
+use objc2_foundation::NSTimer;
 use std::{
+    cell::RefCell,
     collections::HashMap,
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -18,6 +21,7 @@ use super::{
 };
 use crate::app::state::AppState;
 use crate::hud::macos_panel::monitors;
+use crate::storage::repositories::CharacterRow;
 use crate::ui::multibox_strip::preview_color;
 
 pub(super) fn active_pid() -> Option<u32> {
@@ -39,15 +43,43 @@ pub(super) fn running(pid: u32) -> bool {
 
 #[derive(Default)]
 pub(crate) struct Deck {
-    captures: Captures,
-    fixtures: HashMap<u32, Fixture>,
-    frames: Leases<Preview>,
-    panels: Vec<StripWindow>,
-    sources: Vec<Client>,
-    width: u32,
-    next: Option<Instant>,
+    timer: Option<Retained<NSTimer>>,
+    session: Option<Rc<RefCell<Session>>>,
     checked: Option<Instant>,
-    updates: u64,
+}
+
+impl Drop for Deck {
+    fn drop(&mut self) {
+        if let Some(timer) = self.timer.take() {
+            timer.invalidate();
+        }
+    }
+}
+
+/// eframe limits invisible windows to a 100 ms repaint interval. Pace
+/// client previews on the AppKit run loop instead. The callback owns no
+/// app reference. Only the shell mutates preferences or persists geometry.
+struct Session {
+    dock: DockStrip,
+    linked: Vec<CharacterRow>,
+    demo: bool,
+    render: RenderState,
+    engine: Engine,
+    failed: bool,
+}
+
+impl Session {
+    fn render(&mut self) {
+        if self
+            .engine
+            .update(&mut self.dock, self.demo, &self.linked, &self.render)
+            .is_none()
+        {
+            tracing::warn!("[UI] multibox panel unavailable, stopping previews");
+            self.engine = Engine::default();
+            self.failed = true;
+        }
+    }
 }
 
 impl Deck {
@@ -62,9 +94,8 @@ impl Deck {
         }
         let demo = state.demo;
         let dock = &mut state.multibox;
-        let now = Instant::now();
         if !dock.visible {
-            if self.next.is_some() {
+            if self.session.is_some() {
                 *self = Self::default();
                 tracing::debug!("[UI] multibox streams and panels closed");
             }
@@ -75,45 +106,99 @@ impl Deck {
                     .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
             {
                 dock.status = capture::preflight();
-                self.checked = Some(now);
+                self.checked = Some(Instant::now());
             }
             return;
         }
-        if let Some(next) = self.next.filter(|t| *t > now) {
-            ctx.request_repaint_after(next - now);
-            return;
+        ctx.request_repaint_after(Duration::from_millis(250));
+        let fps = frame_rate(dock.fps);
+        if let Some(active) = &self.session {
+            let Ok(mut session) = active.try_borrow_mut() else {
+                return;
+            };
+            if session.failed {
+                dock.visible = false;
+                dock.status = TccStatus::Unavailable;
+                return;
+            }
+            if session.demo == demo {
+                dock.receive_clients(&session.dock);
+                for panel in &session.engine.panels {
+                    panel.sync_controls(dock);
+                }
+                if fps == session.dock.fps {
+                    session.dock.clone_from(dock);
+                    session.linked.clone_from(&state.characters);
+                    return;
+                }
+            }
         }
-        let interval = Duration::from_secs_f64(1.0 / f64::from(frame_rate(dock.fps)));
-        let deadline = self
-            .next
-            .filter(|t| now.duration_since(*t) < interval)
-            .unwrap_or(now)
-            + interval;
-        self.next = Some(deadline);
-        if render.and_then(|gpu| self.update(state, gpu)).is_none() {
-            tracing::warn!("[UI] multibox panel unavailable, stopping previews");
-            *self = Self::default();
-            state.multibox.visible = false;
-            state.multibox.status = TccStatus::Unavailable;
+        *self = Self::default();
+        let Some(render) = render else {
+            dock.visible = false;
             return;
-        }
-        ctx.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
+        };
+        let active = Rc::new(RefCell::new(Session {
+            dock: dock.clone(),
+            linked: state.characters.clone(),
+            demo,
+            render: render.clone(),
+            engine: Engine::default(),
+            failed: false,
+        }));
+        let weak = Rc::downgrade(&active);
+        let tick = block2::RcBlock::new(move |_timer: std::ptr::NonNull<NSTimer>| {
+            let Some(active) = weak.upgrade() else {
+                return;
+            };
+            let Ok(mut session) = active.try_borrow_mut() else {
+                return;
+            };
+            if !session.failed {
+                session.render();
+            }
+        });
+        // SAFETY: scheduled on the checked AppKit thread, invoked on
+        // that same run loop. NSTimer copies the block. A weak reference
+        // and invalidation in Drop prevent a cycle or dangling callback.
+        self.timer = Some(unsafe {
+            NSTimer::scheduledTimerWithTimeInterval_repeats_block(1. / f64::from(fps), true, &tick)
+        });
+        active.borrow_mut().render();
+        self.session = Some(active);
     }
+}
 
-    fn update(&mut self, state: &mut AppState, render: &RenderState) -> Option<()> {
+#[derive(Default)]
+struct Engine {
+    captures: Captures,
+    fixtures: HashMap<u32, Fixture>,
+    frames: Leases<Preview>,
+    panels: Vec<StripWindow>,
+    sources: Vec<Client>,
+    width: u32,
+    updates: u64,
+}
+
+impl Engine {
+    fn update(
+        &mut self,
+        dock: &mut DockStrip,
+        demo: bool,
+        linked: &[CharacterRow],
+        render: &RenderState,
+    ) -> Option<()> {
         let mtm = MainThreadMarker::new()?;
-        let now = state.now_utc();
-        let dock = &mut state.multibox;
-        let demo = state.demo;
+        let now = chrono::Utc::now();
         if !demo {
             let (status, windows) = self.captures.poll(dock.fps, dock.width, |name| {
                 dock.pilot_settings(name).enabled
             });
             dock.status = status;
             if status == TccStatus::Granted {
-                dock.update_windows(&windows, &state.characters);
+                dock.update_windows(&windows, linked);
             } else {
-                dock.text_only(&state.characters);
+                dock.text_only(linked);
             }
         }
         self.frames.authorize(dock.status, demo);
