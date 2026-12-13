@@ -1510,6 +1510,7 @@ pub struct AppState {
     // EVE-Scout reports are shared for the duration of a live opt-in.
     pub exploration_chain_edges: Vec<crate::exploration::router::RouterEdge>,
     pub scout: super::scout::ScoutFeed,
+    pub chain: super::chain::Chain,
     pub exploration_snapshot: Option<crate::exploration::evescout::EveScoutSnapshot>,
     pub exploration_signatures: Vec<crate::exploration::notebook::TrackedSignature>,
     pub exploration_signatures_system_id: Option<i64>,
@@ -1806,6 +1807,7 @@ impl AppState {
         }
         let previous = self.active_character_id;
         if previous.is_none() {
+            self.chain = Default::default();
             self.invalidate_gate_route();
         }
         tracing::info!("[CHAR] selected active pilot");
@@ -2441,10 +2443,9 @@ impl AppState {
 
     pub fn invalidate_gate_route(&mut self) {
         self.scout.last_route = None;
-        if self.show_gate_route {
-            self.starmap.cache_key = None;
-            self.starmap.cached_route = Arc::default();
-        }
+        // A previously visible private path can still be cached when hidden.
+        self.starmap.cache_key = None;
+        self.starmap.cached_route = Arc::default();
         self.route_revision = self.route_revision.wrapping_add(1);
         self.exploration_route_request = None;
         self.exploration_route_result = None;
@@ -2464,6 +2465,7 @@ impl AppState {
 
     /// Only anonymous live reports may survive a pilot switch.
     pub fn reset_exploration_domain(&mut self) {
+        self.chain = Default::default();
         tracing::debug!("[EXPLORE] reset exploration domain state");
         self.exploration_chain_edges.clear();
         if self.demo || !self.scout.enabled {
@@ -2750,6 +2752,9 @@ impl AppState {
     /// Record one daemon log event in the capped session-only ring.
     /// Counts and variants only are ever logged by callers.
     pub fn push_log_event(&mut self, event: LogEvent) {
+        if !self.demo && self.daemon_logs_enabled {
+            self.chain.guard.observe(&event);
+        }
         if self.audible_event(&event) {
             self.audio.game_event(&event, std::time::Instant::now());
         }

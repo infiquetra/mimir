@@ -38,6 +38,35 @@
 
 **Refs.** `src/app/session.rs`, `src/app/shell/session.rs`, `src/storage/session.rs`, `src/ui/session.rs`.
 
+### Authorize one pilot’s temporary Wanderer overlay (#698)
+
+**Decision.** Bind one explicit map to the active pilot. Keep the credential
+in a separate Apple Keychain entry per pilot and map. Other builds decline
+the connection when they have no native key store. Only the map identifier
+and a fixed event filter appear in request paths. A dedicated read client
+has no access to pilot credentials, scans, positions or notebook rows.
+
+**Rationale.** The [combined map controller](https://github.com/wanderer-industries/wanderer/blob/9e36a42a880fe197e9af57a51945b5b97e56cb8b/lib/wanderer_app_web/controllers/api/map_systems_connections_controller.ex)
+provides endpoints and status. The [signature list](https://github.com/wanderer-industries/wanderer/blob/9e36a42a880fe197e9af57a51945b5b97e56cb8b/lib/wanderer_app/map/operations/signatures.ex)
+can omit individual systems. Require reciprocal signatures, a known forward
+code and a return exit. Connection events invalidate the entire read. A
+45-second stream timeout triggers fresh reads. A 90-second authorization
+limit includes request time. The oldest supporting report expires after
+one hour or sooner if the physical lifetime ends. These are conservative
+client limits. A denial, disconnect, outage or pilot change withdraws the
+overlay and invalidates derived paths even while the map is hidden.
+
+**Rejected alternatives.** Inserting shared links into the notebook loses
+their authorization boundary. Applying individual event payloads cannot
+establish signature pairing after a missed event. Comparing against gates
+alone would give Wanderer credit for local and public shortcuts.
+
+**Revisit when.** Wanderer publishes a single versioned response with
+paired observations and an explicit revocation cursor, or the package
+enables another native credential backend.
+
+---
+
 ## 2026-12-12
 
 ### Claim a digest before requesting a system alert (#687)

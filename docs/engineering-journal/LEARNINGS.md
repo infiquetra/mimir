@@ -39,6 +39,55 @@
 
 **Generalizable rule.** Store the link to a mutable resource separately from historical evidence. On replacement, detach the link before the identifier can be reused.
 
+### Keep loopback feed fixtures separate from discovery traffic (#698)
+
+**Evidence.** Both Wanderer and EVE-Scout mocks received an unexpected
+request during the full suite. A separate 15-second control on the Linux
+development host observed two unsolicited `GET /` requests on an unused
+`127.0.0.1` listener and zero on `127.0.0.2` and `::1`. Moving the
+listener alone still produced unexpected request lines during replay.
+
+**Mechanism.** Linux feed tests bind the client to a dedicated loopback
+source address. The fixture accepts connections from that client before
+inspecting request bytes. All path, method and credential checks stay in force.
+
+**Generalizable rule.** Measure ambient traffic with a control listener
+before attributing unexpected requests to the client under test.
+
+### A hull size band cannot supply a jump mass (#698)
+
+**Evidence.** The first complete rolling worksheet test in
+`tests/ui_kittest/chain.rs` disabled both battleship actions for a B274.
+The fixture allows large ships. The catalogue lists a 375,000,000 kg jump
+limit, but the routing model represents a battleship as 103,000,000 kg.
+
+**Mechanism.** The initial calculation used the smaller of those numbers
+as the physical jump limit. The route filter now checks the provider’s
+size band and the catalogue mass separately. The worksheet subtracts
+logged passes from both ends of the original ±10% capacity interval and
+excludes the crossing that reaches each threshold. Its editable examples
+follow the [rolling guide](https://wiki.eveuniversity.org/Wormhole_Community_Static_Rolling_Guide)
+and [stacking rules](https://wiki.eveuniversity.org/Stacking_penalties).
+
+**Generalizable rule.** Keep representative values for eligibility filters
+separate from measured quantities used in arithmetic.
+
+### Session changes can invalidate a plausible direct jump (#698)
+
+**Evidence.** The multi-jump and pod death cases in
+`src/daemon/fsevents_logs/jump_guard.rs` exercise two location fixes with
+intervening game and chat messages.
+
+**Mechanism.** The guard consumes the active pilot’s events before the
+bounded log ring can evict them. A single matching jump can corroborate
+arrival. Ambiguous transits, deaths, missed intervals and docking break
+continuity. Only explicit notebook confirmation can create a local edge.
+
+**Generalizable rule.** Sparse location samples establish endpoints.
+Require separate evidence for the path between them.
+
+---
+
 ## 2026-12-12
 
 ### Quiet hours cross missing and repeated local hours (#687)

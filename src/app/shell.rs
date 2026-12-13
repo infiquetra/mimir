@@ -166,6 +166,7 @@ impl BackendSender {
 }
 
 mod basket;
+mod chain;
 mod coverage;
 use crate::storage::coverage::Source;
 mod fit_training;
@@ -183,6 +184,10 @@ enum BackendMsg {
     BasketFetched {
         ticket: Arc<()>,
         snapshot: crate::industry_dag::make_vs_buy::basket::Snapshot,
+    },
+    SharedChain {
+        ticket: Arc<()>,
+        update: chain::Update,
     },
     RollLoaded {
         ticket: Arc<()>,
@@ -3094,6 +3099,7 @@ impl MimirApp {
                         }
                         self.state.basket.pilot_data_at = Some(self.state.now_utc().timestamp());
                         self.state.wallet = LoadState::Ready(*wallet);
+                        self.state.observe_fix(detail.location.as_ref().ok());
                         self.state.character_details = LoadState::Ready(*detail);
                         if let LoadState::Ready(data) = &mut self.state.industry {
                             data.blueprints = blueprints;
@@ -3961,6 +3967,9 @@ impl MimirApp {
                         edges.len(),
                         signatures.len()
                     );
+                    if self.state.exploration_chain_edges != edges {
+                        self.state.recheck_public_route();
+                    }
                     self.state.exploration_chain_edges = edges;
                     if signatures_system_id.is_some() {
                         self.state.exploration_signatures = signatures;
@@ -3970,6 +3979,7 @@ impl MimirApp {
                     self.state.exploration_status = Some(status);
                 }
                 BackendMsg::ScoutFetched { ticket, result } => self.finish_scout(ticket, result),
+                BackendMsg::SharedChain { ticket, update } => self.finish_chain(ticket, update),
                 BackendMsg::ExplorationRouteResult {
                     pilot,
                     generation,
@@ -4511,6 +4521,7 @@ impl MimirApp {
             self.save_plan_inputs(None, Some(build));
         }
         self.tick_scout();
+        self.tick_chain();
         self.drain_exploration_requests();
         self.drain_aar_ai_requests();
         if let Some(action) = self.state.station.action.take() {
@@ -5237,6 +5248,7 @@ impl MimirApp {
         let threats = self.state.intel.threat_map(now);
         let avoid = self.state.intel.avoid_threatened;
         let mut extra = self.state.public_edges(now);
+        let shared = self.state.shared_snapshot(now).cloned();
         let notebook = if self.state.demo {
             extra.extend_from_slice(&self.state.exploration_chain_edges);
             None
@@ -5248,6 +5260,7 @@ impl MimirApp {
             let mut edges = router::stargate_edges(&graph);
             let gates = edges.len();
             edges.extend(extra);
+            let mut notebook_checked = true;
             if let Some((id, db)) = notebook {
                 // Recheck verification/expiry on each request. Never attach
                 // private edges to the shared, immutable universe.
@@ -5258,7 +5271,16 @@ impl MimirApp {
                 {
                     edges.extend(local);
                 } else {
+                    notebook_checked = false;
                     tracing::debug!("[EXPLORE] notebook unavailable, using public connections");
+                }
+            }
+            let ordinary = edges.len();
+            if let Some(shared) = shared.filter(|_| notebook_checked) {
+                for report in &shared.reports {
+                    if let Ok(pair) = report.eligible(&graph, &edges[gates..ordinary], now) {
+                        edges.extend_from_slice(pair);
+                    }
                 }
             }
             let find = |links: &[router::RouterEdge]| {
@@ -5275,6 +5297,13 @@ impl MimirApp {
                 )
             };
             let mut route = find(&edges)?;
+            if route
+                .steps
+                .iter()
+                .any(|step| step.via == Some(router::RouteVia::SharedWormhole))
+            {
+                route.without_shared = find(&edges[..ordinary]).map(|baseline| baseline.system_ids);
+            }
             if !route.public_keys.is_empty() {
                 route.gate_jumps = find(&edges[..gates]).map(|ordinary| ordinary.jumps());
             }
@@ -8081,7 +8110,11 @@ impl MimirApp {
         if !self.state.demo && self.state.basket.snapshot.is_some() {
             return true;
         }
-        if !self.state.demo && (self.state.clipboard_opt_in || self.state.scout.enabled) {
+        if !self.state.demo
+            && (self.state.clipboard_opt_in
+                || self.state.scout.enabled
+                || self.state.chain.pending.is_some())
+        {
             return true;
         }
         if self.state.auth.is_busy() {

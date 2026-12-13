@@ -15,7 +15,7 @@ fn session(demo: bool) -> (MimirApp, TcpListener) {
         .enable_all()
         .build()
         .unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = TcpListener::bind(crate::exploration::feed_fixture::BIND).unwrap();
     listener.set_nonblocking(true).unwrap();
     let mut app = MimirApp::new(demo, Arc::default(), Some(runtime), None);
     // The live log watcher would also send status messages on the worker channel.
@@ -47,7 +47,7 @@ fn update(app: &mut MimirApp, listener: &TcpListener, status: &str, body: &str) 
         tokio::net::TcpListener::from_std(listener.try_clone().unwrap()).unwrap()
     };
     let server = runtime.spawn(async move {
-        let (stream, _) = server.accept().await.unwrap();
+        let stream = crate::exploration::feed_fixture::accept(&server).await;
         let mut stream = BufReader::new(stream);
         let mut headers = String::new();
         while !headers.ends_with("\r\n\r\n") {
@@ -65,10 +65,7 @@ fn update(app: &mut MimirApp, listener: &TcpListener, status: &str, body: &str) 
     app.tx.send(message);
     app.drain_requests();
     assert!(app.state.scout.pending.is_none());
-    assert_eq!(
-        listener.accept().unwrap_err().kind(),
-        std::io::ErrorKind::WouldBlock
-    );
+    crate::exploration::feed_fixture::assert_idle(listener);
 }
 
 fn start(app: &mut MimirApp) {
@@ -219,10 +216,7 @@ fn public_connection_feed_disabled_and_demo_do_not_start_any_request() {
         }
         assert!(app.state.scout.pending.is_none());
         assert_eq!(app.state.scout.status, ScoutStatus::Disabled);
-        assert_eq!(
-            listener.accept().unwrap_err().kind(),
-            std::io::ErrorKind::WouldBlock
-        );
+        crate::exploration::feed_fixture::assert_idle(&listener);
     }
 }
 
