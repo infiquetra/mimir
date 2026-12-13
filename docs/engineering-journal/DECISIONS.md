@@ -90,6 +90,16 @@ and `src/app/shell/scout.rs`.
 
 **Revisit when.** Review the 1,000 hit point single-hit damage threshold when pilots can configure ship-specific thresholds. Revisit critical mass detection if a source provides remaining mass. The maximum mass of one jump cannot establish that a wormhole is about to collapse.
 
+### Approve signing and notarization separately (#699)
+
+**Decision.** The Apple silicon candidate starts at a reviewed commit on protected main. Application tags use `vardis-vX.Y.Z` and match the Rust package version. The manual workflow defaults to an ad-hoc rehearsal. Signing and notarization use separate protected environments and require recorded approvals for the current run. Each job checks the preceding image digest. Publication and Homebrew tap changes remain manual.
+
+**Rationale.** Developer ID signing and submission to Apple confer different authority. Reviewers can check the precise input to each step. The final checksum, provenance record and Cask describe the image after stapling.
+
+**Rejected alternatives.** A shared release trigger could mistake a data export for an app release. Using one approval for both Apple operations would prevent a reviewer from stopping after signing. An ad-hoc integrity check alone cannot establish Gatekeeper acceptance.
+
+**Revisit when.** Reconsider the architecture and approval path when an Intel or another desktop package has its own clean installation and upgrade evidence.
+
 ### Separate a source's last attempt from its last complete observation (#681)
 
 **Decision.** Keep the character, source and market selection together. A complete

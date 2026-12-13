@@ -26,6 +26,7 @@ mod fit_variants;
 mod hud_and_multibox;
 mod intel_overlay;
 mod mining_hud;
+mod packaged_demo;
 mod pantry;
 mod popouts;
 mod radial_fit;

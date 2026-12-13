@@ -1,0 +1,4 @@
+Label Demo data unavailable
+Label Retry the bundled data. If it still fails, reinstall Vardis.
+Label No sign-in or game client needed.
+Button Retry offline demo

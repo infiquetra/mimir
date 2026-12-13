@@ -485,6 +485,55 @@ pub fn show_plan_impact(ui: &mut egui::Ui, report: &crate::sde::impact::Report) 
     });
 }
 
+fn welcome(ui: &mut egui::Ui, state: &mut AppState) {
+    // Seeding clears the roster before it loads the bundle. If it fails,
+    // stay offline and offer a retry instead of prompting for credentials.
+    let retry = state.demo;
+    widgets::card(ui, |ui| {
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .accessibility_role(egui::Role::Group)
+                .accessibility_label("Offline demo"),
+            |ui| {
+                if retry {
+                    widgets::section_title(ui, "Demo data unavailable");
+                    ui.label("Retry the bundled data. If it still fails, reinstall Vardis.");
+                } else {
+                    widgets::section_title(ui, "Check a Rifter fit");
+                    ui.label("Select Mission Runner from Saved fittings.");
+                    ui.label("Open Fit actions, select Plan in Pantry, then choose Jita.");
+                }
+                ui.colored_label(theme::TEXT_SECONDARY, "No sign-in or game client needed.");
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    let label = if retry {
+                        "Retry offline demo"
+                    } else {
+                        "Try offline demo"
+                    };
+                    let start = egui::Button::new(
+                        egui::RichText::new(label)
+                            .strong()
+                            .color(theme::ACCENT_CYAN),
+                    );
+                    if ui.add_enabled(!state.auth.is_busy(), start).clicked() {
+                        tracing::debug!("[STARTUP] offline demo requested from dashboard");
+                        crate::demo::data::seed_demo_state(state);
+                        if state.fittings_selected_fitting_id.is_some() {
+                            state.switch_view(View::Fittings);
+                        }
+                    }
+                    if !state.demo && ui.button("Add character (EVE SSO)").clicked() {
+                        tracing::info!("[AUTH] add-character requested from dashboard");
+                        state.login_requested = true;
+                        state.switch_view(View::Characters);
+                    }
+                });
+            },
+        );
+    });
+}
+
 pub fn show(
     ui: &mut egui::Ui,
     state: &mut AppState,
@@ -505,23 +554,10 @@ pub fn show(
         widgets::mode_notice(ui, state.demo, state.offline);
     }
     if state.characters.is_empty() {
-        widgets::card(ui, |ui| super::campaigns::show_compact(ui, state, resolver));
-        widgets::no_character_panel(ui);
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Add character (EVE SSO)").clicked() {
-                tracing::info!("[AUTH] add-character requested from dashboard");
-                state.login_requested = true;
-                state.switch_view(View::Characters);
-            }
-            if ui
-                .add_enabled(!state.auth.is_busy(), egui::Button::new("Try demo"))
-                .clicked()
-            {
-                tracing::info!("[DEMO] demo requested from dashboard");
-                state.demo = true;
-                crate::demo::data::seed_demo_state(state);
-            }
-        });
+        welcome(ui, state);
+        if state.campaigns.snapshot.is_some() || state.campaigns.last_error.is_some() {
+            widgets::card(ui, |ui| super::campaigns::show_compact(ui, state, resolver));
+        }
         return;
     }
 

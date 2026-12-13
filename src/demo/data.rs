@@ -58,9 +58,7 @@ pub fn is_demo_requested(args: &[String], env_value: Option<&str>) -> bool {
     by_flag || by_env
 }
 
-/// Demo selection from this process's arguments and environment. The
-/// integrator wires this into `src/main.rs` in place of the scaffold's
-/// flag-only check.
+/// Demo selection from this process's arguments and environment.
 pub fn demo_requested_from_process() -> bool {
     let args: Vec<String> = std::env::args().collect();
     let env = std::env::var(DEMO_ENV_VAR).ok();
@@ -1421,6 +1419,12 @@ pub fn apply_character(state: &mut AppState, bundle: &DemoBundle, character_id: 
 /// first one active, per-character overview summaries with skill names
 /// already resolved through the bundled SDE (never raw skill IDs).
 pub fn seed_demo_state(state: &mut AppState) {
+    seed_and_load(state);
+}
+
+/// Keep the validated, embedded fixtures for pilot switches. Reading the
+/// same bundle twice at startup would give the shell two failure paths.
+pub(crate) fn seed_and_load(state: &mut AppState) -> Option<DemoBundle> {
     state.clear_plan_impact();
     tracing::info!("[DEMO] seed_demo_state entry");
     state.reset_for_mode_switch();
@@ -1571,18 +1575,22 @@ pub fn seed_demo_state(state: &mut AppState) {
                 state.characters.len(),
                 state.summaries.len()
             );
+            Some(bundle)
         }
-        Err(e) => {
-            tracing::error!("[DEMO] seed failed: {}", e);
-            state.status_message = format!("Demo data failed to load: {e}");
-            state.skills = LoadState::Error(format!("Demo data failed to load: {e}"));
-            state.wallet = LoadState::Error(format!("Demo data failed to load: {e}"));
-            state.assets = LoadState::Error(format!("Demo data failed to load: {e}"));
-            state.character_details = LoadState::Error(format!("Demo data failed to load: {e}"));
-            state.market = LoadState::Error(format!("Demo data failed to load: {e}"));
-            state.industry = LoadState::Error(format!("Demo data failed to load: {e}"));
-            state.planetary = LoadState::Error(format!("Demo data failed to load: {e}"));
-            state.fittings = LoadState::Error(format!("Demo data failed to load: {e}"));
+        Err(_) => {
+            tracing::error!("[STARTUP] bundled demo validation failed");
+            let message = "Demo data unavailable. Retry or reinstall from a verified download.";
+            state.status_message = message.into();
+            state.skills = LoadState::Error(message.into());
+            state.wallet = LoadState::Error(message.into());
+            state.assets = LoadState::Error(message.into());
+            state.character_details = LoadState::Error(message.into());
+            state.market = LoadState::Error(message.into());
+            state.industry = LoadState::Error(message.into());
+            state.planetary = LoadState::Error(message.into());
+            state.fittings = LoadState::Error(message.into());
+            state.pantry = LoadState::Error(message.into());
+            None
         }
     }
 }
