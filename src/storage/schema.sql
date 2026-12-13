@@ -84,6 +84,14 @@ CREATE TABLE IF NOT EXISTS esi_cache (
     fetched_at INTEGER NOT NULL DEFAULT 0,
     expires_at INTEGER NOT NULL DEFAULT 0
 );
+-- Rolled module snapshots remain available to offline fitting comparisons.
+-- The cache holds only validated source types and dogma attribute values.
+CREATE TABLE IF NOT EXISTS dynamic_item_cache (
+    type_id INTEGER NOT NULL CHECK (type_id > 0),
+    item_id INTEGER NOT NULL CHECK (item_id > 0),
+    payload_json TEXT NOT NULL,
+    PRIMARY KEY (type_id, item_id)
+);
 -- Non-secret token metadata only: granted scopes and access-token expiry.
 -- There is deliberately no column capable of holding a token value.
 CREATE TABLE IF NOT EXISTS token_meta (
