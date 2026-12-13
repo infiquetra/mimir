@@ -26,6 +26,25 @@
 
 ## 2026-12-12
 
+### Separate a source's last attempt from its last complete observation (#681)
+
+**Decision.** Keep the character, source and market selection together. A complete
+read commits its rows and observation time together. A failed page records progress
+while retaining the authorized snapshot. Permission loss purges private rows.
+Only an explicit action can request a new grant.
+
+**Rationale.** A single refresh timestamp would let a successful wallet request
+make incomplete inventory look current. Replacing inventory on each page would
+turn interrupted downloads into believable shortages. Check both request identity
+and grant generation before writing and before showing a result.
+
+Station reservations use the same asset revision. An incomplete check retains
+the dated subtotal and invalidates the revision used to authorize reservations.
+Releasing a local reservation remains available without fresh inventory.
+
+**Revisit when** EVE supplies a snapshot identifier shared by all pages or a
+separate process starts writing the same local cache.
+
 ### Keep client previews and client switching independent (#709)
 
 **Decision.** The Magnetic Dock Strip groups pilots on one nonactivating panel. Detaching a pilot creates a second panel using the same window policy. ScreenCaptureKit supplies whole windows to the graphics device. Only local game logs can drive alert borders. A shortcut or click selects at most one verified client.

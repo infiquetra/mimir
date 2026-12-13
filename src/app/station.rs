@@ -80,6 +80,16 @@ impl StationEditor {
 }
 
 impl AppState {
+    pub fn station_sources_current(&self) -> bool {
+        self.demo
+            || self
+                .station
+                .draft
+                .owners
+                .iter()
+                .all(|&owner| self.source_current(owner, crate::storage::coverage::Source::Assets))
+    }
+
     pub fn load_station_stock(&mut self, conn: &rusqlite::Connection) {
         let roster: Vec<_> = self
             .characters
@@ -109,6 +119,10 @@ impl AppState {
         names: &NameResolver,
         conn: Option<&rusqlite::Connection>,
     ) {
+        if !matches!(action, StationAction::Release) && !self.station_sources_current() {
+            self.station.message = Some("Recheck stock coverage before reserving.");
+            return;
+        }
         let draft = &self.station.draft;
         let now = self.now_utc().timestamp();
         let (pilot, number) = draft.plan.key();

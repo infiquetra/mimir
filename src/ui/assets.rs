@@ -436,6 +436,7 @@ pub fn show(
     cache: &mut PortraitImageCache,
 ) {
     ui.heading("Assets");
+    super::coverage::show(ui, state, false);
     widgets::mode_notice(ui, state.demo, state.offline);
     cache.prune(state);
     if state.active_character().is_none() {

@@ -704,6 +704,7 @@ pub fn show(
     cache: &mut PortraitImageCache,
     types: Option<&crate::names::FittingTypes>,
 ) {
+    super::coverage::show(ui, state, false);
     ui.horizontal(|ui| {
         ui.heading("Market");
         ui.toggle_value(&mut state.shopping.open, "Shopping list");

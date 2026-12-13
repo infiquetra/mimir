@@ -55,6 +55,10 @@ impl std::fmt::Debug for ShoppingState {
 }
 
 impl ShoppingState {
+    pub(crate) fn book_ids(&self) -> impl Iterator<Item = i64> + '_ {
+        self.books.iter().map(|b| b.type_id)
+    }
+
     pub fn invalidate_quotes(&mut self) {
         self.prices.clear();
         self.approved = false;

@@ -92,6 +92,8 @@ pub async fn resolve_dynamic_item(
     Ok(item)
 }
 
+pub mod coverage;
+
 pub async fn get_character(
     client: &EsiClient,
     character_id: i64,
@@ -370,11 +372,7 @@ pub async fn get_asset_names(
     character_id: i64,
     item_ids: &[i64],
 ) -> AppResult<Vec<AssetName>> {
-    tracing::debug!(
-        "[ASSETS] POST /characters/{}/assets/names/ count={}",
-        character_id,
-        item_ids.len()
-    );
+    tracing::debug!(count = item_ids.len(), "[ASSETS] checking custom names");
     if item_ids.is_empty() {
         return Ok(Vec::new());
     }

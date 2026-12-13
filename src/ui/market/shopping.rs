@@ -16,6 +16,12 @@ pub fn show_shopping(
     resolver: &NameResolver,
     types: &FittingTypes,
 ) {
+    let exact = state.assets_exact();
+    let unverified_books: Vec<_> = state
+        .shopping
+        .book_ids()
+        .filter(|&type_id| !state.book_current(state.market_region_id, type_id))
+        .collect();
     let shop = &mut state.shopping;
     shop.update_stock(state.pantry.as_ready());
     let mut focus = false;
@@ -140,7 +146,12 @@ pub fn show_shopping(
             focus |= preview_rows(ui, shop, resolver, types);
         });
         widgets::card(ui, |ui| {
-            focus |= quotes(ui, shop, resolver, types);
+            let books_current = shop.preview.as_ref().is_some_and(|p| {
+                p.items
+                    .iter()
+                    .all(|item| !unverified_books.contains(&item.type_id))
+            });
+            focus |= quotes(ui, shop, resolver, types, exact && books_current);
             if !state.pantry.is_ready() {
                 ui.colored_label(
                     TOKENS.warning,
@@ -257,6 +268,7 @@ fn quotes(
     shop: &mut ShoppingState,
     resolver: &NameResolver,
     types: &FittingTypes,
+    verified: bool,
 ) -> bool {
     let mut focus = false;
     ui.horizontal_wrapped(|ui| {
@@ -376,8 +388,17 @@ fn quotes(
         .iter()
         .filter(|p| p.export.shortage_quantity > 0)
         .count();
-    let can_approve =
-        (!incomplete || shop.exclude_unmatched) && count > 0 && shop.correction.is_none();
+    if !verified {
+        shop.approved = false;
+        ui.colored_label(
+            TOKENS.warning,
+            "Known subtotal · Recheck stock and market coverage before approval.",
+        );
+    }
+    let can_approve = verified
+        && (!incomplete || shop.exclude_unmatched)
+        && count > 0
+        && shop.correction.is_none();
     ui.horizontal_wrapped(|ui| {
         if ui
             .add_enabled(can_approve, egui::Button::new("Approve shortage"))

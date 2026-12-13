@@ -31,6 +31,19 @@
 
 ## 2026-12-12
 
+### Distinguish an empty hangar from an interrupted inventory read (#681)
+
+**Evidence.** The three-pilot test in `src/app/shell/coverage/tests.rs` checks
+the dated subtotal after a failed final page, then reopens SQLite offline.
+`src/esi/endpoints/coverage/tests.rs` checks conditional reads of both pages.
+
+**Mechanism.** Each page can have its own validator and expiry. Reusing a cached
+page is safe only for the matching credential and request. The earliest expiry
+limits the entire observation. A fresh first page alone cannot date a stock total.
+
+**Generalizable rule.** Validate the full input set before enabling an action that
+depends on complete coverage.
+
 ### Separate Metal validation from the preview processor budget (#709)
 
 **Evidence.** The guest measured 5.658% of one core at `5ea6a98` with `MTL_DEBUG_LAYER=1`. The guest runner in `scripts/qa/utm-smoke.sh` now launches the same signed executable twice under one lock.
