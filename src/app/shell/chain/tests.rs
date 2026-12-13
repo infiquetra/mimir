@@ -38,7 +38,9 @@ impl Session {
             .build()
             .unwrap();
         let server = runtime
-            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .block_on(tokio::net::TcpListener::bind(
+                crate::exploration::feed_fixture::BIND,
+            ))
             .unwrap();
         let mut app = MimirApp::new(false, Arc::default(), Some(runtime), None);
         app.state.daemon_logs_enabled = false;
@@ -126,10 +128,12 @@ impl Session {
 
     fn request(&self, path: &str) -> tokio::net::TcpStream {
         self.app.runtime.as_ref().unwrap().block_on(async {
-            let (socket, _) = tokio::time::timeout(Duration::from_secs(10), self.server.accept())
-                .await
-                .unwrap()
-                .unwrap();
+            let socket = tokio::time::timeout(
+                Duration::from_secs(10),
+                crate::exploration::feed_fixture::accept(&self.server),
+            )
+            .await
+            .unwrap();
             let mut reader = BufReader::new(socket);
             let mut headers = String::new();
             while !headers.ends_with("\r\n\r\n") {
@@ -340,9 +344,12 @@ fn shared_chain_overlay_event_withdrawal_then_incomplete_read_and_demo() {
     s.connect(MAP);
     assert!(s.app.state.chain.pending.is_none());
     assert!(s.app.runtime.as_ref().unwrap().block_on(async {
-        tokio::time::timeout(Duration::from_millis(50), s.server.accept())
-            .await
-            .is_err()
+        tokio::time::timeout(
+            Duration::from_millis(50),
+            crate::exploration::feed_fixture::accept(&s.server),
+        )
+        .await
+        .is_err()
     }));
 }
 

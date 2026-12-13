@@ -69,7 +69,16 @@ impl Client {
         let mut auth = header::HeaderValue::from_str(&format!("Bearer {token}"))
             .map_err(|_| Error::Unsupported)?;
         auth.set_sensitive(true);
-        let http = reqwest::Client::builder()
+        let builder = reqwest::Client::builder();
+        #[cfg(test)]
+        let builder = if origin != ORIGIN {
+            builder.local_address(std::net::IpAddr::V4(
+                crate::exploration::feed_fixture::CLIENT,
+            ))
+        } else {
+            builder
+        };
+        let http = builder
             .https_only(origin == ORIGIN)
             .no_proxy()
             .redirect(redirect::Policy::none())
@@ -273,10 +282,12 @@ mod tests {
     }
 
     async fn mock(response: String) -> Client {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = tokio::net::TcpListener::bind(crate::exploration::feed_fixture::BIND)
+            .await
+            .unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut stream = crate::exploration::feed_fixture::accept(&listener).await;
             let mut request = Vec::new();
             while !request.ends_with(b"\r\n\r\n") {
                 request.push(stream.read_u8().await.unwrap());

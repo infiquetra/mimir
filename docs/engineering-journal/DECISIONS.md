@@ -24,7 +24,7 @@
 
 ---
 
-## 2026-12-12
+## 2026-12-13
 
 ### Authorize one pilot’s temporary Wanderer overlay (#698)
 

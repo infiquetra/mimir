@@ -29,7 +29,22 @@
 
 ---
 
-## 2026-12-12
+## 2026-12-13
+
+### Keep loopback feed fixtures separate from discovery traffic (#698)
+
+**Evidence.** Both Wanderer and EVE-Scout mocks received an unexpected
+request during the full suite. A separate 15-second control on the Linux
+development host observed two unsolicited `GET /` requests on an unused
+`127.0.0.1` listener and zero on `127.0.0.2` and `::1`. Moving the
+listener alone still produced unexpected request lines during replay.
+
+**Mechanism.** Linux feed tests bind the client to a dedicated loopback
+source address. The fixture accepts connections from that client before
+inspecting request bytes. All path, method and credential checks stay in force.
+
+**Generalizable rule.** Measure ambient traffic with a control listener
+before attributing unexpected requests to the client under test.
 
 ### A hull size band cannot supply a jump mass (#698)
 
