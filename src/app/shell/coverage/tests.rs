@@ -245,6 +245,13 @@ fn decision_coverage_navigation_and_demo_make_zero_requests_then_one_explicit_re
     app.runtime = Some(runtime);
     app.last_active_id = Some(1);
     app.state.daemon_logs_enabled = false;
+    // Exercise ordinary navigation after startup. Public campaign polling
+    // runs on a timer on every frame, including frames with no view change.
+    app.state
+        .campaigns
+        .on_success(crate::campaigns::demo_snapshot(
+            app.state.now_utc().timestamp(),
+        ));
     for view in [
         View::Pantry,
         View::Market,
@@ -273,14 +280,33 @@ fn decision_coverage_navigation_and_demo_make_zero_requests_then_one_explicit_re
     app.drain_coverage();
     assert!(app.state.coverage.pending(2, Source::Assets));
     assert!(!app.schedule_read(2, Source::Assets));
-    app.runtime.as_ref().unwrap().block_on(async{
-        use tokio::io::{AsyncBufReadExt,AsyncWriteExt,BufReader};
-        let (mut stream,_)=tokio::time::timeout(Duration::from_secs(5),listener.accept()).await.unwrap().unwrap();
-        let mut lines=BufReader::new(&mut stream).lines();
-        assert!(lines.next_line().await.unwrap().unwrap().starts_with("GET /characters/2/assets/"));
-        while lines.next_line().await.unwrap().is_some_and(|line|!line.is_empty()){}
-        stream.write_all(b"HTTP/1.1 200 OK\r\nX-Pages: 1\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]").await.unwrap();
-        assert!(tokio::time::timeout(Duration::from_millis(100),listener.accept()).await.is_err());
+    app.runtime.as_ref().unwrap().block_on(async {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut lines = BufReader::new(&mut stream).lines();
+        assert!(lines
+            .next_line()
+            .await
+            .unwrap()
+            .unwrap()
+            .starts_with("GET /characters/2/assets/"));
+        while lines
+            .next_line()
+            .await
+            .unwrap()
+            .is_some_and(|line| !line.is_empty())
+        {}
+        let reply =
+            b"HTTP/1.1 200 OK\r\nX-Pages: 1\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]";
+        stream.write_all(reply).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err()
+        );
     });
     assert_eq!(app.state.active_character_id, Some(1));
     assert!(!app.state.auth.is_busy());
