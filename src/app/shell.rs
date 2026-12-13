@@ -265,6 +265,7 @@ enum BackendMsg {
     /// one character, applied only for the active character.
     ExplorationUpdated {
         character_id: i64,
+        generation: u64,
         clipboard: bool,
         edges: Vec<crate::exploration::router::RouterEdge>,
         signatures: Vec<crate::exploration::notebook::TrackedSignature>,
@@ -273,8 +274,10 @@ enum BackendMsg {
     },
     /// Background route result (#646 repair).
     ExplorationRouteResult {
+        pilot: Option<i64>,
+        generation: u64,
+        revision: u64,
         route: Option<crate::exploration::router::Route>,
-        message: Option<String>,
     },
     MiningFetched {
         generation: u64,
@@ -3904,14 +3907,18 @@ impl MimirApp {
                 }
                 BackendMsg::ExplorationUpdated {
                     character_id,
+                    generation,
                     clipboard,
                     edges,
                     signatures,
                     signatures_system_id,
                     status,
                 } => {
-                    if self.state.demo || self.state.active_character_id != Some(character_id) {
-                        tracing::debug!("[EXPLORE] dropping stale exploration update");
+                    if self.state.demo
+                        || self.state.active_character_id != Some(character_id)
+                        || self.state.active_character_generation != generation
+                    {
+                        tracing::debug!("[EXPLORE] dropping stale notebook update");
                         continue;
                     }
                     if clipboard
@@ -3935,13 +3942,21 @@ impl MimirApp {
                     self.state.exploration_loaded_for = Some(character_id);
                     self.state.exploration_status = Some(status);
                 }
-                BackendMsg::ExplorationRouteResult { route, message } => {
-                    if self.state.demo {
+                BackendMsg::ExplorationRouteResult {
+                    pilot,
+                    generation,
+                    revision,
+                    route,
+                } => {
+                    if self.state.demo
+                        || self.state.active_character_id != pilot
+                        || self.state.active_character_generation != generation
+                        || self.state.route_revision != revision
+                    {
+                        tracing::debug!("[EXPLORE] dropping stale route");
                         continue;
                     }
-                    tracing::info!("[EXPLORE] route result landed found={}", route.is_some());
-                    self.state.exploration_route_result = route;
-                    self.state.exploration_route_message = message;
+                    self.finish_gate_route(route);
                 }
                 BackendMsg::LogEvent(event) => {
                     if self.state.demo {
@@ -4182,6 +4197,7 @@ impl MimirApp {
         let mut demo_mode_changed = false;
         if self.state.demo != self.last_demo_mode {
             demo_mode_changed = true;
+            self.clear_map_caches();
             // Atomic mode transition: cached ESI bodies never cross it.
             if let Some(b) = &self.backends {
                 b.esi.clear_etag_cache();
@@ -4955,18 +4971,16 @@ impl MimirApp {
         });
     }
 
-    /// Drain exploration requests (#646 repair) on the blocking
-    /// pool: SQLite is locked only briefly inside the blocking
-    /// closure (never across `.await`), results land through
-    /// `BackendMsg`, and demo mode never reaches here (the view
-    /// applies demo imports in memory with zero live-DB writes).
-    /// No network is added; Eve-Scout stays parser/snapshot only.
+    /// A route is public by default. Only notebook operations need a pilot
+    /// and persistent storage. Route work never opens another database.
     fn drain_exploration_requests(&mut self) {
+        if let Some(request) = self.state.exploration_route_request.take() {
+            self.start_gate_route(request);
+        }
         let has_work = self.state.exploration_load_requested
             || self.state.exploration_pending_import.is_some()
             || self.state.triage.pending_scan.is_some()
-            || self.state.exploration_confirm_request.is_some()
-            || self.state.exploration_route_request.is_some();
+            || self.state.exploration_confirm_request.is_some();
         if !has_work {
             return;
         }
@@ -4975,7 +4989,6 @@ impl MimirApp {
             self.state.exploration_pending_import = None;
             self.state.triage.pending_scan = None;
             self.state.exploration_confirm_request = None;
-            self.state.exploration_route_request = None;
             return;
         }
         let Some(character_id) = self.state.active_character_id else {
@@ -4983,7 +4996,6 @@ impl MimirApp {
             self.state.exploration_pending_import = None;
             self.state.triage.pending_scan = None;
             self.state.exploration_confirm_request = None;
-            self.state.exploration_route_request = None;
             self.state.exploration_status =
                 Some("Select a character to track signatures".to_string());
             return;
@@ -4994,11 +5006,11 @@ impl MimirApp {
             self.state.exploration_pending_import = None;
             self.state.triage.pending_scan = None;
             self.state.exploration_confirm_request = None;
-            self.state.exploration_route_request = None;
             self.state.exploration_status =
                 Some("Exploration storage unavailable (no backend)".to_string());
             return;
         };
+        let generation = self.state.active_character_generation;
         let db = backends.db.clone();
         let tx = self.tx.clone();
         let now = self.state.now_utc().timestamp();
@@ -5021,6 +5033,7 @@ impl MimirApp {
                 };
                 tx.send(BackendMsg::ExplorationUpdated {
                     character_id,
+                    generation,
                     clipboard: false,
                     edges,
                     signatures: Vec::new(),
@@ -5071,6 +5084,7 @@ impl MimirApp {
                 };
                 tx.send(BackendMsg::ExplorationUpdated {
                     character_id,
+                    generation,
                     clipboard,
                     edges,
                     signatures,
@@ -5120,6 +5134,7 @@ impl MimirApp {
                 };
                 tx.send(BackendMsg::ExplorationUpdated {
                     character_id,
+                    generation,
                     clipboard: false,
                     edges,
                     signatures,
@@ -5127,66 +5142,90 @@ impl MimirApp {
                     status,
                 });
             });
+        }
+    }
+
+    fn start_gate_route(&mut self, request: crate::app::state::ExplorationRouteRequest) {
+        use crate::exploration::{evescout, notebook, router};
+        self.state.invalidate_gate_route();
+        let Some(graph) = self.state.gate_graph() else {
+            self.state.exploration_route_message = Some("Gate data unavailable".into());
             return;
-        }
-        if let Some(request) = self.state.exploration_route_request.take() {
-            let reference = self
-                .state
-                .exploration
-                .as_ready()
-                .map(|data| std::sync::Arc::clone(&data.reference));
-            let snapshot = self.state.exploration_snapshot.clone();
-            // Intel avoidance snapshot (#647), taken at drain
-            // time so the background route honors the toggle.
-            let threats = self.state.intel.threat_map(now);
-            let avoid_threatened = self.state.intel.avoid_threatened;
-            tracing::debug!("[EXPLORE] background route spawned");
-            runtime.spawn_blocking(move || {
-                let route = (|| -> Option<crate::exploration::router::Route> {
-                    let reference = reference?;
-                    let nodes: Vec<crate::exploration::router::SystemNode> = reference
-                        .systems
-                        .iter()
-                        .map(|s| crate::exploration::router::SystemNode {
-                            system_id: s.system_id,
-                            name: s.name.clone(),
-                            security: s.raw_security,
-                            wormhole_class: s.inherited_class.or(s.raw_class),
-                        })
-                        .collect();
-                    let conn = db.lock().ok()?;
-                    let mut edges = crate::exploration::router::stargate_edges_from_db(&conn);
-                    if let Ok(local) =
-                        crate::exploration::notebook::traversable_edges(&conn, character_id, now)
-                    {
-                        edges.extend(local);
-                    }
-                    drop(conn);
-                    if let Some(snap) = &snapshot {
-                        edges.extend(crate::exploration::evescout::snapshot_edges(
-                            snap, now, false,
-                        ));
-                    }
-                    crate::exploration::router::find_route_with_threats(
-                        &nodes,
-                        &edges,
-                        request.origin_id,
-                        request.destination_id,
-                        request.mode,
-                        request.ship,
-                        now,
-                        &threats,
-                        avoid_threatened,
-                    )
-                })();
-                let message = if route.is_some() {
-                    None
+        };
+        let pilot = self.state.active_character_id;
+        let generation = self.state.active_character_generation;
+        let revision = self.state.route_revision;
+        let now = self.state.now_utc().timestamp();
+        let reference = self
+            .state
+            .exploration
+            .as_ready()
+            .map(|d| Arc::clone(&d.reference));
+        let threats = self.state.intel.threat_map(now);
+        let avoid = self.state.intel.avoid_threatened;
+        let mut extra = self
+            .state
+            .exploration_snapshot
+            .as_ref()
+            .map(|s| evescout::snapshot_edges(s, now, false))
+            .unwrap_or_default();
+        let notebook = if self.state.demo {
+            extra.extend_from_slice(&self.state.exploration_chain_edges);
+            None
+        } else {
+            pilot.zip(self.backends.as_ref().map(|b| b.db.clone()))
+        };
+        let compute = move || {
+            let nodes = router::system_nodes(&graph, reference.as_deref());
+            let mut edges = router::stargate_edges(&graph);
+            edges.extend(extra);
+            if let Some((id, db)) = notebook {
+                // Recheck verification/expiry on each request. Never attach
+                // private edges to the shared, immutable universe.
+                if let Some(local) = db
+                    .lock()
+                    .ok()
+                    .and_then(|conn| notebook::traversable_edges(&conn, id, now).ok())
+                {
+                    edges.extend(local);
                 } else {
-                    Some("No route in the available connection graph".to_string())
-                };
-                tx.send(BackendMsg::ExplorationRouteResult { route, message });
+                    tracing::debug!("[EXPLORE] notebook unavailable, using public connections");
+                }
+            }
+            router::find_route_with_threats(
+                &nodes,
+                &edges,
+                request.origin_id,
+                request.destination_id,
+                request.mode,
+                request.ship,
+                now,
+                &threats,
+                avoid,
+            )
+        };
+        if let Some(runtime) = self.runtime.as_ref().filter(|_| !self.state.demo) {
+            self.state.exploration_route_message = Some("Finding route…".into());
+            let tx = self.tx.clone();
+            runtime.spawn_blocking(move || {
+                tx.send(BackendMsg::ExplorationRouteResult {
+                    pilot,
+                    generation,
+                    revision,
+                    route: compute(),
+                });
             });
+        } else {
+            self.finish_gate_route(compute());
         }
+    }
+
+    fn finish_gate_route(&mut self, route: Option<crate::exploration::router::Route>) {
+        tracing::debug!("[EXPLORE] route complete found={}", route.is_some());
+        self.state.exploration_route_message = route
+            .is_none()
+            .then(|| "No path through known connections with these filters".into());
+        self.state.exploration_route_result = route;
     }
 
     fn reload_plan_impact(&mut self) {
@@ -5257,12 +5296,18 @@ impl MimirApp {
         self.dogma_receiver = None;
         self.dogma_load_failed = data.dogma.is_none();
         self.dogma_catalogue = data.dogma;
+        if let Some(graph) = data.universe {
+            self.state.synced_universe = Some(graph);
+            self.clear_map_caches();
+        }
+    }
+
+    fn clear_map_caches(&mut self) {
+        self.state.invalidate_map_geometry();
         self.starmap_universe = None;
         self.starmap_picker = None;
         self.starmap_load_failed = false;
         self.intel_parser = None;
-        self.state.exploration_route_result = None;
-        self.state.exploration_route_message = None;
     }
 
     /// In demo mode the worker is never constructed and no URL is requested.
@@ -8015,6 +8060,7 @@ impl MimirApp {
             || self.state.mining_fetch_requested
             || self.state.fittings_write_requested.is_some()
             || self.state.sde_sync_requested
+            || self.state.exploration_route_request.is_some()
             || self.state.impact_save.is_some()
             || self.state.skill_plan_action.is_some()
             || self
@@ -9382,24 +9428,8 @@ impl MimirApp {
         if self.starmap_universe.is_some() || self.starmap_load_failed {
             return;
         }
-        // Shared bundled base (parsed once per process);
-        // the DB overlay clones it only when rows apply.
-        let graph = match self.backends.as_ref() {
-            Some(backends) => match backends.db.lock() {
-                Ok(conn) => crate::starmap::UniverseGraph::from_db_shared(&conn),
-                Err(error) => {
-                    tracing::warn!("[STARMAP] universe DB lock failed ({error}); bundled only");
-                    crate::starmap::UniverseGraph::shared_bundled().ok_or_else(|| {
-                        crate::error::AppError::Message("bundled universe unavailable".into())
-                    })
-                }
-            },
-            None => crate::starmap::UniverseGraph::shared_bundled().ok_or_else(|| {
-                crate::error::AppError::Message("bundled universe unavailable".into())
-            }),
-        };
-        match graph {
-            Ok(graph) => {
+        match self.state.gate_graph() {
+            Some(graph) => {
                 let shared = crate::starmap::UniverseGraph::shared_bundled();
                 let picker = match &shared {
                     Some(base) if Arc::ptr_eq(base, &graph) => {
@@ -9416,9 +9446,9 @@ impl MimirApp {
                 self.starmap_picker = Some(picker);
                 self.starmap_universe = Some(graph);
             }
-            Err(error) => {
+            None => {
                 self.starmap_load_failed = true;
-                tracing::warn!("[STARMAP] universe load failed (cached for this session): {error}");
+                tracing::warn!("[EXPLORE] no complete map available");
             }
         }
     }
@@ -9609,6 +9639,8 @@ impl eframe::App for MimirApp {
     }
 }
 
+#[cfg(test)]
+mod offline_gate_route;
 #[cfg(test)]
 mod tests {
     use super::*;

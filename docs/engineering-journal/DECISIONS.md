@@ -90,6 +90,16 @@
 
 **Refs.** [Release contract](https://developers.eveonline.com/blog/the-sde-over-http-static-data-dynamically), `src/sde/http_sync/{official,publish}.rs`, `src/sde/release_tests.rs`.
 
+### Share a public gate graph across routing and the map (#685)
+
+**Decision.** Exploration and Star Map use the same immutable graph. The bundled graph works without a pilot. A complete Static Data Export release replaces it after the publication transaction verifies reciprocal gates. Legacy mirror slices have no completeness marker and leave the current graph intact.
+
+**Rationale.** A gate removed from a release must also disappear from the map, route search and cached route geometry. A notebook connection belongs to one pilot. The worker adds it only to that pilot’s current query.
+
+**Rejected alternatives.** Unioning gates restores deleted connections. Querying the database independently in each view can mix two releases. Storing a private shortcut on the shared graph risks exposing another pilot’s route.
+
+**Revisit when.** A mirror provides a verifiable complete topology, or the game introduces directional gates.
+
 ### Bind visual review captures to the executable that ran (#706)
 
 **Decision.** Embed the full Git revision in the Vardis version string. Check it
