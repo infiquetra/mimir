@@ -37,6 +37,16 @@ fn audio_spotter_settings_controls_are_visible_in_demo() {
             );
         }
         harness::assert_structural(&app, View::Settings, size);
+        // Exercise the real Settings scroll area with Voice Forge expanded.
+        let previews = "Enable multibox client previews";
+        app.get_by_label(previews).scroll_to_me();
+        app.run_steps(3);
+        let toggle = app.get_by_label(previews);
+        assert!(viewport.contains_rect(toggle.rect()));
+        toggle.click();
+        app.run_steps(2);
+        assert!(app.state().state.multibox.visible);
+        assert!(app.state().state.audio.settings.voice_forge);
     }
 }
 

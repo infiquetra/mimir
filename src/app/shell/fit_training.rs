@@ -10,6 +10,24 @@ use tracing::instrument::WithSubscriber;
 
 impl MimirApp {
     pub(super) fn drain_fit_training(&mut self) {
+        if !self.state.demo
+            && !self.state.offline
+            && self
+                .state
+                .fit_training
+                .as_ref()
+                .is_some_and(|r| r.requested)
+        {
+            for owner in self
+                .state
+                .characters
+                .iter()
+                .map(|c| c.character_id)
+                .collect::<Vec<_>>()
+            {
+                self.schedule_read(owner, crate::storage::coverage::Source::Skills);
+            }
+        }
         let Some(review) = self.state.fit_training.as_mut() else {
             return;
         };
@@ -74,7 +92,9 @@ impl MimirApp {
                     // character number. Keep this explicit comparison count-only.
                     let data = async {
                         PilotSnapshot {
-                            skills: endpoints::get_skills(&esi, id).await.ok(),
+                            // Skills arrive through the same grant and expiry
+                            // checks as Dashboard, in either completion order.
+                            skills: None,
                             queue: endpoints::get_skill_queue(&esi, id).await.ok(),
                             attributes: endpoints::get_attributes(&esi, id).await.ok(),
                         }

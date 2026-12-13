@@ -8,8 +8,10 @@
 //! ordering is chronological ordering.
 
 use rusqlite::{params, OptionalExtension};
+pub mod variants;
 
 use crate::error::{AppError, AppResult};
+use crate::esi::models::DynamicItem;
 use crate::pantry::{
     indexer::{StockKey, ASSETS_SCOPE},
     readiness::{Reservation, StationDraft, StationPlan},
@@ -196,7 +198,7 @@ pub fn get_character(
     conn: &rusqlite::Connection,
     character_id: i64,
 ) -> AppResult<Option<CharacterRow>> {
-    tracing::debug!("[DB] get_character character_id={}", character_id);
+    tracing::debug!("[DB] checking linked pilot");
     let row = conn
         .query_row(
             &format!("SELECT {CHARACTER_COLS} FROM characters WHERE character_id = ?1"),
@@ -244,10 +246,11 @@ pub fn set_active_character(conn: &rusqlite::Connection, character_id: i64) -> A
 /// Delete a character and every cached row that belongs to it, including
 /// its token metadata. Returns false when the character did not exist.
 pub fn delete_character(conn: &rusqlite::Connection, character_id: i64) -> AppResult<bool> {
-    tracing::info!("[CHAR] delete_character character_id={}", character_id);
+    tracing::info!("[CHAR] deleting character and cached data");
     let tx = conn.unchecked_transaction()?;
     for table in [
         "character_assets",
+        "decision_coverage",
         "skill_plan_entries",
         "saved_plan_impact",
         "skill_plans",
@@ -313,13 +316,23 @@ pub fn replace_character_assets(
     character_id: i64,
     rows: &[CharacterAssetRow],
 ) -> AppResult<()> {
-    tracing::debug!("[PANTRY] replacing asset snapshot rows={}", rows.len());
+    let tx = conn.unchecked_transaction()?;
+    replace_character_assets_in(&tx, character_id, rows)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(super) fn replace_character_assets_in(
+    tx: &rusqlite::Transaction<'_>,
+    character_id: i64,
+    rows: &[CharacterAssetRow],
+) -> AppResult<()> {
+    tracing::debug!("[PANTRY] replacing cached assets count={}", rows.len());
     if rows.iter().any(|row| row.character_id != character_id) {
         return Err(AppError::Message(
             "Asset ownership could not be verified.".into(),
         ));
     }
-    let tx = conn.unchecked_transaction()?;
     tx.execute(
         "DELETE FROM character_assets WHERE character_id = ?1",
         params![character_id],
@@ -349,7 +362,6 @@ pub fn replace_character_assets(
         "INSERT OR REPLACE INTO pantry_observations(character_id, observed_at) VALUES (?1, ?2)",
         params![character_id, chrono::Utc::now().timestamp()],
     )?;
-    tx.commit()?;
     Ok(())
 }
 
@@ -615,12 +627,18 @@ pub fn replace_character_skills(
     character_id: i64,
     rows: &[CharacterSkillRow],
 ) -> AppResult<()> {
-    tracing::debug!(
-        "[SKILLS] replace_character_skills character_id={} count={}",
-        character_id,
-        rows.len()
-    );
     let tx = conn.unchecked_transaction()?;
+    replace_character_skills_in(&tx, character_id, rows)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(super) fn replace_character_skills_in(
+    tx: &rusqlite::Transaction<'_>,
+    character_id: i64,
+    rows: &[CharacterSkillRow],
+) -> AppResult<()> {
+    tracing::debug!("[SKILLS] replacing cached skills count={}", rows.len());
     tx.execute(
         "DELETE FROM character_skills WHERE character_id = ?1",
         params![character_id],
@@ -641,7 +659,6 @@ pub fn replace_character_skills(
             ])?;
         }
     }
-    tx.commit()?;
     Ok(())
 }
 
@@ -1567,6 +1584,46 @@ pub fn cache_prune_expired(conn: &rusqlite::Connection) -> AppResult<usize> {
     Ok(removed)
 }
 
+pub(crate) fn get_cached_dynamic_item(
+    conn: &rusqlite::Connection,
+    type_id: i64,
+    item_id: i64,
+) -> AppResult<Option<DynamicItem>> {
+    tracing::debug!("[DB] reading rolled module cache");
+    let payload: Option<String> = conn
+        .query_row(
+            "SELECT payload_json FROM dynamic_item_cache WHERE type_id = ?1 AND item_id = ?2",
+            params![type_id, item_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(
+        payload.and_then(|payload| match serde_json::from_str(&payload) {
+            Ok(item) => Some(item),
+            Err(_) => {
+                tracing::debug!("[DB] ignoring invalid rolled module cache entry");
+                None
+            }
+        }),
+    )
+}
+
+pub(crate) fn upsert_cached_dynamic_item(
+    conn: &rusqlite::Connection,
+    type_id: i64,
+    item_id: i64,
+    item: &DynamicItem,
+) -> AppResult<()> {
+    tracing::debug!("[DB] writing rolled module cache");
+    let payload = serde_json::to_string(item)?;
+    conn.execute(
+        "INSERT INTO dynamic_item_cache (type_id, item_id, payload_json) VALUES (?1, ?2, ?3) \
+         ON CONFLICT(type_id, item_id) DO UPDATE SET payload_json = excluded.payload_json",
+        params![type_id, item_id, payload],
+    )?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Token metadata (never token values)
 // ---------------------------------------------------------------------------
@@ -1581,11 +1638,9 @@ fn same_scope_set(a: &str, b: &str) -> bool {
 }
 
 pub fn set_token_meta(conn: &rusqlite::Connection, row: &TokenMetaRow) -> AppResult<()> {
-    // Scopes are not secrets, but keep the log to ids and counts anyway.
     tracing::debug!(
-        "[AUTH] set_token_meta character_id={} scope_count={}",
-        row.character_id,
-        row.scopes.split_whitespace().count()
+        count = row.scopes.split_whitespace().count(),
+        "[AUTH] updating granted scopes"
     );
     // Corporation grant generation (card #649): bumped in the SAME
     // transaction whenever the granted scope SET changes (first
@@ -1614,6 +1669,9 @@ pub fn set_token_meta(conn: &rusqlite::Connection, row: &TokenMetaRow) -> AppRes
         params![row.character_id, row.scopes, row.expires_at, now_iso()],
     )?;
     if grant_changed {
+        if let Some(previous) = previous_scopes {
+            super::coverage::purge_lost_scopes(&tx, row.character_id, &previous, &row.scopes)?;
+        }
         tx.execute(
             "INSERT INTO corp_grant_generations (character_id, generation, updated_at) \
              VALUES (?1, 1, ?2) ON CONFLICT(character_id) DO UPDATE SET \
@@ -1654,7 +1712,7 @@ pub fn get_token_meta(
     conn: &rusqlite::Connection,
     character_id: i64,
 ) -> AppResult<Option<TokenMetaRow>> {
-    tracing::debug!("[AUTH] reading token metadata");
+    tracing::debug!("[AUTH] checking stored permissions");
     let row = conn
         .query_row(
             "SELECT character_id, scopes, expires_at FROM token_meta \
@@ -1693,7 +1751,7 @@ pub fn delete_token_meta(conn: &rusqlite::Connection, character_id: i64) -> AppR
 /// ever landed, e.g. a character added before #649 that has not
 /// reauthorized since).
 pub fn corp_grant_generation(conn: &rusqlite::Connection, character_id: i64) -> AppResult<i64> {
-    tracing::debug!("[CORP] corp_grant_generation character_id={}", character_id);
+    tracing::debug!("[CORP] checking grant generation");
     let generation: Option<i64> = conn
         .query_row(
             "SELECT generation FROM corp_grant_generations WHERE character_id = ?1",

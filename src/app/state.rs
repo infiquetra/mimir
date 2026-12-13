@@ -13,7 +13,6 @@ use std::sync::Arc;
 use crate::daemon::{ClipboardKind, LogEvent, LogEventKind};
 use crate::esi::endpoints::WriteFailureClass;
 use crate::esi::models::*;
-use crate::fitting::dogma_pipeline::ModuleState;
 use crate::fitting::editor::{BrowserRow, ShipRow};
 use crate::fitting::eft::{ImportSection, ImportedFitting};
 use crate::invention_calculator::{
@@ -217,11 +216,7 @@ pub struct StepUpRequest {
 
 impl StepUpRequest {
     pub fn new(character_id: i64, scopes: &[&str]) -> Self {
-        tracing::debug!(
-            "[AUTH] step-up request created character_id={} scopes={}",
-            character_id,
-            scopes.join(" ")
-        );
+        tracing::debug!(count = scopes.len(), "[AUTH] step-up request created");
         Self {
             character_id,
             scopes: scopes.iter().map(|s| s.to_string()).collect(),
@@ -1192,6 +1187,7 @@ pub struct AppState {
     pub auth: AuthState,
     pub demo: bool,
     pub offline: bool,
+    pub coverage: super::coverage::Coverage,
     pub dashboard: LoadState<CharacterPublicInfo>,
     pub character_detail: LoadState<CharacterPublicInfo>,
     pub skills: LoadState<SkillsData>,
@@ -1427,17 +1423,6 @@ pub struct AppState {
     pub fittings_write_in_flight: Option<FittingWriteInFlight>,
     pub fittings_write_generation: u64,
     pub fittings_pending_selection: Option<(i64, i64)>,
-    // Radial fitting wheel + polar envelope view state
-    // (#640). Memory only, like the editor state above:
-    // module activation states keyed by (fitting id, slot
-    // flag) with the draft under id -1 (the synthesized
-    // draft fitting id), the envelope's selected weapon
-    // flag per fitting, and the pilot-chosen target
-    // signature radius per fitting in metres (absent
-    // reads as 40 m in the view). Cleared wherever the
-    // editor state clears so no character's wheel bleeds
-    // across.
-    pub fittings_module_states: HashMap<(i64, String), ModuleState>,
     /// Selected polar weapon flag per fitting id (#640
     /// repair: keyed by fitting, never one shared flag that
     /// silently selects whatever sits in that slot on the
@@ -1493,6 +1478,8 @@ pub struct AppState {
     pub skill_plan_confirm: Option<SkillPlanConfirm>,
     pub skill_plan_action: Option<SkillPlanAction>,
     pub fit_training: Option<super::fit_training::FitTraining>,
+    pub variants: super::variants::Workspace,
+    pub demo_variants: super::variants::DemoLibrary,
     pub training_import: Option<(i64, String)>,
     pub skill_plan_picker_open: bool,
     pub skill_plan_picker_search: String,
@@ -1626,6 +1613,7 @@ pub struct AppState {
     pub clipboard_last_hash: u64,
     pub hud: crate::hud::model::HudState,
     pub audio: crate::audio::AudioSpotter,
+    pub multibox: crate::multibox::dock_strip::DockStrip,
     // Multi-viewport pop-out state (#656): detach flags
     // and saved `[x, y, width, height]` geometry for
     // Fittings, Combat AAR, Star Map, and Intel. This is
@@ -1650,8 +1638,13 @@ impl AppState {
 
     pub fn new(demo: bool) -> Self {
         tracing::info!("[STARTUP] AppState::new demo={}", demo);
+        let mut multibox = crate::multibox::dock_strip::DockStrip::default();
+        if demo {
+            multibox.seed_demo();
+        }
         Self {
             demo,
+            multibox,
             // Explicit: `..Self::default()` would leave the region at
             // 0, outside the locked hub set.
             market_region_id: DEFAULT_MARKET_REGION_ID,
@@ -1814,9 +1807,11 @@ impl AppState {
         tracing::info!("[CHAR] set active character_id={}", character_id);
         self.active_character_id = Some(character_id);
         if previous != Some(character_id) {
+            self.coverage.cancel();
             self.clear_private_drafts();
             self.audio.clear_pilot();
             self.hud.clear_pilot_payload(self.hud_log_event_count());
+            self.multibox.clear_alerts();
             self.active_character_generation = self.active_character_generation.wrapping_add(1);
             self.fit_training = None;
             self.training_import = None;
@@ -1945,7 +1940,6 @@ impl AppState {
                 // state too (#640): module states, the selected
                 // envelope weapon, and the target assumption
                 // never carry across a character switch.
-                self.fittings_module_states.clear();
                 self.fittings_polar_weapons.clear();
                 self.fittings_polar_target_sigs.clear();
                 self.fittings_browser_section = ImportSection::High;
@@ -2073,6 +2067,7 @@ impl AppState {
     /// removed one was active. Persistence/token cleanup is the
     /// integrator's job via `delete_requested_id`.
     pub fn remove_character(&mut self, character_id: i64) {
+        self.coverage.forget(character_id);
         self.clear_private_drafts();
         if let Some(ledger) = &mut self.station_ledger {
             ledger.retain(|r| r.plan.pilot != character_id);
@@ -2255,7 +2250,6 @@ impl AppState {
             self.fittings_editor_quantity.clear();
             self.fittings_editor_charge.clear();
             self.fittings_editor_name = None;
-            self.fittings_module_states.clear();
             self.fittings_polar_weapons.clear();
             self.fittings_polar_target_sigs.clear();
             self.fittings_browser_section = ImportSection::High;
@@ -2309,6 +2303,7 @@ impl AppState {
             self.clear_combat_aar_state();
             self.audio.clear_pilot();
             self.hud.clear_pilot_payload(self.hud_log_event_count());
+            self.multibox.clear_alerts();
             tracing::debug!("[INTEL] clearing intel of removed active character");
             self.intel.clear();
             self.intel_channel_filter = None;
@@ -2387,7 +2382,6 @@ impl AppState {
             self.fittings_ship_change_search.clear();
             self.fittings_ship_rows.clear();
             self.fittings_ship_rows_built = false;
-            self.fittings_module_states.clear();
             self.fittings_polar_weapons.clear();
             self.fittings_polar_target_sigs.clear();
             self.fittings_write_needs_reauthorize = false;
@@ -2497,7 +2491,9 @@ impl AppState {
     /// character-independent static reference data (`exploration`,
     /// `skill_catalogue_type_ids`).
     pub fn reset_for_mode_switch(&mut self) {
+        self.coverage = Default::default();
         self.clear_private_drafts();
+        self.demo_variants = Default::default();
         tracing::debug!("[DEMO] reset_for_mode_switch");
         self.fit_training = None;
         self.training_import = None;
@@ -2563,7 +2559,6 @@ impl AppState {
         self.fittings_write_needs_reauthorize = false;
         self.fittings_write_confirm = None;
         self.fittings_write_requested = None;
-        self.fittings_module_states.clear();
         self.fittings_polar_weapons.clear();
         self.fittings_polar_target_sigs.clear();
         // Star Map waypoint state is per character too (#645):
@@ -2612,6 +2607,7 @@ impl AppState {
         self.daemon_event_count = 0;
         self.audio = Default::default();
         self.hud.clear_pilot_payload(0);
+        self.multibox = Default::default();
         self.clear_combat_aar_state();
         // AI Pantry advisor (#644): one mode's recommendations
         // and highlight never render in the other mode.
@@ -2744,6 +2740,10 @@ impl AppState {
     pub fn push_log_event(&mut self, event: LogEvent) {
         if self.audible_event(&event) {
             self.audio.game_event(&event, std::time::Instant::now());
+        }
+        if !self.demo {
+            let now = self.now_utc();
+            self.multibox.observe_log(&event, now);
         }
         if event.kind == LogEventKind::Mining && self.mining_session_started_unix.is_none() {
             // Receipt stamp from the injected clock (demo anchor in

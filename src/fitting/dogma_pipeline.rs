@@ -81,7 +81,9 @@ impl SkillContext {
 /// Activation state of the fitted item carrying a modifier.
 /// Ordering is the EVE state ladder: an overheated module is
 /// also active and online.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub enum ModuleState {
     Offline,
     Online,

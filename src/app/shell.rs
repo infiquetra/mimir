@@ -165,9 +165,16 @@ impl BackendSender {
     }
 }
 
+mod coverage;
+use crate::storage::coverage::Source;
 mod fit_training;
+mod variants;
 
 enum BackendMsg {
+    RollLoaded {
+        ticket: Arc<()>,
+        item: Option<crate::esi::models::DynamicItem>,
+    },
     TrainingCompared {
         ticket: Arc<()>,
         pilots: std::collections::BTreeMap<i64, super::fit_training::PilotSnapshot>,
@@ -176,12 +183,10 @@ enum BackendMsg {
         generation: u64,
         character_id: i64,
         info: Box<CharacterPublicInfo>,
-        skills: Box<SkillsData>,
+        queue: Vec<SkillQueueItem>,
         wallet: Box<WalletData>,
-        assets: Result<Box<AssetsData>, String>,
-        assets_needs_reauthorize: bool,
         detail: Box<CharacterDetailData>,
-        industry: Box<IndustryData>,
+        blueprints: SectionResult<BlueprintsData>,
         planetary_colonies: SectionResult<Vec<PlanetColony>>,
         fittings_list: SectionResult<Vec<CharacterFitting>>,
     },
@@ -252,14 +257,7 @@ enum BackendMsg {
     SdeSynced {
         summary: Result<Box<SdeSyncSummary>, String>,
     },
-    /// Background Pantry persist finished (blocking pool): the
-    /// reloaded cross-character snapshot for one character's
-    /// refresh generation, stale-dropped like `Refreshed`.
-    PantryPersisted {
-        generation: u64,
-        character_id: i64,
-        snapshot: Result<crate::pantry::PantrySnapshot, String>,
-    },
+    DecisionRead(Box<coverage::Outcome>),
     /// Exploration notebook/chain reload after a background
     /// write or load (#646 repair): edges and signatures for
     /// one character, applied only for the active character.
@@ -868,6 +866,11 @@ pub struct MimirApp {
     clipboard: Option<arboard::Clipboard>,
     hotkeys: Option<HotkeyRegistry>,
     bound_shortcut: Option<(super::triage::ClipboardShortcut, bool, bool)>,
+    client_bindings: crate::multibox::Bindings,
+    #[cfg(target_os = "macos")]
+    client_deck: crate::multibox::Deck,
+    #[cfg(target_os = "macos")]
+    persisted_strip: Option<String>,
     last_clipboard_poll: Option<Instant>,
     /// Handle to an in-flight EVE SSO login or step-up callback task so demo
     /// entry can abort it promptly and release `127.0.0.1:54321`.
@@ -1775,6 +1778,7 @@ fn load_cached_state(
         state.dashboard = LoadState::Ready(info.clone());
         state.character_detail = LoadState::Ready(info);
     }
+    coverage::restore(conn, state, character_id);
 }
 
 impl MimirApp {
@@ -1894,6 +1898,15 @@ impl MimirApp {
                     // replaces them when the network answers.
                     if let Some(active_id) = state.active_character_id {
                         load_cached_state(&conn, &sde, &mut state, active_id);
+                        for id in state
+                            .characters
+                            .iter()
+                            .map(|c| c.character_id)
+                            .filter(|id| *id != active_id)
+                            .collect::<Vec<_>>()
+                        {
+                            coverage::restore(&conn, &mut state, id);
+                        }
                     }
                 }
                 if let Ok(Some(saved)) = repositories::get_setting(&conn, "startup_view") {
@@ -2052,6 +2065,11 @@ impl MimirApp {
             clipboard: None,
             hotkeys: None,
             bound_shortcut: None,
+            client_bindings: Default::default(),
+            #[cfg(target_os = "macos")]
+            client_deck: Default::default(),
+            #[cfg(target_os = "macos")]
+            persisted_strip: None,
             last_clipboard_poll: None,
             auth_task: None,
             corp_fetch_in_flight: false,
@@ -2931,12 +2949,10 @@ impl MimirApp {
                     generation,
                     character_id,
                     info,
-                    skills,
+                    queue,
                     wallet,
-                    assets,
-                    assets_needs_reauthorize,
                     detail,
-                    industry,
+                    blueprints,
                     planetary_colonies,
                     fittings_list,
                 } => {
@@ -2980,9 +2996,12 @@ impl MimirApp {
                     // dashboard combined total sums every summary value).
                     // Summaries for still-present inactive characters are
                     // keyed and safe to keep.
+                    let permitted = !super::coverage::denied(
+                        self.state.coverage_status(character_id, Source::Skills),
+                    );
                     if was_in_roster {
                         let training = crate::ui::skills::active_or_first_queue_item(
-                            &skills.queue,
+                            if permitted { &queue } else { &[] },
                             chrono::Utc::now(),
                         );
                         let (location_name, ship_name) =
@@ -2994,8 +3013,12 @@ impl MimirApp {
                                 training_skill_name: training
                                     .map(|t| self.sde.skill_name(t.skill_id)),
                                 training_finish_date: training.and_then(|t| t.finish_date.clone()),
-                                queue_len: Some(skills.queue.len()),
-                                total_sp: Some(skills.skills.total_sp),
+                                queue_len: permitted.then_some(queue.len()),
+                                total_sp: self
+                                    .state
+                                    .summaries
+                                    .get(&character_id)
+                                    .and_then(|s| s.total_sp),
                                 location_name,
                                 ship_name,
                             },
@@ -3020,10 +3043,26 @@ impl MimirApp {
                     } else {
                         self.state.dashboard = LoadState::Ready((*info).clone());
                         self.state.character_detail = LoadState::Ready(*info);
-                        self.state.skills = LoadState::Ready(*skills);
+                        if permitted {
+                            if let LoadState::Ready(data) = &mut self.state.skills {
+                                data.queue = queue;
+                            } else {
+                                self.state.coverage.queue = Some(queue);
+                            }
+                        }
                         self.state.wallet = LoadState::Ready(*wallet);
                         self.state.character_details = LoadState::Ready(*detail);
-                        self.state.industry = LoadState::Ready(*industry);
+                        if let LoadState::Ready(data) = &mut self.state.industry {
+                            data.blueprints = blueprints;
+                        } else {
+                            self.state.industry = LoadState::Ready(IndustryData {
+                                jobs: Err(SectionError {
+                                    message: "Checking industry jobs…".into(),
+                                    needs_reauthorize: false,
+                                }),
+                                blueprints,
+                            });
+                        }
                         // Planetary merge (PI design section 7.2): the
                         // selection survives unless a successful list
                         // proves its planet is gone (a failed list
@@ -3107,101 +3146,6 @@ impl MimirApp {
                         self.state.fittings = LoadState::Ready(FittingsData {
                             fittings: fittings_list,
                         });
-                        // A failure or pending persistence must never leave
-                        // yesterday's count presented as a verified refresh.
-                        if let LoadState::Ready(previous) = &mut self.state.pantry {
-                            previous.observed.remove(&character_id);
-                        }
-                        if assets.is_err() {
-                            if let Some(backends) = &self.backends {
-                                if let Ok(conn) = backends.db.lock() {
-                                    if repositories::invalidate_observation(&conn, character_id)
-                                        .is_err()
-                                    {
-                                        tracing::warn!(
-                                            "[PANTRY] could not invalidate asset observation"
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        match assets {
-                            Ok(data) => {
-                                // Pantry ingestion (card #642): persist the
-                                // landed assets on the blocking pool and
-                                // land the reloaded snapshot via
-                                // `PantryPersisted` — a 25k-row write must
-                                // never stall the UI frame that received
-                                // the refresh. Demo never reaches this arm.
-                                if crate::pantry::should_persist_pantry(self.state.demo) {
-                                    if let (Some(backends), Some(runtime)) =
-                                        (self.backends.as_ref(), self.runtime.as_ref())
-                                    {
-                                        let pantry_items: Vec<crate::pantry::indexer::PantryItem> =
-                                            data.items
-                                                .iter()
-                                                .map(|item| {
-                                                    crate::pantry::indexer::PantryItem::from_asset(
-                                                        character_id,
-                                                        item,
-                                                    )
-                                                })
-                                                .collect();
-                                        let roster: Vec<(i64, String)> = self
-                                            .state
-                                            .characters
-                                            .iter()
-                                            .map(|c| (c.character_id, c.name.clone()))
-                                            .collect();
-                                        let db = backends.db.clone();
-                                        let tx = self.tx.clone();
-                                        tracing::debug!(
-                                            "[PANTRY] background persist spawned rows={}",
-                                            pantry_items.len()
-                                        );
-                                        runtime.spawn_blocking(move || {
-                                            let snapshot = crate::pantry::persist_and_reload(
-                                                db.as_ref(),
-                                                character_id,
-                                                &pantry_items,
-                                                &roster,
-                                            )
-                                            .map_err(|e| e.to_string());
-                                            tx.send(BackendMsg::PantryPersisted {
-                                                generation,
-                                                character_id,
-                                                snapshot,
-                                            });
-                                        });
-                                    }
-                                }
-                                self.state.assets = LoadState::Ready(*data);
-                                self.state.assets_needs_reauthorize = false;
-                            }
-                            Err(message) if assets_needs_reauthorize => {
-                                // The assets scope was refused: replace any
-                                // stale rows rather than present them current.
-                                self.state.assets = LoadState::Error(message);
-                                self.state.assets_needs_reauthorize = true;
-                                // Pantry keeps every authorized character;
-                                // the scope-lost character's rows leave
-                                // the in-memory totals immediately so the
-                                // badge copy stays true (persisted rows
-                                // remain fenced out by scope on load).
-                                let mut snapshot = match self.state.pantry.clone() {
-                                    LoadState::Ready(previous) => previous,
-                                    _ => crate::pantry::PantrySnapshot::default(),
-                                };
-                                snapshot.exclude_for_step_up(character_id);
-                                self.state.pantry = LoadState::Ready(snapshot);
-                            }
-                            Err(message) => {
-                                self.state.assets_needs_reauthorize = false;
-                                if !self.state.assets.is_ready() {
-                                    self.state.assets = LoadState::Error(message);
-                                }
-                            }
-                        }
                         self.state.offline = false;
                         self.state.status_message = "Refresh complete.".to_string();
                         // Corporation panels re-verify with every
@@ -3335,9 +3279,6 @@ impl MimirApp {
                         tracing::warn!("[ESI] refresh failed: {}", message);
                         self.state.offline = true;
                         self.state.status_message = format!("Refresh failed: {message}");
-                        if !self.state.skills.is_ready() {
-                            self.state.skills = LoadState::Error(message.clone());
-                        }
                         if !self.state.wallet.is_ready() {
                             self.state.wallet = LoadState::Error(message.clone());
                         }
@@ -3368,9 +3309,6 @@ impl MimirApp {
                             // never installed into fittings state.
                             self.state.fittings =
                                 LoadState::Error("character refresh request failed".to_string());
-                        }
-                        if !self.state.assets.is_ready() {
-                            self.state.assets = LoadState::Error(message);
                         }
                     }
                 }
@@ -3423,6 +3361,7 @@ impl MimirApp {
                         self.state.characters.push(row);
                     }
                     self.state.set_active_character(id);
+                    self.renew_coverage(id);
                     // request_refresh overwrites status_message, so the
                     // signed-in wording must be applied after it.
                     self.state.request_refresh("post-login");
@@ -3454,6 +3393,19 @@ impl MimirApp {
                             let _ =
                                 repositories::advance_corp_grant_generation(&conn, character_id);
                         }
+                    }
+                    let targeted = self
+                        .state
+                        .coverage
+                        .recovering
+                        .take()
+                        .filter(|(owner, _)| *owner == character_id);
+                    self.renew_coverage(character_id);
+                    if let Some((id, source)) = targeted {
+                        self.schedule_read(id, source);
+                        self.state.status_message =
+                            "Permission granted. Checking this source.".into();
+                        continue;
                     }
                     if self.state.active_character_id == Some(character_id) {
                         self.state.corporation = LoadState::Loading;
@@ -3567,7 +3519,10 @@ impl MimirApp {
                         }
                     }
                 }
-                BackendMsg::MarketFetched { generation, data } => {
+                BackendMsg::MarketFetched {
+                    generation,
+                    mut data,
+                } => {
                     if self.state.demo {
                         tracing::warn!("[MARKET] dropping live market result in demo mode");
                         continue;
@@ -3579,7 +3534,18 @@ impl MimirApp {
                     // or partially merge it.
                     if market_result_matches(&self.state, generation, &data.selection) {
                         tracing::info!("[MARKET] market bundle applied");
-                        self.state.shopping.record_book(&data, self.state.now_utc());
+                        if data.selection.character_id.is_some() && self.backends.is_some() {
+                            if let Some(current) = self
+                                .state
+                                .market
+                                .as_ready()
+                                .filter(|m| m.selection == data.selection)
+                            {
+                                data.public_orders = current.public_orders.clone();
+                            }
+                        } else {
+                            self.state.shopping.record_book(&data, self.state.now_utc());
+                        }
                         self.state.market = LoadState::Ready(*data);
                         self.schedule_name_resolution();
                     } else {
@@ -3763,6 +3729,7 @@ impl MimirApp {
                     }
                 }
                 BackendMsg::LoginFailed { message } => {
+                    self.state.coverage.recovering = None;
                     self.auth_task = None;
                     if self.state.demo {
                         tracing::warn!("[AUTH] ignoring live login failure in demo mode");
@@ -3792,46 +3759,22 @@ impl MimirApp {
                         );
                     }
                 }
-                BackendMsg::PantryPersisted {
-                    generation,
-                    character_id,
-                    snapshot,
-                } => {
-                    if self.state.demo
-                        || self.refresh_generation.get(&character_id).copied() != Some(generation)
-                        || !self
-                            .state
-                            .characters
-                            .iter()
-                            .any(|c| c.character_id == character_id)
-                    {
-                        tracing::warn!("[PANTRY] ignoring stale persist result");
-                        continue;
-                    }
-                    match snapshot {
-                        Ok(snapshot) => {
-                            tracing::debug!("[PANTRY] background stock refresh landed");
-                            if self.state.station.draft.owners.contains(&character_id) {
-                                // A new source stack must be reviewed before it can
-                                // affect the shopping list or a pending write.
-                                self.state.station.draft.moves.clear();
-                                self.state.station.action = None;
-                                self.state.station.message = Some("Stock refreshed. Review moves.");
-                            }
-                            if let LoadState::Ready(previous) = &mut self.state.pantry {
-                                previous.apply_refresh(character_id, snapshot);
-                            } else {
-                                let mut first = crate::pantry::PantrySnapshot::default();
-                                first.apply_refresh(character_id, snapshot);
-                                self.state.pantry = LoadState::Ready(first);
-                            }
-                        }
-                        Err(_) => {
-                            tracing::warn!("[PANTRY] stock refresh unavailable");
-                        }
+                BackendMsg::DecisionRead(outcome) => self.land_read(*outcome),
+                BackendMsg::RollLoaded { ticket, item } => {
+                    if !self.state.demo {
+                        self.state.variants.finish_lookup(
+                            &ticket,
+                            item,
+                            self.dogma_catalogue.as_deref(),
+                        );
                     }
                 }
-                BackendMsg::TrainingCompared { ticket, pilots } => {
+                BackendMsg::TrainingCompared { ticket, mut pilots } => {
+                    for (id, pilot) in &mut pilots {
+                        if self.state.source_current(*id, Source::Skills) {
+                            pilot.skills = self.state.coverage.skills.get(id).cloned();
+                        }
+                    }
                     if let Some(review) = self
                         .state
                         .fit_training
@@ -4205,6 +4148,15 @@ impl MimirApp {
             self.state.hud = Default::default();
             self.state.audio = Default::default();
             self.persisted_audio = Default::default();
+            self.state.multibox = Default::default();
+            if self.state.demo {
+                self.state.multibox.seed_demo();
+            }
+            #[cfg(target_os = "macos")]
+            {
+                self.client_deck = Default::default();
+                self.persisted_strip = None;
+            }
             self.last_demo_mode = self.state.demo;
             self.demo_mode = self.state.demo;
             if exiting_demo {
@@ -4351,6 +4303,16 @@ impl MimirApp {
                                 }
                                 if let Some(active_id) = active {
                                     load_cached_state(&conn, &self.sde, &mut self.state, active_id);
+                                    for id in self
+                                        .state
+                                        .characters
+                                        .iter()
+                                        .map(|c| c.character_id)
+                                        .filter(|id| *id != active_id)
+                                        .collect::<Vec<_>>()
+                                    {
+                                        coverage::restore(&conn, &mut self.state, id);
+                                    }
                                     self.state.request_refresh("demo-exit");
                                 }
                             }
@@ -4440,7 +4402,9 @@ impl MimirApp {
         if let Some(action) = self.state.skill_plan_action.take() {
             self.drain_skill_plan_action(action);
         }
+        self.drain_coverage();
         self.drain_fit_training();
+        self.drain_variants();
         if !self.state.portrait_requests.is_empty() {
             self.start_portrait_fetches();
         }
@@ -4799,6 +4763,12 @@ impl MimirApp {
         let regenerate = std::mem::take(&mut self.state.pantry_advisor.regenerate_requested);
         let generate = std::mem::take(&mut self.state.pantry_advisor.generate_requested);
         if !generate && !regenerate {
+            return;
+        }
+        if !self.state.characters.is_empty()
+            && (!self.state.assets_exact() || !self.state.selected_book_current())
+        {
+            self.state.clear_pantry_advisor_state();
             return;
         }
         if self.state.pantry_advisor.in_flight {
@@ -5285,6 +5255,11 @@ impl MimirApp {
 
     fn install_reference(&mut self, data: ReferenceData) {
         self.state.fit_training = None;
+        // The comparison keeps its frozen inputs. Both sides will replay
+        // against the installed rules and disclose a revision change.
+        if let Some(editor) = &mut self.state.variants.editor {
+            editor.pending = None;
+        }
         tracing::debug!("[SDE] installing a consistent reference snapshot");
         self.state.shopping.invalidate();
         self.state.clipboard_suggestion = None;
@@ -5663,7 +5638,14 @@ impl MimirApp {
                     HotkeyAction::ClipboardTriage => invoked = true,
                     HotkeyAction::ToggleHudLayout => self.state.hud.toggle_layout_mode(),
                     HotkeyAction::PanicMute => self.state.audio.panic_mute(),
-                    HotkeyAction::ActivateClients(_) => {}
+                    HotkeyAction::ActivateClients(pids) => {
+                        if let [pid] = pids.as_slice() {
+                            crate::multibox::activate(&self.state.multibox, *pid);
+                        }
+                    }
+                    HotkeyAction::CycleClient { previous } => {
+                        crate::multibox::cycle(&self.state.multibox, previous)
+                    }
                 }
             }
         }
@@ -5704,38 +5686,59 @@ impl MimirApp {
             self.state.hud.enable_layout_shortcut,
             self.state.audio.settings.enabled,
         );
-        if self.bound_shortcut == Some(selection) {
+        let clients = crate::multibox::Bindings::for_dock(&self.state.multibox, self.state.demo);
+        if self.bound_shortcut == Some(selection) && clients == self.client_bindings {
             return;
         }
-        self.hotkeys = None;
+        self.client_bindings = clients;
+        // Replacing the native registry drains its event queue. Honor a
+        // pending mute without replaying shortcuts for the old client list.
+        if let Some(mut keys) = self.hotkeys.take() {
+            if !self.state.demo && keys.poll_pressed().contains(&HotkeyAction::PanicMute) {
+                self.state.audio.panic_mute();
+            }
+        }
         self.bound_shortcut = Some(selection);
         self.state.shortcut_unavailable = false;
         self.state.hud.layout_shortcut_unavailable = false;
         self.state.audio.shortcut_unavailable = false;
+        self.state.multibox.shortcuts_unavailable = false;
         if !cfg!(target_os = "macos") || self.state.demo || super::tray::runtime_headless() {
             return;
         }
         let (clipboard, layout, audio) = (selection.0.chord(), selection.1, selection.2);
-        if clipboard.is_none() && !layout && !audio {
+        if clipboard.is_none()
+            && !layout
+            && !audio
+            && self.client_bindings.actions().next().is_none()
+        {
             return;
         }
-        // One owner of the global event queue. A conflict must not disable
-        // the other, independently opted-in action.
+        // Keep independently registered actions available if one conflicts.
         let mut keys = platform_backend(false).ok().map(HotkeyRegistry::new);
         let mut bind = |chord, action| keys.as_mut().is_some_and(|k| k.bind(chord, action).is_ok());
         let clip_bound = clipboard.is_some_and(|c| bind(c, HotkeyAction::ClipboardTriage));
         let hud_bound = layout && bind(HotkeyChord::hud_layout(), HotkeyAction::ToggleHudLayout);
         let mute_bound = audio && bind(HotkeyChord::panic_mute(), HotkeyAction::PanicMute);
         self.state.audio.shortcut_unavailable = audio && !mute_bound;
+        let mut client_bound = false;
+        for (chord, action) in self.client_bindings.actions() {
+            if bind(chord, action) {
+                client_bound = true;
+            } else {
+                self.state.multibox.shortcuts_unavailable = true;
+            }
+        }
         self.state.shortcut_unavailable = clipboard.is_some() && !clip_bound;
         self.state.hud.layout_shortcut_unavailable = layout && !hud_bound;
         if self.state.shortcut_unavailable
             || self.state.hud.layout_shortcut_unavailable
             || self.state.audio.shortcut_unavailable
+            || self.state.multibox.shortcuts_unavailable
         {
             tracing::warn!("[DAEMON] one or more global shortcuts unavailable");
         }
-        if clip_bound || hud_bound || mute_bound {
+        if clip_bound || hud_bound || mute_bound || client_bound {
             self.hotkeys = keys;
         }
     }
@@ -6215,6 +6218,16 @@ impl MimirApp {
             region_id: self.state.market_region_id,
             character_id: self.state.active_character_id,
         };
+        if let Some(owner) = selection.character_id {
+            let source = Source::Market {
+                region: selection.region_id,
+                type_id,
+            };
+            if self.state.coverage.pending(owner, source) {
+                return;
+            }
+            self.schedule_read(owner, source);
+        }
         self.state.market_generation = self.state.market_generation.wrapping_add(1);
         let generation = self.state.market_generation;
         let (Some(backends), Some(runtime)) = (self.backends.as_ref(), self.runtime.as_ref())
@@ -6233,7 +6246,10 @@ impl MimirApp {
             // they need no character and no scope; only the character
             // walk carries the real typed scope outcome.
             let (public_result, history_result, character_result) = tokio::join!(
-                endpoints::get_regional_orders(&esi, selection.region_id, selection.type_id),
+                async {
+                    if selection.character_id.is_some(){None}
+                    else{Some(endpoints::get_regional_orders(&esi,selection.region_id,selection.type_id).await)}
+                },
                 endpoints::get_market_history(&esi, selection.region_id, selection.type_id),
                 async {
                     match selection.character_id {
@@ -6246,14 +6262,8 @@ impl MimirApp {
             // so they are fixed wording here; full error detail stays in
             // the [MARKET] warn logs above (remote text can embed IDs).
             let public_orders = match public_result {
-                Ok((orders, truncated)) => Ok(PublicOrdersData { orders, truncated }),
-                Err(e) => {
-                    tracing::warn!("[MARKET] market section failed section=public_orders error={}", e);
-                    Err(SectionError {
-                        message: "public orders request failed".to_string(),
-                        needs_reauthorize: false,
-                    })
-                }
+                Some(Ok((orders,truncated)))=>Ok(PublicOrdersData{orders,truncated}),
+                _=>Err(SectionError{message:"No verified order book.".into(),needs_reauthorize:false}),
             };
             let history = match history_result {
                 Ok(entries) => Ok(entries),
@@ -6836,6 +6846,11 @@ impl MimirApp {
             }
             return;
         }
+        if let Some(owner) = self.state.active_character_id {
+            for source in [Source::Skills, Source::Assets, Source::Jobs] {
+                self.schedule_read(owner, source);
+            }
+        }
         let (Some(backends), Some(runtime), Some(id)) = (
             self.backends.as_ref(),
             self.runtime.as_ref(),
@@ -6860,7 +6875,6 @@ impl MimirApp {
         runtime.spawn(async move {
             let result = async {
                 let info = endpoints::get_character(&esi, id).await?;
-                let skills = endpoints::get_skills(&esi, id).await?;
                 let queue = endpoints::get_skill_queue(&esi, id).await?;
                 let wallet = WalletData {
                     balance: endpoints::get_wallet_balance(&esi, id).await?,
@@ -6870,58 +6884,6 @@ impl MimirApp {
                         .await
                         .unwrap_or_default(),
                 };
-                // Assets are a tolerant sub-fetch (never `?`): first-sign-in
-                // tokens lack esi-assets.read_assets.v1, and that refusal
-                // must not fail the character/skills/wallet refresh above.
-                let (assets, assets_needs_reauthorize) =
-                    match endpoints::get_assets(&esi, id).await {
-                        Ok(items) => {
-                            let mut singleton_ids: Vec<i64> = items
-                                .iter()
-                                .filter(|a| a.is_singleton)
-                                .map(|a| a.item_id)
-                                .collect();
-                            singleton_ids.sort_unstable();
-                            singleton_ids.dedup();
-                            let mut custom_names = std::collections::HashMap::new();
-                            for chunk in singleton_ids.chunks(1000) {
-                                match endpoints::get_asset_names(&esi, id, chunk).await {
-                                    Ok(names) => {
-                                        for entry in names {
-                                            let trimmed = entry.name.trim();
-                                            if !trimmed.is_empty() && trimmed != "None" {
-                                                custom_names
-                                                    .insert(entry.item_id, trimmed.to_string());
-                                            }
-                                        }
-                                    }
-                                    Err(e) => tracing::warn!(
-                                        "[ASSETS] custom-name batch failed character_id={} count={} error={}",
-                                        id,
-                                        chunk.len(),
-                                        e
-                                    ),
-                                }
-                            }
-                            tracing::info!(
-                                "[ASSETS] assets ready character_id={} items={} custom_names={}",
-                                id,
-                                items.len(),
-                                custom_names.len()
-                            );
-                            (Ok(AssetsData { items, custom_names }), false)
-                        }
-                        Err(e) => {
-                            let reauthorize = endpoints::needs_reauthorize(&e);
-                            tracing::warn!(
-                                "[ASSETS] assets fetch failed character_id={} needs_reauthorize={} error={}",
-                                id,
-                                reauthorize,
-                                e
-                            );
-                            (Err("assets request failed".to_string()), reauthorize)
-                        }
-                    };
                 // Character details are seven tolerant sub-fetches (never
                 // `?`): a section failure degrades only that section and
                 // never fails the character/skills/wallet/assets refresh.
@@ -7003,22 +6965,6 @@ impl MimirApp {
                         .map_or(0, |c| c.jump_clones.len()),
                     detail.standings.as_ref().map_or(0, Vec::len)
                 );
-                // Industry is two tolerant sub-fetches (never `?`):
-                // a section failure degrades only that section.
-                // SectionError messages render verbatim in section
-                // panels, so they are fixed wording here; full error
-                // detail stays in the [INDUSTRY] warn logs above each.
-                let jobs = endpoints::get_character_industry_jobs(&esi, id)
-                    .await
-                    .map(|(jobs, truncated)| IndustryJobsData { jobs, truncated })
-                    .map_err(|e| {
-                        let needs_reauthorize = endpoints::needs_reauthorize(&e);
-                        tracing::warn!("[INDUSTRY] industry section failed character_id={} section=jobs needs_reauthorize={} error={}", id, needs_reauthorize, e);
-                        SectionError {
-                            message: "industry jobs request failed".to_string(),
-                            needs_reauthorize,
-                        }
-                    });
                 let blueprints = endpoints::get_character_blueprints(&esi, id)
                     .await
                     .map(|(blueprints, truncated)| BlueprintsData {
@@ -7033,19 +6979,6 @@ impl MimirApp {
                             needs_reauthorize,
                         }
                     });
-                let industry = IndustryData { jobs, blueprints };
-                tracing::info!(
-                    "[INDUSTRY] industry ready character_id={} jobs={} jobs_truncated={} blueprints={} blueprints_truncated={}",
-                    id,
-                    industry.jobs.as_ref().map_or(0, |d| d.jobs.len()),
-                    industry.jobs.as_ref().is_ok_and(|d| d.truncated),
-                    industry
-                        .blueprints
-                        .as_ref()
-                        .map_or(0, |d| d.blueprints.len()),
-                    industry.blueprints.as_ref().is_ok_and(|d| d.truncated)
-                );
-                // Colonies list is one tolerant sub-fetch (never `?`,
                 // PI design section 7.2): fixed wording on screen,
                 // full error detail in the [PI] warn only. Colony
                 // detail is never fetched here (no N+1 walk).
@@ -7093,12 +7026,10 @@ impl MimirApp {
                 }
                 Ok::<_, crate::AppError>((
                     info,
-                    SkillsData { skills, queue },
+                    queue,
                     wallet,
-                    assets,
-                    assets_needs_reauthorize,
                     detail,
-                    industry,
+                    blueprints,
                     planetary_colonies,
                     fittings_list,
                 ))
@@ -7107,12 +7038,10 @@ impl MimirApp {
             match result {
                 Ok((
                     info,
-                    skills,
+                    queue,
                     wallet,
-                    assets,
-                    assets_needs_reauthorize,
                     detail,
-                    industry,
+                    blueprints,
                     planetary_colonies,
                     fittings_list,
                 )) => {
@@ -7143,8 +7072,7 @@ impl MimirApp {
                                     is_active,
                                 },
                             );
-                            let queue_rows: Vec<repositories::SkillQueueRow> = skills
-                                .queue
+                            let queue_rows: Vec<repositories::SkillQueueRow> = queue
                                 .iter()
                                 .map(|q| repositories::SkillQueueRow {
                                     character_id: id,
@@ -7155,20 +7083,9 @@ impl MimirApp {
                                     finish_date: q.finish_date.clone(),
                                 })
                                 .collect();
-                            let _ = repositories::replace_skill_queue(&conn, id, &queue_rows);
-                            let skill_rows: Vec<repositories::CharacterSkillRow> = skills
-                                .skills
-                                .skills
-                                .iter()
-                                .map(|s| repositories::CharacterSkillRow {
-                                    character_id: id,
-                                    skill_id: s.skill_id,
-                                    active_skill_level: s.active_skill_level,
-                                    trained_skill_level: s.trained_skill_level,
-                                    skillpoints_in_skill: s.skillpoints_in_skill,
-                                })
-                                .collect();
-                            let _ = repositories::replace_character_skills(&conn, id, &skill_rows);
+                            if coverage::allow_queue(&conn,id){
+                                let _=repositories::replace_skill_queue(&conn,id,&queue_rows);
+                            }
                             let _ = repositories::set_wallet_balance(
                                 &conn,
                                 &repositories::WalletBalanceRow {
@@ -7237,21 +7154,19 @@ impl MimirApp {
                         generation,
                         character_id: id,
                         info: Box::new(info),
-                        skills: Box::new(skills),
+                        queue,
                         wallet: Box::new(wallet),
-                        assets: assets.map(Box::new),
-                        assets_needs_reauthorize,
                         detail: Box::new(detail),
-                        industry: Box::new(industry),
+                        blueprints,
                         planetary_colonies,
                         fittings_list,
                     });
                 }
-                Err(e) => {
+                Err(_) => {
                     tx.send(BackendMsg::RefreshFailed {
                         generation,
                         character_id: id,
-                        message: e.to_string(),
+                        message: "Some character information is unavailable.".into(),
                     });
                 }
             }
@@ -7454,7 +7369,11 @@ impl MimirApp {
                     .iter()
                     .any(|scope| set.contains(&scope.as_str()))
             };
-            (overlaps(EveConfig::ASSETS_SCOPES) && self.state.assets_needs_reauthorize)
+            self.state
+                .coverage
+                .recovering
+                .is_some_and(|(owner, _)| owner == request.character_id)
+                || (overlaps(EveConfig::ASSETS_SCOPES) && self.state.assets_needs_reauthorize)
                 || (overlaps(EveConfig::CHARACTER_DETAIL_SCOPES)
                     && matches!(&self.state.character_details, LoadState::Ready(d) if d.needs_detail_stepup()))
                 || (overlaps(EveConfig::INDUSTRY_SCOPES)
@@ -7833,7 +7752,9 @@ impl MimirApp {
     }
 
     fn logout(&mut self, character_id: i64) {
-        tracing::info!("[AUTH] logout character_id={}", character_id);
+        tracing::info!("[AUTH] signing out");
+        self.refresh_generation.remove(&character_id);
+        self.state.coverage.forget(character_id);
         if let Some(backends) = self.backends.as_ref() {
             backends.esi.clear_etag_cache();
         }
@@ -7858,7 +7779,9 @@ impl MimirApp {
     }
 
     fn delete_character(&mut self, character_id: i64) {
-        tracing::info!("[CHAR] delete character_id={}", character_id);
+        tracing::info!("[CHAR] removing pilot");
+        self.refresh_generation.remove(&character_id);
+        self.state.coverage.forget(character_id);
         if let Some(backends) = self.backends.as_ref() {
             backends.esi.clear_etag_cache();
         }
@@ -8046,6 +7969,7 @@ impl MimirApp {
 
     fn has_pending_work(&self) -> bool {
         !self.state.portrait_requests.is_empty()
+            || self.state.coverage.action.is_some()
             || self.state.refresh_requested
             || self.state.retry_requested
             || self.state.login_requested
@@ -8057,6 +7981,7 @@ impl MimirApp {
             || self.state.planetary_detail_fetch_requested
             || self.state.mining_fetch_requested
             || self.state.fittings_write_requested.is_some()
+            || self.state.variants.action.is_some()
             || self.state.sde_sync_requested
             || self.state.exploration_route_request.is_some()
             || self.state.impact_save.is_some()
@@ -8705,6 +8630,9 @@ impl MimirApp {
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
                 TrayAction::ToggleHud => self.state.hud.toggle_visible(),
+                TrayAction::ToggleMultibox => {
+                    self.state.multibox.visible = !self.state.multibox.visible
+                }
                 TrayAction::ToggleLayout => self.state.hud.toggle_layout_mode(),
                 TrayAction::ToggleAudioMute => self.state.audio.toggle_mute(),
                 TrayAction::NextStrip => {
@@ -8741,14 +8669,55 @@ impl MimirApp {
             }
         }
         if !self.quitting
-            && self.state.hud.visible
+            && (self.state.hud.visible || self.state.multibox.visible)
             && self.tray.may_hide()
             && ctx.input(|i| i.viewport().close_requested())
         {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             self.dock_in_tray = true;
-            tracing::debug!("[UI] dock hidden behind tray while HUD is visible");
+            tracing::debug!("[UI] dock hidden behind tray with a flight overlay active");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn sync_multibox(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        use crate::multibox::dock_strip::SETTINGS_KEY;
+        if super::tray::runtime_headless() {
+            return;
+        }
+        let demo = self.state.demo || self.last_demo_mode;
+        if !demo && self.persisted_strip.is_none() {
+            if let Some(backends) = &self.backends {
+                if let Ok(conn) = backends.db.lock() {
+                    match repositories::get_setting(&conn, SETTINGS_KEY) {
+                        Ok(saved) => {
+                            if let Some(json) = saved.as_deref() {
+                                self.state.multibox.restore_settings(json, false);
+                            }
+                            // Missing or invalid settings alone do not justify a write.
+                            self.persisted_strip = self.state.multibox.encode_settings(false);
+                        }
+                        Err(_) => tracing::warn!("[UI] could not read preview settings"),
+                    }
+                }
+            }
+        }
+        self.client_deck
+            .tick(&mut self.state, frame.wgpu_render_state(), ctx);
+        if let (Some(last), Some(next), Some(backends)) = (
+            &self.persisted_strip,
+            self.state.multibox.encode_settings(demo),
+            &self.backends,
+        ) {
+            if *last != next {
+                if let Ok(conn) = backends.db.lock() {
+                    match repositories::set_setting(&conn, SETTINGS_KEY, &next) {
+                        Ok(()) => self.persisted_strip = Some(next),
+                        Err(_) => tracing::warn!("[UI] could not save preview settings"),
+                    }
+                }
+            }
         }
     }
 
@@ -8802,7 +8771,11 @@ impl MimirApp {
     fn paint_shell(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         if !ctx.input(|i| {
-            super::viewports::paint_root(i.viewport(), self.dock_in_tray, self.state.hud.visible)
+            super::viewports::paint_root(
+                i.viewport(),
+                self.dock_in_tray,
+                self.state.hud.visible || self.state.multibox.visible,
+            )
         }) {
             // A detached child still needs its callback and shared state.
             self.show_popout_viewports(&ctx);
@@ -9576,6 +9549,8 @@ impl eframe::App for MimirApp {
         self.start_hud_backend();
         self.sync_shortcuts();
         self.begin_frame(ctx);
+        #[cfg(target_os = "macos")]
+        self.sync_multibox(ctx, _frame);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -11023,6 +10998,48 @@ mod tests {
     }
 
     #[test]
+    fn audio_spotter_preserves_pending_mute_when_multibox_client_exits() {
+        use crate::daemon::hotkey::{GlobalHotkeyBackend, HotkeyBindError};
+        use crate::multibox::{TccStatus, WindowInfo};
+        struct Pending;
+        impl GlobalHotkeyBackend for Pending {
+            fn register(&mut self, _: HotkeyChord) -> Result<(), HotkeyBindError> {
+                Ok(())
+            }
+            fn poll_pressed(&mut self) -> Vec<HotkeyChord> {
+                vec![HotkeyChord::pilot(0).unwrap(), HotkeyChord::panic_mute()]
+            }
+        }
+        let mut app = MimirApp::new(false, Arc::default(), None, None);
+        app.state.audio.settings.enabled = true;
+        let dock = &mut app.state.multibox;
+        dock.visible = true;
+        dock.status = TccStatus::Granted;
+        dock.update_windows(
+            &[WindowInfo {
+                pid: 101,
+                window_id: 1,
+                title: "EVE - Scout".into(),
+            }],
+            &[],
+        );
+        dock.set_pilot_enabled("Scout", true);
+        assert!(dock.set_hotkey("Scout", Some(13)));
+        app.sync_shortcuts();
+        let mut keys = HotkeyRegistry::new(Box::new(Pending));
+        let (chord, action) = app.client_bindings.actions().next().unwrap();
+        keys.bind(chord, action).unwrap();
+        keys.bind(HotkeyChord::panic_mute(), HotkeyAction::PanicMute)
+            .unwrap();
+        app.hotkeys = Some(keys);
+
+        app.state.multibox.update_windows(&[], &[]);
+        app.sync_shortcuts();
+        assert!(app.client_bindings.actions().next().is_none());
+        assert!(app.state.audio.settings.muted);
+    }
+
+    #[test]
     fn audio_spotter_only_persists_live_preferences() {
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(Mutex::new(db::open_in_memory().unwrap()));
@@ -11985,10 +12002,8 @@ mod tests {
                     alliance_id,
                     ..Default::default()
                 }),
-                skills: Box::new(SkillsData::default()),
+                queue: Vec::new(),
                 wallet: Box::new(WalletData::default()),
-                assets: Ok(Box::new(AssetsData::default())),
-                assets_needs_reauthorize: false,
                 detail: Box::new(CharacterDetailData {
                     attributes: Ok(Default::default()),
                     implants: Ok(Vec::new()),
@@ -11998,10 +12013,7 @@ mod tests {
                     ship: Ok(Default::default()),
                     online: Ok(Default::default()),
                 }),
-                industry: Box::new(IndustryData {
-                    jobs: Ok(IndustryJobsData::default()),
-                    blueprints: Ok(BlueprintsData::default()),
-                }),
+                blueprints: Ok(BlueprintsData::default()),
                 planetary_colonies: Ok(Vec::new()),
                 fittings_list: Ok(Vec::new()),
             });
@@ -12019,71 +12031,6 @@ mod tests {
         assert!(ids.contains(&98_000_001));
         assert!(ids.contains(&99_000_001));
         assert!(ids.contains(&98_000_002));
-    }
-
-    #[test]
-    fn pantry_persisted_landing_applies_fresh_and_drops_stale() {
-        let mut app = MimirApp::new(false, Arc::new(Mutex::new(Vec::new())), None, None);
-        app.state.daemon_logs_enabled = false; // test isolation: never watch real EVE logs
-        app.state.characters = vec![CharacterRow {
-            character_id: 101,
-            name: "Alpha".to_string(),
-            corporation_id: 0,
-            alliance_id: None,
-            is_active: true,
-        }];
-        app.refresh_generation.insert(101, 2);
-        let snapshot = |quantity: i64| {
-            crate::pantry::PantrySnapshot::new(
-                vec![crate::pantry::indexer::PantryItem {
-                    character_id: 101,
-                    item_id: 1,
-                    type_id: 34,
-                    location_id: 60003760,
-                    location_flag: "Hangar".to_string(),
-                    location_type: "station".to_string(),
-                    quantity,
-                    is_singleton: false,
-                    is_blueprint_copy: false,
-                    is_blueprint: false,
-                }],
-                Vec::new(),
-            )
-        };
-        // Stale generation (1 != current 2) is dropped untouched.
-        app.tx.send(BackendMsg::PantryPersisted {
-            generation: 1,
-            character_id: 101,
-            snapshot: Ok(snapshot(111)),
-        });
-        app.drain_requests();
-        assert!(
-            !app.state.pantry.is_ready(),
-            "stale persist landing must be dropped"
-        );
-        // Fresh generation lands.
-        app.tx.send(BackendMsg::PantryPersisted {
-            generation: 2,
-            character_id: 101,
-            snapshot: Ok(snapshot(222)),
-        });
-        app.drain_requests();
-        let landed = app.state.pantry.as_ready().expect("fresh landing applies");
-        assert_eq!(landed.items.len(), 1);
-        assert_eq!(landed.items[0].quantity, 222);
-        // A landing for a character no longer linked is dropped.
-        app.state.characters.clear();
-        app.tx.send(BackendMsg::PantryPersisted {
-            generation: 2,
-            character_id: 101,
-            snapshot: Ok(snapshot(333)),
-        });
-        app.drain_requests();
-        let kept = app.state.pantry.as_ready().expect("previous snapshot kept");
-        assert_eq!(
-            kept.items[0].quantity, 222,
-            "unlinked landing must be dropped"
-        );
     }
 
     #[test]

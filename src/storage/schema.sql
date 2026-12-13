@@ -84,6 +84,14 @@ CREATE TABLE IF NOT EXISTS esi_cache (
     fetched_at INTEGER NOT NULL DEFAULT 0,
     expires_at INTEGER NOT NULL DEFAULT 0
 );
+-- Rolled module snapshots remain available to offline fitting comparisons.
+-- The cache holds only validated source types and dogma attribute values.
+CREATE TABLE IF NOT EXISTS dynamic_item_cache (
+    type_id INTEGER NOT NULL CHECK (type_id > 0),
+    item_id INTEGER NOT NULL CHECK (item_id > 0),
+    payload_json TEXT NOT NULL,
+    PRIMARY KEY (type_id, item_id)
+);
 -- Non-secret token metadata only: granted scopes and access-token expiry.
 -- There is deliberately no column capable of holding a token value.
 CREATE TABLE IF NOT EXISTS token_meta (
@@ -108,6 +116,14 @@ CREATE INDEX IF NOT EXISTS idx_esi_cache_expires
 -- see docs/skill-plans-design.md section 5). plan_id is
 -- storage-assigned; entries carry character_id so
 -- delete_character can cascade by its table list.
+CREATE TABLE IF NOT EXISTS local_fit_variants (
+    variant_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    character_id INTEGER NOT NULL REFERENCES characters(character_id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_local_variants_owner ON local_fit_variants(character_id,variant_id);
+
 CREATE TABLE IF NOT EXISTS skill_plans (
     plan_id INTEGER PRIMARY KEY AUTOINCREMENT,
     character_id INTEGER NOT NULL,
@@ -203,6 +219,27 @@ CREATE INDEX IF NOT EXISTS idx_character_assets_character
 CREATE INDEX IF NOT EXISTS idx_character_assets_type
     ON character_assets (type_id);
 
+-- Latest source attempt and last complete authorized observation (#681).
+-- Region and type are zero for sources other than market books.
+CREATE TABLE IF NOT EXISTS decision_coverage (
+    character_id INTEGER NOT NULL,
+    source TEXT NOT NULL,
+    region INTEGER NOT NULL,
+    type_id INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    requested_at INTEGER NOT NULL,
+    completed_at INTEGER NOT NULL,
+    retry_at INTEGER,
+    pages INTEGER NOT NULL,
+    expected INTEGER,
+    payload_json TEXT,
+    observed_at INTEGER,
+    expires_at INTEGER,
+    etag TEXT,
+    item_count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (character_id, source, region, type_id),
+    FOREIGN KEY (character_id) REFERENCES characters(character_id) ON DELETE CASCADE
+);
 -- A complete empty hangar is distinct from a missing or failed refresh.
 -- A new observation gets a fresh revision even within the same second.
 CREATE TABLE IF NOT EXISTS pantry_observations (
