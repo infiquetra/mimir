@@ -116,6 +116,9 @@ for target in localhost 127.0.0.1 127.1.2.3 ::1 "$(uname -n)" some-other-mac mac
     expect_exit 2 "$smoke" --host "$target" --dry-run
 done
 expect_exit 2 "$smoke" --view 'x; id' --dry-run
+expect_exit 2 "$smoke" --hud-pill --host macos-test-02 --dry-run
+expect_exit 0 "$smoke" --hud-pill --host macos-test-03 --dry-run
+grep -q 'fullscreen dummy window' "$fixture/last-run.log" || fail "missing HUD check"
 for size in abc 1440x x900 100x100 3841x900 1440x2161 '1440x900; id' 99999x99999; do
     expect_exit 2 "$smoke" --window-size "$size" --dry-run
 done
