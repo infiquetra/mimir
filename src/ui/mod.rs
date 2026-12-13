@@ -7,6 +7,7 @@ pub mod corporation;
 pub mod dashboard;
 pub mod exploration;
 pub mod fit_training;
+pub mod fit_variants;
 pub mod fittings;
 pub mod hud_pill;
 pub mod industry;

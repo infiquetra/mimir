@@ -26,6 +26,15 @@
 
 ## 2026-12-12
 
+### Freeze the fit and pilot inputs for local comparisons (#689)
+
+Store the original fit, loaded charges, reference revision and pilot levels with each
+private variant. Apply absolute Dogma values by slot before skill reductions. The
+wheel and comparison table share the resulting values. A map keyed by module type
+would change both copies of a module, and following the current game fit would
+silently change the baseline after a refresh. Revisit when historical catalogues
+are available for replay across releases.
+
 ### Keep assembly promises against a pilot's parts at one station (#682)
 
 **Decision.** Keep the cross-character stockpile for browsing. Assembly starts with an explicit fit, count and destination. Only the active pilot starts approved. Each pool of identical parts belongs to one owner at one station. A plan uses local units first and can claim remote units only for selected moves. Protected minimums for the same pool overlap, so the largest floor applies. Other plans' claims add together.

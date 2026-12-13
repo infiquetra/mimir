@@ -3,10 +3,94 @@
 //! take the character ID only; the access token (with auto-refresh) comes
 //! from the `TokenStore` attached to `EsiClient`.
 
+use std::sync::{Arc, Mutex};
+
 use super::client::EsiClient;
 use super::models::*;
 use crate::auth::token_store::AccessToken;
-use crate::error::{AppResult, EsiError};
+use crate::error::{AppError, AppResult, EsiError};
+use crate::storage::repositories;
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum DynamicItemError {
+    #[error("Rolled module lookup is unavailable in demo mode.")]
+    Demo,
+    #[error("Enter positive type and item identifiers for the rolled module.")]
+    InvalidIdentifiers,
+    #[error("The EVE API could not find that rolled module.")]
+    NotFound,
+    #[error("The EVE API is limiting requests. Try again later.")]
+    RateLimited,
+    #[error("The EVE API returned invalid rolled module attributes.")]
+    InvalidResponse,
+    #[error("The EVE API request for the rolled module failed.")]
+    RequestFailed,
+    #[error("The local rolled module cache is unavailable.")]
+    CacheUnavailable,
+}
+
+fn validate_dynamic_item_lookup(
+    type_id: i64,
+    item_id: i64,
+    demo: bool,
+) -> Result<(), DynamicItemError> {
+    if demo {
+        tracing::debug!("[FITTING] skipping rolled module lookup in demo mode");
+        return Err(DynamicItemError::Demo);
+    }
+    if type_id <= 0 || item_id <= 0 {
+        return Err(DynamicItemError::InvalidIdentifiers);
+    }
+    Ok(())
+}
+
+/// Look up a validated snapshot in the local cache without contacting EVE.
+pub fn read_cached_dynamic_item(
+    db: &rusqlite::Connection,
+    type_id: i64,
+    item_id: i64,
+    demo: bool,
+) -> Result<Option<DynamicItem>, DynamicItemError> {
+    validate_dynamic_item_lookup(type_id, item_id, demo)?;
+    repositories::get_cached_dynamic_item(db, type_id, item_id)
+        .map_err(|_| DynamicItemError::CacheUnavailable)
+}
+
+/// Resolve a rolled module by its dynamic type and item identifiers using the public
+/// dogma route. Only validated snapshots are saved for offline use.
+pub async fn resolve_dynamic_item(
+    client: Arc<EsiClient>,
+    db: Arc<Mutex<rusqlite::Connection>>,
+    type_id: i64,
+    item_id: i64,
+    demo: bool,
+) -> Result<DynamicItem, DynamicItemError> {
+    validate_dynamic_item_lookup(type_id, item_id, demo)?;
+    {
+        let conn = db.lock().map_err(|_| DynamicItemError::CacheUnavailable)?;
+        if let Some(item) = repositories::get_cached_dynamic_item(&conn, type_id, item_id)
+            .map_err(|_| DynamicItemError::CacheUnavailable)?
+        {
+            return Ok(item);
+        }
+    }
+
+    tracing::debug!("[FITTING] resolving rolled module through public dogma endpoint");
+    let path = format!("/dogma/dynamic/items/{type_id}/{item_id}/");
+    let item = client
+        .public_get_redacted(&path, "/dogma/dynamic/items/{type_id}/{item_id}/")
+        .await
+        .map_err(|error| match error {
+            AppError::Esi(EsiError::NotFound(_)) => DynamicItemError::NotFound,
+            AppError::Esi(EsiError::Decode(_)) => DynamicItemError::InvalidResponse,
+            AppError::Esi(error) if error.is_rate_limited() => DynamicItemError::RateLimited,
+            _ => DynamicItemError::RequestFailed,
+        })?;
+    let conn = db.lock().map_err(|_| DynamicItemError::CacheUnavailable)?;
+    repositories::upsert_cached_dynamic_item(&conn, type_id, item_id, &item)
+        .map_err(|_| DynamicItemError::CacheUnavailable)?;
+    Ok(item)
+}
 
 pub async fn get_character(
     client: &EsiClient,
@@ -1336,8 +1420,9 @@ mod tests {
     /// One-shot mock server: captures the request, returns fixed status/body.
     async fn one_shot_server(
         status: u16,
-        body: &'static str,
+        body: impl Into<String>,
     ) -> (String, tokio::sync::oneshot::Receiver<String>) {
+        let body = body.into();
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let (tx, rx) = tokio::sync::oneshot::channel::<String>();
@@ -1355,6 +1440,255 @@ mod tests {
             }
         });
         (format!("http://{addr}"), rx)
+    }
+
+    const DYNAMIC_ITEM_FIXTURE: &str = r#"{
+        "created_by": 7000000000,
+        "mutator_type_id": 47845,
+        "source_type_id": 33103,
+        "dogma_attributes": [{"attribute_id": 50, "value": 33.25},
+                             {"attribute_id": 20, "value": -59.75}],
+        "dogma_effects": [{"effect_id": 508, "is_default": false}]
+    }"#;
+
+    #[tokio::test]
+    async fn local_fit_variants_dynamic_item_fetch_is_public_and_cache_survives_reopen() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("dynamic-item-cache.db");
+        let db = Arc::new(Mutex::new(
+            crate::storage::db::open_db(&path).expect("open cache"),
+        ));
+        let store = Arc::new(TokenStore::file_only(directory.path().join("tokens.json")));
+        let (base, request) = one_shot_server(200, DYNAMIC_ITEM_FIXTURE).await;
+        let client = EsiClient::with_base_url(base)
+            .expect("client")
+            .with_token_store(store);
+        let fetched = resolve_dynamic_item(Arc::new(client), db, 47700, 1044000000023, false)
+            .await
+            .expect("fetch rolled item");
+        let request = request.await.expect("public request").to_ascii_lowercase();
+        assert!(request.starts_with("get /dogma/dynamic/items/47700/1044000000023/?"));
+        assert!(request.contains("accept: application/json"));
+        assert!(request.contains("x-compatibility-date:"));
+        assert!(!request.contains("authorization:"));
+        assert_eq!(fetched.source_type_id(), 33103);
+        assert_eq!(fetched.dogma_attributes().len(), 2);
+        assert_eq!(fetched.dogma_attributes()[0].attribute_id, 50);
+        assert_eq!(fetched.dogma_attributes()[0].value, 33.25);
+        assert_eq!(fetched.dogma_attributes()[1].value, -59.75);
+
+        let db = crate::storage::db::open_db(&path).expect("reopen cache");
+        assert_eq!(
+            read_cached_dynamic_item(&db, 47700, 1044000000023, false).expect("cached lookup"),
+            Some(fetched.clone()),
+        );
+        assert!(read_cached_dynamic_item(&db, 47701, 1044000000023, false)
+            .expect("different type")
+            .is_none());
+        assert!(read_cached_dynamic_item(&db, 47700, 1044000000024, false)
+            .expect("different item")
+            .is_none());
+        let (base, mut request) = one_shot_server(500, "unexpected fetch").await;
+        assert_eq!(
+            resolve_dynamic_item(
+                Arc::new(EsiClient::with_base_url(base).expect("client")),
+                Arc::new(Mutex::new(db)),
+                47700,
+                1044000000023,
+                false,
+            )
+            .await
+            .expect("resolve from cache"),
+            fetched,
+        );
+        assert!(matches!(
+            request.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn local_fit_variants_dynamic_item_refetches_invalid_cached_snapshot() {
+        let db = crate::storage::db::open_in_memory().expect("open cache");
+        db.execute(
+            "INSERT INTO dynamic_item_cache (type_id, item_id, payload_json) VALUES (?1, ?2, ?3)",
+            rusqlite::params![47700, 1044000000023_i64, r#"{"dogma_attributes": []}"#],
+        )
+        .expect("seed a damaged snapshot");
+        assert!(read_cached_dynamic_item(&db, 47700, 1044000000023, false)
+            .expect("cache read")
+            .is_none());
+
+        let db = Arc::new(Mutex::new(db));
+        let (base, request) = one_shot_server(200, DYNAMIC_ITEM_FIXTURE).await;
+        let item = resolve_dynamic_item(
+            Arc::new(EsiClient::with_base_url(base).expect("client")),
+            Arc::clone(&db),
+            47700,
+            1044000000023,
+            false,
+        )
+        .await
+        .expect("reload a valid snapshot");
+        request.await.expect("made a new request");
+        let db = db.lock().expect("lock cache");
+        assert_eq!(
+            read_cached_dynamic_item(&db, 47700, 1044000000023, false).expect("cache read"),
+            Some(item),
+        );
+        let payload: String = db
+            .query_row("SELECT payload_json FROM dynamic_item_cache", [], |row| {
+                row.get(0)
+            })
+            .expect("read saved payload");
+        for omitted in ["created_by", "mutator_type_id", "dogma_effects"] {
+            assert!(!payload.contains(omitted));
+        }
+    }
+
+    #[tokio::test]
+    async fn local_fit_variants_dynamic_item_caps_even_valid_padded_json() {
+        let oversized = format!("{}{}", DYNAMIC_ITEM_FIXTURE, " ".repeat(256 * 1024));
+        let (base, _request) = one_shot_server(200, oversized).await;
+        let client = Arc::new(EsiClient::with_base_url(base).unwrap());
+        let db = Arc::new(Mutex::new(crate::storage::db::open_in_memory().unwrap()));
+        assert_eq!(
+            resolve_dynamic_item(client, db.clone(), 47700, 1, false)
+                .await
+                .unwrap_err(),
+            DynamicItemError::InvalidResponse
+        );
+        assert!(
+            read_cached_dynamic_item(&db.lock().unwrap(), 47700, 1, false)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn local_fit_variants_dynamic_item_invalid_payloads_leave_cache_empty() {
+        let db = Arc::new(Mutex::new(
+            crate::storage::db::open_in_memory().expect("open cache"),
+        ));
+        let invalid = [
+            r#"{"dogma_attributes": []}"#,
+            r#"{"source_type_id": 47}"#,
+            r#"{"source_type_id": 0, "dogma_attributes": []}"#,
+            r#"{"source_type_id": 47, "dogma_attributes": []}"#,
+            r#"{"source_type_id": 47, "dogma_attributes": [{"attribute_id": 0, "value": 1}]}"#,
+            r#"{"source_type_id": 47, "dogma_attributes": [{"attribute_id": 2, "value": 1e1000}]}"#,
+            r#"{"source_type_id": 47, "dogma_attributes": [{"attribute_id": 2, "value": "private-response-marker"}]}"#,
+            r#"{"source_type_id": 47, "dogma_attributes": [{"attribute_id": 2, "value": 1}, {"attribute_id": 2, "value": 3}]}"#,
+        ];
+        for body in invalid {
+            let (base, _request) = one_shot_server(200, body).await;
+            let client = Arc::new(EsiClient::with_base_url(base).expect("client"));
+            assert_eq!(
+                resolve_dynamic_item(client, Arc::clone(&db), 47700, 1044000000023, false)
+                    .await
+                    .expect_err("reject invalid roll"),
+                DynamicItemError::InvalidResponse
+            );
+        }
+        let db = db.lock().expect("lock cache");
+        assert!(read_cached_dynamic_item(&db, 47700, 1044000000023, false)
+            .expect("cache read")
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn local_fit_variants_dynamic_item_demo_and_invalid_ids_skip_all_io() {
+        let (base, mut request) = one_shot_server(200, DYNAMIC_ITEM_FIXTURE).await;
+        let client = Arc::new(EsiClient::with_base_url(base).expect("client"));
+        let db = Arc::new(Mutex::new(
+            rusqlite::Connection::open_in_memory().expect("empty DB"),
+        ));
+        assert_eq!(
+            resolve_dynamic_item(Arc::clone(&client), Arc::clone(&db), 47700, 1, true)
+                .await
+                .expect_err("demo guarded before cache access"),
+            DynamicItemError::Demo
+        );
+        for (type_id, item_id) in [(0, 1), (47700, -1)] {
+            assert_eq!(
+                resolve_dynamic_item(
+                    Arc::clone(&client),
+                    Arc::clone(&db),
+                    type_id,
+                    item_id,
+                    false
+                )
+                .await
+                .expect_err("invalid identifiers guarded before cache access"),
+                DynamicItemError::InvalidIdentifiers
+            );
+        }
+        assert_eq!(
+            read_cached_dynamic_item(&db.lock().unwrap(), 47700, 1, true)
+                .expect_err("demo cannot look up local cache"),
+            DynamicItemError::Demo
+        );
+        assert!(matches!(
+            request.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn local_fit_variants_dynamic_item_errors_hide_server_payload_and_ids() {
+        struct LogWriter(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for LogWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("capture lock").extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let output = Arc::clone(&logs);
+        let trace = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(move || LogWriter(Arc::clone(&output)))
+            .finish();
+        let _trace = tracing::subscriber::set_default(trace);
+
+        let db = Arc::new(Mutex::new(
+            crate::storage::db::open_in_memory().expect("open cache"),
+        ));
+        let responses = [
+            (
+                404,
+                r#"{"error": "private-response-marker for 47700/1044000000023"}"#,
+                DynamicItemError::NotFound,
+            ),
+            (
+                200,
+                r#"{"source_type_id": 47, "dogma_attributes": [{"attribute_id": 2, "value": "private-response-marker"}]}"#,
+                DynamicItemError::InvalidResponse,
+            ),
+        ];
+        let mut diagnostic = String::new();
+        for (status, body, expected) in responses {
+            let (base, _request) = one_shot_server(status, body).await;
+            let client = Arc::new(EsiClient::with_base_url(base).expect("client"));
+            let error = resolve_dynamic_item(client, Arc::clone(&db), 47700, 1044000000023, false)
+                .await
+                .expect_err("invalid response");
+            assert_eq!(error, expected);
+            diagnostic.push_str(&format!("{error:?} {error}\n"));
+        }
+        let logs = logs.lock().expect("capture lock");
+        let logs = String::from_utf8_lossy(&logs);
+        assert!(logs.contains("/dogma/dynamic/items/{type_id}/{item_id}/"));
+        diagnostic.push_str(&logs);
+        for private in ["private-response-marker", "/47700/", "1044000000023"] {
+            assert!(!diagnostic.contains(private));
+        }
     }
 
     #[tokio::test]
