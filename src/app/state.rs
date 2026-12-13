@@ -1612,6 +1612,7 @@ pub struct AppState {
     pub clipboard_suggestion: Option<ClipboardKind>,
     pub clipboard_last_hash: u64,
     pub hud: crate::hud::model::HudState,
+    pub audio: crate::audio::AudioSpotter,
     pub multibox: crate::multibox::dock_strip::DockStrip,
     // Multi-viewport pop-out state (#656): detach flags
     // and saved `[x, y, width, height]` geometry for
@@ -1808,6 +1809,7 @@ impl AppState {
         if previous != Some(character_id) {
             self.coverage.cancel();
             self.clear_private_drafts();
+            self.audio.clear_pilot();
             self.hud.clear_pilot_payload(self.hud_log_event_count());
             self.multibox.clear_alerts();
             self.active_character_generation = self.active_character_generation.wrapping_add(1);
@@ -2299,6 +2301,7 @@ impl AppState {
             // ownership change itself.
             tracing::debug!("[AAR] clearing combat aar of removed active character");
             self.clear_combat_aar_state();
+            self.audio.clear_pilot();
             self.hud.clear_pilot_payload(self.hud_log_event_count());
             self.multibox.clear_alerts();
             tracing::debug!("[INTEL] clearing intel of removed active character");
@@ -2602,6 +2605,7 @@ impl AppState {
         // demo (or back into live) across a mode switch.
         self.recent_log_events.clear();
         self.daemon_event_count = 0;
+        self.audio = Default::default();
         self.hud.clear_pilot_payload(0);
         self.multibox = Default::default();
         self.clear_combat_aar_state();
@@ -2710,9 +2714,33 @@ impl AppState {
         self.mining_ore_price_per_unit.clear();
     }
 
+    /// The shared log ring also contains other pilots and historical lines.
+    /// Audio accepts only fresh receipts for the currently selected listener.
+    pub(crate) fn audible_event(&self, event: &LogEvent) -> bool {
+        if self.demo || !self.audio.settings.active() || self.audio.unavailable {
+            return false;
+        }
+        let Some(pilot) = self.active_character() else {
+            return false;
+        };
+        if event.listener.as_deref() != Some(pilot.name.as_str()) {
+            return false;
+        }
+        event
+            .timestamp
+            .as_deref()
+            .and_then(crate::starmap::intel_fusion::parse_log_timestamp)
+            .is_some_and(|stamp| {
+                (0..=4).contains(&self.now_utc().timestamp().saturating_sub(stamp))
+            })
+    }
+
     /// Record one daemon log event in the capped session-only ring.
     /// Counts and variants only are ever logged by callers.
     pub fn push_log_event(&mut self, event: LogEvent) {
+        if self.audible_event(&event) {
+            self.audio.game_event(&event, std::time::Instant::now());
+        }
         if !self.demo {
             let now = self.now_utc();
             self.multibox.observe_log(&event, now);

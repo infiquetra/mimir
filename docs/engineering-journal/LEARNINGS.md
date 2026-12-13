@@ -31,6 +31,38 @@
 
 ## 2026-12-12
 
+### Keep panic mute effective when a preview client exits (#709, #710)
+
+**Evidence.** The regression test in `src/app/shell.rs:11001` queued a pilot shortcut and panic mute together. Removing the pilot before the next frame left audio unmuted until the shortcut refresh at `src/app/shell.rs:5694` handled the pending mute.
+
+**Mechanism.** A change in the client list replaces the global shortcut registry before the normal event poll. The new macOS backend drains the old queue at `src/daemon/hotkey.rs:253`. The outgoing registry now checks for a pending mute in live mode. It discards actions tied to the previous client list.
+
+**Generalizable rule.** When replacing an event queue, test what happens to a pending stop request and to actions whose targets have disappeared.
+
+### Check the neighboring controls when extending Settings (#710)
+
+**Evidence.** The first full run passed the audio label tests but failed the Intel checkbox click in `tests/ui_kittest/popouts.rs:54`. The split workspace also places a narrower limit on Settings than the outer window size suggests.
+
+**Mechanism.** An accessibility node can remain in the tree below the scroll window. The provider and audio cards now share a row when the pane can fit both. The silent-demo indicator shares the heading row, keeping the Voice Forge Apply button clickable at 1280 × 800.
+
+**Generalizable rule.** Test both a new control and the existing control it displaces with real click assertions at the supported pane widths.
+
+### Give a coalesced callout its own queue clock (#710)
+
+**Evidence.** The six-report test in `src/audio/spotter.rs:220` checks the immediate tone and the single summary due at five seconds. The cancellation test in `src/audio/native.rs:217` mutes after the local listener receives a request.
+
+**Mechanism.** A four-second expiration measured from the first report would discard every summary before a five-second window could close. The summary uses its scheduled deadline as the queue timestamp. Both dispatch and playback check its age. Dropping the worker handle cancels outstanding synthesis independently of queue capacity.
+
+**Generalizable rule.** Measure queued work from when it becomes eligible, and give cancellation a separate path.
+
+### Verify both the deadline and the local audio format (#710)
+
+**Evidence.** Voice Forge revision `40bdfba4` documents raw 24 kHz mono samples in `docs/API_SPEC.md`. Its batch route also returns a wave header with `audio/L16`. The response tests in `src/audio/tts.rs:393` exercise both forms. The hung-listener test at line 536 checks socket closure and the first fallback call.
+
+**Mechanism.** One 110 millisecond deadline covers connect, request, headers and body, leaving headroom within the 150 millisecond limit. The decoder bounds the response and checks the wave format before exposing samples to the mixer.
+
+**Generalizable rule.** Test the receiver against the producer's output and time the fallback action itself.
+
 ### Distinguish an empty hangar from an interrupted inventory read (#681)
 
 **Evidence.** The three-pilot test in `src/app/shell/coverage/tests.rs` checks
