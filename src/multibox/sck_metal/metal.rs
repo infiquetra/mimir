@@ -21,40 +21,57 @@ use wgpu::hal::api::Metal;
 const BGRA: u32 = u32::from_be_bytes(*b"BGRA");
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 
-fn texture(
-    device: &wgpu::Device,
-    surface: &IOSurfaceRef,
-) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
-    let (w, h) = (surface.width(), surface.height());
-    let limit = device.limits().max_texture_dimension_2d as usize;
-    if w == 0
-        || h == 0
-        || w > limit
-        || h > limit
-        || surface.pixel_format() != BGRA
-        || surface.plane_count() != 0
-        || surface.bytes_per_element() != 4
-        || surface.bytes_per_row() < w * 4
-    {
-        return None;
+/// Main-thread scratch space. Metal copies the descriptor when making
+/// a texture. Keep the descriptor, never the producer's previous frame.
+pub(crate) struct Importer {
+    desc: Retained<MTLTextureDescriptor>,
+    size: (usize, usize),
+}
+
+impl Importer {
+    pub(crate) fn new() -> Self {
+        let desc = MTLTextureDescriptor::new();
+        desc.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        desc.setTextureType(MTLTextureType::Type2D);
+        desc.setStorageMode(MTLStorageMode::Shared);
+        desc.setUsage(MTLTextureUsage::ShaderRead);
+        Self { desc, size: (0, 0) }
     }
-    let desc = MTLTextureDescriptor::new();
-    desc.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
-    desc.setTextureType(MTLTextureType::Type2D);
-    // SAFETY: both positive dimensions match this surface and are within
-    // the device's validated two-dimensional texture limits.
-    unsafe {
-        desc.setWidth(w);
-        desc.setHeight(h);
+
+    fn texture(
+        &mut self,
+        device: &wgpu::Device,
+        surface: &IOSurfaceRef,
+    ) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
+        let (w, h) = (surface.width(), surface.height());
+        let limit = device.limits().max_texture_dimension_2d as usize;
+        if w == 0
+            || h == 0
+            || w > limit
+            || h > limit
+            || surface.pixel_format() != BGRA
+            || surface.plane_count() != 0
+            || surface.bytes_per_element() != 4
+            || surface.bytes_per_row() < w * 4
+        {
+            return None;
+        }
+        if self.size != (w, h) {
+            // SAFETY: both positive dimensions match this surface and are within
+            // the device's validated two-dimensional texture limits.
+            unsafe {
+                self.desc.setWidth(w);
+                self.desc.setHeight(h);
+            }
+            self.size = (w, h);
+        }
+        // SAFETY: borrow the guarded device solely to allocate a texture on it.
+        // Neither the device nor any of its handles are destroyed or transferred.
+        let metal = unsafe { device.as_hal::<Metal>() }?;
+        metal
+            .raw_device()
+            .newTextureWithDescriptor_iosurface_plane(&self.desc, surface, 0)
     }
-    desc.setStorageMode(MTLStorageMode::Shared);
-    desc.setUsage(MTLTextureUsage::ShaderRead);
-    // SAFETY: borrow the guarded device solely to allocate a texture on it.
-    // Neither the device nor any of its handles are destroyed or transferred.
-    let metal = unsafe { device.as_hal::<Metal>() }?;
-    metal
-        .raw_device()
-        .newTextureWithDescriptor_iosurface_plane(&desc, surface, 0)
 }
 
 /// The Metal texture owns the IOSurface. For live streams the HAL drop guard
@@ -66,14 +83,15 @@ pub(crate) struct Preview {
 
 impl Preview {
     pub(crate) fn import(
+        importer: &mut Importer,
         device: &wgpu::Device,
         surface: &IOSurfaceRef,
         owner: Option<wgpu::hal::DropCallback>,
     ) -> Option<Self> {
-        let raw = texture(device, surface)?;
+        let raw = importer.texture(device, surface)?;
         let size = wgpu::Extent3d {
-            width: surface.width() as u32,
-            height: surface.height() as u32,
+            width: importer.size.0 as u32,
+            height: importer.size.1 as u32,
             depth_or_array_layers: 1,
         };
         let desc = wgpu::TextureDescriptor {
@@ -115,6 +133,7 @@ pub(crate) struct Fixture(CFRetained<IOSurfaceRef>);
 
 impl Fixture {
     pub(crate) fn new(
+        importer: &mut Importer,
         device: &wgpu::Device,
         width: u32,
         index: usize,
@@ -137,7 +156,7 @@ impl Fixture {
             let dict = CFDictionary::from_slices(&keys, &values.each_ref().map(|v| &**v));
             IOSurfaceRef::new(dict.as_opaque())?
         };
-        let raw = texture(device, &backing)?;
+        let raw = importer.texture(device, &backing)?;
         let (w, h) = (width as usize, height as usize);
         let line: Vec<_> = (0..w)
             .map(|x| {
@@ -166,8 +185,8 @@ impl Fixture {
         };
         Some(Self(backing))
     }
-    pub(crate) fn import(&self, device: &wgpu::Device) -> Option<Preview> {
-        Preview::import(device, &self.0, None)
+    pub(crate) fn import(&self, importer: &mut Importer, device: &wgpu::Device) -> Option<Preview> {
+        Preview::import(importer, device, &self.0, None)
     }
 }
 
@@ -175,6 +194,7 @@ pub(crate) struct Canvas {
     surface: wgpu::Surface<'static>,
     _layer: Retained<CAMetalLayer>,
     pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
     config: wgpu::SurfaceConfiguration,
 }
 
@@ -232,6 +252,7 @@ impl Canvas {
         Some(Self {
             surface,
             _layer: layer,
+            layout: pipeline.get_bind_group_layout(0),
             pipeline,
             config,
         })
@@ -256,7 +277,6 @@ impl Canvas {
         let target = image.texture.create_view(&Default::default());
         let mut encoder = state.device.create_command_encoder(&Default::default());
         let mut submitted = Vec::with_capacity(ids.len());
-        let layout = self.pipeline.get_bind_group_layout(0);
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Vardis dock strip"),
@@ -280,7 +300,7 @@ impl Canvas {
                 };
                 let group = state.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("Full client"),
-                    layout: &layout,
+                    layout: &self.layout,
                     entries: &[wgpu::BindGroupEntry {
                         binding: 0,
                         resource: wgpu::BindingResource::TextureView(&frame.view),

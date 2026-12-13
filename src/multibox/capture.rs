@@ -437,21 +437,16 @@ impl Captures {
     /// Call once per preview frame, only while live previews are enabled.
     /// The predicate receives a bare pilot name. Metadata includes disabled
     /// pilots so their text-only tiles remain available.
-    pub fn poll(
-        &mut self,
-        fps: u32,
-        width: u32,
-        enabled: impl Fn(&str) -> bool,
-    ) -> (TccStatus, Vec<WindowInfo>) {
+    pub fn poll(&mut self, fps: u32, width: u32, enabled: impl Fn(&str) -> bool) -> TccStatus {
         let status = preflight();
         if status != TccStatus::Granted {
             *self = Self::default();
-            return (status, Vec::new());
+            return status;
         }
         // Respect an explicit "Stop Sharing" even if preflight stays granted.
         // Re-enabling the strip creates a new Captures instance.
         if self.failed == Some(TccStatus::ScreenRecordingDenied) {
-            return (TccStatus::ScreenRecordingDenied, Vec::new());
+            return TccStatus::ScreenRecordingDenied;
         }
         if let Err(status) = self.refresh(fps, width, enabled) {
             if self.failed != Some(status) {
@@ -460,10 +455,13 @@ impl Captures {
             self.clients.clear();
             self.streams.clear();
             self.failed = Some(status);
-            return (status, Vec::new());
+            return status;
         }
-        let windows = self.clients.iter().map(|c| c.info.clone()).collect();
-        (self.failed.unwrap_or(TccStatus::Granted), windows)
+        self.failed.unwrap_or(TccStatus::Granted)
+    }
+
+    pub fn windows(&self) -> impl Iterator<Item = &WindowInfo> {
+        self.clients.iter().map(|c| &c.info)
     }
 
     fn refresh(

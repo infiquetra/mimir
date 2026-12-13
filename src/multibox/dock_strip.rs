@@ -65,7 +65,7 @@ struct Settings {
     pilots: BTreeMap<String, PilotSettings>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DockStrip {
     pub visible: bool,
     pub status: TccStatus,
@@ -104,7 +104,9 @@ impl DockStrip {
     #[cfg(target_os = "macos")]
     pub(super) fn receive_clients(&mut self, native: &Self) {
         self.status = native.status;
-        self.pilots.clone_from(&native.pilots);
+        if self.pilots != native.pilots {
+            self.pilots.clone_from(&native.pilots);
+        }
     }
 
     pub fn pilots(&self) -> &[PilotTile] {
@@ -284,6 +286,9 @@ impl DockStrip {
     }
 
     pub fn alert_for(&self, pilot: &str, now: DateTime<Utc>) -> Option<PilotAlert> {
+        if self.alerts.is_empty() {
+            return None;
+        }
         let &(alert, received) = self.alerts.get(&pilot_key(pilot))?;
         let duration = match alert {
             PilotAlert::Combat => COMBAT_DURATION,

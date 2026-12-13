@@ -16,8 +16,8 @@ use super::{
     capture::{self, Captures},
     dock_strip::{DockStrip, MultiboxLayoutMode},
     panel::{Client, Desktop, Group, StripWindow},
-    sck_metal::{frame_rate, Fixture, Leases, Preview},
-    TccStatus,
+    sck_metal::{frame_rate, Fixture, Importer, Leases, Preview},
+    TccStatus, WindowInfo,
 };
 use crate::app::state::AppState;
 use crate::hud::macos_panel::monitors;
@@ -127,8 +127,14 @@ impl Deck {
                     panel.sync_controls(dock);
                 }
                 if fps == session.dock.fps {
-                    session.dock.clone_from(dock);
-                    session.linked.clone_from(&state.characters);
+                    if session.dock != *dock {
+                        session.dock.clone_from(dock);
+                        session.engine.relayout = true;
+                    }
+                    if session.linked != state.characters {
+                        session.linked.clone_from(&state.characters);
+                        session.engine.relayout = true;
+                    }
                     return;
                 }
             }
@@ -172,12 +178,16 @@ impl Deck {
 #[derive(Default)]
 struct Engine {
     captures: Captures,
+    importer: Option<Importer>,
     fixtures: HashMap<u32, Fixture>,
     frames: Leases<Preview>,
     panels: Vec<StripWindow>,
     sources: Vec<Client>,
+    windows: Vec<WindowInfo>,
+    relayout: bool,
     width: u32,
     updates: u64,
+    first_present: Option<Instant>,
 }
 
 impl Engine {
@@ -190,15 +200,23 @@ impl Engine {
     ) -> Option<()> {
         let mtm = MainThreadMarker::new()?;
         let now = chrono::Utc::now();
+        let mut relayout = std::mem::take(&mut self.relayout) || self.width != dock.width;
         if !demo {
-            let (status, windows) = self.captures.poll(dock.fps, dock.width, |name| {
+            let status = self.captures.poll(dock.fps, dock.width, |name| {
                 dock.pilot_settings(name).enabled
             });
-            dock.status = status;
-            if status == TccStatus::Granted {
-                dock.update_windows(&windows, linked);
-            } else {
-                dock.text_only(linked);
+            // Permissions and liveness are still checked every frame. Only
+            // re-sort the pilot list when a window or its preferences change.
+            relayout |= status != dock.status || !self.captures.windows().eq(&self.windows);
+            if relayout {
+                dock.status = status;
+                self.windows.clear();
+                self.windows.extend(self.captures.windows().cloned());
+                if status == TccStatus::Granted {
+                    dock.update_windows(&self.windows, linked);
+                } else {
+                    dock.text_only(linked);
+                }
             }
         }
         self.frames.authorize(dock.status, demo);
@@ -206,48 +224,56 @@ impl Engine {
             (demo, dock.status),
             (true, TccStatus::Demo) | (false, TccStatus::Granted)
         );
-        let mut clients = Vec::new();
-        for (i, pilot) in dock.pilots().iter().enumerate() {
-            if !dock.pilot_settings(&pilot.name).enabled {
-                continue;
+        if relayout {
+            let mut clients = Vec::with_capacity(dock.pilots().len());
+            for (i, pilot) in dock.pilots().iter().enumerate() {
+                if !dock.pilot_settings(&pilot.name).enabled {
+                    continue;
+                }
+                let badge = if demo {
+                    " · Demo"
+                } else if !video {
+                    " · Text only"
+                } else if pilot.character.is_none() {
+                    " · Unlinked"
+                } else {
+                    ""
+                };
+                clients.push(Client {
+                    name: pilot.name.clone(),
+                    id: if demo { i as u32 + 1 } else { pilot.window_id },
+                    pid: pilot.pid,
+                    badge,
+                });
             }
-            let badge = if demo {
-                " · Demo"
-            } else if !video {
-                " · Text only"
-            } else if pilot.character.is_none() {
-                " · Unlinked"
-            } else {
-                ""
-            };
-            clients.push(Client {
-                name: pilot.name.clone(),
-                id: if demo { i as u32 + 1 } else { pilot.window_id },
-                pid: pilot.pid,
-                badge,
-            });
+            let reset = self.width != dock.width || self.sources != clients;
+            if reset {
+                // A PID or window number can be reused. Include the name and
+                // both identities before reusing a lease after discovery.
+                self.frames.retain(|id| {
+                    self.width == dock.width
+                        && clients
+                            .iter()
+                            .any(|c| c.id == id && self.sources.contains(c))
+                });
+                self.fixtures.clear();
+                self.width = dock.width;
+                self.sources = clients;
+            }
         }
-        let reset = self.width != dock.width || self.sources != clients;
-        if reset {
-            // A PID or window number can be reused. Include the name and
-            // both identities before reusing a lease after discovery.
-            self.frames.retain(|id| {
-                self.width == dock.width
-                    && clients
-                        .iter()
-                        .any(|c| c.id == id && self.sources.contains(c))
-            });
-            self.fixtures.clear();
-            self.width = dock.width;
-            self.sources = clients;
+        if self.sources.is_empty() {
+            self.panels.clear();
+            return Some(());
         }
-        let mut dirty = reset;
+        let mut dirty = relayout;
         if video {
+            let importer = self.importer.get_or_insert_with(Importer::new);
             for client in &self.sources {
                 let preview = if demo {
                     let slot = self.fixtures.entry(client.id);
                     let fixture = match slot {
                         std::collections::hash_map::Entry::Vacant(v) => v.insert(Fixture::new(
+                            importer,
                             &render.device,
                             dock.width,
                             client.id as usize - 1,
@@ -255,7 +281,7 @@ impl Engine {
                         )?),
                         std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
                     };
-                    fixture.import(&render.device)?
+                    fixture.import(importer, &render.device)?
                 } else {
                     let Some(sample) = self.captures.take_frame(client.pid) else {
                         continue;
@@ -263,6 +289,7 @@ impl Engine {
                     let frame = Arc::new(sample);
                     let owner = frame.clone();
                     Preview::import(
+                        importer,
                         &render.device,
                         frame.surface(),
                         Some(Box::new(move || drop(owner))),
@@ -271,11 +298,6 @@ impl Engine {
                 self.frames.publish(client.id, preview);
                 dirty = true;
             }
-        }
-        let groups = groups(dock, &self.sources, video);
-        if groups.is_empty() {
-            self.panels.clear();
-            return Some(());
         }
         let (top, areas) = monitors(mtm)?;
         let active = if demo { None } else { active_pid() };
@@ -291,29 +313,35 @@ impl Engine {
             now,
         };
         let mut presented = true;
-        self.panels.truncate(groups.len());
-        for (index, group) in groups.into_iter().enumerate() {
-            let rebuild = !self.panels.get(index).is_some_and(|p| p.matches(&group));
-            if rebuild {
-                let new = StripWindow::create(&desktop, dock, group, index)?;
-                if index == self.panels.len() {
-                    self.panels.push(new);
-                } else {
-                    self.panels[index] = new;
+        if relayout {
+            let groups = groups(dock, &self.sources, video);
+            self.panels.truncate(groups.len());
+            for (index, group) in groups.into_iter().enumerate() {
+                let rebuild = !self.panels.get(index).is_some_and(|p| p.matches(&group));
+                if rebuild {
+                    let new = StripWindow::create(&desktop, dock, group, index)?;
+                    if index == self.panels.len() {
+                        self.panels.push(new);
+                    } else {
+                        self.panels[index] = new;
+                    }
                 }
             }
-            presented &=
-                self.panels[index].update(&desktop, dock, &self.frames, dirty || rebuild)?;
+        }
+        for panel in &mut self.panels {
+            presented &= panel.update(&desktop, dock, &self.frames, dirty)?;
         }
         if demo && presented {
             self.updates += 1;
+            let started = self.first_present.get_or_insert_with(Instant::now);
             if self.updates == 1 || self.updates.is_multiple_of(u64::from(dock.fps.max(1))) {
                 tracing::debug!(
-                    "[DEMO] multibox IOSurface submissions frames={} clients={} width={} panels={}",
+                    "[DEMO] multibox IOSurface submissions frames={} clients={} width={} panels={} elapsed_us={}",
                     self.updates,
                     self.sources.len(),
                     dock.width,
-                    self.panels.len()
+                    self.panels.len(),
+                    started.elapsed().as_micros()
                 );
             }
         }

@@ -31,6 +31,14 @@
 
 ## 2026-12-12
 
+### Separate Metal validation from the preview processor budget (#709)
+
+**Evidence.** The guest measured 5.658% of one core at `5ea6a98` with `MTL_DEBUG_LAYER=1`. The guest runner in `scripts/qa/utm-smoke.sh` now launches the same signed executable twice under one lock.
+
+**Mechanism.** The first process must confirm Metal validation in its log. The second starts with the environment variable unset and rejects a validation banner. Both exercise resize, reopening, fullscreen controls and four simultaneous surface imports, and report process time against wall time. Only the second process enforces the release budget. Timestamped submission counts distinguish a lower processor reading from a slower preview.
+
+**Generalizable rule.** Verify graphics correctness and production performance in separate processes, and record the delivered workload in both.
+
 ### Measure the preview independently of the minimized dock (#709)
 
 **Evidence.** `src/multibox/native.rs`, `scripts/qa/vardis-hud-smoke.swift` and the initial guest run at `2ce7d27`. With the dock minimized, two consecutive groups of 15 submitted frames were separated by 1.90 seconds.
@@ -41,7 +49,7 @@
 
 ### Retain the producer sample through the last submitted draw (#709)
 
-**Evidence.** `src/multibox/sck_metal/metal.rs:68`, `src/multibox/sck_metal/metal.rs:240` and `multibox_eula_lease_survives_resize_and_exit_until_submission_retires`.
+**Evidence.** `src/multibox/sck_metal/metal.rs:85`, `src/multibox/sck_metal/metal.rs:261` and `multibox_eula_lease_survives_resize_and_exit_until_submission_retires`.
 
 **Mechanism.** A resize can replace both preview slots before the graphics queue finishes reading an old frame. Each submitted draw holds its own reference until completion. The imported texture also retains the ScreenCaptureKit sample through its destruction callback. The two display slots can then rotate independently. Demo color bars use the same import path with private, prefilled surfaces.
 

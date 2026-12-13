@@ -44,7 +44,7 @@ impl<T> Leases<T> {
 #[cfg(target_os = "macos")]
 mod metal;
 #[cfg(target_os = "macos")]
-pub(super) use metal::{Canvas, Fixture, Preview};
+pub(super) use metal::{Canvas, Fixture, Importer, Preview};
 
 #[cfg(test)]
 mod tests {

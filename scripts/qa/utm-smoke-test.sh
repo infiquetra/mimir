@@ -122,6 +122,8 @@ grep -q 'fullscreen dummy window' "$fixture/last-run.log" || fail "missing HUD c
 expect_exit 2 "$smoke" --hud-pill --multibox-strip --host macos-test-03 --dry-run
 expect_exit 0 "$smoke" --multibox-strip --host macos-test-03 --dry-run
 grep -q 'four IOSurface previews' "$fixture/last-run.log" || fail "missing multibox check"
+grep -q 'MTL_DEBUG_LAYER=1' "$fixture/last-run.log" || fail "missing Metal validation pass"
+grep -q 'MTL_DEBUG_LAYER unset' "$fixture/last-run.log" || fail "missing separate CPU pass"
 for size in abc 1440x x900 100x100 3841x900 1440x2161 '1440x900; id' 99999x99999; do
     expect_exit 2 "$smoke" --window-size "$size" --dry-run
 done

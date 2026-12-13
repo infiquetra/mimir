@@ -6,7 +6,7 @@ import ApplicationServices
 var restoreDisplay: (() -> Void)?
 func fail(_ reason: String) -> Never {
     restoreDisplay?()
-    fputs("[HUD] \(reason)\n", stderr)
+    fputs("[Flight overlay] \(reason)\n", stderr)
     exit(1)
 }
 
@@ -19,7 +19,9 @@ guard ["macos-test-03", "macos-test-03.local"].contains(ProcessInfo.processInfo.
       vardis.executableURL?.lastPathComponent == "vardis",
       AXIsProcessTrusted() else { fail("expected the locked guest and a verified Vardis process") }
 
-let multibox = args.count == 3 && args[2] == "1"
+let mode = args.count == 3 ? args[2] : "hud"
+guard ["hud", "validation", "steady"].contains(mode) else { fail("unknown verification pass") }
+let multibox = mode != "hud"
 func settle(_ seconds: Double) {
     let end = Date().addingTimeInterval(seconds)
     guard let app = NSApp else {
@@ -204,20 +206,27 @@ func stripWindow() -> AXUIElement? {
     }
 }
 
-func batches() -> Int {
+// Only the application can count successful submissions. Use its
+// monotonic timestamps, not the polling interval or the number of log lines.
+func submissions() -> [(frames: Int, time: Double)] {
     let log = (try? String(contentsOfFile: "app.log", encoding: .utf8)) ?? ""
-    let rows = log.split(separator: "\n").filter {
-        $0.contains("[DEMO] multibox IOSurface submissions frames=") && $0.contains("clients=4 width=240 panels=1")
+    return log.split(separator: "\n").compactMap { row in
+        guard row.contains("[DEMO] multibox IOSurface submissions frames="),
+              row.contains("clients=4 width=240 panels=1 elapsed_us="),
+              let start = row.range(of: "frames=")?.upperBound,
+              let frames = Int(row[start...].prefix(while: { $0.isNumber })),
+              let end = row.range(of: "elapsed_us=")?.upperBound,
+              let micros = Double(row[end...].prefix(while: { $0.isNumber })) else { return nil }
+        return (frames, micros / 1_000_000)
     }
-    return rows.count
 }
 
 var labels = 0
 if multibox {
     choose("Toggle Multibox Strip")
-    waitFor("four previews") { panel() != nil && batches() > 0 }
+    waitFor("four previews") { panel() != nil && !submissions().isEmpty }
     resizeStrip(160)
-    capture("multibox-resized", width: 160)
+    capture("multibox-\(mode)-resized", width: 160)
     resizeStrip(320)
     resizeStrip(240)
     guard let strip = stripWindow(), labelCount(strip) >= 4 else { fail("missing pilot labels") }
@@ -226,9 +235,9 @@ if multibox {
         let log = (try? String(contentsOfFile: "app.log", encoding: .utf8)) ?? ""
         return panel() == nil && log.contains("[UI] multibox streams and panels closed")
     }
-    let previous = batches()
+    let previous = submissions().count
     choose("Toggle Multibox Strip")
-    waitFor("reopened preview streams") { panel() != nil && batches() > previous }
+    waitFor("reopened preview streams") { panel() != nil && submissions().count > previous }
     guard let reopened = stripWindow() else { fail("no reopened strip") }
     labels = labelCount(reopened)
     guard labels >= 4 else { fail("pilot labels disappeared") }
@@ -307,32 +316,55 @@ waitFor("native fullscreen Space") { entered && window.isOnActiveSpace && focuse
 settle(1)
 guard let overlay = panel(), overlay.id == original.id else { fail("lost panel in fullscreen") }
 if multibox {
-    capture("multibox-strip")
-    for n in 0..<4 {
-        let x = Int(overlay.bounds.minX) + n*240 + 120
-        guestInput(vardis, ["click", String(x), String(Int(overlay.bounds.midY))])
-        settle(0.2)
-        guard focused(), window.isKeyWindow, window.isOnActiveSpace, panel()?.id == original.id,
-              surface.clicks == 0, steals == 0 else { fail("preview click changed the target or passed through") }
+    var resignations = 0
+    let keyObserver = NotificationCenter.default.addObserver(
+        forName: NSWindow.didResignKeyNotification, object: window, queue: .main
+    ) { _ in resignations += 1 }
+    defer { NotificationCenter.default.removeObserver(keyObserver) }
+    capture("multibox-\(mode)-strip")
+    // The guest pointer driver requires its target to be frontmost. Use
+    // the verified panel's own native Accessibility buttons so the dummy
+    // remains frontmost, and require each action to change the panel set.
+    func strips() -> [AXUIElement] {
+        let all = attribute(target, "AXWindows") as? [AXUIElement] ?? []
+        return all.filter { attribute($0, "AXTitle") as? String == "Vardis Magnetic Dock Strip" }
     }
+    for (action, count) in [("Detach", 2), ("Snap", 1)] {
+        guard let item = strips().compactMap({ control(action, in: $0) }).first,
+              AXUIElementPerformAction(item, "AXPress" as CFString) == .success else {
+            fail("missing \(action) control")
+        }
+        waitFor(action) { strips().count == count && (count != 1 || panel() != nil) }
+        guard focused(), window.isKeyWindow, window.isOnActiveSpace, steals == 0 else {
+            fail("strip control took focus")
+        }
+    }
+    guard let snapped = panel() else { fail("no reassembled strip") }
     // Count only complete groups presented to the Metal surface. A group
     // summary is logged every 15 submissions at the default frame rate.
-    let initial = batches()
-    waitFor("steady four-client rendering") { batches() > initial }
-    let before = batches()
+    let initial = submissions().count
+    waitFor("steady four-client rendering") { submissions().count > initial }
+    guard let before = submissions().last, focused(), window.isKeyWindow, window.isOnActiveSpace,
+          attribute(root, "AXMinimized") as? Bool == true else { fail("unexpected start state") }
     let start = ProcessInfo.processInfo.systemUptime
     let cpuStart = cpuSeconds()
     settle(10.2)
     let used = cpuSeconds() - cpuStart
     let seconds = ProcessInfo.processInfo.systemUptime - start
     let percent = used * 100 / seconds
-    guard used >= 0, percent < 5 else { fail("four-stream CPU \(percent)%") }
-    let groups = (batches() - before) * 15
-    guard groups >= 150, groups <= 165,
+    print("\(mode) CPU=\(percent)% (\(used) processor seconds over \(seconds)s)")
+    guard used > 0, seconds >= 10, percent.isFinite else { fail("invalid CPU sample") }
+    if mode == "steady" && percent >= 5 { fail("four-stream steady-state CPU \(percent)%") }
+    guard let after = submissions().last, after.time > before.time else { fail("missing frame samples") }
+    let frames = after.frames - before.frames
+    let elapsed = after.time - before.time
+    let fps = Double(frames) / elapsed
+    print("\(mode) clients=4 submitted=\(frames) elapsed=\(elapsed)s fps=\(fps)")
+    guard frames >= 150, abs(fps - 15) < 0.25,
           attribute(root, "AXMinimized") as? Bool == true,
-          focused(), steals == 0, panel()?.id == original.id else { fail("frame count \(groups), focus or panel changed") }
-    print("four clients at 15 fps, batches=\(groups), CPU=\(percent)% (\(used) processor seconds over \(seconds)s)")
-    print("widths=240/160/320/240 close/reopen=true fullscreen=true labels=\(labels) clicks=4 steals=\(steals)")
+          focused(), window.isKeyWindow, window.isOnActiveSpace, steals == 0,
+          resignations == 0, panel()?.id == snapped.id else { fail("submission cadence, focus or panel changed") }
+    print("\(mode) widths=240/160/320/240 close/reopen=true fullscreen=true labels=\(labels) detach/snap=true steals=\(steals) keyResignations=\(resignations)")
 } else {
     capture("hud-flight")
     for n in 1...3 {
