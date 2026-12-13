@@ -26,6 +26,16 @@
 
 ## 2026-12-12
 
+### Claim a digest before requesting a system alert (#687)
+
+**Decision.** One immediate SQLite transaction reads the pilot subscriptions, checks current access, reconciles observations and records every due member in the in-app inbox. Only then may a worker request an immediate macOS alert. The worker checks the receipt, current permissions and fuel leases after the system settings callback. Snooze creates another attempt. Acknowledgement applies to the displayed revision.
+
+**Rationale.** A crash between a system request and a database write could otherwise repeat a notification after restart. With the inbox committed first, a crash can cost a banner while the reminder remains available in Vardis. No process needs to run after Vardis quits.
+
+**Rejected alternatives.** Future system timers could outlive a pilot's authorization. Automatic retry after a notification timeout could duplicate a request macOS already accepted. Calendar exports are explicit snapshots, so each write requires a current preview and uses a new private file. Pilot names require a separate choice for each surface.
+
+**Revisit when.** Reassess if the platform offers durable, queryable delivery receipts, or if the product adds a revocable calendar subscription.
+
 ### Freeze fitting inputs and advance both sides on the same clock (#711)
 
 **Decision.** Fittings and Combat What-If Replay take a local snapshot of the selected fit and active pilot data. Both use `fitting::duel_sim::solve` at a fixed distance. Up to five opponents focus fire while the pilot attacks in listed order. Every second, regeneration and charge injection precede capacitor costs, neutralizer pulses, repairs and simultaneous damage. Stop when either side breaks. Retain that sample through the end of the chart.

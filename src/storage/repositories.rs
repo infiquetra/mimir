@@ -159,7 +159,7 @@ fn character_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CharacterRow>
 const CHARACTER_COLS: &str = "character_id, name, corporation_id, alliance_id, is_active";
 
 pub fn upsert_character(conn: &rusqlite::Connection, row: &CharacterRow) -> AppResult<()> {
-    tracing::debug!("[CHAR] upsert_character character_id={}", row.character_id);
+    tracing::debug!("[CHAR] saving pilot");
     conn.execute(
         "INSERT INTO characters \
          (character_id, name, corporation_id, alliance_id, is_active, updated_at) \
@@ -226,7 +226,7 @@ pub fn active_character(conn: &rusqlite::Connection) -> AppResult<Option<Charact
 
 /// Make exactly one character active (the character-rail switch).
 pub fn set_active_character(conn: &rusqlite::Connection, character_id: i64) -> AppResult<()> {
-    tracing::info!("[CHAR] set_active_character character_id={}", character_id);
+    tracing::info!("[CHAR] updating pilot selection");
     let tx = conn.unchecked_transaction()?;
     tx.execute("UPDATE characters SET is_active = 0", [])?;
     let changed = tx.execute(
@@ -235,11 +235,34 @@ pub fn set_active_character(conn: &rusqlite::Connection, character_id: i64) -> A
     )?;
     tx.commit()?;
     if changed == 0 {
-        tracing::warn!(
-            "[CHAR] set_active_character matched no row character_id={}",
-            character_id
-        );
+        tracing::warn!("[CHAR] selection matched no pilot");
     }
+    Ok(())
+}
+
+pub(crate) fn deadline_ledger(
+    conn: &rusqlite::Connection,
+    owner: i64,
+) -> AppResult<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT ledger FROM deadline_digest WHERE character_id=?1",
+            [owner],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+pub(crate) fn save_deadline_ledger(
+    conn: &rusqlite::Connection,
+    owner: i64,
+    ledger: &str,
+) -> AppResult<()> {
+    conn.execute(
+        "INSERT INTO deadline_digest(character_id,ledger) VALUES (?1,?2)
+         ON CONFLICT(character_id) DO UPDATE SET ledger=excluded.ledger",
+        params![owner, ledger],
+    )?;
     Ok(())
 }
 
@@ -600,7 +623,7 @@ pub fn list_skill_queue(
     conn: &rusqlite::Connection,
     character_id: i64,
 ) -> AppResult<Vec<SkillQueueRow>> {
-    tracing::debug!("[SKILLS] list_skill_queue character_id={}", character_id);
+    tracing::debug!("[SKILLS] reading pilot queue");
     let mut stmt = conn.prepare(
         "SELECT character_id, queue_position, skill_id, finished_level, start_date, finish_date \
          FROM skill_queue WHERE character_id = ?1 ORDER BY queue_position",
@@ -1855,8 +1878,7 @@ pub fn get_corp_cache(
     capability: &str,
 ) -> AppResult<Option<CorpCacheRow>> {
     tracing::debug!(
-        "[CORP] get_corp_cache character_id={} generation={} capability={}",
-        character_id,
+        "[CORP] get_corp_cache generation={} capability={}",
         grant_generation,
         capability
     );
@@ -1977,8 +1999,7 @@ pub fn list_corp_revocations(
     grant_generation: i64,
 ) -> AppResult<Vec<String>> {
     tracing::debug!(
-        "[CORP] list_corp_revocations character_id={} generation={}",
-        character_id,
+        "[CORP] list_corp_revocations generation={}",
         grant_generation
     );
     let mut stmt = conn.prepare(

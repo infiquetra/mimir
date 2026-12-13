@@ -1190,6 +1190,7 @@ pub struct AppState {
     pub demo: bool,
     pub offline: bool,
     pub coverage: super::coverage::Coverage,
+    pub deadlines: super::deadlines::Digest,
     pub dashboard: LoadState<CharacterPublicInfo>,
     pub character_detail: LoadState<CharacterPublicInfo>,
     pub skills: LoadState<SkillsData>,
@@ -1799,17 +1800,14 @@ impl AppState {
             .iter()
             .any(|c| c.character_id == character_id)
         {
-            tracing::warn!(
-                "[CHAR] ignoring set_active for unknown character_id={}",
-                character_id
-            );
+            tracing::warn!("[CHAR] ignoring selection of unknown pilot");
             return;
         }
         let previous = self.active_character_id;
         if previous.is_none() {
             self.invalidate_gate_route();
         }
-        tracing::info!("[CHAR] set active character_id={}", character_id);
+        tracing::info!("[CHAR] selected active pilot");
         self.active_character_id = Some(character_id);
         if previous != Some(character_id) {
             self.basket.reset_pilot();
@@ -1855,20 +1853,12 @@ impl AppState {
                     character_id
                 );
                 self.wallet = LoadState::Loading;
-                tracing::debug!(
-                    "[CHAR] clearing character public info on character switch from={} to={}",
-                    previous_id,
-                    character_id
-                );
+                tracing::debug!("[CHAR] clearing public info on pilot switch");
                 self.character_detail = LoadState::Loading;
                 self.dashboard = LoadState::Loading;
                 // Same ownership argument as assets: detail sections are
                 // fetched tolerantly, so reset at the switch boundary.
-                tracing::debug!(
-                    "[CHAR] clearing character details on character switch from={} to={}",
-                    previous_id,
-                    character_id
-                );
+                tracing::debug!("[CHAR] clearing details on pilot switch");
                 self.character_details = LoadState::Loading;
                 // Same ownership argument: the skills bundle carries
                 // the previous character's trained levels, which gate
@@ -2075,6 +2065,7 @@ impl AppState {
     /// removed one was active. Persistence/token cleanup is the
     /// integrator's job via `delete_requested_id`.
     pub fn remove_character(&mut self, character_id: i64) {
+        self.deadlines.forget(character_id);
         if self.active_character_id == Some(character_id) {
             self.basket.reset_pilot();
         }
@@ -2086,7 +2077,7 @@ impl AppState {
                 reservation.claims.retain(|k, _| k.owner != character_id);
             }
         }
-        tracing::info!("[CHAR] remove character_id={}", character_id);
+        tracing::info!("[CHAR] removed pilot from roster");
         self.characters.retain(|c| c.character_id != character_id);
         self.fit_training = None;
         self.duel = None;
@@ -2335,10 +2326,7 @@ impl AppState {
             self.fittings_write_generation = self.fittings_write_generation.wrapping_add(1);
         }
         if self.confirm_delete_id == Some(character_id) {
-            tracing::debug!(
-                "[CHAR] clearing pending delete confirmation for removed character_id={}",
-                character_id
-            );
+            tracing::debug!("[CHAR] clearing delete confirmation for removed pilot");
             self.confirm_delete_id = None;
         }
         if self.stepup_requested.as_ref().map(|r| r.character_id) == Some(character_id) {
@@ -2505,6 +2493,7 @@ impl AppState {
     /// character-independent static reference data (`exploration`,
     /// `skill_catalogue_type_ids`).
     pub fn reset_for_mode_switch(&mut self) {
+        self.deadlines = Default::default();
         self.basket = Default::default();
         self.coverage = Default::default();
         self.clear_private_drafts();

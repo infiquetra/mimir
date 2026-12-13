@@ -494,6 +494,12 @@ pub fn show(
     hull_catalogues: Option<(&FittingTypes, &DogmaCatalogue)>,
 ) {
     ui.spacing_mut().item_spacing.y = 3.0;
+    if !state.deadlines.pilots.is_empty() || state.deadlines.open {
+        super::deadlines::toggle(ui, state);
+        if state.deadlines.open {
+            super::deadlines::show(ui, state);
+        }
+    }
     super::coverage::show(ui, state, false);
     if state.offline && !state.demo {
         widgets::mode_notice(ui, state.demo, state.offline);

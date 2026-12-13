@@ -31,6 +31,14 @@
 
 ## 2026-12-12
 
+### Quiet hours cross missing and repeated local hours (#687)
+
+**Evidence.** The isolated New York clock test in `src/app/deadlines/tests.rs:168` checks the spring gap and both instances of the autumn hour. The restart test at `src/app/deadlines/tests.rs:48` reopens SQLite with two simultaneous jobs already in the inbox.
+
+**Mechanism.** A local quiet period ending at 02:00 can have no such wall time on the spring transition. Walking forward over real minutes lets the first permitted instant land at 03:00. Both autumn 01:30 readings stay quiet until the same 02:00. The due check runs again on wake. A completed skill can have disappeared by then, so a recent dated completion stays eligible while a refused queue loses its pending receipts.
+
+**Generalizable rule.** Evaluate quiet hours in the user's clock, store instants in universal time and distinguish a completed observation from lost permission before waking a user.
+
 ### A depleted capacitor needs a finite recharge interval (#711)
 
 **Evidence.** The first release run of `duel_crossover_full_drain_recovers_and_large_charge_can_fire` left a 500 GJ capacitor at zero on the tick after a full drain. For a 100 second recharge time, the expected recovery is `500 × (1 − exp(−0.05))²` GJ.

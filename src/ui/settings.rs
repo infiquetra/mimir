@@ -298,6 +298,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
                     state.logout_requested_id = Some(active_id);
                 }
             }
+            super::deadlines::toggle(ui, state);
         });
         if state.auth == AuthState::Error {
             ui.colored_label(
@@ -310,6 +311,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
                 .color(super::theme::TEXT_SECONDARY),
         );
     });
+
+    if state.deadlines.open {
+        super::deadlines::show(ui, state);
+    }
 
     // --- Behavior ---
     super::widgets::card(ui, |ui| {

@@ -13,6 +13,12 @@ CREATE TABLE IF NOT EXISTS characters (
     is_active INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL DEFAULT ''
 );
+-- Per-pilot reminder subscriptions, calendar revisions and delivery receipts.
+-- Payloads contain no display names, notification bodies or export paths.
+CREATE TABLE IF NOT EXISTS deadline_digest (
+    character_id INTEGER PRIMARY KEY REFERENCES characters(character_id) ON DELETE CASCADE,
+    ledger TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS skill_queue (
     character_id INTEGER NOT NULL,
     queue_position INTEGER NOT NULL,
