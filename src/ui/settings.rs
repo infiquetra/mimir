@@ -538,6 +538,14 @@ fn show_telemetry_and_logs(ui: &mut egui::Ui, state: &mut AppState) {
             }
         });
         ui.add(egui::Slider::new(&mut hud.opacity, HUD_MIN_OPACITY..=1.0).text("Opacity"));
+        if let Some(width) = hud.layout_width() {
+            let tokens = super::tokens::TOKENS;
+            ui.add(
+                egui::Slider::new(width, tokens.hud_min_width..=tokens.hud_width * 2.0)
+                    .integer()
+                    .text("Pill width"),
+            );
+        }
         if !state.demo {
             ui.checkbox(
                 &mut hud.enable_layout_shortcut,

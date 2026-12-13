@@ -3,22 +3,27 @@
 use crate::hud::model::HudPresentation;
 use crate::ui::tokens::TOKENS;
 
+/// The native frame and the headless rendering must signal the same input mode.
+pub(crate) fn border(presentation: &HudPresentation) -> egui::Stroke {
+    let ink = if presentation.layout_mode {
+        TOKENS.brass_sight
+    } else {
+        TOKENS.stroke_hairline
+    };
+    egui::Stroke::new(TOKENS.hud_border_width, ink)
+}
+
 pub fn show(ui: &mut egui::Ui, presentation: &HudPresentation) -> egui::Response {
     let size = egui::vec2(
         ui.available_width().min(TOKENS.hud_width),
         ui.available_height().min(TOKENS.hud_height),
     );
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
-    let border = if presentation.layout_mode {
-        TOKENS.brass_sight
-    } else {
-        TOKENS.stroke_hairline
-    };
     ui.painter().rect(
         rect,
         TOKENS.hud_radius,
         TOKENS.bg_panel,
-        egui::Stroke::new(TOKENS.hud_border_width, border),
+        border(presentation),
         egui::StrokeKind::Inside,
     );
 

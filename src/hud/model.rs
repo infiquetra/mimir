@@ -27,10 +27,10 @@ mod tests {
     fn hud_pill_restores_unplugged_monitor_and_defaults_for_invalid_records() {
         let monitor = MonitorBounds::FALLBACK_PRIMARY;
         let mut hud = HudState::default();
-        let valid = r#"{"version":1,"x":-3200,"y":120,"width":420,"opacity":0.9,"preset":"session_timers"}"#;
+        let valid = r#"{"version":1,"x":-3200,"y":120,"width":420,"opacity":0.95,"preset":"session_timers"}"#;
         hud.restore_json(Some(valid), monitor);
         assert_eq!(hud.geometry(monitor).to_array(), [0.0, 120.0, 420.0, 56.0]);
-        assert_eq!(hud.opacity, 0.9);
+        assert_eq!(hud.opacity, 0.95);
         assert_eq!(hud.preset, HudPreset::SessionTimers);
         assert!(hud.persisted_json_for(true).is_none());
         let mut restored = HudState::default();
@@ -46,7 +46,7 @@ mod tests {
         for invalid in [
             "{",
             &valid.replace("\"version\":1", "\"version\":2"),
-            &valid.replace("0.9", "0.0"),
+            &valid.replace("0.95", "0.0"),
         ] {
             hud.toggle_layout_mode();
             hud.restore_json(Some(invalid), monitor);
@@ -99,6 +99,67 @@ mod tests {
             channel: None,
             speaker: None,
             body: body.into(),
+        }
+    }
+
+    #[test]
+    fn hud_pill_unresolved_identifiers_never_reach_any_strip() {
+        use crate::app::state::{CharacterDetailData, LoadState, SkillsData};
+        use crate::esi::models::{CharacterLocation, SkillQueueItem};
+        let mut state = AppState::new(true);
+        let now = state.now_utc();
+        let sde = Sde::default();
+        let id = 901_234_567;
+        let graph = UniverseGraph::from_parts(
+            vec![SystemNode {
+                system_id: id,
+                name: id.to_string(),
+                region_id: 1,
+                security: 0.0,
+                position_m: [0.0; 3],
+            }],
+            vec![],
+        );
+        state.character_details = LoadState::Ready(CharacterDetailData {
+            location: Ok(CharacterLocation {
+                solar_system_id: id,
+                ..Default::default()
+            }),
+            attributes: Ok(Default::default()),
+            implants: Ok(vec![]),
+            clones: Ok(Default::default()),
+            standings: Ok(vec![]),
+            ship: Ok(Default::default()),
+            online: Ok(Default::default()),
+        });
+        state.skills = LoadState::Ready(SkillsData {
+            queue: vec![SkillQueueItem {
+                skill_id: id,
+                finish_date: Some((now + TimeDelta::minutes(5)).to_rfc3339()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        for preset in HudPreset::ALL {
+            state.hud.preset = preset;
+            if preset == HudPreset::ClipboardToast {
+                state.show_hud_clipboard_toast(
+                    &ClipboardKind::ShipDna {
+                        ship: id.to_string(),
+                    },
+                    now,
+                );
+            }
+            let card = state.hud_presentation(now, &sde, Some(&graph));
+            match preset {
+                HudPreset::IntelProximity => assert!(card.title.contains("Unknown system")),
+                HudPreset::SessionTimers => assert!(card.detail.contains("Unknown Skill")),
+                HudPreset::ClipboardToast => assert_eq!(card.detail, "Unknown ship"),
+            }
+            for field in [card.title, card.detail] {
+                assert!(!field.is_empty());
+                assert!(!field.contains(&id.to_string()));
+            }
         }
     }
 
@@ -175,8 +236,8 @@ const GEOMETRY_VERSION: u8 = 1;
 const TOAST_LIFETIME: TimeDelta = TimeDelta::seconds(8);
 const COMBAT_WINDOW_SECONDS: i64 = 10;
 const MINING_WINDOW_SECONDS: i64 = 120;
-/// Keep the drag surface and its layout border visible at every supported opacity.
-pub const HUD_MIN_OPACITY: f32 = 0.85;
+/// Preserve readable muted text over mixed dark and bright backdrops.
+pub const HUD_MIN_OPACITY: f32 = 0.95;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -309,6 +370,15 @@ impl HudState {
 
     pub fn saved_position(&self) -> Option<(f32, f32)> {
         self.geometry.map(|geometry| (geometry.x, geometry.y))
+    }
+
+    /// Only allow resizing after the native display has supplied real bounds.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn layout_width(&mut self) -> Option<&mut f32> {
+        self.geometry
+            .as_mut()
+            .filter(|_| self.layout_mode)
+            .map(|g| &mut g.width)
     }
 
     pub fn restore_json_on_monitors(&mut self, json: Option<&str>, monitors: &[MonitorBounds]) {

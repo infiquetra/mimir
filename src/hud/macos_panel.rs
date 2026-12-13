@@ -179,16 +179,9 @@ impl Panel {
         let passthrough = hud.ignores_mouse_events();
         if self.last.as_ref() != Some(&data) {
             self.window.setIgnoresMouseEvents(passthrough);
-            self.border.setBorderColor(&color(if data.layout_mode {
-                TOKENS.brass_sight
-            } else {
-                TOKENS.stroke_hairline
-            }));
-            self.border.setBorderWidth(if data.layout_mode {
-                TOKENS.hud_border_width.into()
-            } else {
-                1.0
-            });
+            let border = crate::ui::hud_pill::border(&data);
+            self.border.setBorderColor(&color(border.color));
+            self.border.setBorderWidth(border.width.into());
             self.title.setTextColor(Some(&color(data.accent)));
             self.title.setStringValue(&NSString::from_str(&data.title));
             self.detail

@@ -467,6 +467,28 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     #[test]
+    fn hud_pill_contrast_survives_dark_text_backdrop_and_bright_panel_backdrop() {
+        let alpha = crate::hud::model::HUD_MIN_OPACITY;
+        let composite = |color: Color32, behind: f32| {
+            let [r, g, b, _] = color
+                .to_array()
+                .map(|v| (f32::from(v) * alpha + behind * (1.0 - alpha)).round() as u8);
+            Color32::from_rgb(r, g, b)
+        };
+        let background = composite(TOKENS.bg_panel, 255.0);
+        for ink in [
+            TOKENS.text_muted,
+            TOKENS.text_primary,
+            TOKENS.cyan_telemetry,
+            TOKENS.warning,
+            TOKENS.brass_sight,
+        ] {
+            let ratio = contrast_ratio(composite(ink, 0.0), background);
+            assert!(ratio >= 4.5, "HUD contrast {ratio:.2} below 4.5");
+        }
+    }
+
+    #[test]
     fn wcag_aa_contrast_for_body_text_on_surfaces() {
         // Acceptance: >= 4.5:1 for primary and muted
         // (informational secondary) text against panel,

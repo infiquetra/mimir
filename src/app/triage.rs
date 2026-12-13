@@ -185,6 +185,23 @@ mod tests {
     }
 
     #[test]
+    fn hud_pill_repeated_passive_clipboard_samples_do_not_extend_the_card() {
+        let mut state = AppState::new(false);
+        let resolver = NameResolver::new();
+        let types = FittingTypes::shared_bundled().unwrap();
+        let read = || Some("ABC-123\tCosmic Signature".to_string());
+        state.clipboard_opt_in = true;
+        state.triage_clipboard(TriggerSource::PassivePoll, &resolver, &types, read);
+        let now = state.now_utc();
+        let deadline = state.hud.active_toast_deadline(now).expect("new card");
+        state.hud.expire_clipboard_toast(deadline);
+        state.triage_clipboard(TriggerSource::PassivePoll, &resolver, &types, read);
+        assert!(state.hud.active_toast_deadline(state.now_utc()).is_none());
+        state.triage_clipboard(TriggerSource::OnDemandHotkey, &resolver, &types, read);
+        assert!(state.hud.active_toast_deadline(state.now_utc()).is_some());
+    }
+
+    #[test]
     fn shopping_interchange_read_policy_and_probe_import_are_enforced_in_app() {
         let mut state = AppState::new(true);
         let reads = Cell::new(0);
