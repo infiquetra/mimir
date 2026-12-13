@@ -494,6 +494,7 @@ pub fn show(
     hull_catalogues: Option<(&FittingTypes, &DogmaCatalogue)>,
 ) {
     ui.spacing_mut().item_spacing.y = 3.0;
+    super::coverage::show(ui, state, false);
     if state.offline && !state.demo {
         widgets::mode_notice(ui, state.demo, state.offline);
     }

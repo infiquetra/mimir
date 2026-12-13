@@ -12,6 +12,7 @@ mod campaigns;
 mod card_653;
 mod combat_aar;
 mod corporation;
+mod coverage;
 mod demo_startup;
 mod depth_validation;
 mod exploration;

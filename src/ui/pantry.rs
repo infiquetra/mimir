@@ -692,6 +692,14 @@ pub fn show(
 ) {
     ui.heading("Pantry");
     widgets::mode_notice(ui, state.demo, state.offline);
+    super::coverage::show(ui, state, true);
+    let exact = state.assets_exact();
+    if !exact && !state.characters.is_empty() {
+        ui.colored_label(
+            crate::ui::tokens::TOKENS.warning,
+            "Known stock subtotal · Check each pilot before planning purchases.",
+        );
+    }
     cache.prune(state);
     if !state.characters.is_empty()
         && state
@@ -700,9 +708,11 @@ pub fn show(
             .is_some_and(|snapshot| !snapshot.items.is_empty())
     {
         ensure_pantry_cache(state, resolver);
-        readiness_panel(ui, state, resolver);
+        ui.add_enabled_ui(exact, |ui| readiness_panel(ui, state, resolver));
     }
-    advisor_panel(ui, state);
+    ui.add_enabled_ui(exact || state.characters.is_empty(), |ui| {
+        advisor_panel(ui, state)
+    });
     if state.characters.is_empty() {
         widgets::no_character_panel(ui);
         return;

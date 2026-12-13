@@ -217,11 +217,7 @@ pub struct StepUpRequest {
 
 impl StepUpRequest {
     pub fn new(character_id: i64, scopes: &[&str]) -> Self {
-        tracing::debug!(
-            "[AUTH] step-up request created character_id={} scopes={}",
-            character_id,
-            scopes.join(" ")
-        );
+        tracing::debug!(count = scopes.len(), "[AUTH] step-up request created");
         Self {
             character_id,
             scopes: scopes.iter().map(|s| s.to_string()).collect(),
@@ -1192,6 +1188,7 @@ pub struct AppState {
     pub auth: AuthState,
     pub demo: bool,
     pub offline: bool,
+    pub coverage: super::coverage::Coverage,
     pub dashboard: LoadState<CharacterPublicInfo>,
     pub character_detail: LoadState<CharacterPublicInfo>,
     pub skills: LoadState<SkillsData>,
@@ -1802,6 +1799,7 @@ impl AppState {
         tracing::info!("[CHAR] set active character_id={}", character_id);
         self.active_character_id = Some(character_id);
         if previous != Some(character_id) {
+            self.coverage.cancel();
             self.clear_private_drafts();
             self.hud.clear_pilot_payload(self.hud_log_event_count());
             self.active_character_generation = self.active_character_generation.wrapping_add(1);
@@ -2060,6 +2058,7 @@ impl AppState {
     /// removed one was active. Persistence/token cleanup is the
     /// integrator's job via `delete_requested_id`.
     pub fn remove_character(&mut self, character_id: i64) {
+        self.coverage.forget(character_id);
         self.clear_private_drafts();
         tracing::info!("[CHAR] remove character_id={}", character_id);
         self.characters.retain(|c| c.character_id != character_id);
@@ -2437,6 +2436,7 @@ impl AppState {
     /// character-independent static reference data (`exploration`,
     /// `skill_catalogue_type_ids`).
     pub fn reset_for_mode_switch(&mut self) {
+        self.coverage = Default::default();
         self.clear_private_drafts();
         tracing::debug!("[DEMO] reset_for_mode_switch");
         self.fit_training = None;

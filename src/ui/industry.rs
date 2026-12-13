@@ -1059,6 +1059,9 @@ fn show_reaction_calculator(
 /// loaded. Types without loaded orders stay absent downstream,
 /// which the valuation reads as Market Quote Needed.
 fn sankey_order_books(state: &AppState) -> OrderBooks {
+    if !state.selected_book_current() {
+        return OrderBooks::default();
+    }
     let Some(bundle) = state.market.as_ready() else {
         return OrderBooks::default();
     };
@@ -1071,6 +1074,9 @@ fn sankey_order_books(state: &AppState) -> OrderBooks {
 /// Cross-character available-stock totals, or `None` when no
 /// Pantry snapshot is loaded (rings then render unknown).
 fn sankey_pantry_totals(state: &AppState) -> Option<BTreeMap<i64, i64>> {
+    if !state.assets_exact() {
+        return None;
+    }
     state
         .pantry
         .as_ready()
@@ -1235,6 +1241,9 @@ fn put_flow_cache(ctx: &egui::Context, id: egui::Id, cache: IndustryFlowCache) {
 /// Market snapshot identity for the books memo: the Market
 /// selection plus the loaded orders' content fingerprint.
 fn sankey_books_key(state: &AppState) -> Option<(i64, i64, u64)> {
+    if !state.selected_book_current() {
+        return None;
+    }
     let bundle = state.market.as_ready()?;
     let data = bundle.public_orders.as_ref().ok()?;
     Some((
@@ -1326,7 +1335,11 @@ fn show_sankey_flow(
     if books_rebuilt {
         tracing::debug!("[INDUSTRY] sankey order books rebuilt for market snapshot");
     }
-    let pantry_key = state.pantry.as_ready().map(|snapshot| snapshot.fingerprint);
+    let pantry_key = state
+        .pantry
+        .as_ready()
+        .filter(|_| state.assets_exact())
+        .map(|snapshot| snapshot.fingerprint);
     let (_pantry, pantry_rebuilt) = cache
         .pantry
         .ensure(pantry_key, || sankey_pantry_totals(state));
@@ -1680,6 +1693,7 @@ pub fn show(
     fitting_types: Option<&FittingTypes>,
 ) {
     widgets::mode_notice(ui, state.demo, state.offline);
+    super::coverage::show(ui, state, false);
     show_production_chain_calculator(ui, state, resolver, industry_data, fitting_types);
 
     let calculators = |ui: &mut egui::Ui, state: &mut AppState| {

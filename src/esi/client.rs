@@ -704,14 +704,14 @@ impl EsiClient {
         character_id: i64,
         body: &B,
     ) -> AppResult<T> {
-        tracing::debug!("[ESI] POST {} character_id={}", path, character_id);
+        tracing::debug!("[ESI] authenticated POST");
         let token = self.valid_access_token(character_id).await?;
         let request = self
             .http
             .post(self.build_url(path))
             .bearer_auth(token.as_str())
             .json(body);
-        let (value, _meta) = self.send(request, path).await?;
+        let (value, _meta) = self.send(request, "POST").await?;
         Ok(value)
     }
 

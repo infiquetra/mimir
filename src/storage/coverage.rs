@@ -18,6 +18,15 @@ pub enum Source {
 }
 
 impl Source {
+    pub fn scope(self) -> Option<&'static str> {
+        match self {
+            Self::Skills => Some("esi-skills.read_skills.v1"),
+            Self::Assets => Some("esi-assets.read_assets.v1"),
+            Self::Jobs => Some("esi-industry.read_character_jobs.v1"),
+            Self::Market { .. } => None,
+        }
+    }
+
     fn key(self) -> (&'static str, i64, i64) {
         match self {
             Self::Skills => ("skills", 0, 0),
@@ -246,6 +255,31 @@ pub fn clear(db: &Connection, owner: i64) -> AppResult<()> {
     clear_legacy_snapshot(&tx, owner, Source::Skills)?;
     tx.commit()?;
     tracing::debug!("[ESI] cleared decision coverage");
+    Ok(())
+}
+
+/// A removed grant invalidates its evidence even if the user re-grants it
+/// before the next screen is painted. Share the token metadata transaction.
+pub(super) fn purge_lost_scopes(
+    tx: &Transaction<'_>,
+    owner: i64,
+    previous: &str,
+    current: &str,
+) -> AppResult<()> {
+    for source in [Source::Skills, Source::Assets, Source::Jobs] {
+        let Some(scope) = source.scope() else {
+            continue;
+        };
+        if previous.split_whitespace().any(|s| s == scope)
+            && !current.split_whitespace().any(|s| s == scope)
+        {
+            tx.execute(
+                "DELETE FROM decision_coverage WHERE character_id=?1 AND source=?2",
+                params![owner, source.key().0],
+            )?;
+            clear_legacy_snapshot(tx, owner, source)?;
+        }
+    }
     Ok(())
 }
 

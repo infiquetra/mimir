@@ -156,4 +156,4 @@ async fn paged<T: DeserializeOwned>(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

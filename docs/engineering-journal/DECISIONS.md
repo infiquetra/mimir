@@ -26,6 +26,21 @@
 
 ## 2026-12-12
 
+### Separate a source's last attempt from its last complete observation (#681)
+
+**Decision.** Keep the character, source and market selection together. A complete
+read commits its rows and observation time together. A failed page records progress
+while retaining the authorized snapshot. Permission loss purges private rows.
+Only an explicit action can request a new grant.
+
+**Rationale.** A single refresh timestamp would let a successful wallet request
+make incomplete inventory look current. Replacing inventory on each page would
+turn interrupted downloads into believable shortages. Check both request identity
+and grant generation before writing and before showing a result.
+
+**Revisit when** EVE supplies a snapshot identifier shared by all pages or a
+separate process starts writing the same local cache.
+
 ### Give the tactical heads-up display its own AppKit panel (#708)
 
 **Decision.** Vardis creates a nonactivating `NSPanel` on the main thread. Native text fields and the headless egui view share one two-row presentation and the same design tokens. The panel starts hidden. Layout mode and the optional Control + Option + H shortcut last only for the session. The existing hotkey registry owns both clipboard and layout actions.

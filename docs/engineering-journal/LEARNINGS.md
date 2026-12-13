@@ -31,6 +31,19 @@
 
 ## 2026-12-12
 
+### Distinguish an empty hangar from an interrupted inventory read (#681)
+
+**Evidence.** The three-pilot test in `src/app/shell/coverage/tests.rs` checks
+the dated subtotal after a failed final page, then reopens SQLite offline.
+`src/esi/endpoints/coverage/tests.rs` checks conditional reads of both pages.
+
+**Mechanism.** Each page can have its own validator and expiry. Reusing a cached
+page is safe only for the matching credential and request. The earliest expiry
+limits the entire observation. A fresh first page alone cannot date a stock total.
+
+**Generalizable rule.** Validate the full input set before enabling an action that
+depends on complete coverage.
+
 ### Check the panel over the desktop and the input target below it (#708)
 
 **Evidence.** At 85% opacity the mixed-background contrast test in `src/ui/tokens.rs` measured 2.95 to 1 for muted text. At 95% every tested ink passes 4.5 to 1. In `scripts/qa/utm-smoke.sh --hud-pill`, the guest test window counted a right click and three fullscreen left clicks. The native panel stayed at status level through the Space change.

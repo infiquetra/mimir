@@ -4,6 +4,7 @@ pub mod canvases;
 pub mod characters;
 pub mod combat_aar;
 pub mod corporation;
+pub mod coverage;
 pub mod dashboard;
 pub mod exploration;
 pub mod fit_training;

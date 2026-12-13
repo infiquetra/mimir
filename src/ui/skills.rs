@@ -411,6 +411,7 @@ fn open_edit_editor(state: &mut AppState, character_id: i64, plan: &SkillPlan) {
 }
 
 pub fn show(ui: &mut egui::Ui, state: &mut AppState, sde: &Sde, cache: &mut PortraitImageCache) {
+    super::coverage::show(ui, state, false);
     ui.heading("Skills");
     widgets::mode_notice(ui, state.demo, state.offline);
     cache.prune(state);

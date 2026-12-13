@@ -9,12 +9,20 @@ use crate::storage::coverage::{Record, Source, Status};
 
 /// Render evidence already in state. Only an explicit action requests recovery.
 pub fn show(ui: &mut egui::Ui, state: &mut AppState, assets_only: bool) {
+    panel(ui, state, assets_only.then_some(Source::Assets));
+}
+
+pub(super) fn show_training(ui: &mut egui::Ui, state: &mut AppState) {
+    panel(ui, state, Some(Source::Skills));
+}
+
+fn panel(ui: &mut egui::Ui, state: &mut AppState, linked: Option<Source>) {
     if state.demo && state.coverage.records.is_empty() {
         return;
     }
     let now = state.now_utc().timestamp();
 
-    let pilots = if assets_only {
+    let pilots = if linked.is_some() {
         state.characters.as_slice()
     } else {
         state
@@ -35,8 +43,8 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, assets_only: bool) {
         Some(Source::Jobs),
         market,
     ];
-    let pantry_sources = [Some(Source::Assets)];
-    let sources = if assets_only {
+    let pantry_sources = [linked];
+    let sources = if linked.is_some() {
         pantry_sources.as_slice()
     } else {
         dashboard_sources.as_slice()
@@ -45,13 +53,14 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, assets_only: bool) {
     let mut total = 0;
     for pilot in pilots {
         for source in sources.iter().flatten().copied() {
-            let status = state.coverage_status(pilot.character_id, source);
-            included += usize::from(is_current(status));
+            included += usize::from(state.source_current(pilot.character_id, source));
             total += 1;
         }
     }
 
-    let summary = if assets_only {
+    let summary = if linked == Some(Source::Skills) {
+        format!("Skill coverage · {included} of {total} pilots included")
+    } else if linked.is_some() {
         format!("Asset coverage · {included} of {total} pilots included")
     } else {
         format!("Data coverage · {included} of {total} sources current")
@@ -61,7 +70,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, assets_only: bool) {
     } else {
         Status::Partial
     });
-    let details_id = ui.make_persistent_id(("decision_coverage_details", assets_only));
+    let details_id = ui.make_persistent_id(("decision_coverage_details", linked));
     let mut expanded = ui.data(|data| data.get_temp::<bool>(details_id).unwrap_or(false));
     ui.horizontal_wrapped(|ui| {
         widgets::badge(ui, &summary, bg, ink);
@@ -94,7 +103,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, assets_only: bool) {
                 ui.indent(pilot.character_id, |ui| {
                     for source in sources.iter().flatten().copied() {
                         let evidence = Evidence::new(state, pilot.character_id, source);
-                        let pilot_name = assets_only.then_some(pilot.name.as_str());
+                        let pilot_name = linked.map(|_| pilot.name.as_str());
                         if let Source::Market { region, .. } = source {
                             let item = state
                                 .market_selected_type_name
@@ -107,7 +116,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, assets_only: bool) {
                             action = Some((pilot.character_id, source));
                         }
                     }
-                    if !assets_only && market.is_none() {
+                    if linked.is_none() && market.is_none() {
                         muted_label(ui, "Market book · no item selected");
                     }
                 });

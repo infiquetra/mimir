@@ -18,7 +18,7 @@ const LAST: Reply<'static> = (
     r#"[{"item_id":2}]"#,
 );
 
-async fn server(
+pub(crate) async fn server(
     replies: Vec<Reply<'_>>,
 ) -> (
     EsiClient,
