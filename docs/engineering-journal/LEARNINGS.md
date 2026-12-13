@@ -39,6 +39,20 @@
 
 **Generalizable rule.** Keep evidence for a partial cost separate from the evidence needed to recommend a purchase.
 
+### Check fitted instances against an independent simulation (#689)
+
+**Evidence** in `tests/fixtures/local_fit_variants_pyfa.py` and
+`tests/dogma_pyfa_oracles.rs` covers a Rifter with Damage Control II and
+a separate rolled webifier on Pyfa v2.71.0, client build 3798390.
+
+**Mechanism** — Offlining the damage control releases 30 tf and 1 MW and
+lowers shield electromagnetic resistance from 12.5% to 0%. An unmodeled
+overheat effect has no measured result. An empty numeric cell preserves that
+distinction even where an actual zero is a valid measurement.
+
+**Generalizable rule** — Pin the measured inputs, units and engine revision
+alongside the independent outputs. Keep hand calculations as separate checks.
+
 ### A completed asset request can still leave station coverage unknown
 
 **Evidence.** Issue #682 regressions in `src/esi/endpoints.rs`, `src/pantry/mod.rs` and `src/pantry/station_tests.rs` cover pagination without a final page, an absent owner, a delayed refresh after removal and two competing plans.

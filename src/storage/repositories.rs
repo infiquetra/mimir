@@ -8,8 +8,10 @@
 //! ordering is chronological ordering.
 
 use rusqlite::{params, OptionalExtension};
+pub mod variants;
 
 use crate::error::{AppError, AppResult};
+use crate::esi::models::DynamicItem;
 use crate::pantry::{
     indexer::{StockKey, ASSETS_SCOPE},
     readiness::{Reservation, StationDraft, StationPlan},
@@ -1565,6 +1567,46 @@ pub fn cache_prune_expired(conn: &rusqlite::Connection) -> AppResult<usize> {
     )?;
     tracing::debug!("[DB] cache_prune_expired removed={}", removed);
     Ok(removed)
+}
+
+pub(crate) fn get_cached_dynamic_item(
+    conn: &rusqlite::Connection,
+    type_id: i64,
+    item_id: i64,
+) -> AppResult<Option<DynamicItem>> {
+    tracing::debug!("[DB] reading rolled module cache");
+    let payload: Option<String> = conn
+        .query_row(
+            "SELECT payload_json FROM dynamic_item_cache WHERE type_id = ?1 AND item_id = ?2",
+            params![type_id, item_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(
+        payload.and_then(|payload| match serde_json::from_str(&payload) {
+            Ok(item) => Some(item),
+            Err(_) => {
+                tracing::debug!("[DB] ignoring invalid rolled module cache entry");
+                None
+            }
+        }),
+    )
+}
+
+pub(crate) fn upsert_cached_dynamic_item(
+    conn: &rusqlite::Connection,
+    type_id: i64,
+    item_id: i64,
+    item: &DynamicItem,
+) -> AppResult<()> {
+    tracing::debug!("[DB] writing rolled module cache");
+    let payload = serde_json::to_string(item)?;
+    conn.execute(
+        "INSERT INTO dynamic_item_cache (type_id, item_id, payload_json) VALUES (?1, ?2, ?3) \
+         ON CONFLICT(type_id, item_id) DO UPDATE SET payload_json = excluded.payload_json",
+        params![type_id, item_id, payload],
+    )?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

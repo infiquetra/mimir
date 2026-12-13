@@ -1,8 +1,73 @@
 //! Serde models for the Phase-1 ESI endpoint set. Field sets mirror the
 //! Flutter models in `lib/core/network/esi_client.dart`; unknown ESI fields
-//! are ignored and every field defaults so partial payloads still parse.
+//! are ignored. Older endpoint models default fields for partial payloads.
+
+use std::collections::HashSet;
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
+
+/// The source module and attribute values returned for a rolled item.
+/// Creator and mutation metadata and dogma effects are outside this model.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "DynamicItemFields")]
+pub struct DynamicItem {
+    source_type_id: i64,
+    dogma_attributes: Vec<DynamicItemAttribute>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct DynamicItemAttribute {
+    pub attribute_id: i64,
+    pub value: f64,
+}
+
+#[derive(Deserialize)]
+struct DynamicItemFields {
+    source_type_id: i64,
+    dogma_attributes: Vec<DynamicItemAttribute>,
+}
+
+impl TryFrom<DynamicItemFields> for DynamicItem {
+    type Error = &'static str;
+
+    fn try_from(fields: DynamicItemFields) -> Result<Self, Self::Error> {
+        if fields.source_type_id <= 0 || fields.dogma_attributes.is_empty() {
+            return Err("invalid dynamic item source type");
+        }
+        let mut attributes = HashSet::new();
+        for attribute in &fields.dogma_attributes {
+            if attribute.attribute_id <= 0 || !attribute.value.is_finite() {
+                return Err("invalid dynamic item attribute");
+            }
+            if !attributes.insert(attribute.attribute_id) {
+                return Err("duplicate dynamic item attribute");
+            }
+        }
+        Ok(Self {
+            source_type_id: fields.source_type_id,
+            dogma_attributes: fields.dogma_attributes,
+        })
+    }
+}
+
+impl DynamicItem {
+    pub fn source_type_id(&self) -> i64 {
+        self.source_type_id
+    }
+
+    pub fn dogma_attributes(&self) -> &[DynamicItemAttribute] {
+        &self.dogma_attributes
+    }
+}
+
+impl fmt::Debug for DynamicItem {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DynamicItem")
+            .finish_non_exhaustive()
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CharacterPublicInfo {

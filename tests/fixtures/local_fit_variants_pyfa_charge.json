@@ -1,0 +1,93 @@
+{
+  "pyfa_version": "v2.71.0",
+  "pyfa_commit": "3cc02d7950dae3059b32614212d889277d332d65",
+  "client_build": 3798390,
+  "ship_type_id": 587,
+  "module_type_id": 2889,
+  "charge_type_id": 185,
+  "module_attributes": {
+    "50": 9.0,
+    "30": 4.0,
+    "54": 1200.0,
+    "51": 3750.0
+  },
+  "charge_attributes": {
+    "120": 0.5
+  },
+  "module_units": {
+    "50": "tf",
+    "30": "MW",
+    "54": "m",
+    "51": "ms"
+  },
+  "charge_units": {
+    "120": "x"
+  },
+  "absolute_tolerance": 1e-06,
+  "units": {
+    "cpu_used": "tf",
+    "power_used": "MW",
+    "optimal_range": "m",
+    "cycle_time": "ms"
+  },
+  "cases": [
+    {
+      "name": "baseline_empty",
+      "skills": {},
+      "loaded": false,
+      "expected": {
+        "cpu_used": 9.0,
+        "power_used": 4.0,
+        "optimal_range": 1200.0,
+        "cycle_time": 3750.0
+      }
+    },
+    {
+      "name": "baseline_loaded",
+      "skills": {},
+      "loaded": true,
+      "expected": {
+        "cpu_used": 9.0,
+        "power_used": 4.0,
+        "optimal_range": 600.0,
+        "cycle_time": 3750.0
+      }
+    },
+    {
+      "name": "partial_empty",
+      "skills": {
+        "3426": 4,
+        "3413": 3,
+        "3418": 2,
+        "3449": 3,
+        "3419": 4,
+        "3394": 2
+      },
+      "loaded": false,
+      "expected": {
+        "cpu_used": 9.0,
+        "power_used": 4.0,
+        "optimal_range": 1200.0,
+        "cycle_time": 3750.0
+      }
+    },
+    {
+      "name": "partial_loaded",
+      "skills": {
+        "3426": 4,
+        "3413": 3,
+        "3418": 2,
+        "3449": 3,
+        "3419": 4,
+        "3394": 2
+      },
+      "loaded": true,
+      "expected": {
+        "cpu_used": 9.0,
+        "power_used": 4.0,
+        "optimal_range": 600.0,
+        "cycle_time": 3750.0
+      }
+    }
+  ]
+}

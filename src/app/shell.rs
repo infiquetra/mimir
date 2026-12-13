@@ -167,11 +167,16 @@ impl BackendSender {
 
 mod basket;
 mod fit_training;
+mod variants;
 
 enum BackendMsg {
     BasketFetched {
         ticket: Arc<()>,
         snapshot: crate::industry_dag::make_vs_buy::basket::Snapshot,
+    },
+    RollLoaded {
+        ticket: Arc<()>,
+        item: Option<crate::esi::models::DynamicItem>,
     },
     TrainingCompared {
         ticket: Arc<()>,
@@ -3837,6 +3842,15 @@ impl MimirApp {
                         self.state.basket.finish(&ticket, snapshot);
                     }
                 }
+                BackendMsg::RollLoaded { ticket, item } => {
+                    if !self.state.demo {
+                        self.state.variants.finish_lookup(
+                            &ticket,
+                            item,
+                            self.dogma_catalogue.as_deref(),
+                        );
+                    }
+                }
                 BackendMsg::TrainingCompared { ticket, pilots } => {
                     if let Some(review) = self
                         .state
@@ -4439,6 +4453,7 @@ impl MimirApp {
         }
         self.drain_fit_training();
         self.drain_basket();
+        self.drain_variants();
         if !self.state.portrait_requests.is_empty() {
             self.start_portrait_fetches();
         }
@@ -5283,6 +5298,11 @@ impl MimirApp {
 
     fn install_reference(&mut self, data: ReferenceData) {
         self.state.fit_training = None;
+        // The comparison keeps its frozen inputs. Both sides will replay
+        // against the installed rules and disclose a revision change.
+        if let Some(editor) = &mut self.state.variants.editor {
+            editor.pending = None;
+        }
         tracing::debug!("[SDE] installing a consistent reference snapshot");
         self.state.shopping.invalidate();
         self.state.clipboard_suggestion = None;
@@ -8041,6 +8061,7 @@ impl MimirApp {
             || self.state.planetary_detail_fetch_requested
             || self.state.mining_fetch_requested
             || self.state.fittings_write_requested.is_some()
+            || self.state.variants.action.is_some()
             || self.state.sde_sync_requested
             || self.state.exploration_route_request.is_some()
             || self.state.impact_save.is_some()
