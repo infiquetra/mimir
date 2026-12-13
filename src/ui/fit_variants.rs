@@ -52,10 +52,9 @@ pub(super) fn library(ui: &mut egui::Ui, state: &mut AppState) {
         if ui
             .selectable_label(desk.library.is_some(), "Local variants")
             .clicked()
+            && desk.library.take().is_none()
         {
-            if desk.library.take().is_none() {
-                desk.action = Some(Action::List);
-            }
+            desk.action = Some(Action::List);
         }
         if let Some(list) = &desk.library {
             if list.is_empty() {
@@ -78,7 +77,7 @@ pub(super) fn library(ui: &mut egui::Ui, state: &mut AppState) {
 }
 
 fn resolver(v: &Variant, types: &FittingTypes) -> NameResolver {
-    let mut names = NameResolver::new();
+    let mut names = NameResolver::default();
     let mut add = |id| {
         if let Some(row) = types
             .lookup_by_id(id)
@@ -116,6 +115,7 @@ fn slot_name(flag: &str) -> String {
 }
 
 fn number(n: f64, unit: &str) -> String {
+    let n = if n.abs() < 1e-9 { 0.0 } else { n };
     let value = if n.fract() == 0.0 && n.abs() < 1e15 {
         widgets::format_count(n as i64)
     } else {
@@ -143,9 +143,7 @@ fn row(ui: &mut egui::Ui, label: &str, unit: &str, pair: Values, source: &str) {
     } else {
         TOKENS.text_muted
     }));
-    ui.label(if delta.is_none() {
-        "Unsupported"
-    } else if changed {
+    ui.label(if delta.is_none() || changed {
         source
     } else {
         "—"
@@ -161,7 +159,7 @@ fn table(ui: &mut egui::Ui, editor: &Editor, diff: &Comparison, names: &NameReso
         if original.is_some_and(|o| o.type_id != slot.type_id) {
             changes.push(names.name(slot.type_id));
         }
-        if slot.state != ModuleState::Online {
+        if slot.state == ModuleState::Offline {
             changes.push(format!(
                 "{} · {}",
                 slot_name(flag),
@@ -172,11 +170,6 @@ fn table(ui: &mut egui::Ui, editor: &Editor, diff: &Comparison, names: &NameReso
     if v.baseline_skills().is_some() != v.skills.is_some() {
         changes.push("Pilot skills".into());
     }
-    let input = if changes.is_empty() {
-        "Pilot skills".into()
-    } else {
-        changes.join(", ")
-    };
     widgets::section_title(ui, "Ship statistics");
     if diff.heat_unsupported {
         ui.colored_label(
@@ -186,8 +179,10 @@ fn table(ui: &mut egui::Ui, editor: &Editor, diff: &Comparison, names: &NameReso
     }
     egui::Grid::new("variant_stats")
         .striped(true)
-        .min_col_width(82.0)
-        .spacing([12.0, 6.0])
+        .min_col_width((ui.available_width() * 0.16).clamp(86., 150.))
+        .max_col_width((ui.available_width() * 0.23).max(120.))
+        .min_row_height(17.)
+        .spacing([12.0, 5.0])
         .show(ui, |ui| {
             for label in [
                 "Statistic",
@@ -206,29 +201,45 @@ fn table(ui: &mut egui::Ui, editor: &Editor, diff: &Comparison, names: &NameReso
                     Metric::PowerUsed => Some(30),
                     _ => None,
                 };
-                let reason = if key == Metric::Velocity && v.implant.is_some() {
-                    "Navigation NN-603".into()
-                } else if let Some(r) = diff.rolls.iter().find(|r| {
-                    Some(r.attribute) == rolled && r.values.delta().is_some_and(|d| d != 0.0)
+                let mut inputs = changes.clone();
+                if key == Metric::Velocity && v.implant.is_some() {
+                    inputs.push("Navigation NN-603".into());
+                }
+                for r in diff.rolls.iter().filter(|r| {
+                    Some(r.attribute) == rolled
+                        && r.values.delta().is_some_and(|d| d != 0.0)
+                        && v.slots[&r.flag].state != ModuleState::Offline
                 }) {
-                    format!("{} · Roll", slot_name(&r.flag))
-                } else {
-                    input.clone()
-                };
-                row(ui, label, unit, diff[key], &reason);
+                    inputs.push(format!("{} · Roll", slot_name(&r.flag)));
+                }
+                if diff[key].delta().is_none() {
+                    inputs = vec!["Missing rules".into()];
+                } else if inputs.is_empty() {
+                    inputs.push("Pilot skills".into());
+                }
+                row(ui, label, unit, diff[key], &inputs.join(", "));
+            }
+            if !diff.rolls.is_empty() {
+                ui.colored_label(TOKENS.brass_sight, "Module inputs");
+                ui.end_row();
             }
             for r in &diff.rolls {
-                let source =
-                    if let Some(charge) = v.slots[&r.flag].charge.filter(|_| r.attribute == 54) {
-                        names.name(charge)
-                    } else {
-                        slot_name(&r.flag)
-                    };
+                let source = if r.values.value.is_none()
+                    && matches!(
+                        v.slots[&r.flag].state,
+                        ModuleState::Offline | ModuleState::Overheated
+                    ) {
+                    module_state_label(v.slots[&r.flag].state).to_owned()
+                } else if let Some(charge) = v.slots[&r.flag].charge.filter(|_| r.attribute == 54) {
+                    names.name(charge)
+                } else {
+                    slot_name(&r.flag)
+                };
                 row(ui, r.label, r.unit, r.values, &source);
             }
         });
     ui.add_space(6.);
-    ui.colored_label(TOKENS.text_muted,"Module inputs show base values with loaded range modifiers. Active cycles and applied damage are unsupported.");
+    ui.colored_label(TOKENS.text_muted,"Base module values include loaded range modifiers. Active cycles and applied damage are unsupported.");
 }
 
 fn export(ui: &mut egui::Ui, v: &Variant, names: &NameResolver) {
@@ -391,8 +402,15 @@ fn edit_slot(
         if let Some(id) = slot.charge {
             ui.colored_label(TOKENS.cyan_telemetry, names.name(id));
         }
-        if slot.roll.is_some() {
-            ui.colored_label(TOKENS.brass_sight, "Rolled");
+        if let Some(roll) = &slot.roll {
+            ui.colored_label(
+                TOKENS.brass_sight,
+                if roll.public_item {
+                    "Public roll"
+                } else {
+                    "Manual roll"
+                },
+            );
         }
         ui.menu_button("Replace or load", |ui| {
             state.text_input_focused |=
@@ -554,21 +572,25 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, types: &FittingTypes, cat: 
         widgets::card(ui, |ui| {
             widgets::section_title(ui, "Variant · Shield");
             clicked = show_radial_instrument(ui, &model, "local_variant", 375., "Shield");
-            for r in diff.rolls.iter().filter(|r| r.flag == editor.flag) {
-                if let Some(d) = r.values.delta().filter(|d| d.abs() > 1e-8) {
-                    ui.horizontal(|ui| {
-                        ui.label(r.label);
-                        ui.label(
-                            widgets::numeric_text(format!(
-                                "{}{}",
-                                if d > 0.0 { "+" } else { "" },
-                                number(d, r.unit)
-                            ))
-                            .color(TOKENS.cyan_telemetry),
-                        );
-                    });
-                }
-            }
+            egui::Grid::new("variant_roll_summary")
+                .min_row_height(17.)
+                .spacing([20., 4.])
+                .show(ui, |ui| {
+                    for r in diff.rolls.iter().filter(|r| r.flag == editor.flag) {
+                        if let Some(d) = r.values.delta().filter(|d| d.abs() > 1e-8) {
+                            ui.label(r.label);
+                            ui.label(
+                                widgets::numeric_text(format!(
+                                    "{}{}",
+                                    if d > 0.0 { "+" } else { "" },
+                                    number(d, r.unit)
+                                ))
+                                .color(TOKENS.cyan_telemetry),
+                            );
+                            ui.end_row();
+                        }
+                    }
+                });
         });
     };
     ui.add_space(5.);

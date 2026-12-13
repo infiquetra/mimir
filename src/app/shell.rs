@@ -5240,7 +5240,11 @@ impl MimirApp {
 
     fn install_reference(&mut self, data: ReferenceData) {
         self.state.fit_training = None;
-        self.state.variants = Default::default();
+        // The comparison keeps its frozen inputs. Both sides will replay
+        // against the installed rules and disclose a revision change.
+        if let Some(editor) = &mut self.state.variants.editor {
+            editor.pending = None;
+        }
         tracing::debug!("[SDE] installing a consistent reference snapshot");
         self.state.shopping.invalidate();
         self.state.clipboard_suggestion = None;

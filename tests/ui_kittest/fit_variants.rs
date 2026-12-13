@@ -93,6 +93,16 @@ fn local_fit_variants_saved_fit_opens_comparison_without_game_write() {
     h.get_by_label("Back to fittings").click();
     h.run_steps(3);
     h.get_by_label("Fork fit");
+    h.get_by_label("Local variants").click();
+    h.run_steps(3);
+    h.get_by_label("Local variant").click();
+    h.run_steps(3);
+    h.get_by_label("Delete variant").click();
+    h.run_steps(3);
+    h.get_by_label("Confirm delete").click();
+    h.run_steps(3);
+    h.get_by_label("Deleted local variant");
+    assert!(h.state().state.fittings_write_requested.is_none());
 }
 
 #[cfg(target_os = "linux")]

@@ -243,10 +243,16 @@ fn local_fit_variants_pyfa_loaded_and_empty_charge_controls() {
             ("cycle_time", raw(51), "ms"),
         ] {
             assert_eq!(reference["units"][key], unit);
+            let value = actual.unwrap();
+            let expected = case["expected"][key].as_f64().unwrap();
+            let residual = (value - expected).abs();
+            println!(
+                "{} charge {key} {value} {expected} {residual}",
+                case["name"]
+            );
             assert!(
-                (actual.unwrap() - case["expected"][key].as_f64().unwrap()).abs()
-                    <= reference["absolute_tolerance"].as_f64().unwrap(),
-                "{key}"
+                residual <= reference["absolute_tolerance"].as_f64().unwrap(),
+                "{key} {value} vs {expected}"
             );
         }
     }

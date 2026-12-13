@@ -117,8 +117,9 @@ impl Variant {
             let original = self.source().items.iter().find(|r| r.flag == *flag);
             for &(attribute, label, unit) in FIELDS {
                 let rolled = slot.roll.as_ref().and_then(|r| r.value(attribute));
-                let turret =
-                    matches!(attribute, 51 | 54) && dogma.attribute(slot.type_id, 51).is_some();
+                let turret = (attribute == 51
+                    || attribute == 54 && dogma.attribute(slot.type_id, 54).is_some())
+                    && dogma.attribute(slot.type_id, 51).is_some();
                 if !turret && rolled.is_none() {
                     continue;
                 }
@@ -139,7 +140,8 @@ impl Variant {
                 // A true input comparison only. Never convert a heat marker
                 // into a simulated cycle, repair or application delta.
                 let supported =
-                    slot.state != ModuleState::Overheated || matches!(attribute, 30 | 50);
+                    !matches!(slot.state, ModuleState::Overheated | ModuleState::Offline)
+                        || matches!(attribute, 30 | 50);
                 rolls.push(RollChange {
                     flag: flag.clone(),
                     attribute,
@@ -218,6 +220,19 @@ fn solve(
             ]);
         }
     }
+    // Activation bonuses require a cycle model. Withhold affected outputs
+    // instead of presenting the passive number as the active result.
+    let cycling = slots.values().filter(|s| s.state >= ModuleState::Active);
+    let propulsion = cycling
+        .clone()
+        .any(|s| dogma.attribute(s.type_id, 567).is_some());
+    if cycling.clone().any(|s| {
+        types
+            .lookup_by_id(s.type_id)
+            .is_some_and(|m| m.resistance_modifiers.is_some())
+    }) {
+        out[Em as usize..].fill(None);
+    }
     if let Some(id) = implant {
         if !dogma
             .type_by_id(id)
@@ -249,6 +264,9 @@ fn solve(
         (Shield, 263),
         (Armor, 265),
     ] {
+        if metric == Velocity && propulsion {
+            continue;
+        }
         let Some(base) = dogma.attribute(fit.ship_type_id, attr) else {
             continue;
         };

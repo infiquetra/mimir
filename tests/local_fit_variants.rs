@@ -31,6 +31,26 @@ fn example() -> CharacterFitting {
 }
 
 #[test]
+fn local_fit_variants_swap_preserves_original_and_rejects_incompatible_slot() {
+    use mimir::fitting::editor::replace_variant_module;
+    let types = FittingTypes::shared_bundled().unwrap();
+    let dogma = shared_bundled_dogma().unwrap();
+    let mut v = Variant::new(&example(), None, None, "bundled");
+    let slot = v.slots.get_mut("MedSlot0").unwrap();
+    slot.roll = Some(Roll::parse("CPU=15", 527, &dogma).unwrap());
+    assert!(replace_variant_module(slot, "Damage Control II", &types).is_err());
+    assert_eq!(slot.roll.as_ref().unwrap().value(50), Some(15.0));
+    replace_variant_module(slot, "Warp Disruptor II", &types).unwrap();
+    assert!(slot.roll.is_none());
+    assert_eq!(v.selected().items[0].type_id, 3244);
+    assert_eq!(v.source().items[0].type_id, 527);
+    assert_eq!(
+        v.compare(&types, &dogma)[Metric::CpuUsed].delta(),
+        Some(14.0)
+    );
+}
+
+#[test]
 fn local_fit_variants_cached_dynamic_roll_matches_offline_and_drops_stale_responses() {
     use mimir::{app::variants::Workspace, esi::endpoints::read_cached_dynamic_item};
     use std::sync::Arc;

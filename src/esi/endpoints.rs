@@ -1422,8 +1422,9 @@ mod tests {
     /// One-shot mock server: captures the request, returns fixed status/body.
     async fn one_shot_server(
         status: u16,
-        body: &'static str,
+        body: impl Into<String>,
     ) -> (String, tokio::sync::oneshot::Receiver<String>) {
+        let body = body.into();
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let (tx, rx) = tokio::sync::oneshot::channel::<String>();
@@ -1545,6 +1546,25 @@ mod tests {
         for omitted in ["created_by", "mutator_type_id", "dogma_effects"] {
             assert!(!payload.contains(omitted));
         }
+    }
+
+    #[tokio::test]
+    async fn local_fit_variants_dynamic_item_caps_even_valid_padded_json() {
+        let oversized = format!("{}{}", DYNAMIC_ITEM_FIXTURE, " ".repeat(256 * 1024));
+        let (base, _request) = one_shot_server(200, oversized).await;
+        let client = Arc::new(EsiClient::with_base_url(base).unwrap());
+        let db = Arc::new(Mutex::new(crate::storage::db::open_in_memory().unwrap()));
+        assert_eq!(
+            resolve_dynamic_item(client, db.clone(), 47700, 1, false)
+                .await
+                .unwrap_err(),
+            DynamicItemError::InvalidResponse
+        );
+        assert!(
+            read_cached_dynamic_item(&db.lock().unwrap(), 47700, 1, false)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
