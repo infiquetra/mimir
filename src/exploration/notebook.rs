@@ -39,7 +39,7 @@ pub struct ParseOutcome {
     pub diagnostics: Vec<(usize, String)>,
 }
 
-fn valid_signature_id(code: &str) -> bool {
+pub(super) fn valid_signature_id(code: &str) -> bool {
     let b = code.as_bytes();
     b.len() == 7
         && b[0].is_ascii_uppercase()
@@ -421,8 +421,10 @@ pub fn traversable_edges(
 ) -> AppResult<Vec<RouterEdge>> {
     ensure_notebook_tables(conn)?;
     let mut stmt = conn.prepare(
-        "SELECT from_system_id, to_system_id, wormhole_code, max_jump_mass_kg, expires_at, verified_at \
-         FROM exploration_connections WHERE character_id=?1 ORDER BY from_system_id, to_system_id",
+        "SELECT from_system_id, to_system_id, wormhole_code, max_jump_mass_kg, expires_at, verified_at, \
+         (SELECT MIN(s.signature_id) FROM exploration_signatures s WHERE s.character_id=c.character_id \
+          AND s.system_id=c.from_system_id AND s.destination_system_id=c.to_system_id AND s.verified=1) \
+         FROM exploration_connections c WHERE character_id=?1 ORDER BY from_system_id, to_system_id",
     )?;
     let rows = stmt.query_map(params![character_id], |r| {
         Ok((
@@ -432,11 +434,12 @@ pub fn traversable_edges(
             r.get::<_, Option<i64>>(3)?,
             r.get::<_, Option<i64>>(4)?,
             r.get::<_, i64>(5)?,
+            r.get::<_, Option<String>>(6)?,
         ))
     })?;
     let mut edges = Vec::new();
     for row in rows {
-        let (from, to, code, mass, expires, verified_at) = row?;
+        let (from, to, code, mass, expires, verified_at, signature) = row?;
         if expires.is_some_and(|exp| now >= exp) {
             continue;
         }
@@ -446,6 +449,9 @@ pub fn traversable_edges(
         }
         // Both directions: wormholes are traversable both ways (R21).
         edges.push(RouterEdge {
+            observed_at: Some(verified_at),
+            shared_limit: None,
+            signature,
             public_key: None,
             eligible_until: None,
             from_id: from,
@@ -458,6 +464,9 @@ pub fn traversable_edges(
             verified: true,
         });
         edges.push(RouterEdge {
+            observed_at: Some(verified_at),
+            shared_limit: None,
+            signature: None,
             public_key: None,
             eligible_until: None,
             from_id: to,

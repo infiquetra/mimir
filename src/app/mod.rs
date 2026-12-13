@@ -1,4 +1,5 @@
 pub mod basket;
+pub mod chain;
 pub mod coverage;
 pub mod fit_training;
 pub mod scout;

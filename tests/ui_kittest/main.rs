@@ -13,6 +13,7 @@ mod basket;
 mod bookmap;
 mod campaigns;
 mod card_653;
+mod chain;
 mod combat_aar;
 mod corporation;
 mod coverage;

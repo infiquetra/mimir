@@ -5,6 +5,7 @@ pub mod callback_server;
 pub mod jwt_verify;
 pub mod oauth;
 pub mod token_store;
+pub(crate) mod wanderer;
 
 pub use callback_server::{CallbackParams, CallbackServer};
 pub use jwt_verify::JwtVerifier;

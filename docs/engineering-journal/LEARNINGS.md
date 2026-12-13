@@ -31,6 +31,42 @@
 
 ## 2026-12-12
 
+### A hull size band cannot supply a jump mass (#698)
+
+**Evidence.** The first complete rolling worksheet test in
+`tests/ui_kittest/chain.rs` disabled both battleship actions for a B274.
+The fixture allows large ships. The catalogue lists a 375,000,000 kg jump
+limit, but the routing model represents a battleship as 103,000,000 kg.
+
+**Mechanism.** The initial calculation used the smaller of those numbers
+as the physical jump limit. The route filter now checks the provider’s
+size band and the catalogue mass separately. The worksheet subtracts
+logged passes from both ends of the original ±10% capacity interval and
+excludes the crossing that reaches each threshold. Its editable examples
+follow the [rolling guide](https://wiki.eveuniversity.org/Wormhole_Community_Static_Rolling_Guide)
+and [stacking rules](https://wiki.eveuniversity.org/Stacking_penalties).
+
+**Generalizable rule.** Keep representative values for eligibility filters
+separate from measured quantities used in arithmetic.
+
+### Session changes can invalidate a plausible direct jump (#698)
+
+**Evidence.** The multi-jump and pod death cases in
+`src/daemon/fsevents_logs/jump_guard.rs` exercise two location fixes with
+intervening game and chat messages.
+
+**Mechanism.** The guard consumes the active pilot’s events before the
+bounded log ring can evict them. A single matching jump can corroborate
+arrival. Ambiguous transits, deaths, missed intervals and docking break
+continuity. Only explicit notebook confirmation can create a local edge.
+
+**Generalizable rule.** Sparse location samples establish endpoints.
+Require separate evidence for the path between them.
+
+---
+
+## 2026-12-12
+
 ### A complete market page can still leave a production plan unpriced (#684)
 
 **Evidence.** Before the change, the regression in `src/ui/industry.rs` picked up a 10 ISK ask from Market without an Industry request. The fixture in `src/industry_dag/make_vs_buy/basket/tests.rs` now prices two units at 10 and three at 15 for 65 ISK. Requesting six keeps that subtotal, shows one unfilled unit and withholds profit. The interface test in `tests/ui_kittest/basket.rs` changes the Market item and region while checking the displayed amounts.

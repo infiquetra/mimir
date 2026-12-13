@@ -5,4 +5,6 @@
 
 pub mod evescout;
 pub mod notebook;
+pub mod rolling;
 pub mod router;
+pub mod wanderer;
