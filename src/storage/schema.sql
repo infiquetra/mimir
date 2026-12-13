@@ -224,6 +224,29 @@ CREATE TABLE IF NOT EXISTS decision_coverage (
     PRIMARY KEY (character_id, source, region, type_id),
     FOREIGN KEY (character_id) REFERENCES characters(character_id) ON DELETE CASCADE
 );
+-- A complete empty hangar is distinct from a missing or failed refresh.
+-- A new observation gets a fresh revision even within the same second.
+CREATE TABLE IF NOT EXISTS pantry_observations (
+    revision INTEGER PRIMARY KEY AUTOINCREMENT,
+    character_id INTEGER NOT NULL UNIQUE REFERENCES characters(character_id) ON DELETE CASCADE,
+    observed_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS station_plans (
+    character_id INTEGER NOT NULL REFERENCES characters(character_id) ON DELETE CASCADE,
+    plan_number INTEGER NOT NULL CHECK(plan_number > 0),
+    recipe TEXT NOT NULL,
+    PRIMARY KEY (character_id, plan_number)
+);
+CREATE TABLE IF NOT EXISTS station_claims (
+    character_id INTEGER NOT NULL,
+    plan_number INTEGER NOT NULL,
+    owner_id INTEGER NOT NULL REFERENCES characters(character_id) ON DELETE CASCADE,
+    station_id INTEGER NOT NULL CHECK(station_id > 0),
+    type_id INTEGER NOT NULL CHECK(type_id > 0),
+    quantity INTEGER NOT NULL CHECK(quantity > 0),
+    PRIMARY KEY (character_id, plan_number, owner_id, station_id, type_id),
+    FOREIGN KEY (character_id, plan_number) REFERENCES station_plans ON DELETE CASCADE
+);
 
 -- Exploration notebook (#646): character-scoped private scans.
 -- Signatures never imply edges; only exploration_connections

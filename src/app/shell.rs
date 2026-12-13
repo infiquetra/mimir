@@ -1878,31 +1878,7 @@ impl MimirApp {
                             }
                             state.active_character_id = active;
                             state.characters = rows;
-                            match repositories::list_all_character_assets(&conn) {
-                                Ok(asset_rows) => {
-                                    tracing::debug!(
-                                        "[PANTRY] loaded persisted stockpile rows={}",
-                                        asset_rows.len()
-                                    );
-                                    // Step-up badges come from stored
-                                    // token scopes for EVERY linked
-                                    // character, so they are correct
-                                    // at startup before any refresh;
-                                    // scope-lost rows stay fenced out.
-                                    let roster: Vec<(i64, String)> = state
-                                        .characters
-                                        .iter()
-                                        .map(|c| (c.character_id, c.name.clone()))
-                                        .collect();
-                                    let facts = crate::pantry::scope_facts_for(&conn, &roster);
-                                    state.pantry = LoadState::Ready(
-                                        crate::pantry::snapshot_from_rows(&asset_rows, &facts),
-                                    );
-                                }
-                                Err(e) => {
-                                    tracing::warn!("[PANTRY] stockpile load failed: {}", e)
-                                }
-                            }
+                            state.load_station_stock(&conn);
                         }
                         Err(e) => tracing::warn!("[CHAR] list_characters failed: {}", e),
                     }
@@ -4272,6 +4248,7 @@ impl MimirApp {
                                     .map(|r| r.character_id);
                                 self.state.characters = rows;
                                 self.state.active_character_id = active;
+                                self.state.load_station_stock(&conn);
                                 for c in &mut self.state.characters {
                                     c.is_active = Some(c.character_id) == active;
                                 }
@@ -4389,6 +4366,17 @@ impl MimirApp {
         }
         self.drain_exploration_requests();
         self.drain_aar_ai_requests();
+        if let Some(action) = self.state.station.action.take() {
+            // Never acquire even a live database handle for a demo action.
+            let conn = if self.state.demo {
+                None
+            } else {
+                self.backends.as_ref().and_then(|b| b.db.try_lock().ok())
+            };
+            self.state
+                .apply_station_action(action, &self.resolver, conn.as_deref());
+            self.tx.request_repaint();
+        }
         self.drain_pantry_advisor_requests();
         if self.state.corporation_fetch_requested {
             self.start_corporation_fetch();

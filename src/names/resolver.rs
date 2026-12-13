@@ -299,6 +299,13 @@ impl NameResolver {
         }
     }
 
+    /// A visited station can be a destination even when its hangar is empty.
+    pub(crate) fn cached_stations(&self) -> impl Iterator<Item = i64> + '_ {
+        self.cache
+            .iter()
+            .filter_map(|(&id, entry)| (entry.category == "station").then_some(id))
+    }
+
     /// Synchronous: which of these ids still need a fill. Deduped, and ids
     /// already known-unresolvable this session are excluded. The UI calls
     /// this per frame and only schedules a fill when it is non-empty.

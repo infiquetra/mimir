@@ -1,6 +1,6 @@
 //! Pantry (card #642): cross-character stockpile browsing with a
 //! virtualized `egui_table` (only visible rows become widgets)
-//! and Fit-Readiness rings for the selected saved fit. Every
+//! and station readiness for an explicitly chosen fit. Every
 //! rendered string is a resolved EVE name or the deterministic
 //! `Unresolved Structure` bucket — never a raw numeric id. The
 //! per-frame type-icon fetch cap (100) is preserved: the table
@@ -23,14 +23,14 @@ use super::portraits::{ensure_type_icon_requested, PortraitImageCache, TYPE_ICON
 use super::tokens::{TABLE_HEADER_HEIGHT, TABLE_ROW_HEIGHT, TOKENS};
 use super::widgets;
 use crate::app::state::{AppState, LoadState, StepUpRequest, View};
+use crate::app::station::StationAction;
 use crate::config::EveConfig;
-use crate::esi::models::CharacterFitting;
 use crate::names::resolver::{is_structure_id, NameResolver};
 use crate::pantry::indexer::{
     characters_fingerprint, select_new_icon_fetches, PantryCacheKey, PantryDisplayRow,
     MAX_NEW_ICON_FETCHES_PER_FRAME, UNRESOLVED_STRUCTURE,
 };
-use crate::pantry::readiness::{compute_readiness, FitRequirement};
+use crate::pantry::readiness::{part_name, verified_station};
 use crate::portraits::ImageKind;
 
 /// Column basis widths at the 900 px reference pane width
@@ -47,12 +47,6 @@ const COL_BASIS_TOTAL: f32 = 900.0;
 const COMPACT_TABLE_WIDTH: f32 = 520.0;
 const QUANTITY_WIDTH: f32 = 78.0;
 const CELL_INSET: f32 = 6.0;
-
-/// Fit-Readiness ring geometry (points).
-const RING_DIAMETER: f32 = 56.0;
-const RING_RADIUS: f32 = 24.0;
-const RING_STROKE: f32 = 5.0;
-const RING_STEPS: usize = 48;
 
 /// Pane-scaled columns with explicit range floors: the sizing
 /// pass clamps measured widths into `range`, so the floor is
@@ -277,26 +271,6 @@ fn short_location(name: &str) -> &str {
     name.split_once(" - ").map_or(name, |(place, _)| place)
 }
 
-/// Requirements for one copy of a saved fit: hull plus items
-/// grouped by type (charges and modules alike count per fit).
-fn fit_requirements(fit: &CharacterFitting, resolver: &NameResolver) -> Vec<FitRequirement> {
-    let mut by_type: HashMap<i64, i64> = HashMap::new();
-    *by_type.entry(fit.ship_type_id).or_insert(0) += 1;
-    for item in &fit.items {
-        *by_type.entry(item.type_id).or_insert(0) += item.quantity.max(0);
-    }
-    let mut requirements: Vec<FitRequirement> = by_type
-        .into_iter()
-        .map(|(type_id, quantity_per_copy)| FitRequirement {
-            type_id,
-            type_name: resolver.name(type_id),
-            quantity_per_copy,
-        })
-        .collect();
-    requirements.sort_by(|a, b| a.type_name.cmp(&b.type_name));
-    requirements
-}
-
 /// Bring `state.pantry_cache` up to date for this frame.
 /// The items fingerprint is maintained by `PantrySnapshot`
 /// itself (computed per data change), so the cache key here
@@ -353,133 +327,442 @@ fn ensure_pantry_cache(state: &mut AppState, resolver: &NameResolver) {
     );
 }
 
-fn readiness_panel(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResolver) {
-    let LoadState::Ready(fittings_data) = &state.fittings else {
-        return;
-    };
-    let Ok(fittings) = &fittings_data.fittings else {
-        return;
-    };
-    if fittings.is_empty() {
-        return;
+fn plan_controls(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResolver, pilot: i64) {
+    let editor = &mut state.station;
+    let ledger = state.station_ledger.as_deref().unwrap_or_default();
+    if editor.draft.plan.pilot != pilot {
+        editor.new_plan(pilot, ledger);
     }
-    let fit = state
-        .fittings_selected_fitting_id
-        .and_then(|id| fittings.iter().find(|f| f.fitting_id == id))
-        .unwrap_or(&fittings[0]);
-    let requirements = fit_requirements(fit, resolver);
-    // Cached available-stock totals (fitted gear and ship bays
-    // excluded at cache build) — never a per-frame aggregate.
-    let readiness = compute_readiness(&requirements, &state.pantry_cache.available_by_type);
-    let mut review = false;
-    widgets::card(ui, |ui| {
+    ui.horizontal_wrapped(|ui| {
         widgets::section_title(ui, "Fit readiness");
-        ui.horizontal(|ui| {
-            // Completion ring: background track plus ratio arc.
-            let (rect, ring) = ui.allocate_exact_size(
-                egui::vec2(RING_DIAMETER, RING_DIAMETER),
-                egui::Sense::hover(),
-            );
-            let center = rect.center();
-            let radius = RING_RADIUS;
-            let painter = ui.painter();
-            painter.circle_stroke(
-                center,
-                radius,
-                egui::Stroke::new(RING_STROKE, TOKENS.stroke_hairline),
-            );
-            let ratio = readiness.completion_ratio.clamp(0.0, 1.0) as f32;
-            let percent = format!("{:.0}%", ratio * 100.0);
-            painter.text(
-                center,
-                egui::Align2::CENTER_CENTER,
-                &percent,
-                TOKENS.typography.mono_font(),
-                TOKENS.text_primary,
-            );
-            ring.on_hover_text(format!(
-                "{percent} of the materials for one fit are in stock"
-            ));
-            if ratio > 0.0 {
-                let steps = RING_STEPS;
-                let points: Vec<egui::Pos2> = (0..=(steps as f32 * ratio) as usize)
-                    .map(|step| {
-                        let angle = -std::f32::consts::FRAC_PI_2
-                            + (step as f32 / steps as f32) * std::f32::consts::TAU;
-                        center + radius * egui::vec2(angle.cos(), angle.sin())
-                    })
-                    .collect();
-                if points.len() > 1 {
-                    painter.add(egui::Shape::line(
-                        points,
-                        egui::Stroke::new(RING_STROKE, TOKENS.positive),
-                    ));
+        ui.menu_button(format!("Plan {}", editor.draft.plan.number), |ui| {
+            if ui.button("New plan").clicked() {
+                editor.new_plan(pilot, ledger);
+                ui.close();
+            }
+            for saved in ledger.iter().filter(|r| r.plan.pilot == pilot) {
+                let p = &saved.plan;
+                let label = format!(
+                    "Plan {} · {} × {}",
+                    p.number,
+                    part_name(resolver, p.hull),
+                    p.copies
+                );
+                if ui
+                    .button(label)
+                    .on_hover_text(resolver.location_name(p.destination))
+                    .clicked()
+                {
+                    editor.open(p.clone());
+                    // Reopen the pilot's own saved moves. Additional owners
+                    // always need a fresh opt-in before their stock is used.
+                    editor.draft.moves.extend(
+                        saved
+                            .claims
+                            .keys()
+                            .filter(|k| k.owner == pilot && k.station != p.destination)
+                            .copied(),
+                    );
+                    ui.close();
                 }
             }
-            ui.vertical(|ui| {
-                ui.add(egui::Label::new(egui::RichText::new(&fit.name).strong()).truncate())
-                    .on_hover_text(&fit.name);
-                let (surface, ink) = if readiness.buildable_copies > 0 {
+        });
+    });
+    ui.horizontal_wrapped(|ui| {
+        let fit_label = if editor.draft.plan.hull == 0 {
+            "Choose fit".to_string()
+        } else if editor.fit_name.is_empty() {
+            part_name(resolver, editor.draft.plan.hull)
+        } else {
+            super::fittings::fitting_display_name(&editor.fit_name)
+        };
+        egui::ComboBox::from_id_salt("assembly_fit")
+            .selected_text(&fit_label)
+            .width((ui.available_width() - 102.0).max(98.0))
+            .truncate()
+            .show_ui(ui, |ui| {
+                ui.set_max_width(300.0);
+                if let Some(fits) = state
+                    .fittings
+                    .as_ready()
+                    .and_then(|d| d.fittings.as_ref().ok())
+                {
+                    for fit in fits {
+                        let title = super::fittings::fitting_display_name(&fit.name);
+                        if ui.button(title).clicked() {
+                            editor.choose_fit(fit, None);
+                            ui.close();
+                        }
+                    }
+                }
+                if let Some(draft) = state
+                    .fittings_imported
+                    .as_ref()
+                    .filter(|_| state.fittings_import_owner == Some(pilot))
+                {
+                    if ui.button("Use fitting draft").clicked() {
+                        editor.choose_fit(&draft.to_character_fitting(), Some(draft));
+                        ui.close();
+                    }
+                } else {
+                    ui.label("Paste a draft in Fittings");
+                }
+            })
+            .response
+            .on_hover_text(fit_label);
+        let label = ui.label("Copies");
+        let copies = ui
+            .add(egui::DragValue::new(&mut editor.draft.plan.copies).range(1..=i32::MAX as i64))
+            .labelled_by(label.id);
+        state.text_input_focused |= copies.has_focus();
+        if copies.changed() {
+            editor.message = None;
+            editor.draft.moves.clear();
+        }
+    });
+    let destination = editor.draft.plan.destination;
+    let place = if destination == 0 {
+        "Choose station".into()
+    } else {
+        resolver.location_name(destination)
+    };
+    ui.horizontal_wrapped(|ui| {
+        egui::ComboBox::from_id_salt("assembly_station")
+            .selected_text(&place)
+            .width((ui.available_width() - 94.0).max(98.0))
+            .truncate()
+            .show_ui(ui, |ui| {
+                ui.set_max_width(340.0);
+                if let Some(snapshot) = state.pantry.as_ready() {
+                    let mut stations = snapshot.station_stock.stations.clone();
+                    stations.extend(resolver.cached_stations());
+                    let mut places: Vec<_> = stations
+                        .into_iter()
+                        .filter(|id| verified_station(resolver, *id))
+                        .map(|id| (resolver.location_name(id), id))
+                        .collect();
+                    places.sort();
+                    if places.is_empty() {
+                        ui.label("No verified stations yet");
+                    }
+                    for (name, id) in places {
+                        if ui.selectable_label(id == destination, name).clicked() {
+                            editor.draft.plan.destination = id;
+                            editor.draft.moves.clear();
+                            editor.draft.plan.protected.clear();
+                            editor.message = None;
+                            ui.close();
+                        }
+                    }
+                }
+            })
+            .response
+            .on_hover_text(place);
+        ui.menu_button(format!("Owners · {}", editor.draft.owners.len()), |ui| {
+            for c in &state.characters {
+                let mut allowed = editor.draft.owners.contains(&c.character_id);
+                if ui
+                    .add_enabled(
+                        c.character_id != pilot,
+                        egui::Checkbox::new(&mut allowed, &c.name),
+                    )
+                    .changed()
+                {
+                    if allowed {
+                        editor.draft.owners.insert(c.character_id);
+                    } else {
+                        editor.draft.owners.remove(&c.character_id);
+                    }
+                    editor.draft.moves.clear();
+                    editor.message = None;
+                }
+            }
+        });
+    });
+}
+
+fn readiness_panel(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResolver) -> bool {
+    let Some(pilot) = state.active_character().map(|c| c.character_id) else {
+        return false;
+    };
+    let now = state.now_utc().timestamp();
+    let mut review = None;
+    let mut expanded = false;
+    widgets::card(ui, |ui| {
+        plan_controls(ui, state, resolver, pilot);
+        let verified = state.station_sources_current();
+        let Some(ledger) = state.station_ledger.as_deref() else {
+            ui.colored_label(TOKENS.warning, "Reservations unavailable");
+            return;
+        };
+        let editor = &mut state.station;
+        let request = &mut editor.draft;
+        let saved = ledger.iter().any(|r| r.plan.key() == request.plan.key());
+        let Some(snapshot) = state.pantry.as_ready() else {
+            return;
+        };
+        if !verified && request.plan.hull != 0 {
+            ui.label("Recheck selected pilots before counting ready fits or buying parts.");
+            if saved && ui.button("Release").clicked() {
+                editor.action = Some(StationAction::Release);
+            }
+            return;
+        }
+        let Some(report) = request.evaluate(snapshot, ledger, resolver, now) else {
+            if request.plan.destination != 0 && request.plan.hull != 0 {
+                ui.colored_label(TOKENS.warning, "Check the fit, station and quantity");
+            }
+            if saved && ui.button("Release").clicked() {
+                editor.action = Some(StationAction::Release);
+            }
+            return;
+        };
+        ui.horizontal_wrapped(|ui| {
+            if let Some(count) = report.local_copies {
+                let ready = count == request.plan.copies;
+                let (bg, fg) = if ready {
                     (TOKENS.positive_bg, TOKENS.positive)
                 } else {
                     (TOKENS.warning_bg, TOKENS.warning)
                 };
                 widgets::badge(
                     ui,
-                    &format!(
-                        "{} buildable",
-                        widgets::format_count(readiness.buildable_copies)
-                    ),
-                    surface,
-                    ink,
+                    &format!("{count} of {} ready here", request.plan.copies),
+                    bg,
+                    fg,
                 );
-            });
+            }
+            if report.conflict {
+                widgets::badge(ui, "Stock conflict", TOKENS.negative_bg, TOKENS.negative);
+            }
+            if report.stale {
+                widgets::badge(ui, "Stale stock", TOKENS.warning_bg, TOKENS.warning);
+            }
+            if report.partial {
+                widgets::badge(ui, "Partial coverage", TOKENS.warning_bg, TOKENS.warning);
+            }
+            if ui
+                .button(if editor.browsing {
+                    "Show plan"
+                } else {
+                    "Browse stock"
+                })
+                .clicked()
+            {
+                editor.browsing = !editor.browsing;
+            }
         });
-        if readiness.unresolved_missing_count > 0 {
-            ui.label(
-                egui::RichText::new(format!(
-                    "{} missing item name(s) could not be resolved yet and are not in the Multibuy block.",
-                    readiness.unresolved_missing_count
-                ))
-                .color(TOKENS.warning)
-                .font(TOKENS.typography.small_font()),
+        if editor.browsing {
+            return;
+        }
+        expanded = true;
+        if report.competing_conflict {
+            ui.colored_label(
+                TOKENS.negative,
+                "Other plans exceed stock. Check those reservations or reduce the minimum.",
+            );
+        } else if report.conflict {
+            ui.colored_label(
+                TOKENS.negative,
+                "Reserved parts exceed stock. Reconcile or release the plan.",
+            );
+        } else if let Some(message) = editor.message {
+            ui.colored_label(TOKENS.cyan_telemetry, message);
+        }
+        if request.incomplete {
+            ui.colored_label(
+                TOKENS.warning,
+                "Incomplete fit. Check skipped lines and charge quantities in Fittings.",
+            );
+        } else if report.partial || report.stale {
+            ui.colored_label(
+                TOKENS.warning,
+                "Check owners, station access and asset refresh.",
             );
         }
-        if !readiness.multibuy_block.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                ui.menu_button(
-                    format!("Missing ({})", readiness.missing_for_next_copy.len()),
-                    |ui| {
-                        ui.set_max_width(320.0);
-                        ui.label(widgets::numeric_text(&readiness.multibuy_block));
-                        review = ui
-                            .add_enabled(
-                                state.shopping.draft.is_empty(),
-                                egui::Button::new("Review shortage in Market"),
-                            )
-                            .on_disabled_hover_text(
-                                "Clear your current shopping draft in Market first.",
-                            )
-                            .clicked();
-                    },
-                );
-                if ui.button("Copy Multibuy block").clicked() {
-                    tracing::info!("[MARKET] copied Multibuy block for fit readiness");
-                    ui.ctx().copy_text(readiness.multibuy_block.clone());
+        ui.horizontal_wrapped(|ui| {
+            let age = report.oldest_seconds / 60;
+            ui.label(
+                egui::RichText::new(format!("Oldest stock · {age} min"))
+                    .small()
+                    .color(TOKENS.text_muted),
+            );
+            ui.menu_button("Keep back", |ui| {
+                ui.label("Your minimum at this station");
+                for &kind in request.plan.per_copy.keys() {
+                    ui.horizontal(|ui| {
+                        let label = ui.label(part_name(resolver, kind));
+                        let mut value = request.plan.protected.get(&kind).copied().unwrap_or(0);
+                        let response = ui
+                            .add(egui::DragValue::new(&mut value).range(0..=i32::MAX as i64))
+                            .labelled_by(label.id);
+                        state.text_input_focused |= response.has_focus();
+                        if response.changed() {
+                            request.plan.protected.insert(kind, value);
+                            request.moves.clear();
+                            editor.message = None;
+                        }
+                    });
                 }
+            });
+        });
+        // Leave space for the fixed action rows without hiding a short move
+        // sheet behind an empty export row on a narrow Pantry pane.
+        let footer = if report.multibuy.is_empty() {
+            52.0
+        } else {
+            92.0
+        };
+        egui::ScrollArea::vertical()
+            .id_salt("assembly_parts")
+            .max_height((ui.available_height() - footer).max(96.0))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                for (&kind, line) in &report.lines {
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        let name = part_name(resolver, kind);
+                        ui.add(egui::Label::new(egui::RichText::new(&name).strong()).truncate())
+                            .on_hover_text(name);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let color = if line.missing > 0 {
+                                TOKENS.warning
+                            } else {
+                                TOKENS.positive
+                            };
+                            ui.label(
+                                widgets::numeric_text(format!("{} missing", line.missing))
+                                    .color(color),
+                            );
+                        });
+                    });
+                    let fraction = line.free.min(line.required) as f32 / line.required as f32;
+                    ui.add(
+                        egui::ProgressBar::new(fraction)
+                            .desired_height(4.0)
+                            .fill(TOKENS.positive),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Need {} · Local {} · Free {}",
+                            line.required, line.local, line.free
+                        ))
+                        .small(),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Other plans {} · Protected {} · Movable {}",
+                            line.reserved, line.protected, line.movable
+                        ))
+                        .small()
+                        .color(TOKENS.text_muted),
+                    );
+                    if let Some(held) = ledger.iter().find(|r| r.plan.key() == request.plan.key()) {
+                        let count = held
+                            .claims
+                            .iter()
+                            .filter(|(key, _)| {
+                                key.kind == kind && request.owners.contains(&key.owner)
+                            })
+                            .fold(0i64, |sum, (_, quantity)| sum.saturating_add(*quantity));
+                        if count > 0 {
+                            ui.label(
+                                egui::RichText::new(format!("Reserved for this plan · {count}"))
+                                    .small()
+                                    .color(TOKENS.cyan_telemetry),
+                            );
+                        }
+                    }
+                }
+                if !report.moves.is_empty() {
+                    widgets::section_title(ui, "Move sheet");
+                }
+                for (&key, &quantity) in &report.moves {
+                    let Some(owner) = state
+                        .characters
+                        .iter()
+                        .find(|c| c.character_id == key.owner)
+                    else {
+                        continue;
+                    };
+                    let mut selected = request.moves.contains(&key);
+                    if ui
+                        .checkbox(
+                            &mut selected,
+                            format!("Move {quantity} {}", part_name(resolver, key.kind)),
+                        )
+                        .changed()
+                    {
+                        if selected {
+                            request.moves.insert(key);
+                        } else {
+                            request.moves.remove(&key);
+                        }
+                        editor.message = None;
+                    }
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} · {}",
+                            owner.name,
+                            resolver.location_name(key.station)
+                        ))
+                        .small()
+                        .color(TOKENS.text_muted),
+                    );
+                }
+            });
+        if report.unresolved > 0 {
+            ui.colored_label(
+                TOKENS.warning,
+                format!("{} unresolved lines excluded", report.unresolved),
+            );
+        }
+        ui.horizontal_wrapped(|ui| {
+            let reconcile = report.conflict && saved;
+            let label = if reconcile { "Reconcile" } else if saved { "Update reservation" } else { "Reserve parts" };
+            if ui.add_enabled(report.reservable(reconcile), egui::Button::new(label)).on_hover_text(
+                "Replace this plan’s local promises with available parts and selected moves. No changes in EVE.").clicked() {
+                editor.action = Some(if reconcile { StationAction::Reconcile } else { StationAction::Reserve });
+            }
+            if saved && ui.button("Release").clicked() {
+                editor.action = Some(StationAction::Release);
+            }
+        });
+        if !report.multibuy.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button("Copy Multibuy block")
+                    .on_hover_text(&report.multibuy)
+                    .clicked()
+                {
+                    ui.ctx().copy_text(report.multibuy.clone());
+                    tracing::debug!("[PANTRY] copied selected station shortage");
+                }
+                ui.menu_button("Missing", |ui| {
+                    ui.label(widgets::numeric_text(&report.multibuy));
+                    if ui
+                        .add_enabled(
+                            state.shopping.draft.is_empty(),
+                            egui::Button::new("Review shortage in Market"),
+                        )
+                        .clicked()
+                    {
+                        review = Some(report.multibuy.clone());
+                    }
+                });
             });
         }
     });
-    if review {
+    if let Some(block) = review {
         state.shopping.clear_draft();
         state.shopping.format = crate::daemon::shopping::TableFormat::Multibuy;
-        state.shopping.draft = readiness.multibuy_block;
-        // Fit readiness already subtracted accessible cross-character stock.
+        state.shopping.draft = block;
         state.shopping.already_shortage = true;
         state.shopping.open = true;
         state.switch_view(View::Market);
-        tracing::debug!("[MARKET] opened Pantry shortage for review");
+        tracing::debug!("[PANTRY] opened station shortage for review");
     }
+    expanded
 }
 
 /// AI Pantry Advisor surface (#644) in the Pantry rail.
@@ -701,14 +984,8 @@ pub fn show(
         );
     }
     cache.prune(state);
-    if !state.characters.is_empty()
-        && state
-            .pantry
-            .as_ready()
-            .is_some_and(|snapshot| !snapshot.items.is_empty())
-    {
-        ensure_pantry_cache(state, resolver);
-        ui.add_enabled_ui(exact, |ui| readiness_panel(ui, state, resolver));
+    if state.pantry.is_ready() && readiness_panel(ui, state, resolver) {
+        return;
     }
     ui.add_enabled_ui(exact || state.characters.is_empty(), |ui| {
         advisor_panel(ui, state)

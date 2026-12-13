@@ -133,6 +133,12 @@ pub fn save(db: &Connection, record: &Record, payload: Option<&str>) -> AppResul
                 ));
             };
             replace_legacy_snapshot(&tx, owner, record.source, body)?;
+            if record.source == Source::Assets {
+                tx.execute(
+                    "UPDATE pantry_observations SET observed_at=?2 WHERE character_id=?1",
+                    params![owner, observed_at],
+                )?;
+            }
             tx.execute(
                 "UPDATE decision_coverage SET payload_json = ?5, observed_at = ?6,
                     expires_at = ?7, etag = ?8, item_count = ?9
@@ -163,7 +169,11 @@ pub fn save(db: &Connection, record: &Record, payload: Option<&str>) -> AppResul
         | Status::Partial
         | Status::Offline
         | Status::WaitingToRetry
-        | Status::Failed => {}
+        | Status::Failed => {
+            if record.source == Source::Assets {
+                repositories::invalidate_observation(&tx, owner)?;
+            }
+        }
     }
     tx.commit()?;
     tracing::debug!(source = kind, status, "[ESI] saved decision coverage");
@@ -285,7 +295,7 @@ pub(super) fn purge_lost_scopes(
 
 fn clear_legacy_snapshot(tx: &Transaction<'_>, owner: i64, source: Source) -> AppResult<()> {
     let tables: &[&str] = match source {
-        Source::Assets => &["character_assets"],
+        Source::Assets => &["character_assets", "pantry_observations"],
         Source::Skills => &["character_skills", "skill_queue"],
         Source::Jobs | Source::Market { .. } => &[],
     };

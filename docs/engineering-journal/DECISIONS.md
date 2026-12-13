@@ -38,8 +38,22 @@ make incomplete inventory look current. Replacing inventory on each page would
 turn interrupted downloads into believable shortages. Check both request identity
 and grant generation before writing and before showing a result.
 
+Station reservations use the same asset revision. An incomplete check retains
+the dated subtotal and invalidates the revision used to authorize reservations.
+Releasing a local reservation remains available without fresh inventory.
+
 **Revisit when** EVE supplies a snapshot identifier shared by all pages or a
 separate process starts writing the same local cache.
+
+### Keep assembly promises against a pilot's parts at one station (#682)
+
+**Decision.** Keep the cross-character stockpile for browsing. Assembly starts with an explicit fit, count and destination. Only the active pilot starts approved. Each pool of identical parts belongs to one owner at one station. A plan uses local units first and can claim remote units only for selected moves. Protected minimums for the same pool overlap, so the largest floor applies. Other plans' claims add together.
+
+**Rationale.** Item stacks can split or merge without changing the available quantity. A stock revision identifies even an empty refresh. An immediate SQLite transaction verifies the ledger, grants and revisions before replacing one plan. The plan stores type quantities and source pools. Approvals stay in memory, and a stock drop requires a visible reconciliation or release. Demo uses an in-memory ledger.
+
+**Rejected alternatives.** Combining stations overstates readiness. Appending claims on every save counts the same plan twice. Automatically shrinking promises on refresh hides conflicts. A cached structure name alone cannot establish the owner's access.
+
+**Revisit when.** Reconsider the 24-hour freshness cutoff when the asset service exposes a reliable observation age per owner. Extend eligible roots when per-owner structure access is verifiable.
 
 ### Give the tactical heads-up display its own AppKit panel (#708)
 

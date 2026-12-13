@@ -267,7 +267,18 @@ fn unavailable(denied: bool) -> SectionError {
     }
 }
 
-fn present(state: &mut AppState, r: Record, payload: Option<Payload>) {
+fn stock_revision(conn: &Connection, r: &Record) -> Option<i64> {
+    if r.source != Source::Assets || !complete(r.status) {
+        return None;
+    }
+    repositories::asset_observation(conn, r.owner)
+        .ok()
+        .flatten()
+        .filter(|(_, stamp)| Some(*stamp) == r.observed_at)
+        .map(|(revision, _)| revision)
+}
+
+fn present(state: &mut AppState, r: Record, payload: Option<Payload>, revision: Option<i64>) {
     let owner = r.owner;
     let active = state.active_character_id == Some(owner);
     let blocked = denied(r.status);
@@ -278,6 +289,11 @@ fn present(state: &mut AppState, r: Record, payload: Option<Payload>) {
     state.coverage.records.insert((owner, source), r);
     match source {
         Source::Assets => {
+            if state.station.draft.owners.contains(&owner) {
+                state.station.draft.moves.clear();
+                state.station.action = None;
+                state.station.message = Some("Stock changed. Review moves.");
+            }
             state.shopping.invalidate_quotes();
             if state.shopping.already_shortage {
                 state.shopping.clear_draft();
@@ -287,19 +303,22 @@ fn present(state: &mut AppState, r: Record, payload: Option<Payload>) {
                 state.assets_needs_reauthorize = blocked;
             }
             if let Some(Payload::Assets(data)) = payload {
-                let mut snapshot = match std::mem::take(&mut state.pantry) {
-                    LoadState::Ready(p) => p,
-                    _ => PantrySnapshot::default(),
-                };
-                snapshot.items.retain(|i| i.character_id != owner);
-                snapshot.step_up_character_ids.retain(|id| *id != owner);
-                snapshot
-                    .items
-                    .extend(data.items.iter().map(|a| PantryItem::from_asset(owner, a)));
-                state.pantry = LoadState::Ready(PantrySnapshot::new(
-                    snapshot.items,
-                    snapshot.step_up_character_ids,
-                ));
+                let mut fresh = PantrySnapshot::new(
+                    data.items
+                        .iter()
+                        .map(|a| PantryItem::from_asset(owner, a))
+                        .collect(),
+                    Vec::new(),
+                );
+                if let (Some(revision), Some(at)) = (revision, observed) {
+                    fresh.observed.insert(owner, at.timestamp());
+                    fresh.revisions.insert(owner, revision);
+                }
+                if let LoadState::Ready(snapshot) = &mut state.pantry {
+                    snapshot.apply_refresh(owner, fresh);
+                } else {
+                    state.pantry = LoadState::Ready(fresh);
+                }
                 if active {
                     state.assets = LoadState::Ready(data);
                 }
@@ -313,8 +332,14 @@ fn present(state: &mut AppState, r: Record, payload: Option<Payload>) {
                 if active {
                     state.assets = LoadState::Error("Asset access required.".into());
                 }
-            } else if active && !state.assets.is_ready() {
-                state.assets = LoadState::Error("No verified asset observation.".into());
+            } else {
+                if let LoadState::Ready(snapshot) = &mut state.pantry {
+                    snapshot.observed.remove(&owner);
+                    snapshot.revisions.remove(&owner);
+                }
+                if active && !state.assets.is_ready() {
+                    state.assets = LoadState::Error("No verified asset observation.".into());
+                }
             }
         }
         Source::Skills => {
@@ -453,7 +478,8 @@ pub(super) fn restore(db: &Connection, state: &mut AppState, owner: i64) {
         } else {
             None
         };
-        present(state, r, payload);
+        let revision = stock_revision(db, &r);
+        present(state, r, payload, revision);
     }
 }
 
@@ -504,7 +530,7 @@ impl MimirApp {
                 if store::save(&conn, &record, None).is_err() {
                     tracing::warn!("[ESI] could not persist missing access");
                 }
-                present(&mut self.state, record, None);
+                present(&mut self.state, record, None, None);
                 return false;
             }
             let Ok(grant) = repositories::corp_grant_generation(&conn, owner) else {
@@ -514,7 +540,7 @@ impl MimirApp {
                 if matches!(source, Source::Market { .. }) {
                     if let Some(r) = self.state.coverage.records.get(&(owner, source)).cloned() {
                         let cached = Payload::restore(&conn, &r);
-                        present(&mut self.state, r, cached);
+                        present(&mut self.state, r, cached, None);
                     }
                 }
                 return false;
@@ -566,12 +592,13 @@ impl MimirApp {
             restore(&conn, &mut self.state, owner);
             return;
         }
+        let revision = stock_revision(&conn, &record);
         drop(conn);
         tracing::debug!(status=?record.status,pages=record.pages,"[ESI] decision check finished");
         if complete(record.status) {
             self.state.offline = false;
         }
-        present(&mut self.state, record, payload);
+        present(&mut self.state, record, payload, revision);
         self.schedule_name_resolution();
     }
 

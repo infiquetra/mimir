@@ -102,12 +102,31 @@ async fn decision_coverage_three_pilots_dated_subtotal_offline_restart_recovery_
     );
     assert_eq!(total(&app.state), 12);
     assert!(app.state.assets_exact());
+    app.state.station.draft.owners.extend([1, 2, 3]);
+    assert!(app.state.station_sources_current());
+    let prior = app.state.pantry.as_ready().unwrap().revisions[&2];
+    assert_eq!(app.state.pantry.as_ready().unwrap().observed[&2], 11);
     assert!(start(&mut app, 2, 59).is_none(), "still valid");
     for id in 1..=3 {
         check(&mut app, id, 60).await;
     }
     assert_eq!(total(&app.state), 5);
     assert!(!app.state.assets_exact());
+    assert!(!app.state.station_sources_current());
+    assert!(!app
+        .state
+        .pantry
+        .as_ready()
+        .unwrap()
+        .observed
+        .contains_key(&2));
+    assert!(app
+        .state
+        .pantry
+        .as_ready()
+        .unwrap()
+        .observed
+        .contains_key(&1));
     let partial = &app.state.coverage.records[&(2, Source::Assets)];
     assert_eq!(
         (
@@ -148,6 +167,8 @@ async fn decision_coverage_three_pilots_dated_subtotal_offline_restart_recovery_
     check(&mut app, 2, 103).await;
     app.renew_coverage(3);
     check(&mut app, 3, 104).await;
+    assert_ne!(app.state.pantry.as_ready().unwrap().revisions[&2], prior);
+    assert_eq!(app.state.pantry.as_ready().unwrap().observed[&2], 104);
     assert!(app.state.assets_exact());
     assert_eq!(total(&app.state), 12);
     app.delete_character(3);
