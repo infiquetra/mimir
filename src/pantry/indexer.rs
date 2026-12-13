@@ -263,6 +263,96 @@ pub fn build_buckets(
     buckets
 }
 
+/// One pool of interchangeable parts. Claims never follow a stack to another
+/// pilot or station. Sort by type first so a fit only visits relevant pools.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct StockKey {
+    pub kind: i64,
+    pub owner: i64,
+    pub station: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StationStock {
+    pub units: BTreeMap<StockKey, i64>,
+    pub stations: std::collections::BTreeSet<i64>,
+    pub uncertain: HashSet<(i64, i64)>,
+}
+
+impl StationStock {
+    /// Build once per snapshot. Discovery's best-effort parent walk cannot
+    /// authorize stock: every ancestor must be accessible to this owner.
+    pub fn index(items: &[PantryItem]) -> Self {
+        let mut by_id = HashMap::with_capacity(items.len());
+        for item in items {
+            by_id
+                .entry(item.item_id)
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some(item));
+        }
+        let mut stock = Self::default();
+        for item in items {
+            // A real item instance cannot simultaneously belong to two owners.
+            let mut current = item;
+            let mut depth = 0;
+            loop {
+                if current.item_id <= 0
+                    || current.location_id <= 0
+                    || current.quantity <= 0
+                    || current.type_id <= 0
+                    || current.character_id != item.character_id
+                    || item.character_id <= 0
+                    || by_id[&current.item_id].is_none()
+                    || depth > 64
+                {
+                    stock.uncertain.insert((item.character_id, item.type_id));
+                    break;
+                }
+                // Exclude fitted items, cargo, locked containers and all
+                // unrecognised holds, including when they contain another box.
+                if !matches!(current.location_flag.as_str(), "Hangar" | "Unlocked")
+                    || current.is_blueprint
+                    || current.is_blueprint_copy
+                {
+                    break;
+                }
+                match current.location_type.as_str() {
+                    "station" if current.location_flag == "Hangar" => {
+                        let key = StockKey {
+                            kind: item.type_id,
+                            owner: item.character_id,
+                            station: current.location_id,
+                        };
+                        stock.stations.insert(key.station);
+                        let total = stock.units.entry(key).or_default();
+                        if let Some(sum) = total.checked_add(item.quantity) {
+                            *total = sum;
+                        } else {
+                            stock.uncertain.insert((key.owner, key.kind));
+                        }
+                        break;
+                    }
+                    "item" => {
+                        let Some(Some(parent)) = by_id.get(&current.location_id) else {
+                            stock.uncertain.insert((item.character_id, item.type_id));
+                            break;
+                        };
+                        current = parent;
+                        depth += 1;
+                    }
+                    _ => {
+                        // A cached structure name alone cannot attest access.
+                        stock.uncertain.insert((item.character_id, item.type_id));
+                        break;
+                    }
+                }
+            }
+        }
+        tracing::debug!("[PANTRY] indexed station stock pools={}", stock.units.len());
+        stock
+    }
+}
+
 /// Total quantity per type across every character and location.
 /// Quantities saturate: ESI rows decode without range checks.
 pub fn aggregate_by_type(items: &[PantryItem]) -> BTreeMap<i64, i64> {

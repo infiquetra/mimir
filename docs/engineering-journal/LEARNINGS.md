@@ -31,6 +31,14 @@
 
 ## 2026-12-12
 
+### A completed asset request can still leave station coverage unknown
+
+**Evidence.** Issue #682 regressions in `src/esi/endpoints.rs`, `src/pantry/mod.rs` and `src/pantry/station_tests.rs` cover pagination without a final page, an absent owner, a delayed refresh after removal and two competing plans.
+
+**Mechanism.** The page limit previously returned a successful prefix. The snapshot filter excluded known denials but admitted unknown owners. A complete refresh now stamps the owner in the asset transaction. A capped response cannot earn that stamp. A background reply replaces only the owner whose refresh was checked. Missing observations, old stock and ambiguous container paths withhold the readiness count.
+
+**Generalizable rule.** Verify ownership and completeness per source before using a cached aggregate to recommend a purchase.
+
 ### Check the panel over the desktop and the input target below it (#708)
 
 **Evidence.** At 85% opacity the mixed-background contrast test in `src/ui/tokens.rs` measured 2.95 to 1 for muted text. At 95% every tested ink passes 4.5 to 1. In `scripts/qa/utm-smoke.sh --hud-pill`, the guest test window counted a right click and three fullscreen left clicks. The native panel stayed at status level through the Space change.

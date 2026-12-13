@@ -1,9 +1,8 @@
-//! Fit-Readiness solver (card #642): exact assemblable copies,
-//! partial completion ratio, and the EVE Multibuy clipboard block
-//! for what is missing. Pure functions — no DB, no UI — so the
-//! numbers a ring or bar renders are pinned by unit tests.
+//! Station assembly (#682) evaluates an explicit quantity and destination
+//! against verified stock and promises. The older aggregate calculator
+//! (#642) remains available for discovery.
 //!
-//! Definitions (test-pinned):
+//! Aggregate definitions (test-pinned):
 //! - `buildable_copies = min_i floor(have_i / need_i)` over
 //!   requirements with `need_i > 0`. Zero-need requirements are
 //!   ignored entirely; with no positive-need requirement the
@@ -167,6 +166,294 @@ pub fn compute_readiness(
         missing_for_next_copy,
         multibuy_block,
         unresolved_missing_count,
+    }
+}
+
+use super::indexer::StockKey;
+use super::PantrySnapshot;
+use crate::names::NameResolver;
+use std::collections::BTreeSet;
+
+/// Persist quantities and the hull, never imported text or pilot names.
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StationPlan {
+    pub pilot: i64,
+    pub number: i64,
+    pub destination: i64,
+    pub copies: i64,
+    pub hull: i64,
+    pub per_copy: BTreeMap<i64, i64>,
+    /// Minimum kept by the planning pilot at the destination. Floors from
+    /// multiple plans overlap (max), unlike promised units (sum).
+    pub protected: BTreeMap<i64, i64>,
+}
+
+impl StationPlan {
+    pub fn key(&self) -> (i64, i64) {
+        (self.pilot, self.number)
+    }
+
+    pub fn valid(&self) -> bool {
+        self.pilot > 0
+            && self.number > 0
+            && self.destination > 0
+            && self.copies > 0
+            && self.per_copy.contains_key(&self.hull)
+            && self.per_copy.iter().all(|(&kind, &count)| {
+                kind > 0 && count > 0 && count.checked_mul(self.copies).is_some()
+            })
+            && self
+                .protected
+                .iter()
+                .all(|(kind, &count)| self.per_copy.contains_key(kind) && count >= 0)
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Reservation {
+    pub plan: StationPlan,
+    pub claims: BTreeMap<StockKey, i64>,
+}
+
+/// Approvals and move choices belong only to the open editor.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct StationDraft {
+    pub plan: StationPlan,
+    pub owners: BTreeSet<i64>,
+    pub moves: BTreeSet<StockKey>,
+    pub incomplete: bool,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct StationLine {
+    pub required: i64,
+    pub local: i64,
+    pub reserved: i64,
+    pub protected: i64,
+    pub free: i64,
+    pub movable: i64,
+    pub moving: i64,
+    pub missing: i64,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct StationReport {
+    pub local_copies: Option<i64>,
+    pub lines: BTreeMap<i64, StationLine>,
+    pub moves: BTreeMap<StockKey, i64>,
+    pub multibuy: String,
+    pub unresolved: usize,
+    pub reservation: Reservation,
+    pub stale: bool,
+    pub partial: bool,
+    pub conflict: bool,
+    /// Editing this plan cannot repair more stock promised by other plans
+    /// than exists. One of those plans must first relinquish its units.
+    pub competing_conflict: bool,
+    pub oldest_seconds: i64,
+}
+
+impl StationReport {
+    pub fn reservable(&self, reconcile: bool) -> bool {
+        !self.stale && !self.partial && !self.competing_conflict && (!self.conflict || reconcile)
+    }
+}
+
+pub fn verified_station(names: &NameResolver, id: i64) -> bool {
+    id > 0
+        && names.cached(id).is_some()
+        && (names.category(id) == Some("station")
+            || (names.category(id).is_none() && (60_000_000..70_000_000).contains(&id)))
+}
+
+pub fn part_name(names: &NameResolver, id: i64) -> String {
+    match names.category(id) {
+        None | Some("inventory_type") => names.name(id),
+        _ => UNKNOWN_ITEM_NAME.to_string(),
+    }
+}
+
+#[derive(Default)]
+struct Promises {
+    others: i64,
+    own: i64,
+    floor: i64,
+}
+
+impl StationDraft {
+    /// Replaying an open plan excludes its own old claims. Reconciliation
+    /// checks the old promises against real stock *before* offering new ones.
+    pub fn evaluate(
+        &self,
+        snapshot: &PantrySnapshot,
+        ledger: &[Reservation],
+        names: &NameResolver,
+        now: i64,
+    ) -> Option<StationReport> {
+        let plan = &self.plan;
+        if !plan.valid()
+            || !self.owners.contains(&plan.pilot)
+            || !verified_station(names, plan.destination)
+        {
+            return None;
+        }
+        let mut result = StationReport {
+            partial: self.incomplete,
+            reservation: Reservation {
+                plan: plan.clone(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut approved = BTreeSet::new();
+        for &owner in &self.owners {
+            let Some(&observed) = snapshot.observed.get(&owner) else {
+                result.partial = true;
+                continue;
+            };
+            if owner <= 0 || snapshot.step_up_character_ids.contains(&owner) {
+                result.partial = true;
+                continue;
+            }
+            let age = now.saturating_sub(observed);
+            result.oldest_seconds = result.oldest_seconds.max(age);
+            result.stale |= !(0..86_400).contains(&age);
+            approved.insert(owner);
+        }
+        let mut promised = BTreeMap::<StockKey, Promises>::new();
+        for reservation in ledger {
+            let own = reservation.plan.key() == plan.key();
+            for (&key, &count) in &reservation.claims {
+                if !approved.contains(&key.owner) {
+                    result.partial |= own;
+                    continue;
+                }
+                if !own && !plan.per_copy.contains_key(&key.kind) {
+                    continue;
+                }
+                let entry = promised.entry(key).or_default();
+                if own {
+                    entry.own = count;
+                } else {
+                    entry.others = entry.others.checked_add(count)?;
+                }
+            }
+            if !own {
+                apply_floor(&mut promised, &reservation.plan);
+            }
+        }
+        apply_floor(&mut promised, plan);
+        let stock = &snapshot.station_stock;
+        for (key, promises) in &promised {
+            if promises.own > 0 || promises.others > 0 {
+                let have = stock.units.get(key).copied().unwrap_or_default();
+                let available = (have - promises.floor).max(0);
+                result.conflict |= available < promises.own.checked_add(promises.others)?;
+                result.competing_conflict |= available < promises.others;
+            }
+        }
+        let mut complete = plan.copies;
+        let mut purchases = Vec::new();
+        for (&kind, &need) in &plan.per_copy {
+            result.partial |= approved
+                .iter()
+                .any(|owner| stock.uncertain.contains(&(*owner, kind)));
+            let mut line = StationLine {
+                required: need.checked_mul(plan.copies)?,
+                ..Default::default()
+            };
+            for &owner in &approved {
+                if let Some(held) = promised.get(&StockKey {
+                    kind,
+                    owner,
+                    station: plan.destination,
+                }) {
+                    line.reserved = line.reserved.checked_add(held.others)?;
+                }
+            }
+            let mut remaining = line.required;
+            let start = StockKey {
+                kind,
+                owner: 0,
+                station: 0,
+            };
+            let end = StockKey {
+                kind,
+                owner: i64::MAX,
+                station: i64::MAX,
+            };
+            // Always exhaust local stock before considering any move,
+            // independent of owner ordering or the order boxes were ticked.
+            for local in [true, false] {
+                for (&key, &have) in stock.units.range(start..=end) {
+                    if (key.station == plan.destination) != local || !approved.contains(&key.owner)
+                    {
+                        continue;
+                    }
+                    if !verified_station(names, key.station) {
+                        result.partial = true;
+                        continue;
+                    }
+                    let held = promised.get(&key);
+                    let reserved = held.map_or(0, |p| p.others);
+                    let protected = held.map_or(0, |p| p.floor).min(have);
+                    let free = (have - protected).saturating_sub(reserved).max(0);
+                    if local {
+                        line.local = line.local.checked_add(have)?;
+                        line.protected = line.protected.checked_add(protected)?;
+                        line.free = line.free.checked_add(free)?;
+                    } else {
+                        line.movable = line.movable.checked_add(free)?;
+                    }
+                    let take = remaining.min(free);
+                    if take == 0 {
+                        continue;
+                    }
+                    if !local {
+                        result.moves.insert(key, take);
+                        if !self.moves.contains(&key) {
+                            continue;
+                        }
+                        line.moving += take;
+                    }
+                    remaining -= take;
+                    result.reservation.claims.insert(key, take);
+                }
+            }
+            complete = complete.min(line.free / need);
+            line.missing = remaining;
+            if remaining > 0 {
+                let missing = MissingItem {
+                    type_id: kind,
+                    type_name: part_name(names, kind),
+                    quantity: remaining,
+                };
+                if is_multibuy_line(&missing) {
+                    purchases.push(missing);
+                } else {
+                    result.unresolved += 1;
+                }
+            }
+            result.lines.insert(kind, line);
+        }
+        if result.reservable(false) {
+            result.local_copies = Some(complete);
+            result.multibuy = build_multibuy_block(&purchases);
+        }
+        Some(result)
+    }
+}
+
+fn apply_floor(promises: &mut BTreeMap<StockKey, Promises>, plan: &StationPlan) {
+    for (&kind, &count) in &plan.protected {
+        let entry = promises
+            .entry(StockKey {
+                owner: plan.pilot,
+                station: plan.destination,
+                kind,
+            })
+            .or_default();
+        entry.floor = entry.floor.max(count);
     }
 }
 

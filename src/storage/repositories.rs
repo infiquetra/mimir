@@ -10,6 +10,11 @@
 use rusqlite::{params, OptionalExtension};
 
 use crate::error::{AppError, AppResult};
+use crate::pantry::{
+    indexer::{StockKey, ASSETS_SCOPE},
+    readiness::{Reservation, StationDraft, StationPlan},
+    PantrySnapshot,
+};
 use crate::skills::plans::{normalize_plan_text, validate_plan, SkillPlan, SkillPlanEntry};
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -308,11 +313,12 @@ pub fn replace_character_assets(
     character_id: i64,
     rows: &[CharacterAssetRow],
 ) -> AppResult<()> {
-    tracing::debug!(
-        "[PANTRY] replace_character_assets character_id={} count={}",
-        character_id,
-        rows.len()
-    );
+    tracing::debug!("[PANTRY] replacing asset snapshot rows={}", rows.len());
+    if rows.iter().any(|row| row.character_id != character_id) {
+        return Err(AppError::Message(
+            "Asset ownership could not be verified.".into(),
+        ));
+    }
     let tx = conn.unchecked_transaction()?;
     tx.execute(
         "DELETE FROM character_assets WHERE character_id = ?1",
@@ -339,8 +345,149 @@ pub fn replace_character_assets(
             ])?;
         }
     }
+    tx.execute(
+        "INSERT OR REPLACE INTO pantry_observations(character_id, observed_at) VALUES (?1, ?2)",
+        params![character_id, chrono::Utc::now().timestamp()],
+    )?;
     tx.commit()?;
     Ok(())
+}
+
+pub fn asset_observation(conn: &rusqlite::Connection, owner: i64) -> AppResult<Option<(i64, i64)>> {
+    Ok(conn
+        .query_row(
+            "SELECT revision, observed_at FROM pantry_observations WHERE character_id=?1",
+            [owner],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?)
+}
+
+pub fn invalidate_observation(conn: &rusqlite::Connection, owner: i64) -> AppResult<()> {
+    conn.execute(
+        "DELETE FROM pantry_observations WHERE character_id=?1",
+        [owner],
+    )?;
+    Ok(())
+}
+
+fn station_changed() -> AppError {
+    AppError::Message("Stock or reservations changed. Review the plan again.".into())
+}
+
+pub fn station_reservations(conn: &rusqlite::Connection) -> AppResult<Vec<Reservation>> {
+    let mut stmt = conn.prepare(
+        "SELECT p.character_id, p.plan_number, p.recipe,
+        c.owner_id, c.station_id, c.type_id, c.quantity
+        FROM station_plans p LEFT JOIN station_claims c USING(character_id, plan_number)
+        ORDER BY p.character_id, p.plan_number",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut ledger: Vec<Reservation> = Vec::new();
+    while let Some(row) = rows.next()? {
+        let key = (row.get(0)?, row.get(1)?);
+        if ledger.last().is_none_or(|entry| entry.plan.key() != key) {
+            let plan: StationPlan =
+                serde_json::from_str(row.get_ref(2)?.as_str().map_err(|_| station_changed())?)?;
+            if !plan.valid() || plan.key() != key {
+                return Err(station_changed());
+            }
+            ledger.push(Reservation {
+                plan,
+                ..Default::default()
+            });
+        }
+        if let Some(owner) = row.get(3)? {
+            let pool = StockKey {
+                owner,
+                station: row.get(4)?,
+                kind: row.get(5)?,
+            };
+            let entry = ledger.last_mut().ok_or_else(station_changed)?;
+            entry.claims.insert(pool, row.get(6)?);
+        }
+    }
+    Ok(ledger)
+}
+
+/// Check both the ledger and every approved owner's exact asset revision
+/// inside the write transaction. An old preview cannot spend refreshed units.
+pub fn reserve_station_plan(
+    conn: &rusqlite::Connection,
+    draft: &StationDraft,
+    snapshot: &PantrySnapshot,
+    expected: &[Reservation],
+    names: &crate::names::NameResolver,
+    reconcile: bool,
+) -> AppResult<Vec<Reservation>> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    if station_reservations(&tx)? != expected {
+        return Err(station_changed());
+    }
+    for &owner in &draft.owners {
+        let granted = get_token_meta(&tx, owner)?
+            .is_some_and(|meta| meta.scopes.split_whitespace().any(|s| s == ASSETS_SCOPE));
+        let (revision, stamp) = asset_observation(&tx, owner)?.ok_or_else(station_changed)?;
+        if !granted
+            || snapshot.revisions.get(&owner) != Some(&revision)
+            || snapshot.observed.get(&owner) != Some(&stamp)
+        {
+            return Err(station_changed());
+        }
+    }
+    let report = draft
+        .evaluate(snapshot, expected, names, chrono::Utc::now().timestamp())
+        .filter(|report| report.reservable(reconcile))
+        .ok_or_else(station_changed)?;
+    let plan = &draft.plan;
+    let (pilot, number) = plan.key();
+    tx.execute(
+        "DELETE FROM station_plans WHERE character_id=?1 AND plan_number=?2",
+        params![pilot, number],
+    )?;
+    tx.execute(
+        "INSERT INTO station_plans(character_id, plan_number, recipe) VALUES (?1, ?2, ?3)",
+        params![pilot, number, serde_json::to_string(plan)?],
+    )?;
+    {
+        let mut stmt = tx.prepare("INSERT INTO station_claims(character_id, plan_number, owner_id, station_id, type_id, quantity)
+                                   VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?;
+        for (pool, count) in report.reservation.claims {
+            stmt.execute(params![
+                pilot,
+                number,
+                pool.owner,
+                pool.station,
+                pool.kind,
+                count
+            ])?;
+        }
+    }
+    let ledger = station_reservations(&tx)?;
+    tx.commit()?;
+    tracing::debug!("[PANTRY] committed station plan reconcile={}", reconcile);
+    Ok(ledger)
+}
+
+pub fn release_station_plan(
+    conn: &rusqlite::Connection,
+    pilot: i64,
+    number: i64,
+    expected: &[Reservation],
+) -> AppResult<Vec<Reservation>> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    if station_reservations(&tx)? != expected
+        || tx.execute(
+            "DELETE FROM station_plans WHERE character_id=?1 AND plan_number=?2",
+            params![pilot, number],
+        )? != 1
+    {
+        return Err(station_changed());
+    }
+    let ledger = station_reservations(&tx)?;
+    tx.commit()?;
+    tracing::debug!("[PANTRY] released local station plan");
+    Ok(ledger)
 }
 
 fn query_character_assets(
@@ -378,10 +525,7 @@ pub fn list_character_assets(
     conn: &rusqlite::Connection,
     character_id: i64,
 ) -> AppResult<Vec<CharacterAssetRow>> {
-    tracing::debug!(
-        "[PANTRY] list_character_assets character_id={}",
-        character_id
-    );
+    tracing::debug!("[PANTRY] listing character assets");
     query_character_assets(
         conn,
         "SELECT character_id, item_id, type_id, location_id, location_flag, location_type, quantity, is_singleton, is_blueprint_copy, is_blueprint \
@@ -1510,7 +1654,7 @@ pub fn get_token_meta(
     conn: &rusqlite::Connection,
     character_id: i64,
 ) -> AppResult<Option<TokenMetaRow>> {
-    tracing::debug!("[AUTH] get_token_meta character_id={}", character_id);
+    tracing::debug!("[AUTH] reading token metadata");
     let row = conn
         .query_row(
             "SELECT character_id, scopes, expires_at FROM token_meta \

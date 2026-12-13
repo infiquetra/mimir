@@ -1884,31 +1884,7 @@ impl MimirApp {
                             }
                             state.active_character_id = active;
                             state.characters = rows;
-                            match repositories::list_all_character_assets(&conn) {
-                                Ok(asset_rows) => {
-                                    tracing::debug!(
-                                        "[PANTRY] loaded persisted stockpile rows={}",
-                                        asset_rows.len()
-                                    );
-                                    // Step-up badges come from stored
-                                    // token scopes for EVERY linked
-                                    // character, so they are correct
-                                    // at startup before any refresh;
-                                    // scope-lost rows stay fenced out.
-                                    let roster: Vec<(i64, String)> = state
-                                        .characters
-                                        .iter()
-                                        .map(|c| (c.character_id, c.name.clone()))
-                                        .collect();
-                                    let facts = crate::pantry::scope_facts_for(&conn, &roster);
-                                    state.pantry = LoadState::Ready(
-                                        crate::pantry::snapshot_from_rows(&asset_rows, &facts),
-                                    );
-                                }
-                                Err(e) => {
-                                    tracing::warn!("[PANTRY] stockpile load failed: {}", e)
-                                }
-                            }
+                            state.load_station_stock(&conn);
                         }
                         Err(e) => tracing::warn!("[CHAR] list_characters failed: {}", e),
                     }
@@ -3124,6 +3100,24 @@ impl MimirApp {
                         self.state.fittings = LoadState::Ready(FittingsData {
                             fittings: fittings_list,
                         });
+                        // A failure or pending persistence must never leave
+                        // yesterday's count presented as a verified refresh.
+                        if let LoadState::Ready(previous) = &mut self.state.pantry {
+                            previous.observed.remove(&character_id);
+                        }
+                        if assets.is_err() {
+                            if let Some(backends) = &self.backends {
+                                if let Ok(conn) = backends.db.lock() {
+                                    if repositories::invalidate_observation(&conn, character_id)
+                                        .is_err()
+                                    {
+                                        tracing::warn!(
+                                            "[PANTRY] could not invalidate asset observation"
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         match assets {
                             Ok(data) => {
                                 // Pantry ingestion (card #642): persist the
@@ -3155,8 +3149,7 @@ impl MimirApp {
                                         let db = backends.db.clone();
                                         let tx = self.tx.clone();
                                         tracing::debug!(
-                                            "[PANTRY] background persist spawned character_id={} rows={}",
-                                            character_id,
+                                            "[PANTRY] background persist spawned rows={}",
                                             pantry_items.len()
                                         );
                                         runtime.spawn_blocking(move || {
@@ -3805,29 +3798,29 @@ impl MimirApp {
                             .iter()
                             .any(|c| c.character_id == character_id)
                     {
-                        tracing::warn!(
-                            "[PANTRY] ignoring stale persist result character_id={} generation={}",
-                            character_id,
-                            generation
-                        );
+                        tracing::warn!("[PANTRY] ignoring stale persist result");
                         continue;
                     }
                     match snapshot {
                         Ok(snapshot) => {
-                            tracing::debug!(
-                                "[PANTRY] background persist landed character_id={} rows={} step_up={}",
-                                character_id,
-                                snapshot.items.len(),
-                                snapshot.step_up_character_ids.len()
-                            );
-                            self.state.pantry = LoadState::Ready(snapshot);
+                            tracing::debug!("[PANTRY] background stock refresh landed");
+                            if self.state.station.draft.owners.contains(&character_id) {
+                                // A new source stack must be reviewed before it can
+                                // affect the shopping list or a pending write.
+                                self.state.station.draft.moves.clear();
+                                self.state.station.action = None;
+                                self.state.station.message = Some("Stock refreshed. Review moves.");
+                            }
+                            if let LoadState::Ready(previous) = &mut self.state.pantry {
+                                previous.apply_refresh(character_id, snapshot);
+                            } else {
+                                let mut first = crate::pantry::PantrySnapshot::default();
+                                first.apply_refresh(character_id, snapshot);
+                                self.state.pantry = LoadState::Ready(first);
+                            }
                         }
-                        Err(message) => {
-                            tracing::warn!(
-                                "[PANTRY] persist failed character_id={} error={}",
-                                character_id,
-                                message
-                            );
+                        Err(_) => {
+                            tracing::warn!("[PANTRY] stock refresh unavailable");
                         }
                     }
                 }
@@ -4336,6 +4329,7 @@ impl MimirApp {
                                     .map(|r| r.character_id);
                                 self.state.characters = rows;
                                 self.state.active_character_id = active;
+                                self.state.load_station_stock(&conn);
                                 for c in &mut self.state.characters {
                                     c.is_active = Some(c.character_id) == active;
                                 }
@@ -4442,6 +4436,17 @@ impl MimirApp {
         }
         self.drain_exploration_requests();
         self.drain_aar_ai_requests();
+        if let Some(action) = self.state.station.action.take() {
+            // Never acquire even a live database handle for a demo action.
+            let conn = if self.state.demo {
+                None
+            } else {
+                self.backends.as_ref().and_then(|b| b.db.try_lock().ok())
+            };
+            self.state
+                .apply_station_action(action, &self.resolver, conn.as_deref());
+            self.tx.request_repaint();
+        }
         self.drain_pantry_advisor_requests();
         if self.state.corporation_fetch_requested {
             self.start_corporation_fetch();
