@@ -14,6 +14,7 @@ pub mod industry;
 pub mod intel;
 pub mod market;
 pub mod mining;
+pub mod multibox_strip;
 pub mod pantry;
 pub mod planets;
 pub mod portraits;

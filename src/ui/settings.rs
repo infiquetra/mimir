@@ -2,6 +2,15 @@
 //! the structured in-app log view. Tokens are never shown or logged here.
 
 use crate::app::state::{AppState, AuthState, View};
+use crate::multibox::dock_strip::{
+    DockStrip, MultiboxLayoutMode, FRAME_RATES, PILOT_HOTKEYS, THUMBNAIL_WIDTHS,
+};
+use crate::multibox::TccStatus;
+
+const SCREEN_RECORDING_SETTINGS: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
+const ACCESSIBILITY_SETTINGS: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
 
 /// Bracketed feature tags the log filter can select (design section 1).
 pub const LOG_TAGS: [&str; 27] = [
@@ -97,6 +106,165 @@ pub fn filter_log_lines<'a>(lines: &'a [String], query: &str, tag: Option<&str>)
         .filter(|line| tag.map(|t| line.contains(t)).unwrap_or(true))
         .filter(|line| query.is_empty() || line.to_lowercase().contains(&query.to_lowercase()))
         .collect()
+}
+
+pub fn show_multibox(ui: &mut egui::Ui, state: &mut AppState) {
+    let now = state.now_utc();
+    let dock = &mut state.multibox;
+    if state.demo && dock.status != TccStatus::Demo {
+        dock.seed_demo();
+    }
+    super::widgets::card(ui, |ui| {
+        super::widgets::section_title(ui, "Flight deck");
+        if ui
+            .checkbox(&mut dock.visible, "Enable multibox client previews")
+            .changed()
+        {
+            tracing::debug!(
+                visible = dock.visible,
+                "[UI] multibox strip visibility changed"
+            );
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Preview rate");
+            for fps in FRAME_RATES {
+                ui.radio_value(&mut dock.fps, fps, format!("{fps} fps"));
+            }
+            ui.separator();
+            ui.label("Thumbnail width");
+            for width in THUMBNAIL_WIDTHS {
+                ui.radio_value(&mut dock.width, width, format!("{width} px"));
+            }
+        });
+        ui.checkbox(&mut dock.click_to_focus, "Click a tile to focus its client");
+        ui.checkbox(
+            &mut dock.cycle_hotkeys,
+            "Cycle clients with Control–Option–Left or Right",
+        );
+        ui.checkbox(
+            &mut dock.dim_when_inactive,
+            "Dim previews when EVE is inactive",
+        );
+        if dock.shortcuts_unavailable {
+            ui.colored_label(
+                super::tokens::TOKENS.warning,
+                "One or more requested multibox shortcuts are unavailable.",
+            );
+        }
+
+        let permission = match dock.status {
+            TccStatus::Granted => "Screen Recording and Accessibility are enabled",
+            TccStatus::ScreenRecordingDenied => "Screen Recording required · pilot cards only",
+            TccStatus::AccessibilityDenied => "Accessibility required · pilot cards only",
+            TccStatus::Unavailable if !dock.visible => "Enable previews to check permissions",
+            TccStatus::Unavailable => "Live client previews are unavailable",
+            TccStatus::Demo => "Demo previews use synthetic tiles",
+        };
+        ui.label(permission);
+        ui.horizontal_wrapped(|ui| {
+            let settings_available = !state.demo && cfg!(target_os = "macos");
+            ui.add_enabled(
+                settings_available,
+                egui::Hyperlink::from_label_and_url(
+                    "Open Screen Recording settings",
+                    SCREEN_RECORDING_SETTINGS,
+                ),
+            );
+            ui.add_enabled(
+                settings_available,
+                egui::Hyperlink::from_label_and_url(
+                    "Open Accessibility settings",
+                    ACCESSIBILITY_SETTINGS,
+                ),
+            );
+        });
+        egui::CollapsingHeader::new("Omega multiboxing")
+            .default_open(true)
+            .show(ui, |ui| {
+                ui.label("Simultaneous EVE Online clients require Omega on every account.");
+                ui.label("Each shortcut or tile click focuses one client.");
+            });
+        ui.separator();
+        ui.strong("Magnetic Dock Strip");
+        show_pilot_controls(ui, dock);
+        if state.demo {
+            super::multibox_strip::show_demo(ui, dock, now);
+        }
+    });
+}
+
+fn show_pilot_controls(ui: &mut egui::Ui, dock: &mut DockStrip) {
+    let mut pilots: Vec<_> = dock
+        .pilots()
+        .iter()
+        .map(|pilot| (pilot.name.clone(), Some(pilot.character.is_some())))
+        .collect();
+    for name in dock.configured_pilots() {
+        if !pilots
+            .iter()
+            .any(|(pilot, _)| pilot.to_lowercase() == name.to_lowercase())
+        {
+            pilots.push((name.to_owned(), None));
+        }
+    }
+    if pilots.is_empty() {
+        ui.label("No EVE pilot windows found");
+    }
+    for (name, linked) in pilots {
+        ui.push_id(&name, |ui| {
+            let mut prefs = dock.pilot_settings(&name);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .checkbox(&mut prefs.enabled, format!("Enable {name} preview"))
+                    .changed()
+                {
+                    dock.set_pilot_enabled(&name, prefs.enabled);
+                }
+                match linked {
+                    Some(false) if dock.status != TccStatus::Demo => {
+                        ui.label("Unlinked pilot");
+                    }
+                    None => {
+                        ui.label("Client closed");
+                    }
+                    _ => {}
+                }
+                let shortcut_label = |key| match key {
+                    None => "Unassigned".to_owned(),
+                    Some(key) => format!("F{key}"),
+                };
+                let label = ui.label(format!("Shortcut for {name}"));
+                let shortcut = egui::ComboBox::from_id_salt("pilot_shortcut")
+                    .selected_text(shortcut_label(prefs.hotkey))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut prefs.hotkey, None, "Unassigned");
+                        for key in PILOT_HOTKEYS {
+                            ui.add_enabled_ui(dock.hotkey_available(&name, key), |ui| {
+                                ui.selectable_value(
+                                    &mut prefs.hotkey,
+                                    Some(key),
+                                    shortcut_label(Some(key)),
+                                );
+                            });
+                        }
+                    });
+                shortcut.response.labelled_by(label.id);
+                if prefs.hotkey != dock.pilot_settings(&name).hotkey {
+                    dock.set_hotkey(&name, prefs.hotkey);
+                }
+
+                let detached = prefs.layout == MultiboxLayoutMode::FreeFloatingTiles;
+                let action = if detached {
+                    format!("Snap {name} to strip")
+                } else {
+                    format!("Detach {name}")
+                };
+                if ui.button(action).clicked() {
+                    dock.set_detached(&name, !detached);
+                }
+            });
+        });
+    }
 }
 
 pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
@@ -297,6 +465,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
         }
     });
 
+    show_multibox(ui, state);
     show_static_data(ui, state);
 
     // --- Local telemetry (daemon, card #655) ---

@@ -1615,6 +1615,7 @@ pub struct AppState {
     pub clipboard_suggestion: Option<ClipboardKind>,
     pub clipboard_last_hash: u64,
     pub hud: crate::hud::model::HudState,
+    pub multibox: crate::multibox::dock_strip::DockStrip,
     // Multi-viewport pop-out state (#656): detach flags
     // and saved `[x, y, width, height]` geometry for
     // Fittings, Combat AAR, Star Map, and Intel. This is
@@ -1639,8 +1640,13 @@ impl AppState {
 
     pub fn new(demo: bool) -> Self {
         tracing::info!("[STARTUP] AppState::new demo={}", demo);
+        let mut multibox = crate::multibox::dock_strip::DockStrip::default();
+        if demo {
+            multibox.seed_demo();
+        }
         Self {
             demo,
+            multibox,
             // Explicit: `..Self::default()` would leave the region at
             // 0, outside the locked hub set.
             market_region_id: DEFAULT_MARKET_REGION_ID,
@@ -1805,6 +1811,7 @@ impl AppState {
         if previous != Some(character_id) {
             self.clear_private_drafts();
             self.hud.clear_pilot_payload(self.hud_log_event_count());
+            self.multibox.clear_alerts();
             self.active_character_generation = self.active_character_generation.wrapping_add(1);
             self.fit_training = None;
             self.training_import = None;
@@ -2294,6 +2301,7 @@ impl AppState {
             tracing::debug!("[AAR] clearing combat aar of removed active character");
             self.clear_combat_aar_state();
             self.hud.clear_pilot_payload(self.hud_log_event_count());
+            self.multibox.clear_alerts();
             tracing::debug!("[INTEL] clearing intel of removed active character");
             self.intel.clear();
             self.intel_channel_filter = None;
@@ -2595,6 +2603,7 @@ impl AppState {
         self.recent_log_events.clear();
         self.daemon_event_count = 0;
         self.hud.clear_pilot_payload(0);
+        self.multibox = Default::default();
         self.clear_combat_aar_state();
         // AI Pantry advisor (#644): one mode's recommendations
         // and highlight never render in the other mode.
@@ -2704,6 +2713,10 @@ impl AppState {
     /// Record one daemon log event in the capped session-only ring.
     /// Counts and variants only are ever logged by callers.
     pub fn push_log_event(&mut self, event: LogEvent) {
+        if !self.demo {
+            let now = self.now_utc();
+            self.multibox.observe_log(&event, now);
+        }
         if event.kind == LogEventKind::Mining && self.mining_session_started_unix.is_none() {
             // Receipt stamp from the injected clock (demo anchor in
             // demo), never a raw Utc::now in demo paths.

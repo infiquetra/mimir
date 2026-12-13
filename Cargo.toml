@@ -87,11 +87,26 @@ rustix = { version = "1", features = ["fs"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 global-hotkey = "0.11"
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSGeometry", "NSString"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSGeometry", "NSString", "NSError", "objc2-core-foundation", "NSTimer", "NSDate", "block2"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std", "NSBox", "NSColor", "NSControl", "NSFont", "NSFontDescriptor", "NSGraphics",
     "NSPanel", "NSParagraphStyle", "NSResponder", "NSScreen", "NSTextField", "NSView",
-    "NSWindow", "objc2-core-foundation",
+    "NSWindow", "objc2-core-foundation", "NSRunningApplication", "libc",
+    "NSButton", "NSCell", "NSWorkspace", "objc2-quartz-core", "NSAccessibility",
+] }
+# Full-window previews use the same objc2 Metal bindings as wgpu-hal.
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFArray", "CFDictionary", "CFNumber", "CFString", "objc2"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGWindow"] }
+objc2-core-media = { version = "0.3", default-features = false, features = ["std", "CMSampleBuffer", "CMTime", "objc2-core-video", "objc2"] }
+objc2-core-video = { version = "0.3", default-features = false, features = ["std", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVPixelBufferIOSurface", "objc2-io-surface"] }
+objc2-io-surface = "0.3"
+objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLDevice", "MTLTexture", "MTLResource", "MTLPixelFormat", "MTLTypes", "objc2-io-surface"] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer", "CAMetalLayer", "objc2-metal"] }
+objc2-screen-capture-kit = { version = "0.3", default-features = false, features = [
+    "std", "SCError", "SCShareableContent", "SCStream", "block2", "dispatch2", "libc",
+    "objc2-core-foundation", "objc2-core-graphics", "objc2-core-media",
 ] }
 # Menu-bar tray (#656): macOS-only by contract so Linux
 # ubuntu-latest CI never needs libgtk-3-dev or

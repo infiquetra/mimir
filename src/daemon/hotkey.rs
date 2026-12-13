@@ -12,6 +12,15 @@ pub enum HotkeyKey {
     F6,
     F7,
     F8,
+    F13,
+    F14,
+    F15,
+    F16,
+    F17,
+    F18,
+    F19,
+    ArrowLeft,
+    ArrowRight,
     Space,
     C,
     H,
@@ -32,6 +41,37 @@ pub struct HotkeyChord {
 }
 
 impl HotkeyChord {
+    pub fn pilot(slot: u8) -> Option<Self> {
+        let keys = [
+            HotkeyKey::F13,
+            HotkeyKey::F14,
+            HotkeyKey::F15,
+            HotkeyKey::F16,
+            HotkeyKey::F17,
+            HotkeyKey::F18,
+            HotkeyKey::F19,
+        ];
+        Some(Self {
+            key: *keys.get(usize::from(slot))?,
+            modifiers: HotkeyModifiers::default(),
+        })
+    }
+
+    pub fn cycle(previous: bool) -> Self {
+        Self {
+            key: if previous {
+                HotkeyKey::ArrowLeft
+            } else {
+                HotkeyKey::ArrowRight
+            },
+            modifiers: HotkeyModifiers {
+                control: true,
+                alt: true,
+                ..Default::default()
+            },
+        }
+    }
+
     pub fn hud_layout() -> Self {
         Self {
             key: HotkeyKey::H,
@@ -70,6 +110,7 @@ pub enum HotkeyAction {
     ClipboardTriage,
     ToggleHudLayout,
     ActivateClients(Vec<u32>),
+    CycleClient { previous: bool },
 }
 
 #[derive(Debug, Eq, PartialEq, thiserror::Error)]
@@ -130,11 +171,17 @@ impl HotkeyRegistry {
             && !chord.modifiers.control
             && !chord.modifiers.alt
             && !chord.modifiers.shift;
+        let invalid_target = match &action {
+            HotkeyAction::ActivateClients(pids) => {
+                !matches!(pids.as_slice(), [pid] if *pid > 0 && i32::try_from(*pid).is_ok())
+            }
+            _ => false,
+        };
         if self.bindings.contains_key(&chord)
             || self.bindings.values().any(|existing| existing == &action)
             || (bare && reserved_function)
             || reserved_space
-            || matches!(&action, HotkeyAction::ActivateClients(pids) if pids.len() != 1 || pids[0] == 0)
+            || invalid_target
         {
             tracing::debug!("[DAEMON] rejected global hotkey binding by policy");
             return Err(HotkeyBindError::PolicyViolation);
@@ -227,11 +274,21 @@ mod native {
                 HotkeyKey::F6 => Code::F6,
                 HotkeyKey::F7 => Code::F7,
                 HotkeyKey::F8 => Code::F8,
+                HotkeyKey::F13 => Code::F13,
+                HotkeyKey::F14 => Code::F14,
+                HotkeyKey::F15 => Code::F15,
+                HotkeyKey::F16 => Code::F16,
+                HotkeyKey::F17 => Code::F17,
+                HotkeyKey::F18 => Code::F18,
+                HotkeyKey::F19 => Code::F19,
+                HotkeyKey::ArrowLeft => Code::ArrowLeft,
+                HotkeyKey::ArrowRight => Code::ArrowRight,
                 HotkeyKey::Space => Code::Space,
                 HotkeyKey::C => Code::KeyC,
                 HotkeyKey::H => Code::KeyH,
             };
-            let hotkey = HotKey::new(Some(modifiers), key);
+            // Holding a cycle key must never generate additional switches.
+            let hotkey = HotKey::new_with_repeat(Some(modifiers), key, false);
             self.manager
                 .register(hotkey)
                 .map_err(|e| HotkeyBindError::Backend(e.to_string()))?;
@@ -265,6 +322,95 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Events(Vec<HotkeyChord>);
+    impl GlobalHotkeyBackend for Events {
+        fn register(&mut self, _: HotkeyChord) -> Result<(), HotkeyBindError> {
+            Ok(())
+        }
+        fn poll_pressed(&mut self) -> Vec<HotkeyChord> {
+            std::mem::take(&mut self.0)
+        }
+    }
+
+    #[test]
+    fn multibox_eula_unique_pilot_and_cycle_bindings() {
+        let mut registry =
+            HotkeyRegistry::new(Box::new(Events(vec![HotkeyChord::pilot(1).unwrap()])));
+        for (slot, key) in [
+            HotkeyKey::F13,
+            HotkeyKey::F14,
+            HotkeyKey::F15,
+            HotkeyKey::F16,
+            HotkeyKey::F17,
+            HotkeyKey::F18,
+            HotkeyKey::F19,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let chord = HotkeyChord::pilot(slot as u8).unwrap();
+            assert_eq!(chord.key, key);
+            assert_eq!(chord.modifiers, HotkeyModifiers::default());
+            registry
+                .bind(
+                    chord,
+                    HotkeyAction::ActivateClients(vec![101 + slot as u32]),
+                )
+                .unwrap();
+        }
+        assert_eq!(HotkeyChord::pilot(7), None);
+        for (previous, key) in [(true, HotkeyKey::ArrowLeft), (false, HotkeyKey::ArrowRight)] {
+            let chord = HotkeyChord::cycle(previous);
+            assert_eq!(chord.key, key);
+            assert_eq!(
+                chord.modifiers,
+                HotkeyModifiers {
+                    control: true,
+                    alt: true,
+                    ..Default::default()
+                }
+            );
+            registry
+                .bind(chord, HotkeyAction::CycleClient { previous })
+                .unwrap();
+        }
+        assert_eq!(
+            registry.poll_pressed(),
+            [HotkeyAction::ActivateClients(vec![102])]
+        );
+        assert!(registry.poll_pressed().is_empty());
+    }
+
+    #[test]
+    fn multibox_eula_rejects_multi_target_duplicate_and_invalid_pilot_bindings() {
+        let mut registry = HotkeyRegistry::new(Box::new(NoOpHotkeyBackend));
+        let first = HotkeyChord::pilot(0).unwrap();
+        let second = HotkeyChord::pilot(1).unwrap();
+        for pids in [
+            vec![],
+            vec![0],
+            vec![u32::MAX],
+            vec![101, 101],
+            vec![101, 102],
+        ] {
+            assert_eq!(
+                registry.bind(first, HotkeyAction::ActivateClients(pids)),
+                Err(HotkeyBindError::PolicyViolation)
+            );
+        }
+        registry
+            .bind(first, HotkeyAction::ActivateClients(vec![101]))
+            .unwrap();
+        assert_eq!(
+            registry.bind(first, HotkeyAction::ActivateClients(vec![102])),
+            Err(HotkeyBindError::PolicyViolation)
+        );
+        assert_eq!(
+            registry.bind(second, HotkeyAction::ActivateClients(vec![101])),
+            Err(HotkeyBindError::PolicyViolation)
+        );
+    }
 
     #[test]
     fn hud_pill_layout_uses_one_distinct_binding_alongside_clipboard() {
@@ -349,15 +495,6 @@ mod tests {
 
     #[test]
     fn shopping_interchange_routes_only_registered_actions() {
-        struct Events(Vec<HotkeyChord>);
-        impl GlobalHotkeyBackend for Events {
-            fn register(&mut self, _: HotkeyChord) -> Result<(), HotkeyBindError> {
-                Ok(())
-            }
-            fn poll_pressed(&mut self) -> Vec<HotkeyChord> {
-                std::mem::take(&mut self.0)
-            }
-        }
         let chord = HotkeyChord::clipboard_triage();
         let other = HotkeyChord::clipboard_triage_alternate();
         let mut registry = HotkeyRegistry::new(Box::new(Events(vec![other, chord])));

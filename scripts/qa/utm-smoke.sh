@@ -4,7 +4,7 @@
 set -euo pipefail
 
 usage() {
-    echo "usage: $0 [--host macos-test-02|macos-test-03] [--dry-run] [--hud-pill] [--view NAME] [--window-size WxH] [--app LOCAL_BUNDLE] [--out-dir DIR] [--git-sha SHA] [--git-branch BRANCH]" >&2
+    echo "usage: $0 [--host macos-test-02|macos-test-03] [--dry-run] [--hud-pill|--multibox-strip] [--view NAME] [--window-size WxH] [--app LOCAL_BUNDLE] [--out-dir DIR] [--git-sha SHA] [--git-branch BRANCH]" >&2
     echo 'Guest selection checks VARDIS_UTM_HOST, ALIDADE_UTM_HOST and UTM_HOST in order, then uses macos-test-03.' >&2
 }
 
@@ -13,6 +13,7 @@ refuse() { echo "[UTM-SMOKE] refusing $*" >&2; exit 2; }
 host="${VARDIS_UTM_HOST:-${ALIDADE_UTM_HOST:-${UTM_HOST:-macos-test-03}}}"
 dry_run=0
 hud_pill=0
+multibox=0
 view=dashboard
 window_size=1440x900
 app_path=""
@@ -23,6 +24,7 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --dry-run) dry_run=1; shift ;;
         --hud-pill) hud_pill=1; shift ;;
+        --multibox-strip) multibox=1; shift ;;
         --window-size=*) window_size="${1#*=}"; shift ;;
         --host|--view|--window-size|--app|--out-dir|--git-sha|--git-branch)
             [[ $# -ge 2 && -n $2 && $2 != --* ]] || { usage; exit 2; }
@@ -62,8 +64,12 @@ case "$host" in
     *) refuse "host target '$host': allowlist is macos-test-02|macos-test-03" ;;
 esac
 
-if [ "$hud_pill" = 1 ] && [ "$host" != macos-test-03 ]; then
-    refuse "HUD click checks require macos-test-03"
+if [ "$hud_pill" = 1 ] || [ "$multibox" = 1 ]; then
+    [ "$host" = macos-test-03 ] || refuse "flight overlay checks require macos-test-03"
+    [ "$hud_pill" != "$multibox" ] || refuse "run one flight overlay check at a time"
+fi
+if [ "$multibox" = 1 ]; then
+    view=settings
 fi
 if [ "$host" = macos-test-02 ]; then
     lock_path="${ALIDADE_HEIMDALL_LOCK_PATH:-$HOME/native-test-workspace/infiquetra-company/.guest-runner.lock}"
@@ -95,6 +101,9 @@ candidate="$view-$window_size"
 if [ "$dry_run" -eq 1 ]; then
     if [ "$hud_pill" = 1 ]; then
         echo "verify the HUD above the guest's fullscreen dummy window and count clicks and focus changes"
+    elif [ "$multibox" = 1 ]; then
+        echo "verify four IOSurface previews, resize, close and fullscreen focus with MTL_DEBUG_LAYER=1"
+        echo "relaunch with MTL_DEBUG_LAYER unset for the 15 fps, <5% CPU and zero focus theft checks"
     fi
     printf 'ssh -4 -o BatchMode=yes %s: verify guest hostname, create a temporary staging directory\n' "$guest"
     if [ -n "$app_path" ]; then
@@ -191,6 +200,8 @@ rm -f -- "$out_dir/$candidate.png" "$out_dir/$candidate.capture.json" \
     "$out_dir/$candidate.png.capture.json" "$out_dir/$view-accessibility.txt" "$out_dir/$view-bounds.json"
 if [ "$hud_pill" = 1 ]; then
     rm -f -- "$out_dir/hud-layout.png" "$out_dir/hud-flight.png"
+elif [ "$multibox" = 1 ]; then
+    rm -f -- "$out_dir"/multibox-{validation,steady}-{strip,resized}.png
 fi
 
 stage_reply="$(run_on_guest <<'GUEST'
@@ -201,7 +212,7 @@ GUEST
 [[ "$stage_reply" =~ ^/tmp/vardis-utm-smoke\.[a-zA-Z0-9]{6}$ ]] || refuse "unexpected guest staging path"
 remote_stage="$stage_reply"
 scp "${transport_options[@]}" "$helper" "$guest:$remote_stage/"
-if [ "$hud_pill" = 1 ]; then
+if [ "$hud_pill" = 1 ] || [ "$multibox" = 1 ]; then
     scp "${transport_options[@]}" "$script_dir/vardis-hud-smoke.swift" "$guest:$remote_stage/"
 fi
 if [ -n "$app_path" ]; then
@@ -209,7 +220,7 @@ if [ -n "$app_path" ]; then
     app_cmd="$remote_stage/Vardis.app/Contents/MacOS/vardis"
 fi
 
-binary_sha256="$(run_on_guest "$remote_stage" "$guest_lock" "$app_cmd" "$view" "$window_size" "$candidate" "$git_sha" "$hud_pill" <<'GUEST'
+binary_sha256="$(run_on_guest "$remote_stage" "$guest_lock" "$app_cmd" "$view" "$window_size" "$candidate" "$git_sha" "$hud_pill" "$multibox" <<'GUEST'
 set -euo pipefail
 umask 077
 cd -- "$1"
@@ -220,12 +231,13 @@ window_size="$5"
 candidate="$6"
 expected_sha="$7"
 hud_pill="$8"
+multibox="$9"
 if ! mkdir -- "$lock"; then
     echo "[UTM-SMOKE] guest lock is unavailable: $lock" >&2
     exit 1
 fi
 app_pid=""
-cleanup_guest() {
+stop_app() {
     if [ -n "$app_pid" ]; then
         kill "$app_pid" 2>/dev/null || true
         for attempt in 1 2 3 4 5; do
@@ -234,7 +246,11 @@ cleanup_guest() {
         done
         kill -KILL "$app_pid" 2>/dev/null || true
         wait "$app_pid" 2>/dev/null || true
+        app_pid=""
     fi
+}
+cleanup_guest() {
+    stop_app
     rmdir -- "$lock"
 }
 trap cleanup_guest EXIT
@@ -251,9 +267,20 @@ if ! LC_ALL=C grep -aFq "(git $expected_sha)" "$app"; then
     exit 2
 fi
 digest="$(shasum -a 256 "$app")"
-RUST_LOG=info,mimir=debug,vardis=debug "$app" --demo --view "$view" --window-size "$window_size" \
-    >app.log 2>&1 </dev/null &
-app_pid=$!
+# Scope the debug layer to the validation process only. Both passes use
+# the same signed executable, tracing filters, guest lock and demo fixtures.
+unset MTL_DEBUG_LAYER
+launch_app() {
+    local mode="$1"
+    if [ "$mode" = validation ]; then
+        MTL_DEBUG_LAYER=1 RUST_LOG=info,mimir=debug,vardis=debug "$app" \
+            --demo --view "$view" --window-size "$window_size" >app.log 2>&1 </dev/null &
+    else
+        RUST_LOG=info,mimir=debug,vardis=debug "$app" \
+            --demo --view "$view" --window-size "$window_size" >app.log 2>&1 </dev/null &
+    fi
+    app_pid=$!
+}
 
 measure_window() {
     local output="$1" id owner field kind value
@@ -285,66 +312,95 @@ if [ ! -x "$tool" ]; then
     xcrun swiftc vardis-ax-capture.swift -o vardis-ax-capture
     mv -f -- vardis-ax-capture "$tool"
 fi
-window_source=axcli
-measurement=""
-if command -v axcli >/dev/null; then
-    for attempt in 1 2 3; do
-        kill -0 "$app_pid" 2>/dev/null || break
-        if measurement="$(measure_window window.json 2>/dev/null)"; then
-            break
-        fi
-        # A text-only window ID can be used once Swift measures its geometry.
-        if [[ "$(axcli windows --app Vardis 2>/dev/null)" =~ ^[1-9][0-9]*$ ]]; then
-            # The window may have opened between the structured and text queries.
-            measurement="$(measure_window window.json 2>/dev/null)" || true
-            break
-        fi
-        sleep 1
-    done
-fi
-if [ -z "$measurement" ]; then
-    window_source=native
-    for attempt in {1..15}; do
-        kill -0 "$app_pid" 2>/dev/null || break
-        if measurement="$(measure_window window.json 2>window-error.log)"; then
-            break
-        fi
-        sleep 1
-    done
+capture_window() {
+    window_source=axcli
+    measurement=""
+    if command -v axcli >/dev/null; then
+        for attempt in 1 2 3; do
+            kill -0 "$app_pid" 2>/dev/null || break
+            if measurement="$(measure_window window.json 2>/dev/null)"; then
+                break
+            fi
+            # A text-only window ID can be used once Swift measures its geometry.
+            if [[ "$(axcli windows --app Vardis 2>/dev/null)" =~ ^[1-9][0-9]*$ ]]; then
+                # The window may have opened between the structured and text queries.
+                measurement="$(measure_window window.json 2>/dev/null)" || true
+                break
+            fi
+            sleep 1
+        done
+    fi
     if [ -z "$measurement" ]; then
-        if [ -s window-error.log ]; then
-            cat window-error.log >&2
+        window_source=native
+        for attempt in {1..15}; do
+            kill -0 "$app_pid" 2>/dev/null || break
+            if measurement="$(measure_window window.json 2>window-error.log)"; then
+                break
+            fi
+            sleep 1
+        done
+        if [ -z "$measurement" ]; then
+            if [ -s window-error.log ]; then
+                cat window-error.log >&2
+            fi
+            echo "[UTM-SMOKE] Vardis did not open a capturable window" >&2
+            exit 1
         fi
-        echo "[UTM-SMOKE] Vardis did not open a capturable window" >&2
-        exit 1
     fi
-fi
 
-# Wait for the first rendered frames before measuring and collecting.
-sleep 1
-measurement="$(measure_window window.json)" ||
-    { echo "[UTM-SMOKE] refusing window without verified app ownership" >&2; exit 2; }
-wid="${measurement%% *}"
+    # Wait for the first rendered frames before measuring and collecting.
+    sleep 1
+    measurement="$(measure_window window.json)" ||
+        { echo "[UTM-SMOKE] refusing window without verified app ownership" >&2; exit 2; }
+    wid="${measurement%% *}"
 
-# Collect labels and bounds from the same settled, process-specific tree.
-"$tool" tree --app Vardis --pid "$app_pid" --bounds-out "$view-bounds.json" >"$view-accessibility.txt"
-test -s "$view-accessibility.txt"
-test -s "$view-bounds.json"
-verify_window() {
-    local current
-    current="$(measure_window window-after.json)" && [ "$current" = "$measurement" ] ||
-        { echo "[UTM-SMOKE] Vardis window changed during capture" >&2; exit 1; }
+    # Collect labels and bounds from the same settled, process-specific tree.
+    "$tool" tree --app Vardis --pid "$app_pid" --bounds-out "$view-bounds.json" >"$view-accessibility.txt"
+    test -s "$view-accessibility.txt"
+    test -s "$view-bounds.json"
+    verify_window() {
+        local current
+        current="$(measure_window window-after.json)" && [ "$current" = "$measurement" ] ||
+            { echo "[UTM-SMOKE] Vardis window changed during capture" >&2; exit 1; }
+    }
+    verify_window
+    /usr/sbin/screencapture -x -o -l "$wid" "$candidate.png"
+    verify_window
 }
-verify_window
-/usr/sbin/screencapture -x -o -l "$wid" "$candidate.png"
-verify_window
-if [ "$hud_pill" = 1 ]; then
+
+if [ "$multibox" = 1 ]; then
+    passes=(validation steady)
+elif [ "$hud_pill" = 1 ]; then
+    passes=(hud)
+else
+    passes=(window)
+fi
+if [ "${passes[0]}" != window ]; then
     xcrun swiftc vardis-hud-smoke.swift -o vardis-hud-smoke
-    if ! ./vardis-hud-smoke "$app_pid" >&2; then
-        grep -F '[UI] HUD panel' app.log >&2 || true
+fi
+for mode in "${passes[@]}"; do
+    launch_app "$mode"
+    capture_window
+    if [ "$mode" = validation ]; then
+        grep -i 'Metal API Validation Enabled' app.log >&2 ||
+            { echo "Missing Metal validation startup confirmation" >&2; exit 1; }
+    elif [ "$mode" = steady ] && grep -qi 'Metal API Validation Enabled' app.log; then
+        echo "Cannot measure steady state with validation enabled" >&2
         exit 1
     fi
-fi
+    if [ "$mode" != window ] && ! ./vardis-hud-smoke "$app_pid" "$mode" >&2; then
+        grep -Ei 'HUD panel|multibox|Metal API|validation|panicked|assertion|error' app.log | tail -20 >&2 || true
+        exit 1
+    fi
+    if [ "$multibox" = 1 ]; then
+        kill -0 "$app_pid"
+        stop_app
+        if grep -Ei 'validation error|failed assertion|Metal API Validation.*(failed|error)|panicked|MTLDebug.*error' app.log >&2; then
+            exit 1
+        fi
+        echo "[UTM-SMOKE] $mode complete, no Metal validation errors" >&2
+    fi
+done
 printf '%s' "${digest%% *}"
 GUEST
 )"
@@ -353,6 +409,8 @@ GUEST
 files=("$candidate.png" "$view-accessibility.txt" "$view-bounds.json" window.json)
 if [ "$hud_pill" = 1 ]; then
     files+=(hud-layout.png hud-flight.png)
+elif [ "$multibox" = 1 ]; then
+    files+=(multibox-{validation,steady}-{strip,resized}.png)
 fi
 sources=()
 for file in "${files[@]}"; do
@@ -416,6 +474,8 @@ PY
 mv -f -- "$local_stage/$view-bounds.json" "$out_dir/"
 if [ "$hud_pill" = 1 ]; then
     mv -f -- "$local_stage/hud-layout.png" "$local_stage/hud-flight.png" "$out_dir/"
+elif [ "$multibox" = 1 ]; then
+    mv -f -- "$local_stage"/multibox-{validation,steady}-{strip,resized}.png "$out_dir/"
 fi
 mv -f -- "$local_stage/$view-accessibility.txt" "$local_stage/$candidate.png" "$out_dir/"
 mv -f -- "$local_stage/$candidate.capture.json" "$out_dir/"
