@@ -31,6 +31,14 @@
 
 ## 2026-12-12
 
+### A complete market page can still leave a production plan unpriced (#684)
+
+**Evidence.** Before the change, the regression in `src/ui/industry.rs` picked up a 10 ISK ask from Market without an Industry request. The fixture in `src/industry_dag/make_vs_buy/basket/tests.rs` now prices two units at 10 and three at 15 for 65 ISK. Requesting six keeps that subtotal, shows one unfilled unit and withholds profit. The interface test in `tests/ui_kittest/basket.rs` changes the Market item and region while checking the displayed amounts.
+
+**Mechanism.** The selected Market book covered just one type. Even a complete regional book can contain unreachable bids or orders with minimum lots. The station walk in `src/industry_dag/make_vs_buy.rs` checks each remaining quantity. The comparison also requires valid pages, replacement prices for job inputs, and a bid for any stock the pilot would consume.
+
+**Generalizable rule.** Keep evidence for a partial cost separate from the evidence needed to recommend a purchase.
+
 ### Retrieval time cannot establish when a wormhole was observed (#686)
 
 **Evidence.** The first run of

@@ -43,21 +43,12 @@ use crate::production_chain::{BuildPlan, ChainNode, ChainNodeKind};
 /// or cannot fill the batch. Never rendered as a number.
 pub const MARKET_QUOTE_NEEDED_LABEL: &str = "Market Quote Needed";
 
-/// *Revenant* base sales tax (issue #643 / expansion audit).
-pub const BASE_SALES_TAX_RATE: f64 = 0.075;
-
-/// Accounting skill: 11% sales-tax reduction per level.
-pub const ACCOUNTING_TAX_REDUCTION_PER_LEVEL: f64 = 0.11;
+pub mod basket;
+pub use crate::trade_calculator::{
+    sales_tax_rate, ACCOUNTING_TAX_REDUCTION_PER_LEVEL, BASE_SALES_TAX_RATE,
+};
 
 const MAX_EXACT_FLOAT_QUANTITY: i64 = 9_007_199_254_740_992;
-
-/// Effective sales-tax rate for an Accounting level, clamped to
-/// the trainable 0..5 range so a stale or hostile level can
-/// never produce a negative or fantasy rate.
-pub fn sales_tax_rate(accounting_level: i64) -> f64 {
-    let level = accounting_level.clamp(0, 5) as f64;
-    BASE_SALES_TAX_RATE * (1.0 - ACCOUNTING_TAX_REDUCTION_PER_LEVEL * level)
-}
 
 /// System Cost Index job fee for one job: `EIV * SCI`, or `None`
 /// for negative/non-finite inputs.
@@ -235,7 +226,7 @@ pub fn station_fill(
             .then(a.order_id.cmp(&b.order_id))
     });
     let mut remaining = quantity.max(0);
-    let mut levels = Vec::new();
+    let mut levels = Vec::<BookLevel>::new();
     for order in matching {
         if remaining == 0 {
             break;
@@ -244,10 +235,14 @@ pub fn station_fill(
         if volume < order.min_volume.min(order.volume_remain) {
             continue;
         }
-        levels.push(BookLevel {
-            price: order.price,
-            volume,
-        });
+        if let Some(level) = levels.last_mut().filter(|level| level.price == order.price) {
+            level.volume += volume;
+        } else {
+            levels.push(BookLevel {
+                price: order.price,
+                volume,
+            });
+        }
         remaining -= volume;
     }
     let fill = walk_book(&levels, quantity);
@@ -457,11 +452,12 @@ fn adjusted_walk(
     demanded: i64,
     buy_type_ids: &HashSet<i64>,
     profile_for_blueprint: &dyn Fn(i64) -> EfficiencyProfile,
-    purchases: &mut BTreeMap<i64, i64>,
+    requirements: &mut basket::Requirements,
 ) -> Option<()> {
+    requirements.add(node, demanded)?;
     let built = node.kind == ChainNodeKind::Produced && !buy_type_ids.contains(&node.type_id);
     if !built {
-        let entry = purchases.entry(node.type_id).or_insert(0);
+        let entry = requirements.purchases.entry(node.type_id).or_insert(0);
         *entry = entry.checked_add(demanded)?;
         return Some(());
     }
@@ -496,7 +492,7 @@ fn adjusted_walk(
             child_demand,
             buy_type_ids,
             profile_for_blueprint,
-            purchases,
+            requirements,
         )?;
     }
     Some(())
@@ -514,16 +510,32 @@ pub fn adjusted_purchases(
     buy_type_ids: &HashSet<i64>,
     profile_for_blueprint: &dyn Fn(i64) -> EfficiencyProfile,
 ) -> Option<Vec<(i64, i64)>> {
-    let mut purchases: BTreeMap<i64, i64> = BTreeMap::new();
+    Some(
+        adjusted_requirements(industry_data, tree, buy_type_ids, profile_for_blueprint)?
+            .purchases
+            .into_iter()
+            .collect(),
+    )
+}
+
+/// Collect all the quantities used by the same adjusted walk. Intermediate
+/// alternatives remain priced even when the current choice is Build.
+pub fn adjusted_requirements(
+    industry_data: &IndustryRef,
+    tree: &ChainNode,
+    buy_type_ids: &HashSet<i64>,
+    profile_for_blueprint: &dyn Fn(i64) -> EfficiencyProfile,
+) -> Option<basket::Requirements> {
+    let mut requirements = basket::Requirements::new(tree.type_id);
     adjusted_walk(
         industry_data,
         tree,
         tree.quantity_required,
         buy_type_ids,
         profile_for_blueprint,
-        &mut purchases,
+        &mut requirements,
     )?;
-    Some(purchases.into_iter().collect())
+    Some(requirements)
 }
 
 /// Caller-supplied market parameters for one valuation. There

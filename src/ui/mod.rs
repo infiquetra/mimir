@@ -1,4 +1,5 @@
 pub mod assets;
+pub mod bookmap;
 pub mod campaigns;
 pub mod canvases;
 pub mod characters;
