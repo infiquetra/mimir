@@ -1517,18 +1517,33 @@ pub fn seed_demo_state(state: &mut AppState) {
 
             // Demo Pantry: aggregate every demo character's bundled
             // assets in memory only — zero live-DB reads or writes.
-            state.pantry = LoadState::Ready(crate::pantry::PantrySnapshot::new(
+            let mut snapshot = crate::pantry::PantrySnapshot::new(
                 bundle
                     .data
                     .iter()
                     .flat_map(|(character_id, per)| {
                         per.assets.iter().map(move |asset| {
-                            crate::pantry::indexer::PantryItem::from_asset(*character_id, asset)
+                            let mut row = crate::pantry::indexer::PantryItem::from_asset(
+                                *character_id,
+                                asset,
+                            );
+                            // The older demo fixture omits the root kind.
+                            if row.location_type.is_empty()
+                                && (60_000_000..70_000_000).contains(&row.location_id)
+                            {
+                                row.location_type = "station".into();
+                            }
+                            row
                         })
                     })
                     .collect(),
                 Vec::new(),
-            ));
+            );
+            snapshot
+                .observed
+                .extend(bundle.data.keys().map(|id| (*id, anchor)));
+            state.pantry = LoadState::Ready(snapshot);
+            state.station_ledger = Some(Vec::new());
             if let Some(first_id) = bundle.first_character_id() {
                 state.set_active_character(first_id);
                 apply_character(state, &bundle, first_id);

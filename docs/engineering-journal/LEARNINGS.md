@@ -45,6 +45,14 @@ distinction even where an actual zero is a valid measurement.
 **Generalizable rule** — Pin the measured inputs, units and engine revision
 alongside the independent outputs. Keep hand calculations as separate checks.
 
+### A completed asset request can still leave station coverage unknown
+
+**Evidence.** Issue #682 regressions in `src/esi/endpoints.rs`, `src/pantry/mod.rs` and `src/pantry/station_tests.rs` cover pagination without a final page, an absent owner, a delayed refresh after removal and two competing plans.
+
+**Mechanism.** The page limit previously returned a successful prefix. The snapshot filter excluded known denials but admitted unknown owners. A complete refresh now stamps the owner in the asset transaction. A capped response cannot earn that stamp. A background reply replaces only the owner whose refresh was checked. Missing observations, old stock and ambiguous container paths withhold the readiness count.
+
+**Generalizable rule.** Verify ownership and completeness per source before using a cached aggregate to recommend a purchase.
+
 ### Check the panel over the desktop and the input target below it (#708)
 
 **Evidence.** At 85% opacity the mixed-background contrast test in `src/ui/tokens.rs` measured 2.95 to 1 for muted text. At 95% every tested ink passes 4.5 to 1. In `scripts/qa/utm-smoke.sh --hud-pill`, the guest test window counted a right click and three fullscreen left clicks. The native panel stayed at status level through the Space change.
@@ -102,6 +110,14 @@ alongside the independent outputs. Keep hand calculations as separate checks.
 **Fix.** Allow one redirect to the exact versioned file. Limit downloaded bytes, decoded bytes and individual records independently. The loopback tests in `src/sde/release_tests.rs` exercise a mismatched version, interrupted transfer, failed transaction and restart with the earlier names and route intact.
 
 **Generalizable rule.** Check each redirect against the resource selected by the index and budget for the expanded data.
+
+### A wormhole catalogue cannot resolve an ordinary gate itinerary (#685)
+
+**Evidence.** The fresh-store test in `src/app/shell/offline_gate_route.rs` failed to return the bundled Jita to Perimeter path. The release test in `src/sde/release_tests.rs` exercises a change from North–East to North–West with an interrupted update and restart in between.
+
+**Mechanism.** The map already has the gate endpoints and their names. Exploration used a smaller wormhole catalogue and required a character before looking for gates. The router now uses the map for endpoints, enriches security costs with known wormhole classes and checks the pilot generation and route revision before accepting a result.
+
+**Generalizable rule.** Resolve names, adjacency and copied steps from one version of the public graph. Recheck ownership after asynchronous work.
 
 ### Check the requested pane and its widgets after the first accessibility query (#706)
 

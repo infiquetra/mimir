@@ -337,12 +337,10 @@ pub async fn get_assets(client: &EsiClient, character_id: i64) -> AppResult<Vec<
                 if count == 0 {
                     true
                 } else if page >= UNBOUNDED_PAGE_CAP {
-                    tracing::warn!(
-                        "[ASSETS] assets stopped at missing X-Pages cap page={} character_id={}",
-                        page,
-                        character_id
-                    );
-                    true
+                    tracing::warn!("[PANTRY] asset list incomplete at pagination cap");
+                    return Err(crate::error::AppError::Message(
+                        "Asset list incomplete. Refresh before planning.".into(),
+                    ));
                 } else {
                     false
                 }
@@ -2789,7 +2787,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unbounded_pagination_stops_at_cap_when_x_pages_missing() {
+    async fn station_readiness_unbounded_pagination_stops_at_cap_when_x_pages_missing() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         tokio::spawn(async move {
@@ -2820,8 +2818,10 @@ mod tests {
             .await
             .expect("journal stops at cap");
         assert_eq!(journal.len(), UNBOUNDED_PAGE_CAP as usize);
-        let assets = get_assets(&client, 7).await.expect("assets stop at cap");
-        assert_eq!(assets.len(), UNBOUNDED_PAGE_CAP as usize);
+        assert!(
+            get_assets(&client, 7).await.is_err(),
+            "a capped asset list is incomplete"
+        );
     }
 
     // #650 repair (P2-3): the campaign getters go
