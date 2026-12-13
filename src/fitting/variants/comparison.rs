@@ -114,13 +114,28 @@ impl Variant {
         );
         let mut rolls = Vec::new();
         for (flag, slot) in &self.slots {
-            let Some(roll) = &slot.roll else { continue };
             let original = self.source().items.iter().find(|r| r.flag == *flag);
             for &(attribute, label, unit) in FIELDS {
-                let Some(value) = roll.value(attribute) else {
+                let rolled = slot.roll.as_ref().and_then(|r| r.value(attribute));
+                let turret =
+                    matches!(attribute, 51 | 54) && dogma.attribute(slot.type_id, 51).is_some();
+                if !turret && rolled.is_none() {
                     continue;
+                }
+                // Report the charge-adjusted base optimal. No unmeasured
+                // tracking, damage, hull or skill bonuses enter this input.
+                let adjusted = |id, charge: Option<i64>, over: Option<f64>| {
+                    let raw = over.or_else(|| dogma.attribute(id, attribute))?;
+                    if attribute == 54 && dogma.attribute(id, 51).is_some() {
+                        if let Some(charge) = charge {
+                            return Some(raw * dogma.attribute(charge, 120)?);
+                        }
+                    }
+                    Some(raw)
                 };
-                let baseline = original.and_then(|r| dogma.attribute(r.type_id, attribute));
+                let baseline =
+                    original.and_then(|r| adjusted(r.type_id, self.baseline_charge(flag), None));
+                let value = adjusted(slot.type_id, slot.charge, rolled);
                 // A true input comparison only. Never convert a heat marker
                 // into a simulated cycle, repair or application delta.
                 let supported =
@@ -132,7 +147,7 @@ impl Variant {
                     unit,
                     values: Values {
                         baseline,
-                        value: supported.then_some(value),
+                        value: if supported { value } else { None },
                     },
                 });
             }

@@ -1556,6 +1556,7 @@ mod tests {
             r#"{"dogma_attributes": []}"#,
             r#"{"source_type_id": 47}"#,
             r#"{"source_type_id": 0, "dogma_attributes": []}"#,
+            r#"{"source_type_id": 47, "dogma_attributes": []}"#,
             r#"{"source_type_id": 47, "dogma_attributes": [{"attribute_id": 0, "value": 1}]}"#,
             r#"{"source_type_id": 47, "dogma_attributes": [{"attribute_id": 2, "value": 1e1000}]}"#,
             r#"{"source_type_id": 47, "dogma_attributes": [{"attribute_id": 2, "value": "private-response-marker"}]}"#,

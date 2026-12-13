@@ -38,6 +38,7 @@ pub struct TriageState {
 
 impl AppState {
     pub fn clear_private_drafts(&mut self) {
+        self.variants = Default::default();
         self.shopping = Default::default();
         self.triage = Default::default();
         self.clipboard_suggestion = None;

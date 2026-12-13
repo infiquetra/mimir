@@ -610,13 +610,23 @@ impl EsiClient {
                 .unwrap_or_else(|| self.error_limit_reset_secs());
             return Err(EsiError::from_status(status.as_u16(), "", reset).into());
         }
-        let value = response.json().await.map_err(|error| {
-            if error.is_decode() {
-                EsiError::Decode("invalid public response".into())
-            } else {
-                EsiError::Message("could not read public response".into())
+        // A single module contains a small attribute list. Bound decoded
+        // bytes too, including chunked responses with no declared length.
+        const LIMIT: usize = 256 * 1024;
+        let mut response = response;
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| EsiError::Message("could not read public response".into()))?
+        {
+            if chunk.len() > LIMIT - body.len() {
+                return Err(EsiError::Decode("oversized public response".into()).into());
             }
-        })?;
+            body.extend_from_slice(&chunk);
+        }
+        let value = serde_json::from_slice(&body)
+            .map_err(|_| EsiError::Decode("invalid public response".into()))?;
         tracing::debug!("[ESI] request ok route={} status={}", route, status);
         Ok(value)
     }

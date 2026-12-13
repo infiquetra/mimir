@@ -33,7 +33,8 @@ use mimir::fitting::breacher_dot::{
 };
 use mimir::fitting::dogma_catalogue::{evaluate_ship_attribute, DogmaCatalogue, ATTR_MAX_VELOCITY};
 use mimir::fitting::dogma_pipeline::{
-    evaluate_attribute, DogmaModifier, DogmaOperator, ModifierSource, OperandScaling, SkillContext,
+    evaluate_attribute, DogmaModifier, DogmaOperator, ModifierSource, ModuleState, OperandScaling,
+    SkillContext,
 };
 use mimir::fitting::dps::{fitting_dps, FittingDpsOutcome};
 use mimir::fitting::propulsion::{fitting_propulsion, FittingPropulsionOutcome, PropulsionModule};
@@ -177,6 +178,78 @@ fn local_fit_variants_replay_independent_pyfa_observations() {
 
 fn bundled() -> FittingTypes {
     FittingTypes::load_bundled().expect("bundled catalogue loads")
+}
+
+#[test]
+fn local_fit_variants_pyfa_loaded_and_empty_charge_controls() {
+    use mimir::{
+        esi::models::{CharacterSkills, Skill},
+        fitting::{
+            editor::load_variant_charge,
+            variants::{Metric, Variant},
+        },
+    };
+    use sha2::{Digest, Sha256};
+    let data = include_bytes!("fixtures/local_fit_variants_pyfa_charge.json");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(data)),
+        "c49bd8faaf2ceca60970a025bf7ff7d1b903187854ee3064eb1074c292325107"
+    );
+    let reference: serde_json::Value = serde_json::from_slice(data).unwrap();
+    let dogma = dogma();
+    let types = bundled();
+    for (name, id) in [("module_attributes", 2889), ("charge_attributes", 185)] {
+        for (attr, expected) in reference[name].as_object().unwrap() {
+            assert_eq!(
+                dogma.attribute(id, attr.parse().unwrap()).unwrap(),
+                expected.as_f64().unwrap()
+            );
+        }
+    }
+    let source = fitting(587, vec![item("HiSlot0", 1, 2889)]);
+    for case in reference["cases"].as_array().unwrap() {
+        let skills = CharacterSkills {
+            skills: case["skills"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(id, level)| Skill {
+                    skill_id: id.parse().unwrap(),
+                    active_skill_level: level.as_i64().unwrap() as i32,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut v = Variant::new(&source, None, Some(&skills), "embedded");
+        if case["loaded"].as_bool().unwrap() {
+            load_variant_charge(v.slots.get_mut("HiSlot0").unwrap(), "EMP S", &types, &dogma)
+                .unwrap();
+        }
+        let comparison = v.compare(&types, &dogma);
+        let raw = |attr| {
+            comparison
+                .rolls
+                .iter()
+                .find(|row| row.attribute == attr)
+                .unwrap()
+                .values
+                .value
+        };
+        for (key, actual, unit) in [
+            ("cpu_used", comparison[Metric::CpuUsed].value, "tf"),
+            ("power_used", comparison[Metric::PowerUsed].value, "MW"),
+            ("optimal_range", raw(54), "m"),
+            ("cycle_time", raw(51), "ms"),
+        ] {
+            assert_eq!(reference["units"][key], unit);
+            assert!(
+                (actual.unwrap() - case["expected"][key].as_f64().unwrap()).abs()
+                    <= reference["absolute_tolerance"].as_f64().unwrap(),
+                "{key}"
+            );
+        }
+    }
 }
 
 fn dogma() -> DogmaCatalogue {

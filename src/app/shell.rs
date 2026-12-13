@@ -166,8 +166,13 @@ impl BackendSender {
 }
 
 mod fit_training;
+mod variants;
 
 enum BackendMsg {
+    RollLoaded {
+        ticket: Arc<()>,
+        item: Option<crate::esi::models::DynamicItem>,
+    },
     TrainingCompared {
         ticket: Arc<()>,
         pilots: std::collections::BTreeMap<i64, super::fit_training::PilotSnapshot>,
@@ -3820,6 +3825,15 @@ impl MimirApp {
                         }
                     }
                 }
+                BackendMsg::RollLoaded { ticket, item } => {
+                    if !self.state.demo {
+                        self.state.variants.finish_lookup(
+                            &ticket,
+                            item,
+                            self.dogma_catalogue.as_deref(),
+                        );
+                    }
+                }
                 BackendMsg::TrainingCompared { ticket, pilots } => {
                     if let Some(review) = self
                         .state
@@ -4402,6 +4416,7 @@ impl MimirApp {
             self.drain_skill_plan_action(action);
         }
         self.drain_fit_training();
+        self.drain_variants();
         if !self.state.portrait_requests.is_empty() {
             self.start_portrait_fetches();
         }
@@ -5212,6 +5227,7 @@ impl MimirApp {
 
     fn install_reference(&mut self, data: ReferenceData) {
         self.state.fit_training = None;
+        self.state.variants = Default::default();
         tracing::debug!("[SDE] installing a consistent reference snapshot");
         self.state.shopping.invalidate();
         self.state.clipboard_suggestion = None;
@@ -7947,6 +7963,7 @@ impl MimirApp {
             || self.state.planetary_detail_fetch_requested
             || self.state.mining_fetch_requested
             || self.state.fittings_write_requested.is_some()
+            || self.state.variants.action.is_some()
             || self.state.sde_sync_requested
             || self.state.impact_save.is_some()
             || self.state.skill_plan_action.is_some()

@@ -18,7 +18,6 @@ use crate::fitting::bay_usage::{bay_usage, BayBudget, BayUsage, BayUsageOutcome}
 use crate::fitting::calibration::{rig_calibration, CalibrationBudget, CalibrationOutcome};
 use crate::fitting::dna::parse_import;
 use crate::fitting::dogma_catalogue::DogmaCatalogue;
-use crate::fitting::dogma_pipeline::ModuleState;
 use crate::fitting::dps::{fitting_dps, FamilyDps, FittingDps, FittingDpsOutcome};
 use crate::fitting::editor::{
     add_item as editor_add_item, browser_candidates, change_ship as editor_change_ship,
@@ -66,9 +65,7 @@ use crate::names::fitting_types::FittingTypes;
 use crate::names::resolver::NameResolver;
 use crate::names::sde::Sde;
 use crate::ui::canvases::polar_wgpu::{show_polar_dial, PolarInput};
-use crate::ui::canvases::radial_fit::{
-    build_wheel_model, module_state_label, next_module_state, show_radial_instrument,
-};
+use crate::ui::canvases::radial_fit::{build_wheel_model, show_radial_instrument};
 use crate::ui::canvases::GpuFormats;
 use crate::ui::portraits::{ensure_type_icon_requested, PortraitImageCache, TYPE_ICON_PX};
 use crate::ui::tokens::TOKENS;
@@ -4013,7 +4010,7 @@ fn slot_layout_lines(layout: &SlotLayout) -> Vec<(String, bool)> {
 
 const FITTINGS_WHEEL_HEADING: &str = "Fitting wheel";
 const FITTINGS_POLAR_HEADING: &str = "Polar application envelope";
-const WHEEL_METHODOLOGY: &str = "Rings show this hull's real slot layout (High, Medium, Low, Rig, and Subsystem on tech-3 hulls) with fitted modules placed by their slot flags. Clicking a fitted module cycles its planning state (Online, Active, Overheated, Offline) on this wheel only; the saved fitting and the statistics panels below never change. Offline modules contribute no bonuses and no CPU or powergrid need to the wheel's arcs and resist bars. Overheated is a marker only: the bundled calculators behind these arcs carry no overheat bonus data, so an overheated module still reads at its online values here. CPU, powergrid, and calibration arcs and the resist bars otherwise read the same calculators as the text panels below.";
+const WHEEL_METHODOLOGY: &str = "Select a fitted module to try a local variant. The wheel and comparison table share its module states. Offline modules contribute no bonuses or fitting load. Heat bonuses are unsupported. The original fit stays intact.";
 
 /// Representative target signature radii (metres) offered
 /// for the polar envelope. Planning assumptions chosen by
@@ -4029,9 +4026,6 @@ const POLAR_TARGET_PRESETS: [(&str, f64); 4] = [
 /// Draft-scoped wheel state (fitting id -1) dies with the
 /// draft, like the editor quantity/charge maps.
 fn clear_draft_wheel_state(state: &mut AppState) {
-    state
-        .fittings_module_states
-        .retain(|(fitting_id, _), _| *fitting_id != -1);
     state.fittings_polar_weapons.remove(&-1);
     state.fittings_polar_target_sigs.remove(&-1);
 }
@@ -4084,29 +4078,12 @@ fn render_radial_wheel_and_polar(
                     info
                 });
             });
-            let model = build_wheel_model(
-                fitting,
-                fitting_types,
-                resolver,
-                &state.fittings_module_states,
-                levels,
-            );
+            let model =
+                build_wheel_model(fitting, fitting_types, resolver, &HashMap::new(), levels);
             let instrument_height =
                 content_height - (ui.next_widget_position().y - ui.min_rect().top());
             if let Some(flag) = show_radial_instrument(ui, &model, salt, instrument_height, layer) {
-                let current = state
-                    .fittings_module_states
-                    .get(&(fitting.fitting_id, flag.clone()))
-                    .copied()
-                    .unwrap_or(ModuleState::Online);
-                let next = next_module_state(current);
-                tracing::info!(
-                    "[FITTING] radial module state cycled to {}",
-                    module_state_label(next)
-                );
-                state
-                    .fittings_module_states
-                    .insert((fitting.fitting_id, flag), next);
+                super::fit_variants::start(state, fitting, imported, Some(flag));
             }
         });
     };
@@ -4370,6 +4347,14 @@ fn fittings_draft_editor_panel(
     widgets::card(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             widgets::section_title(ui, "Working fitting draft (in memory)");
+            if ui.button("Fork draft").clicked() {
+                super::fit_variants::start(
+                    state,
+                    &imported.to_character_fitting(),
+                    Some(&imported),
+                    None,
+                );
+            }
             super::fit_training::launch(
                 ui,
                 state,
@@ -5301,6 +5286,9 @@ fn show_saved_fittings_section(
                                 format!("{} items", fit.items.len()),
                             );
                             super::fit_training::launch(ui, state, sde, dogma, fit, None);
+                            if ui.button("Fork fit").clicked() {
+                                super::fit_variants::start(state, fit, None, None);
+                            }
                             let button = ui.button("Fit actions");
                             egui::Popup::menu(&button)
                                 .width(320.0)
@@ -5440,6 +5428,18 @@ pub fn show(
         super::fit_training::show(ui, state, sde);
         return;
     }
+    if state.variants.editor.is_some() {
+        if let (Some(types), Some(cat)) = (fitting_types, dogma) {
+            super::fit_variants::show(ui, state, types, cat);
+        } else {
+            ui.label("Fitting rules unavailable");
+            if ui.button("Back to fittings").clicked() {
+                state.variants = Default::default();
+            }
+        }
+        return;
+    }
+    super::fit_variants::library(ui, state);
     if let Some(catalogue) = fitting_types {
         ensure_ship_rows_built(state, catalogue);
     }

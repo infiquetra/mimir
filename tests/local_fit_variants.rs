@@ -31,6 +31,53 @@ fn example() -> CharacterFitting {
 }
 
 #[test]
+fn local_fit_variants_cached_dynamic_roll_matches_offline_and_drops_stale_responses() {
+    use mimir::{app::variants::Workspace, esi::endpoints::read_cached_dynamic_item};
+    use std::sync::Arc;
+    let db = db::open_in_memory().unwrap();
+    let dogma = shared_bundled_dogma().unwrap();
+    let types = FittingTypes::shared_bundled().unwrap();
+    let raw = r#"{"source_type_id":527,"dogma_attributes":[{"attribute_id":50,"value":27.5},{"attribute_id":54,"value":11000}]}"#;
+    db.execute(
+        "INSERT INTO dynamic_item_cache(type_id,item_id,payload_json) VALUES (47702,1,?)",
+        [raw],
+    )
+    .unwrap();
+    db.execute("INSERT INTO characters(character_id) VALUES(1)", [])
+        .unwrap();
+    let cached = read_cached_dynamic_item(&db, 47702, 1, false)
+        .unwrap()
+        .unwrap();
+    let mut desk = Workspace::default();
+    desk.start(&example(), None, None, "bundled");
+    let ticket = Arc::new(());
+    desk.editor.as_mut().unwrap().pending = Some((ticket.clone(), "MedSlot0".into()));
+    desk.finish_lookup(&Arc::new(()), Some(cached.clone()), Some(&dogma));
+    assert!(desk.editor.as_ref().unwrap().variant.slots["MedSlot0"]
+        .roll
+        .is_none());
+    desk.finish_lookup(&ticket, Some(cached), Some(&dogma));
+    let mut variant = desk.editor.unwrap().variant;
+    let saved = variants::save(&db, 1, None, &variant).unwrap();
+    let reopened = variants::open(&db, 1, saved).unwrap();
+    variant.slots.get_mut("MedSlot0").unwrap().roll =
+        Some(Roll::parse("CPU=27.5\nRange=11000", 527, &dogma).unwrap());
+    let offline = variant.compare(&types, &dogma);
+    let public = reopened.compare(&types, &dogma);
+    assert_eq!(public[Metric::CpuUsed].value, Some(57.5));
+    assert_eq!(
+        public[Metric::CpuUsed].value,
+        offline[Metric::CpuUsed].value
+    );
+    assert_eq!(public.rolls[1].values.delta(), Some(1000.0));
+    assert_eq!(
+        public.rolls[1].values.delta(),
+        offline.rolls[1].values.delta()
+    );
+    assert!(Roll::from_attributes(527, 519, [(50, 25.0)], true, &dogma).is_err());
+}
+
+#[test]
 fn local_fit_variants_restart_rename_pilot_switch_preserves_source_and_deletes_only_owned_copy() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("variants.db");

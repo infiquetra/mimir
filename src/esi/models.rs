@@ -32,7 +32,7 @@ impl TryFrom<DynamicItemFields> for DynamicItem {
     type Error = &'static str;
 
     fn try_from(fields: DynamicItemFields) -> Result<Self, Self::Error> {
-        if fields.source_type_id <= 0 {
+        if fields.source_type_id <= 0 || fields.dogma_attributes.is_empty() {
             return Err("invalid dynamic item source type");
         }
         let mut attributes = HashSet::new();
