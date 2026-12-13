@@ -1,30 +1,127 @@
-//! Pure per-unit trade margin calculation for the Market view's
-//! Trade Calculator block.
+//! Order proceeds for Market and Industry, plus the Market view's
+//! manual per-unit Trade Calculator.
 //!
-//! The math replicates the retired Flutter calculator at `ed698d3`
-//! (`lib/features/market/domain/trade_calculator.dart`): broker fee
-//! paid on both buy and sell orders, sales tax paid on the sell
-//! order only. All four inputs — buy price, sell price, broker-fee
-//! percent, and sales-tax percent — are user-entered; the app reads
-//! them from no character, skill, standing, station, or structure.
-//! The starting percents are Flutter's own starting values, labelled
-//! as values to replace with the reader's own rates; they are not
-//! the signed-in character's rates. See
-//! `docs/market-trade-calculator-design.md`.
+//! Use [`SaleFees`] for a whole batch, including the broker minimum.
+//! The manual per-unit calculator has no order quantity. Its two
+//! user-entered percentages model proportional fees on posted buy
+//! and sell orders, without order minimums or price changes.
 //!
 //! The module is pure computation — no egui, no state, no network,
 //! no database. It logs nothing: it runs at render cadence, so
 //! per-frame logging would spam the log.
 
-/// Flutter's starting broker-fee percent (`trade_calculator.dart`
-/// `brokerFeePercent = 1.0`): the `AppState` draft seed, labelled
-/// as a user-entered starting value, never a derived rate.
-pub const DEFAULT_BROKER_FEE_PERCENT: f64 = 1.0;
+/// Station defaults before skills or standings, in percentage points.
+/// <https://support.eveonline.com/hc/en-us/articles/203218962-Broker-Fee-and-Sales-Tax>
+pub const DEFAULT_BROKER_FEE_PERCENT: f64 = 3.0;
+pub const DEFAULT_SALES_TAX_PERCENT: f64 = 7.5;
+pub const BASE_SALES_TAX_RATE: f64 = DEFAULT_SALES_TAX_PERCENT / 100.0;
 
-/// Flutter's starting sales-tax percent (`trade_calculator.dart`
-/// `salesTaxPercent = 2.0`): the `AppState` draft seed, labelled
-/// as a user-entered starting value, never a derived rate.
-pub const DEFAULT_SALES_TAX_PERCENT: f64 = 2.0;
+/// <https://www.eveonline.com/news/view/updates-to-sales-taxes-and-brokers-fees>
+pub const ACCOUNTING_TAX_REDUCTION_PER_LEVEL: f64 = 0.11;
+
+/// Fraction of gross paid as sales tax. Clamp for existing display callers.
+/// New basket quotes reject invalid levels before calculating proceeds.
+pub fn sales_tax_rate(accounting_level: i64) -> f64 {
+    let level = accounting_level.clamp(0, 5) as f64;
+    BASE_SALES_TAX_RATE * (1.0 - ACCOUNTING_TAX_REDUCTION_PER_LEVEL * level)
+}
+
+/// One order for the whole batch. Enter the effective station rate or
+/// the structure owner's rate **excluding** the Secure Commerce Commission
+/// (SCC) surcharge. The usual surcharge is 0 at stations and 0.5 at Upwell
+/// structures. See the worked example in the Viridian expansion notes.
+/// <https://www.eveonline.com/news/view/viridian-expansion-notes>
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SaleFees {
+    pub accounting_level: i64,
+    pub broker_percent: f64,
+    pub scc_percent: f64,
+    pub advanced_broker_relations: i64,
+    pub relists: u32,
+}
+
+impl Default for SaleFees {
+    fn default() -> Self {
+        Self {
+            accounting_level: 0,
+            broker_percent: DEFAULT_BROKER_FEE_PERCENT,
+            scc_percent: 0.0,
+            advanced_broker_relations: 0,
+            relists: 0,
+        }
+    }
+}
+
+/// Batch totals in ISK. Broker and SCC split the initial charge.
+/// Each subsequent modification is included in `relist` only.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SaleProceeds {
+    pub tax: f64,
+    pub broker: f64,
+    pub scc: f64,
+    pub relist: f64,
+    pub net: f64,
+}
+
+impl SaleFees {
+    /// Selling directly into visible bids creates no resting order.
+    pub fn instant_proceeds(self, gross: f64) -> Option<SaleProceeds> {
+        if !gross.is_finite() || gross <= 0.0 || !(0..=5).contains(&self.accounting_level) {
+            return None;
+        }
+        let tax = gross * sales_tax_rate(self.accounting_level);
+        Some(SaleProceeds {
+            tax,
+            broker: 0.0,
+            scc: 0.0,
+            relist: 0.0,
+            net: gross - tax,
+        })
+    }
+
+    /// Model a posted sell order, assuming the full batch eventually sells.
+    /// Each relist uses the same gross and unsold quantity, so there's no
+    /// extra fee for a price increase. The market may never fill this order.
+    /// <https://www.eveonline.com/news/view/broker-relations> (formula and minimum)
+    /// <https://www.eveonline.com/news/view/patch-notes-version-19-06> (updated discount)
+    pub fn proceeds(self, gross: f64) -> Option<SaleProceeds> {
+        const MINIMUM_FEE: f64 = 100.0;
+        let sale = self.instant_proceeds(gross)?;
+        let commission = self.broker_percent + self.scc_percent;
+        if !(0..=5).contains(&self.advanced_broker_relations)
+            || self.broker_percent < 0.0
+            || self.scc_percent < 0.0
+            || !commission.is_finite()
+            || commission <= 0.0
+            || commission >= 100.0
+        {
+            return None;
+        }
+        let scc = gross * (self.scc_percent / 100.0);
+        let base_fee = gross * (commission / 100.0);
+        let listing = base_fee.max(MINIMUM_FEE);
+        let relist_rate = 0.50 - 0.06 * self.advanced_broker_relations as f64;
+        let relist = (base_fee * relist_rate).max(MINIMUM_FEE) * f64::from(self.relists);
+        let net = sale.net - listing - relist;
+        net.is_finite().then_some(SaleProceeds {
+            broker: listing - scc,
+            scc,
+            relist,
+            net,
+            ..sale
+        })
+    }
+
+    /// Compare zero and one relist regardless of the selected relist count.
+    pub fn one_relist_erases_profit(self, gross: f64, cost: f64) -> Option<bool> {
+        if !cost.is_finite() || cost < 0.0 {
+            return None;
+        }
+        let initial = Self { relists: 0, ..self }.proceeds(gross)?;
+        let once = Self { relists: 1, ..self }.proceeds(gross)?;
+        Some(initial.net > cost && once.net <= cost)
+    }
+}
 
 /// Per-unit margin result. All figures are per unit in ISK, raw
 /// unrounded `f64`: rounding happens only when formatting.
@@ -234,7 +331,7 @@ mod tests {
     }
 
     #[test]
-    fn profitable_case_at_starting_percents() {
+    fn profitable_case_at_custom_percents() {
         // buy_total = 100 * 1.01 = 101; sell_net = 120 * 0.97 = 116.4
         // profit = 116.4 - 101 = 15.4; margin = 15.4 / 101 * 100
         // broker = 100*0.01 + 120*0.01 = 2.2; tax = 120*0.02 = 2.4
@@ -299,7 +396,7 @@ mod tests {
 
     #[test]
     fn demo_price_cases() {
-        // Tritanium, starting percents: buy_total = 5.555,
+        // Tritanium, custom percents: buy_total = 5.555,
         // sell_net = 5.5775, profit = 0.0225, margin = 0.405040…
         let tritanium = calculate_margin(5.5, 5.75, 1.0, 2.0).expect("valid inputs");
         assert_approx(tritanium.buy_total, 5.555);
@@ -311,7 +408,7 @@ mod tests {
         assert_approx(tritanium.sales_tax, 0.115);
         assert_approx(tritanium.total_fees(), 0.2275);
         assert!(tritanium.is_profitable());
-        // Pyerite, starting percents: buy_total = 7.979,
+        // Pyerite, custom percents: buy_total = 7.979,
         // sell_net = 7.954, profit = -0.025, margin = -0.313322…
         let pyerite = calculate_margin(7.9, 8.2, 1.0, 2.0).expect("valid inputs");
         assert_approx(pyerite.buy_total, 7.979);
@@ -429,8 +526,161 @@ mod tests {
     }
 
     #[test]
-    fn defaults_match_flutter_starting_values() {
-        assert_eq!(DEFAULT_BROKER_FEE_PERCENT, 1.0);
-        assert_eq!(DEFAULT_SALES_TAX_PERCENT, 2.0);
+    fn plan_quote_basket_untrained_station_and_instant_sale() {
+        let fees = SaleFees::default();
+        let instant = fees.instant_proceeds(100_000.0).unwrap();
+        assert_approx(instant.tax, 7_500.0);
+        assert_eq!(
+            (instant.broker, instant.scc, instant.relist),
+            (0.0, 0.0, 0.0)
+        );
+        assert_approx(instant.net, 92_500.0);
+        let listed = fees.proceeds(100_000.0).unwrap();
+        assert_approx(listed.tax, instant.tax);
+        assert_approx(listed.broker, 3_000.0);
+        assert_eq!((listed.scc, listed.relist), (0.0, 0.0));
+        assert_approx(listed.net, 89_500.0);
+    }
+
+    #[test]
+    fn plan_quote_basket_structure_surcharge_and_skills() {
+        // Viridian example, plus Accounting V and two relists with
+        // Advanced Broker Relations V (20% of 10,500 each).
+        let fees = SaleFees {
+            accounting_level: 5,
+            broker_percent: 10.0,
+            scc_percent: 0.5,
+            advanced_broker_relations: 5,
+            relists: 2,
+        };
+        let sale = fees.proceeds(100_000.0).unwrap();
+        assert_approx(sale.tax, 3_375.0);
+        assert_approx(sale.broker, 10_000.0);
+        assert_approx(sale.scc, 500.0);
+        assert_approx(sale.relist, 4_200.0);
+        assert_approx(sale.net, 81_925.0);
+        assert_approx(fees.instant_proceeds(100_000.0).unwrap().net, 96_625.0);
+    }
+
+    #[test]
+    fn plan_quote_basket_one_relist_reverses_margin() {
+        let initial = SaleFees::default();
+        let once = SaleFees {
+            relists: 1,
+            ..initial
+        };
+        let cost = 89_000.0;
+        assert_approx(initial.proceeds(100_000.0).unwrap().net - cost, 500.0);
+        assert_approx(once.proceeds(100_000.0).unwrap().net - cost, -1_000.0);
+        for fees in [initial, once] {
+            assert_eq!(fees.one_relist_erases_profit(100_000.0, cost), Some(true));
+            assert_eq!(
+                fees.one_relist_erases_profit(100_000.0, 88_000.0),
+                Some(true)
+            );
+            assert_eq!(
+                fees.one_relist_erases_profit(100_000.0, 87_999.0),
+                Some(false)
+            );
+            assert_eq!(
+                fees.one_relist_erases_profit(100_000.0, 89_500.0),
+                Some(false)
+            );
+        }
+    }
+
+    #[test]
+    fn plan_quote_basket_minimum_applies_once_per_order_and_modification() {
+        let fees = SaleFees {
+            relists: 2,
+            ..SaleFees::default()
+        };
+        let sale = fees.proceeds(200.0).unwrap();
+        assert_approx(sale.broker, 100.0);
+        assert_approx(sale.relist, 200.0);
+        assert_approx(sale.net, -115.0);
+        assert_approx(fees.instant_proceeds(200.0).unwrap().net, 185.0);
+    }
+
+    #[test]
+    fn plan_quote_basket_more_skill_never_reduces_net() {
+        for gross in [100.0, 5_000.0, 1_000_000.0] {
+            for level in 0..5 {
+                let fees = SaleFees {
+                    accounting_level: level,
+                    advanced_broker_relations: level,
+                    relists: 1,
+                    ..SaleFees::default()
+                };
+                let accounting = SaleFees {
+                    accounting_level: level + 1,
+                    ..fees
+                };
+                let relisting = SaleFees {
+                    advanced_broker_relations: level + 1,
+                    ..fees
+                };
+                let baseline = fees.proceeds(gross).unwrap();
+                assert!(accounting.proceeds(gross).unwrap().net > baseline.net);
+                assert!(relisting.proceeds(gross).unwrap().net >= baseline.net);
+                assert!(baseline.net < fees.instant_proceeds(gross).unwrap().net);
+            }
+        }
+    }
+
+    #[test]
+    fn plan_quote_basket_rejects_invalid_fee_assumptions_and_overflow() {
+        let fees = SaleFees::default();
+        for invalid in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(fees.instant_proceeds(invalid).is_none());
+            assert!(fees.proceeds(invalid).is_none());
+            assert!(fees.one_relist_erases_profit(10_000.0, invalid).is_none());
+            for posted in [
+                SaleFees {
+                    broker_percent: invalid,
+                    ..fees
+                },
+                SaleFees {
+                    scc_percent: invalid,
+                    ..fees
+                },
+            ] {
+                assert!(posted.proceeds(10_000.0).is_none());
+                assert!(posted.one_relist_erases_profit(10_000.0, 1.0).is_none());
+                assert!(posted.instant_proceeds(10_000.0).is_some());
+            }
+        }
+        for level in [-1, 6] {
+            let invalid = SaleFees {
+                accounting_level: level,
+                ..fees
+            };
+            assert!(invalid.instant_proceeds(10_000.0).is_none());
+            assert!(invalid.proceeds(10_000.0).is_none());
+            let invalid = SaleFees {
+                advanced_broker_relations: level,
+                ..fees
+            };
+            assert!(invalid.proceeds(10_000.0).is_none());
+        }
+        assert!(fees.proceeds(0.0).is_none());
+        assert!(SaleFees {
+            broker_percent: 0.0,
+            ..fees
+        }
+        .proceeds(10_000.0)
+        .is_none());
+        assert!(SaleFees {
+            scc_percent: 97.0,
+            ..fees
+        }
+        .proceeds(10_000.0)
+        .is_none());
+        assert!(SaleFees {
+            relists: u32::MAX,
+            ..fees
+        }
+        .proceeds(f64::MAX)
+        .is_none());
     }
 }
