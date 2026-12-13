@@ -31,6 +31,32 @@
 
 ## 2026-12-12
 
+### Quiet hours cross missing and repeated local hours (#687)
+
+**Evidence.** The isolated New York clock test in `src/app/deadlines/tests.rs:168` checks the spring gap and both instances of the autumn hour. The restart test at `src/app/deadlines/tests.rs:48` reopens SQLite with two simultaneous jobs already in the inbox.
+
+**Mechanism.** A local quiet period ending at 02:00 can have no such wall time on the spring transition. Walking forward over real minutes lets the first permitted instant land at 03:00. Both autumn 01:30 readings stay quiet until the same 02:00. The due check runs again on wake. A completed skill can have disappeared by then, so a recent dated completion stays eligible while a refused queue loses its pending receipts.
+
+**Generalizable rule.** Evaluate quiet hours in the user's clock, store instants in universal time and distinguish a completed observation from lost permission before waking a user.
+
+### A depleted capacitor needs a finite recharge interval (#711)
+
+**Evidence.** The first release run of `duel_crossover_full_drain_recovers_and_large_charge_can_fire` left a 500 GJ capacitor at zero on the tick after a full drain. For a 100 second recharge time, the expected recovery is `500 × (1 − exp(−0.05))²` GJ.
+
+**Mechanism.** Sampling the instantaneous recharge rate at zero gives zero forever. Waiting until after recharge to check room for an oversized injection creates a second error. Even the first small gain prevents a charge as large as the capacitor from ever fitting.
+
+**Fix and validation.** The duel reuses the closed form from `src/fitting/ship_cap_stability.rs` for shield and capacitor recovery. It checks room at the tick boundary and clamps the injected total to capacity. The regression covers passive recovery and an 800 GJ charge in the same depleted hull.
+
+**Generalizable rule.** Test both the entry into an empty state and the first tick out of it.
+
+### A complete market page can still leave a production plan unpriced (#684)
+
+**Evidence.** Before the change, the regression in `src/ui/industry.rs` picked up a 10 ISK ask from Market without an Industry request. The fixture in `src/industry_dag/make_vs_buy/basket/tests.rs` now prices two units at 10 and three at 15 for 65 ISK. Requesting six keeps that subtotal, shows one unfilled unit and withholds profit. The interface test in `tests/ui_kittest/basket.rs` changes the Market item and region while checking the displayed amounts.
+
+**Mechanism.** The selected Market book covered just one type. Even a complete regional book can contain unreachable bids or orders with minimum lots. The station walk in `src/industry_dag/make_vs_buy.rs` checks each remaining quantity. The comparison also requires valid pages, replacement prices for job inputs, and a bid for any stock the pilot would consume.
+
+**Generalizable rule.** Keep evidence for a partial cost separate from the evidence needed to recommend a purchase.
+
 ### Retrieval time cannot establish when a wormhole was observed (#686)
 
 **Evidence.** The first run of

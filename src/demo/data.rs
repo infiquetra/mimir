@@ -1556,6 +1556,15 @@ pub(crate) fn seed_and_load(state: &mut AppState) -> Option<DemoBundle> {
             // repair P2-1): a realistic in-memory percent so the
             // demo valuation can show job fees; never persisted.
             state.industry_sci_percent = "4.12".to_string();
+            // A separate, intentionally incomplete public book. Changing the
+            // Market selection later cannot reprice the demo production plan.
+            if let Some(fixture) = bundle
+                .first_character_id()
+                .and_then(|id| bundle.character_data(id))
+                .and_then(|data| data.market.as_ref())
+            {
+                state.basket.seed_demo(fixture, anchor);
+            }
             tracing::debug!("[DEMO] seeded demo System Cost Index percent");
             seed_demo_mining(state);
             seed_demo_exploration(state);

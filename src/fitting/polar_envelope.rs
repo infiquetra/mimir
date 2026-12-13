@@ -338,7 +338,7 @@ fn usable_nonnegative(value: Option<f64>) -> Option<f64> {
     value.filter(|v| v.is_finite() && *v >= 0.0)
 }
 
-fn turret_params(dogma: &DogmaCatalogue, module_type_id: i64) -> Option<TurretParams> {
+pub(super) fn turret_params(dogma: &DogmaCatalogue, module_type_id: i64) -> Option<TurretParams> {
     let params = TurretParams {
         tracking: usable_positive(dogma.attribute(module_type_id, ATTR_TRACKING_SPEED))?,
         signature_resolution: usable_positive(
@@ -350,7 +350,7 @@ fn turret_params(dogma: &DogmaCatalogue, module_type_id: i64) -> Option<TurretPa
     (params.optimal_m + params.falloff_m > 0.0).then_some(params)
 }
 
-fn missile_params(dogma: &DogmaCatalogue, charge_type_id: i64) -> Option<MissileParams> {
+pub(super) fn missile_params(dogma: &DogmaCatalogue, charge_type_id: i64) -> Option<MissileParams> {
     let velocity = usable_positive(dogma.attribute(charge_type_id, ATTR_MISSILE_VELOCITY))?;
     let flight_ms = usable_positive(dogma.attribute(charge_type_id, ATTR_FLIGHT_TIME))?;
     Some(MissileParams {

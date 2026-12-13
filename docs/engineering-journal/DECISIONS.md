@@ -26,6 +26,36 @@
 
 ## 2026-12-12
 
+### Claim a digest before requesting a system alert (#687)
+
+**Decision.** One immediate SQLite transaction reads the pilot subscriptions, checks current access, reconciles observations and records every due member in the in-app inbox. Only then may a worker request an immediate macOS alert. The worker checks the receipt, current permissions and fuel leases after the system settings callback. Snooze creates another attempt. Acknowledgement applies to the displayed revision.
+
+**Rationale.** A crash between a system request and a database write could otherwise repeat a notification after restart. With the inbox committed first, a crash can cost a banner while the reminder remains available in Vardis. No process needs to run after Vardis quits.
+
+**Rejected alternatives.** Future system timers could outlive a pilot's authorization. Automatic retry after a notification timeout could duplicate a request macOS already accepted. Calendar exports are explicit snapshots, so each write requires a current preview and uses a new private file. Pilot names require a separate choice for each surface.
+
+**Revisit when.** Reassess if the platform offers durable, queryable delivery receipts, or if the product adds a revocable calendar subscription.
+
+### Freeze fitting inputs and advance both sides on the same clock (#711)
+
+**Decision.** Fittings and Combat What-If Replay take a local snapshot of the selected fit and active pilot data. Both use `fitting::duel_sim::solve` at a fixed distance. Up to five opponents focus fire while the pilot attacks in listed order. Every second, regeneration and charge injection precede capacitor costs, neutralizer pulses, repairs and simultaneous damage. Stop when either side breaks. Retain that sample through the end of the chart.
+
+**Rationale.** A steady repair rate hides the 60 seconds between ancillary magazines. Sequential damage would let the first ship avoid a simultaneous loss. Each range sample uses the same event order as the selected distance. The interface computes at most one projection per frame and reuses the sweep while the user changes only the selected distance within the same range scale.
+
+**Rejected alternatives.** Inferring enemy fits from log damage would disguise missing charges and skills. Replay uses recorded range when available and explicitly marks the opponent as hypothetical. Full orbital motion and fleet time dilation are outside this model.
+
+**Revisit when** the fitting catalogue supplies reliable magazine capacity, ammunition endurance or electronic warfare effects beyond the current web and scram controls.
+
+### Price a production plan independently of the Market selection (#684)
+
+**Decision.** One explicit refresh requests the distinct product, intermediate alternatives and materials for a station. Publish the result once. Each book keeps its oldest observation and earliest expiry. A changed destination cancels the task and invalidates its reply even on a return trip to the same station.
+
+**Rationale.** Identical inputs compete for one set of orders. A short fill can contribute a subtotal while the comparison remains incomplete. Local stock is optional and costs the net proceeds the pilot forgoes. Job fees estimate replacement value times the manual system and facility rates. Separate direct sales from a posted order at the same gross value. Use the [sales tax rules](https://support.eveonline.com/hc/en-us/articles/203218962-Broker-Fee-and-Sales-Tax) and [relist discount](https://www.eveonline.com/news/view/patch-notes-version-19-06) with explicit assumptions about skill levels and remaining quantity.
+
+**Rejected alternatives.** Reading the current Market item ties a multi-item price to navigation. Using the cheapest ask for every unit hides shortfalls. Adding an order fee to a direct sale understates its proceeds.
+
+**Revisit when.** Revisit the five hub stations, 32 types and 64 pages per refresh when wider coverage is needed. Replace the disclosed job estimate when official adjusted material prices are available for every job.
+
 ### Share public wormhole reports for one opted-in session (#686)
 
 **Decision.** Exploration and Star Map use a single in-memory EVE-Scout list.
