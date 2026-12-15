@@ -179,6 +179,7 @@ mod portable_archive;
 mod profile_cloner;
 mod scout;
 mod session;
+mod session_briefing;
 mod slot_scheduler;
 mod trade_reconciliation;
 mod variants;
@@ -186,6 +187,18 @@ mod wealth;
 
 enum BackendMsg {
     SessionChecked(Arc<()>, session::Evidence),
+    /// One explicit session briefing request finished (#712).
+    SessionBriefingFinished {
+        generation: u64,
+        digest_sha256: String,
+        /// What the request learned about the keychain key, if it
+        /// read one.
+        key_found: Option<bool>,
+        outcome: Result<
+            crate::ai::session_briefing::Briefing,
+            crate::ai::session_briefing::BriefingError,
+        >,
+    },
     ProfileCloner(Arc<()>, Box<super::profile_cloner::Report>),
     QueueRefused {
         pilot: i64,
@@ -851,6 +864,10 @@ pub struct MimirApp {
     pub resolver: NameResolver,
     pub log_buffer: Arc<Mutex<Vec<String>>>,
     runtime: Option<tokio::runtime::Runtime>,
+    /// The key store a session briefing reads (#712 repair): the OS
+    /// keychain in production, a counting double in tests. Nothing
+    /// reads it while the app starts.
+    ai_secrets: Arc<dyn crate::ai::SecretStore>,
     basket_client: Option<crate::esi::endpoints::basket::BasketClient>,
     backends: Option<Backends>,
     demo_bundle: Option<DemoBundle>,
@@ -1848,6 +1865,24 @@ impl MimirApp {
         runtime: Option<tokio::runtime::Runtime>,
         backends: Option<Backends>,
     ) -> Self {
+        Self::with_ai_secrets(
+            demo,
+            log_buffer,
+            runtime,
+            backends,
+            Arc::new(crate::ai::KeyringSecretStore),
+        )
+    }
+
+    /// [`MimirApp::new`] with the AI key store supplied, so a test
+    /// can count every read from the first line of startup on.
+    pub(crate) fn with_ai_secrets(
+        demo: bool,
+        log_buffer: Arc<Mutex<Vec<String>>>,
+        runtime: Option<tokio::runtime::Runtime>,
+        backends: Option<Backends>,
+        ai_secrets: Arc<dyn crate::ai::SecretStore>,
+    ) -> Self {
         tracing::info!("[STARTUP] MimirApp::new demo={}", demo);
         let sde = Sde::load_bundled().unwrap_or_else(|e| {
             tracing::warn!("[SKILLS] bundled SDE failed to load: {}", e);
@@ -2058,15 +2093,13 @@ impl MimirApp {
         if demo {
             tracing::info!("[DEMO] seeding demo state");
             demo_bundle = crate::demo::data::seed_and_load(&mut state);
-        } else if !state.characters.is_empty() {
-            // One keyring presence probe at startup (#641):
-            // presence boolean only, never the key value.
-            use crate::ai::SecretStore as _;
-            state.combat_aar.ai_key_present = crate::ai::KeyringSecretStore.has_key();
-            tracing::debug!(
-                "[AI] byok key presence probed present={}",
-                state.combat_aar.ai_key_present
-            );
+        } else {
+            // Startup reads nothing from the keychain (#712 repair).
+            // The keyring has no way to ask whether a key exists
+            // without reading its value, so the key's status stays
+            // unknown until the pilot saves or removes one, or an
+            // explicit Generate reads it after its own checks pass.
+            tracing::debug!("[AI] byok key status left unknown at startup");
         }
         // Parse the shared catalogue off-thread. Wake the shell when the
         // handle lands so views can read it without blocking startup.
@@ -2096,6 +2129,7 @@ impl MimirApp {
             resolver,
             log_buffer,
             runtime,
+            ai_secrets,
             basket_client: None,
             backends,
             demo_bundle,
@@ -3875,6 +3909,12 @@ impl MimirApp {
                     }
                 }
                 BackendMsg::SessionChecked(ticket, evidence) => self.land_session(ticket, evidence),
+                BackendMsg::SessionBriefingFinished {
+                    generation,
+                    digest_sha256,
+                    key_found,
+                    outcome,
+                } => self.land_session_briefing(generation, digest_sha256, key_found, outcome),
                 BackendMsg::ProfileCloner(ticket, report) => {
                     self.land_profile_cloner(&ticket, *report);
                 }
@@ -4155,6 +4195,7 @@ impl MimirApp {
                         continue;
                     }
                     self.state.combat_aar.ai_key_present = present;
+                    self.state.combat_aar.ai_key_checked = true;
                     if let Some(message) = error {
                         self.state.combat_aar.ai_error = Some(message);
                     }
@@ -4606,8 +4647,8 @@ impl MimirApp {
                 tracing::debug!("[AI] key save dropped in demo mode");
             } else if let Some(runtime) = self.runtime.as_ref() {
                 let tx = self.tx.clone();
+                let store = self.ai_secrets.clone();
                 runtime.spawn_blocking(move || {
-                    let store = crate::ai::KeyringSecretStore;
                     let error = store.set_key(&draft).err();
                     tx.send(BackendMsg::AarKeyUpdated {
                         present: store.has_key(),
@@ -4623,8 +4664,8 @@ impl MimirApp {
                 tracing::debug!("[AI] key delete dropped in demo mode");
             } else if let Some(runtime) = self.runtime.as_ref() {
                 let tx = self.tx.clone();
+                let store = self.ai_secrets.clone();
                 runtime.spawn_blocking(move || {
-                    let store = crate::ai::KeyringSecretStore;
                     let error = store.delete_key().err();
                     tx.send(BackendMsg::AarKeyUpdated {
                         present: store.has_key(),
@@ -4722,9 +4763,9 @@ impl MimirApp {
         let generation = self.state.combat_aar.ai_generation;
         let tx = self.tx.clone();
         tracing::info!("[AI] coaching spawned from explicit action");
+        let secrets = self.ai_secrets.clone();
         runtime.spawn(async move {
             let transport = crate::ai::ReqwestTransport;
-            let secrets = crate::ai::KeyringSecretStore;
             let outcome = crate::ai::generate_coaching(
                 &config,
                 &transport,
@@ -4967,6 +5008,7 @@ impl MimirApp {
             "[AI] advisor spawned from explicit action regenerate={}",
             regenerate
         );
+        let secrets = self.ai_secrets.clone();
         runtime.spawn(async move {
             // Cache first (unless Regenerate): the read and
             // the guard revalidation run on the blocking
@@ -5004,7 +5046,6 @@ impl MimirApp {
                 }
             }
             let transport = crate::ai::ReqwestTransport;
-            let secrets = crate::ai::KeyringSecretStore;
             let outcome = advisor::generate_advice(&config, &transport, &secrets, &snapshot)
                 .await
                 .map_err(|error| error.to_string());
@@ -8793,6 +8834,11 @@ impl MimirApp {
             background_landed,
             ctx,
         );
+        // After the reminder ledger has caught up with whatever just
+        // landed (#712 repair): a pending Generate click is judged
+        // against clocks that are still authorized, never against
+        // ones a revocation in this same frame is about to withdraw.
+        self.drain_session_briefing();
         self.demo_mode = self.state.demo;
         // Deferred pop-outs repaint only on their own
         // events: wake each detached window explicitly
