@@ -26,6 +26,37 @@
 
 ## 2026-12-15
 
+### Session briefing: a digest without identifiers, a whole-answer check and a loopback-only plaintext rule (#712)
+
+**Decision.**
+- The session briefing's facts are one `SessionDigest`, compiled from state already in memory: evidence coverage (#681), the reminder ledger's clocks (#687), the session planner's step and saved goals (#688), Pantry readiness for the active pilot's saved fits, and reported structure fuel from the corporation panel under its offline lease. Compiling it starts no request and reads no storage.
+- The digest type has no identifier field at all. It holds names, clocks, counts and words. Actions get positional keys (`A01`, `A02`, ...) after a fixed ranking, so there is no EVE number for a prompt to carry. A corporation structure appears by its type name only, never by the name its owner gave it. Text that could show a raw identifier is dropped before it enters the digest.
+- Only the pilots the pilot ticks are read. With none ticked, only the active pilot is.
+- A model's answer is accepted or refused as a whole. Every cited key must be in the digest, and each time, minute count, ISK figure and shortage must equal the digest's value, including "no value". Prose may contain no digit and no spelled-out number. Refusal reasons are written locally and never repeat the model's words. A refusal leaves the digest untouched.
+- The narrative draws each bullet through its digest action, so every figure on screen is the digest's own.
+- Plaintext `http` is allowed only to `localhost`, `127.0.0.1` and `[::1]`, in both the local and the bring-your-own-key mode. A URL that embeds a user name or password is refused. This check and the 256 KiB size check run before the key is read and before the transport is called.
+- An answer lands only when the app is not in demo mode, a request is still out, the generation matches, and the digest compiled at landing time has the hash the request was sent with. Switching pilot, removing a pilot and switching demo mode clear the whole briefing state; choosing another window or other pilots drops the digest and the narrative.
+- A planner step that waits on training is stated as the instant the training ends plus the hands-on minutes after it, not as a minute count that shrinks.
+- Nothing about a briefing is written to SQLite.
+- The briefing opens from the Command Deck's existing "tonight" surface ("Plan tonight"), as a toggle beside the session planner, not as a new control on the default deck.
+
+**Rejected alternatives.**
+- *Dropping only the bad bullet and showing the rest.* A summary sentence can lean on the bullet that was dropped, and the #644 repair already showed that partly checked prose reads as checked.
+- *Reusing the shared endpoint rule unchanged.* It allows plaintext to any host in local mode, which suits a Home Lab server on the local network. The digest names pilots and their clocks, so the briefing takes the stricter rule the issue states.
+- *Sending reminder keys or type numbers so the model can cite them.* The keys embed job, planet and structure numbers. Positional keys give the model something to cite without exposing any of them.
+- *Reading every linked pilot by default.* "Cross-character" is a choice the pilot makes per briefing; an unchosen pilot must not appear in a prompt.
+- *Caching the narrative in SQLite, as the Pantry advisor does.* It needs a table this unit does not own, and a narrative is only valid for one digest hash, which moves whenever a clock falls due.
+- *A "Session briefing" button on the default Command Deck.* It changes six existing goldens of the default deck (cards 650, 653 and 703) for an optional feature.
+
+**Revisit when.**
+- A Home Lab model served over plaintext on the local network must be usable for briefings: add an explicit per-endpoint opt-in instead of relaxing the rule.
+- Market orders gain an undercut solver whose result is in memory: add it as a digest source. Undercuts are named in the issue's objective but not in its inputs inventory, and no deterministic source exists today.
+- The shared transport stops following redirects, or gains a redirect policy: the endpoint check here judges only the configured URL.
+- Briefings should survive a restart: add a table keyed by digest hash, cleared with the pilot.
+- A redesign of the default Command Deck is approved: give the briefing its own entry there.
+
+**Refs.** `src/ai/session_briefing.rs` (`SessionDigest`, `validate`, `validate_briefing_endpoint`, `generate_briefing`), `src/app/session.rs` (`briefing_digest`, `refresh_briefing`, `evaluate_within`), `src/app/shell/session_briefing.rs` (`drain_session_briefing_with`, `land_session_briefing`), `src/app/state.rs` (`SessionBriefingUiState`), `src/ui/dashboard.rs` (`show_session_briefing`), `tests/ui_kittest/session_briefing.rs`, issue #712.
+
 ### Repricing needs executable depth, and moves, gaps and fees stay explicit (#691 repair)
 
 **Decision.** These follow the PR #737 security review.

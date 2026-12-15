@@ -544,7 +544,34 @@ pub fn show(
 ) {
     ui.spacing_mut().item_spacing.y = 3.0;
     if state.session.open {
-        super::session::show(ui, state, sde, resolver, hull_catalogues);
+        // The planner and the briefing share the "tonight" surface.
+        // The briefing is closed until asked for, so opening the
+        // planner looks as it did before.
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .toggle_value(&mut state.session_briefing.open, "Session briefing")
+                .on_hover_text("Rank what is due in the next 20, 60 or 120 minutes.")
+                .changed()
+            {
+                tracing::debug!(
+                    "[UI] session briefing panel open={}",
+                    state.session_briefing.open
+                );
+            }
+            if state.session_briefing.open && ui.button("Back to dashboard").clicked() {
+                state.session.open = false;
+                state.session.example = None;
+                tracing::debug!("[UI] closed session briefing");
+            }
+        });
+        if !state.session.open {
+            return;
+        }
+        if state.session_briefing.open {
+            show_session_briefing(ui, state, sde, resolver, hull_catalogues);
+        } else {
+            super::session::show(ui, state, sde, resolver, hull_catalogues);
+        }
         return;
     }
     if !state.deadlines.pilots.is_empty() || state.deadlines.open {
@@ -656,6 +683,360 @@ pub fn show(
         tracing::debug!("[UI] dashboard quick-open view={}", view.label());
         state.switch_view(view);
     }
+}
+
+/// "15 Dec 20:31 UTC", or nothing for a time outside the calendar.
+fn briefing_clock(at: i64) -> String {
+    chrono::DateTime::from_timestamp(at, 0)
+        .map(|t| t.format("%d %b %H:%M UTC").to_string())
+        .unwrap_or_default()
+}
+
+/// "due now" or "in 17 min", rounded up so a clock never reads
+/// as later than it is.
+fn briefing_countdown(at: i64, now: i64) -> String {
+    if at <= now {
+        "due now".to_string()
+    } else {
+        format!("in {} min", (at - now + 59) / 60)
+    }
+}
+
+fn provenance_colors(
+    provenance: crate::ai::session_briefing::Provenance,
+) -> (egui::Color32, egui::Color32) {
+    use super::tokens::TOKENS;
+    use crate::ai::session_briefing::Provenance;
+    match provenance {
+        Provenance::Confirmed => (TOKENS.positive_bg, TOKENS.positive),
+        Provenance::Probable => (TOKENS.bg_brass_tint, TOKENS.brass_sight),
+        Provenance::Unavailable => (TOKENS.warning_bg, TOKENS.warning),
+    }
+}
+
+/// The window as a strip: now at the left edge, the end of the
+/// window at the right, one mark per clocked action.
+fn briefing_strip(
+    ui: &mut egui::Ui,
+    digest: &crate::ai::session_briefing::SessionDigest,
+    now: i64,
+) {
+    use super::tokens::TOKENS;
+    let span = f32::from(digest.window_minutes) * 60.0;
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::hover());
+    let track = egui::Rect::from_min_max(
+        egui::pos2(rect.left(), rect.center().y - 3.0),
+        egui::pos2(rect.right(), rect.center().y + 3.0),
+    );
+    let painter = ui.painter();
+    painter.rect_filled(track, 3.0, TOKENS.bg_faint);
+    painter.rect_stroke(
+        track,
+        3.0,
+        egui::Stroke::new(1.0_f32, TOKENS.stroke_hairline),
+        egui::StrokeKind::Inside,
+    );
+    for action in &digest.actions {
+        let Some(at) = action.due_at else { continue };
+        let fraction = ((at - now) as f32 / span).clamp(0.0, 1.0);
+        let x = track.left() + fraction * track.width();
+        let color = if at <= now {
+            TOKENS.warning
+        } else {
+            provenance_colors(action.provenance).1
+        };
+        painter.line_segment(
+            [
+                egui::pos2(x, rect.top() + 2.0),
+                egui::pos2(x, rect.bottom() - 2.0),
+            ],
+            egui::Stroke::new(2.0_f32, color),
+        );
+    }
+}
+
+/// One action as a row: key and what it is on the left, its
+/// figures in tabular numerals on the right.
+fn briefing_row(
+    ui: &mut egui::Ui,
+    action: &crate::ai::session_briefing::Action,
+    now: i64,
+    rationale: Option<&str>,
+) {
+    use super::tokens::TOKENS;
+    ui.horizontal(|ui| {
+        ui.label(
+            widgets::numeric_text(action.key.clone())
+                .size(TOKENS.typography.small)
+                .color(TOKENS.brass_sight),
+        );
+        ui.label(egui::RichText::new(action.title()).color(TOKENS.text_primary));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let (bg, fg) = provenance_colors(action.provenance);
+            widgets::badge(ui, action.provenance.label(), bg, fg);
+            if let Some(units) = action.shortage_units.filter(|units| *units > 0) {
+                ui.colored_label(
+                    TOKENS.warning,
+                    widgets::numeric_text(format!("{} units short", widgets::format_count(units))),
+                );
+            }
+            if let Some(isk) = action.isk {
+                ui.colored_label(
+                    TOKENS.brass_sight,
+                    widgets::numeric_text(widgets::format_isk(isk as f64)),
+                );
+            }
+            if let Some(minutes) = action.minutes {
+                ui.colored_label(
+                    TOKENS.cyan_telemetry,
+                    widgets::numeric_text(format!("{minutes} min")),
+                );
+            }
+            if let Some(at) = action.due_at {
+                let color = if at <= now {
+                    TOKENS.warning
+                } else {
+                    TOKENS.cyan_telemetry
+                };
+                ui.colored_label(
+                    color,
+                    widgets::numeric_text(format!(
+                        "{} \u{00b7} {}",
+                        briefing_clock(at),
+                        briefing_countdown(at, now)
+                    )),
+                );
+            }
+        });
+    });
+    let mut detail = vec![action.pilot.clone()];
+    detail.extend(action.notes.iter().cloned());
+    caption(ui, detail.join(" \u{00b7} "));
+    if let Some(rationale) = rationale.filter(|text| !text.is_empty()) {
+        ui.label(egui::RichText::new(rationale).color(TOKENS.text_primary));
+    }
+}
+
+/// The session briefing on the Command Deck (#712): the
+/// deterministic digest first, then the optional narrative.
+/// Painting this panel compiles the digest from memory and never
+/// starts a request; only the Generate button asks for one.
+fn show_session_briefing(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    sde: &Sde,
+    resolver: &NameResolver,
+    hull_catalogues: Option<(&FittingTypes, &DogmaCatalogue)>,
+) {
+    use super::tokens::TOKENS;
+    use crate::ai::session_briefing as brief;
+    crate::app::session::refresh_briefing(state, sde, hull_catalogues, resolver);
+    let now = state.now_utc().timestamp();
+    let mut window = state.session_briefing.window_minutes;
+    ui.horizontal_wrapped(|ui| {
+        caption(ui, "Window");
+        for minutes in brief::WINDOWS {
+            ui.selectable_value(&mut window, minutes, format!("{minutes} min"));
+        }
+    });
+    if window != state.session_briefing.window_minutes {
+        tracing::debug!("[UI] session briefing window chosen minutes={window}");
+        state.session_briefing.choose_window(window);
+        crate::app::session::refresh_briefing(state, sde, hull_catalogues, resolver);
+    }
+    if state.characters.len() > 1 {
+        let covered: std::collections::BTreeSet<i64> = crate::app::session::briefing_pilots(state)
+            .into_iter()
+            .collect();
+        let mut chosen = covered.clone();
+        ui.horizontal_wrapped(|ui| {
+            caption(ui, "Pilots");
+            for id in state
+                .characters
+                .iter()
+                .map(|c| c.character_id)
+                .collect::<Vec<_>>()
+            {
+                let mut on = covered.contains(&id);
+                let name = crate::app::deadlines::name(state, id);
+                if ui.checkbox(&mut on, name).changed() {
+                    if on {
+                        chosen.insert(id);
+                    } else {
+                        chosen.remove(&id);
+                    }
+                }
+            }
+        });
+        if chosen != covered {
+            tracing::debug!("[UI] session briefing pilots chosen count={}", chosen.len());
+            state.session_briefing.choose_pilots(chosen);
+            crate::app::session::refresh_briefing(state, sde, hull_catalogues, resolver);
+        }
+    }
+    let Some(digest) = state.session_briefing.digest.clone() else {
+        return;
+    };
+    if digest.pilots.is_empty() {
+        widgets::card(ui, |ui| {
+            ui.colored_label(TOKENS.text_muted, "Link a pilot to compile a briefing.");
+        });
+        return;
+    }
+
+    widgets::card(ui, |ui| {
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .accessibility_role(egui::Role::Group)
+                .accessibility_label("Session digest"),
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("Next {} minutes", digest.window_minutes))
+                            .strong()
+                            .color(TOKENS.text_primary),
+                    );
+                    caption(ui, "Computed on this device \u{00b7} nothing sent");
+                });
+                briefing_strip(ui, &digest, now);
+                for pilot in &digest.pilots {
+                    caption(
+                        ui,
+                        format!(
+                            "{} \u{00b7} Skills {} \u{00b7} Assets {} \u{00b7} Industry jobs {}",
+                            pilot.pilot, pilot.skills, pilot.assets, pilot.jobs
+                        ),
+                    );
+                }
+                ui.separator();
+                if digest.actions.is_empty() {
+                    ui.colored_label(TOKENS.text_muted, "No action in this window");
+                }
+                for action in &digest.actions {
+                    briefing_row(ui, action, now, None);
+                }
+                if digest.omitted > 0 {
+                    caption(
+                        ui,
+                        format!("{} lower-ranked actions not shown", digest.omitted),
+                    );
+                }
+                let unsubscribed = crate::app::session::briefing_pilots(state)
+                    .iter()
+                    .any(|id| {
+                        state
+                            .deadlines
+                            .pilots
+                            .get(id)
+                            .is_none_or(|ledger| ledger.enabled.is_empty())
+                    });
+                if unsubscribed {
+                    ui.horizontal_wrapped(|ui| {
+                        caption(
+                            ui,
+                            "Clocks come from pilot reminders, which are off for a pilot here.",
+                        );
+                        if ui.button("Set up pilot reminders").clicked() {
+                            state.deadlines.open = true;
+                            state.session.open = false;
+                            tracing::debug!("[UI] session briefing opened pilot reminders");
+                        }
+                    });
+                }
+            },
+        );
+    });
+
+    widgets::card(ui, |ui| {
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .accessibility_role(egui::Role::Group)
+                .accessibility_label("AI briefing"),
+            |ui| {
+                let configured = state.demo
+                    || brief::briefing_configured(
+                        state.combat_aar.ai_mode,
+                        &state.combat_aar.ai_base_url,
+                        &state.combat_aar.ai_model,
+                        state.combat_aar.ai_key_present,
+                    );
+                let b = &mut state.session_briefing;
+                ui.horizontal_wrapped(|ui| {
+                    if !configured {
+                        if ui.button("Configure Local / Keychain AI").clicked() {
+                            b.configure_requested = true;
+                        }
+                        return;
+                    }
+                    let ready = !digest.actions.is_empty() && !b.in_flight;
+                    let button = egui::Button::new(
+                        egui::RichText::new("Generate briefing").color(TOKENS.cyan_telemetry),
+                    );
+                    let hint = if state.demo {
+                        "Build an offline briefing from the digest. No model is contacted."
+                    } else {
+                        "Send the digest's names, clocks and counts to your configured endpoint."
+                    };
+                    if ui.add_enabled(ready, button).on_hover_text(hint).clicked() {
+                        b.generate_requested = true;
+                        tracing::info!("[UI] session briefing generate clicked");
+                    }
+                    if b.in_flight {
+                        ui.spinner();
+                        caption(ui, "Generating");
+                    } else if digest.actions.is_empty() {
+                        caption(ui, "Nothing to brief in this window");
+                    } else {
+                        caption(ui, "Optional \u{00b7} the digest above stands on its own");
+                    }
+                });
+                if let Some(error) = &b.error {
+                    ui.colored_label(TOKENS.warning, error);
+                }
+                if !b.rejections.is_empty() {
+                    widgets::badge(ui, "Briefing withheld", TOKENS.warning_bg, TOKENS.warning);
+                    ui.label(format!(
+                        "{} claims failed the digest check. The actions above are unchanged.",
+                        b.rejections.len()
+                    ));
+                    for reason in &b.rejections {
+                        caption(ui, reason.clone());
+                    }
+                }
+                // A narrative shows only beside the digest it was
+                // checked against.
+                let current = b.digest_sha256.clone();
+                if let Some(briefing) = b
+                    .briefing
+                    .as_ref()
+                    .filter(|briefing| Some(&briefing.digest_sha256) == current.as_ref())
+                {
+                    ui.horizontal_wrapped(|ui| {
+                        widgets::badge(
+                            ui,
+                            "Figures verified against the digest",
+                            TOKENS.positive_bg,
+                            TOKENS.positive,
+                        );
+                        caption(ui, format!("Model {}", briefing.model_id));
+                    });
+                    if !briefing.summary.is_empty() {
+                        ui.label(egui::RichText::new(&briefing.summary).color(TOKENS.text_primary));
+                    }
+                    for bullet in &briefing.bullets {
+                        // A bullet renders only through its digest
+                        // action, so every figure on screen is the
+                        // digest's own.
+                        if let Some(action) = digest.action(&bullet.key) {
+                            ui.separator();
+                            briefing_row(ui, action, now, Some(&bullet.rationale));
+                        }
+                    }
+                }
+            },
+        );
+    });
 }
 
 #[derive(Default)]

@@ -681,6 +681,98 @@ pub struct PantryAdvisorUiState {
     pub from_cache: bool,
 }
 
+/// Session briefing state (#712): the chosen window and pilots,
+/// the deterministic digest the cards render from, the explicit
+/// Generate request, and the last validated narrative. Provider
+/// configuration stays in `CombatAarUiState`; nothing here holds
+/// key material. `generation` and `digest_sha256` together fence
+/// an in-flight answer: it lands only if both still match.
+#[derive(Debug, Clone)]
+pub struct SessionBriefingUiState {
+    pub open: bool,
+    pub window_minutes: u16,
+    /// Pilots the pilot chose to include. Empty means the active
+    /// pilot only. No other pilot is read or sent.
+    pub pilots: std::collections::BTreeSet<i64>,
+    pub digest: Option<crate::ai::session_briefing::SessionDigest>,
+    pub digest_sha256: Option<String>,
+    pub generate_requested: bool,
+    /// The unconfigured prompt was clicked: the shell drains
+    /// this into the Settings view.
+    pub configure_requested: bool,
+    pub in_flight: bool,
+    pub generation: u64,
+    /// The digest hash the in-flight request was built from.
+    pub request_sha256: Option<String>,
+    pub briefing: Option<crate::ai::session_briefing::Briefing>,
+    /// Why the last answer was withheld, itemized.
+    pub rejections: Vec<String>,
+    pub error: Option<String>,
+}
+
+impl Default for SessionBriefingUiState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            window_minutes: crate::ai::session_briefing::DEFAULT_WINDOW,
+            pilots: Default::default(),
+            digest: None,
+            digest_sha256: None,
+            generate_requested: false,
+            configure_requested: false,
+            in_flight: false,
+            generation: 0,
+            request_sha256: None,
+            briefing: None,
+            rejections: Vec::new(),
+            error: None,
+        }
+    }
+}
+
+impl SessionBriefingUiState {
+    /// Drop the narrative and fence any in-flight answer. The
+    /// window, the chosen pilots and the panel stay as they are.
+    pub fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.generate_requested = false;
+        self.in_flight = false;
+        self.request_sha256 = None;
+        self.briefing = None;
+        self.rejections.clear();
+        self.error = None;
+        tracing::debug!(
+            "[AI] session briefing narrative cleared generation={}",
+            self.generation
+        );
+    }
+
+    /// Choose a session window. A change discards the digest and
+    /// the narrative that belonged to the old window.
+    pub fn choose_window(&mut self, minutes: u16) {
+        if minutes == self.window_minutes
+            || !crate::ai::session_briefing::WINDOWS.contains(&minutes)
+        {
+            return;
+        }
+        self.window_minutes = minutes;
+        self.digest = None;
+        self.digest_sha256 = None;
+        self.invalidate();
+    }
+
+    /// Replace the chosen pilots.
+    pub fn choose_pilots(&mut self, pilots: std::collections::BTreeSet<i64>) {
+        if pilots == self.pilots {
+            return;
+        }
+        self.pilots = pilots;
+        self.digest = None;
+        self.digest_sha256 = None;
+        self.invalidate();
+    }
+}
+
 /// How one fitting write ended (design section 8). `Saved`
 /// and `Deleted` carry the receipt the server returned (for a
 /// delete, the target that was deleted); `Failed` carries the
@@ -1194,6 +1286,8 @@ pub struct AppState {
     pub slot_scheduler: super::slot_scheduler::SlotScheduler,
     pub deadlines: super::deadlines::Digest,
     pub session: super::session::Planner,
+    /// Session briefing on the Command Deck (#712).
+    pub session_briefing: SessionBriefingUiState,
     /// EVE client profile cloner in Settings (#707).
     pub profile_cloner: super::profile_cloner::Cloner,
     pub portable_archive: super::portable_archive::Porter,
@@ -1823,6 +1917,7 @@ impl AppState {
         self.active_character_id = Some(character_id);
         if previous != Some(character_id) {
             self.session = Default::default();
+            self.clear_session_briefing_state();
             self.basket.reset_pilot();
             self.coverage.cancel();
             self.wealth.cancel_quotes();
@@ -2081,6 +2176,7 @@ impl AppState {
     /// integrator's job via `delete_requested_id`.
     pub fn remove_character(&mut self, character_id: i64) {
         self.session = Default::default();
+        self.clear_session_briefing_state();
         self.portable_archive.forget();
         self.deadlines.forget(character_id);
         self.slot_scheduler.forget(character_id);
@@ -2516,6 +2612,7 @@ impl AppState {
     /// `skill_catalogue_type_ids`).
     pub fn reset_for_mode_switch(&mut self) {
         self.session = Default::default();
+        self.clear_session_briefing_state();
         // One mode's pilots, blueprints and order never reach the other.
         self.slot_scheduler = Default::default();
         // Drops the demo tree. A live worker that is still running keeps its
@@ -2731,6 +2828,22 @@ impl AppState {
             pantry_fingerprint: self.pantry.as_ready().map(|snapshot| snapshot.fingerprint),
             market_generation: self.market_generation,
         }
+    }
+
+    /// Clear the session briefing (#712) so one pilot's or mode's
+    /// digest and narrative never render in another context. The
+    /// generation only ever rises, which fences an answer that is
+    /// still in flight.
+    pub fn clear_session_briefing_state(&mut self) {
+        let generation = self.session_briefing.generation.wrapping_add(1);
+        self.session_briefing = SessionBriefingUiState {
+            generation,
+            ..SessionBriefingUiState::default()
+        };
+        tracing::debug!(
+            "[AI] session briefing state cleared generation={}",
+            generation
+        );
     }
 
     /// Clear AI Pantry advisor state (#644) so one pilot's or

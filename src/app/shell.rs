@@ -177,6 +177,7 @@ mod portable_archive;
 mod profile_cloner;
 mod scout;
 mod session;
+mod session_briefing;
 mod slot_scheduler;
 mod trade_reconciliation;
 mod variants;
@@ -184,6 +185,15 @@ mod wealth;
 
 enum BackendMsg {
     SessionChecked(Arc<()>, session::Evidence),
+    /// One explicit session briefing request finished (#712).
+    SessionBriefingFinished {
+        generation: u64,
+        digest_sha256: String,
+        outcome: Result<
+            crate::ai::session_briefing::Briefing,
+            crate::ai::session_briefing::BriefingError,
+        >,
+    },
     ProfileCloner(Arc<()>, Box<super::profile_cloner::Report>),
     QueueRefused {
         pilot: i64,
@@ -3864,6 +3874,11 @@ impl MimirApp {
                     }
                 }
                 BackendMsg::SessionChecked(ticket, evidence) => self.land_session(ticket, evidence),
+                BackendMsg::SessionBriefingFinished {
+                    generation,
+                    digest_sha256,
+                    outcome,
+                } => self.land_session_briefing(generation, digest_sha256, outcome),
                 BackendMsg::ProfileCloner(ticket, report) => {
                     self.land_profile_cloner(&ticket, *report);
                 }
@@ -4527,6 +4542,7 @@ impl MimirApp {
         }
         self.drain_coverage();
         self.drain_session();
+        self.drain_session_briefing();
         self.drain_fit_training();
         self.drain_doctrine_check();
         self.drain_hauling();

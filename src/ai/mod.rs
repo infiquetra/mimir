@@ -14,6 +14,7 @@
 //! logged (presence booleans only).
 
 pub mod provider;
+pub mod session_briefing;
 
 pub use provider::{
     build_request_body, generate_coaching, parse_coaching_response, validate_candidates,

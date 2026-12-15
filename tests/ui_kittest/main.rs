@@ -41,6 +41,7 @@ mod saved_plan_impact;
 mod scout;
 mod sde_settings;
 mod session;
+mod session_briefing;
 mod shopping;
 mod slot_scheduler;
 mod starmap;

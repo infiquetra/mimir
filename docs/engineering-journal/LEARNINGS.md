@@ -31,6 +31,28 @@
 
 ## 2026-12-15
 
+### A hashed digest that counts down is a fence that never holds (#712)
+
+**Evidence.** The session planner gives a pilot who is still training a step of "132 min", which becomes "131 min" a minute later, together with a reason that repeats the number. The first version of the session digest copied both. Its hash therefore moved every minute, and the fence that drops a narrative when the facts change would have dropped every narrative within a minute of showing it. `refresh_keeps_a_narrative_until_the_digest_moves` in `src/app/session.rs` now advances the clock by 1, 59, 61 and 299 seconds and requires the hash to stay put, then requires it to move when a clock really falls due.
+
+**Mechanism.** A staleness fence compares a hash of the facts. A duration measured from "now" is a different value every time it is read, so the facts never compare equal even though nothing happened. The same event stated as an instant (when training ends) and a fixed remainder (hands-on minutes after it) is identical on every read.
+
+**Generalizable rule.** Before hashing a structure for a staleness check, state every time in it as an absolute instant and keep "time remaining" for the paint code. Prove it by advancing the clock in a test and asserting the hash does not move.
+
+### To prove one feature wrote nothing, land only that feature's message (#712)
+
+**Evidence.** The first SQLite test for the session briefing compared a dump of every table before and after a whole frame's drain. It failed: the frame's pilot refresh had written three `decision_coverage` rows and set `characters.is_active`. None of that was the briefing. The test now lands only `BackendMsg::SessionBriefingFinished` (`land_briefing_only` in `src/app/shell/session_briefing.rs`), and the before and after dumps are equal.
+
+**Mechanism.** A frame drains every subsystem. A whole-database comparison across a frame measures all of them, so it either fails for unrelated writes or gets weakened to a list of tables that someone has to keep current. The same capture caught existing skills, wallet and ESI log lines that print a pilot's number; the log check is likewise scoped to the briefing's own `[AI]` lines for identifiers, while the key, the endpoint and the model's words are still checked on every line.
+
+**Generalizable rule.** When a test claims "this feature wrote nothing", drive only that feature's messages and compare the whole store. Use the whole frame for wiring tests, where the question is whether the message arrives.
+
+### The bundled demo has no reminder subscriptions, so a reminder-only digest is empty there (#712)
+
+**Evidence.** With the reminder ledger as the only source of clocks, the bundled demo compiled a digest with zero actions, and the demo's "Generate briefing" had nothing to rank. Reminders (#687) exist only for kinds a pilot has switched on, and the demo switches none on. Adding Pantry readiness for the active pilot's saved fits gave the plain demo real rows ("Demo Brawler", 214 units short), and `demo_generate_answers_offline_without_key_store_transport_or_database` now asserts the demo digest is not empty.
+
+**Generalizable rule.** When a feature is built on opt-in data, open it once in the untouched demo before writing its tests. An empty first screen there is what a verifier and a new pilot will see.
+
 ### Raising an order's price pays the full broker fee on the increase (#691 repair)
 
 **Evidence.** PR #737 review P1-1: a buy order for 100 units raised from 50 to 100 ISK against a 99.99 bid, resold at 115, showed +142.50 ISK. EVE's rule adds the full 3% broker fee on the 5,000 ISK increase, giving -7.50. The EVE University Trading page (read 2026-12-15) gives the relist fee as (50% − 6% × Advanced Broker Relations) × broker rate × new order value, plus the full broker rate × any increase in order value, with a 100 ISK minimum on the whole fee. `SaleFees::modify_fee_cents` in `src/trade_calculator.rs` now follows that rule in integer parts per million. `realized_trade_return_raising_a_bid_pays_broker_fee_on_the_increase` and `realized_trade_return_modify_fee_uses_exact_integer_eve_rule` pin the example, plus the 150 × 66.70 ISK boundary: 1.5% is 150.075 ISK, which half-to-even rounds to 150.08, while the float path gave 150.07.
