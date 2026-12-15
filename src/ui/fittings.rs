@@ -7,6 +7,9 @@
 //! and never a raw ESI flag string.
 
 use super::widgets;
+use crate::app::doctrine_check::{
+    Action as DoctrineAction, Audit as DoctrineAudit, FitCheck, RoleCheck, Skills, Staging, Stock,
+};
 use crate::app::state::{
     AppState, FittingWriteConfirm, FittingWriteKind, FittingWriteRequest, FittingsData, LoadState,
     SectionError, StepUpRequest, View,
@@ -17,6 +20,7 @@ use crate::fitting::active_repair::{fitting_active_repair, FittingActiveRepair};
 use crate::fitting::bay_usage::{bay_usage, BayBudget, BayUsage, BayUsageOutcome};
 use crate::fitting::calibration::{rig_calibration, CalibrationBudget, CalibrationOutcome};
 use crate::fitting::dna::parse_import;
+use crate::fitting::doctrine::{DoctrinePack, DoctrineRole, ReadinessTier};
 use crate::fitting::dogma_catalogue::DogmaCatalogue;
 use crate::fitting::dps::{fitting_dps, FamilyDps, FittingDps, FittingDpsOutcome};
 use crate::fitting::editor::{
@@ -5034,6 +5038,7 @@ fn saved_fit_actions(
         if ui.button("Plan in Pantry").clicked() {
             state.plan_fitting(selected, None);
         }
+        doctrine_launch(ui, state);
         if ui.button("Copy as EFT").clicked() {
             tracing::info!(
                 "[FITTING] copy as EFT requested for fitting name={}",
@@ -5282,6 +5287,7 @@ fn show_saved_fittings_section(
                     if fittings.is_empty() {
                         widgets::card(ui, |ui| {
                             ui.label("No saved fittings for this character yet. Fittings you save in EVE will appear here after a refresh.");
+                            doctrine_launch(ui, state);
                         });
                         return;
                     }
@@ -5425,6 +5431,417 @@ fn ensure_ship_rows_built(state: &mut AppState, catalogue: &FittingTypes) {
     }
 }
 
+/// Open the doctrine self-check from a menu or an empty state (#696).
+fn doctrine_launch(ui: &mut egui::Ui, state: &mut AppState) {
+    if ui
+        .button("Doctrine self-check")
+        .on_hover_text("Check a doctrine pack against every linked pilot on this machine")
+        .clicked()
+    {
+        tracing::debug!("[UI] opened doctrine self-check");
+        state.doctrine.open = true;
+        ui.close();
+    }
+}
+
+fn doctrine_span(seconds: i64) -> String {
+    let minutes = (seconds.max(0) + 59) / 60;
+    let (days, hours, rest) = (minutes / 1440, minutes % 1440 / 60, minutes % 60);
+    if days > 0 {
+        format!("{days}d {hours:02}h")
+    } else if hours > 0 {
+        format!("{hours}h {rest:02}m")
+    } else {
+        format!("{rest}m")
+    }
+}
+
+fn doctrine_ink(tier: Option<ReadinessTier>) -> egui::Color32 {
+    match tier {
+        Some(ReadinessTier::Ready) => TOKENS.positive,
+        Some(ReadinessTier::MissingStock) => TOKENS.warning,
+        Some(ReadinessTier::SkillGap) => TOKENS.cyan_telemetry,
+        Some(ReadinessTier::Withdrawn) | None => TOKENS.text_muted,
+    }
+}
+
+fn doctrine_cell_text(check: &FitCheck) -> String {
+    match (&check.stock, &check.skills) {
+        (_, Skills::Gap { seconds, .. }) if check.tier().is_some() => {
+            format!("Skill gap {}", doctrine_span(*seconds))
+        }
+        (Stock::Missing { lines: 1, .. }, _) if check.tier().is_some() => "Missing 1 item".into(),
+        (Stock::Missing { lines, .. }, _) if check.tier().is_some() => {
+            format!("Missing {lines} items")
+        }
+        _ if check.tier().is_some() => "Ready to undock".into(),
+        _ => "Unknown".into(),
+    }
+}
+
+fn doctrine_pilot_name(state: &AppState, pilot: i64) -> String {
+    state
+        .characters
+        .iter()
+        .find(|c| c.character_id == pilot)
+        .map(|c| c.name.as_str())
+        .filter(|name| crate::names::resolver::is_displayable_name(name))
+        .unwrap_or("Unknown pilot")
+        .to_string()
+}
+
+/// Personal doctrine self-check (#696): a role by pilot readiness matrix,
+/// the selected pilot's shortfall, and an opt-in reply preview. Everything
+/// shown here is computed locally from data already on this machine.
+pub fn show_doctrine_check(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResolver) {
+    let now = state.now_utc().timestamp();
+    let mut close = false;
+    ui.horizontal_wrapped(|ui| {
+        close = ui.button("Close doctrine check").clicked();
+        match state.doctrine.pack.as_deref() {
+            Some(pack) => ui.heading(format!("Doctrine self-check · {}", pack.name)),
+            None => ui.heading("Doctrine self-check"),
+        };
+        if state.doctrine.pack.is_some() {
+            if ui
+                .add_enabled(!state.doctrine.busy(), egui::Button::new("Recheck pilots"))
+                .clicked()
+            {
+                state.doctrine.action = Some(DoctrineAction::Recheck);
+            }
+            if ui.button("Clear pack").clicked() {
+                state.doctrine.action = Some(DoctrineAction::Clear);
+            }
+        }
+    });
+    if close {
+        state.doctrine.open = false;
+        return;
+    }
+    if let Some(note) = &state.doctrine.notice {
+        ui.colored_label(TOKENS.warning, note);
+    }
+    if state.doctrine.pack.is_none() {
+        widgets::card(ui, |ui| {
+            let title = ui.label("Doctrine pack");
+            ui.add(
+                egui::TextEdit::multiline(&mut state.doctrine.paste)
+                    .hint_text("Paste an Alliance Auth, EFT or DNA doctrine pack")
+                    .desired_rows(8)
+                    .desired_width(f32::INFINITY)
+                    .font(TOKENS.typography.mono_font()),
+            )
+            .labelled_by(title.id);
+            ui.horizontal_wrapped(|ui| {
+                let ready = !state.doctrine.paste.trim().is_empty() && !state.doctrine.busy();
+                if ui
+                    .add_enabled(ready, egui::Button::new("Check doctrine"))
+                    .on_hover_text(
+                        "Checks stock and skills for every linked pilot. Nothing is sent.",
+                    )
+                    .clicked()
+                {
+                    state.doctrine.action = Some(DoctrineAction::Check);
+                }
+                if ui.button("Use example pack").clicked() {
+                    state.doctrine.paste = crate::app::doctrine_check::EXAMPLE_PACK.into();
+                }
+                ui.colored_label(TOKENS.text_muted, "Local only · nothing is sent");
+            });
+        });
+        return;
+    }
+    if state.doctrine.loading || state.doctrine.current().is_none() {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label("Checking linked pilots");
+        });
+        return;
+    }
+    // Shared handles: the frame reads the pack and results without copying.
+    let (Some(pack), Some(audit)) = (state.doctrine.pack.clone(), state.doctrine.audit.clone())
+    else {
+        return;
+    };
+    let checked = chrono::DateTime::<chrono::Utc>::from_timestamp(audit.at, 0)
+        .map(|at| at.format("%H:%M").to_string())
+        .unwrap_or_default();
+    let staging = match audit.staging {
+        Staging::Named(id) => format!("Staging {}", resolver.location_name(id)),
+        Staging::Unlisted => "Staging has no linked stock".to_string(),
+        Staging::PerPilot => "Each pilot’s best-stocked station".to_string(),
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.colored_label(
+            TOKENS.text_muted,
+            format!(
+                "Revision {} · {staging} · Checked {checked} UTC",
+                pack.revision
+            ),
+        );
+        widgets::provenance_popover(
+            ui,
+            "Doctrine self-check",
+            "Stock counts free units at the station after Pantry reservations. Loaded charges are checked for skills, not stock. Skill gap times assume the clone may train the missing levels. Nothing on this screen is sent anywhere.",
+        );
+    });
+    ui.horizontal_wrapped(|ui| {
+        for (label, tier) in [
+            ("Ready to undock", Some(ReadinessTier::Ready)),
+            ("Missing stock", Some(ReadinessTier::MissingStock)),
+            ("Skill gap", Some(ReadinessTier::SkillGap)),
+            ("Unknown", None),
+        ] {
+            widgets::metric_tile(
+                ui,
+                label,
+                &audit.count(tier).to_string(),
+                doctrine_ink(tier),
+            );
+        }
+    });
+    ui.add_space(4.0);
+    widgets::card(ui, |ui| {
+        egui::ScrollArea::horizontal()
+            .id_salt("doctrine_matrix")
+            .show(ui, |ui| {
+                egui::Grid::new("doctrine_roles")
+                    .min_row_height(28.0)
+                    .spacing([20.0, 4.0])
+                    .striped(true)
+                    .show(ui, |ui| {
+                        ui.colored_label(TOKENS.text_muted, "Role");
+                        ui.colored_label(TOKENS.text_muted, "Seats");
+                        for &pilot in &audit.pilots {
+                            ui.colored_label(TOKENS.text_muted, doctrine_pilot_name(state, pilot));
+                        }
+                        ui.end_row();
+                        for (index, role) in pack.roles.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(&role.name).strong());
+                                let hulls: Vec<&str> =
+                                    role.fits.iter().map(|f| f.fit.ship_name.as_str()).collect();
+                                ui.colored_label(TOKENS.text_muted, hulls.join(" / "));
+                            });
+                            ui.label(widgets::numeric_text(role.seats.to_string()));
+                            for &pilot in &audit.pilots {
+                                let Some(cell) = audit.cell(index, pilot) else {
+                                    ui.label("—");
+                                    continue;
+                                };
+                                let check = cell.chosen();
+                                let text = egui::RichText::new(doctrine_cell_text(check))
+                                    .color(doctrine_ink(check.tier()));
+                                let picked = state.doctrine.selected == Some((index, pilot));
+                                if ui
+                                    .selectable_label(picked, text)
+                                    .on_hover_text(format!(
+                                        "{} · {}",
+                                        doctrine_pilot_name(state, pilot),
+                                        role.name
+                                    ))
+                                    .clicked()
+                                {
+                                    state.doctrine.selected = Some((index, pilot));
+                                }
+                            }
+                            ui.end_row();
+                        }
+                    });
+            });
+    });
+    if let Some((index, pilot)) = state.doctrine.selected {
+        if let (Some(role), Some(cell)) = (pack.roles.get(index), audit.cell(index, pilot)) {
+            let name = doctrine_pilot_name(state, pilot);
+            doctrine_detail(ui, resolver, &name, role, cell);
+        }
+    }
+    doctrine_reply(ui, state, &pack, &audit, now);
+}
+
+fn doctrine_detail(
+    ui: &mut egui::Ui,
+    resolver: &NameResolver,
+    pilot: &str,
+    role: &DoctrineRole,
+    cell: &RoleCheck,
+) {
+    let check = cell.chosen();
+    widgets::card(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            widgets::section_title(ui, &format!("{pilot} · {}", role.name));
+            ui.label(egui::RichText::new(&role.fits[cell.best].fit.ship_name).strong());
+            if cell.best > 0 {
+                widgets::badge(
+                    ui,
+                    "Alternate hull",
+                    TOKENS.bg_brass_tint,
+                    TOKENS.brass_sight,
+                );
+            }
+        });
+        match &check.stock {
+            Stock::Ready { station } => {
+                ui.colored_label(
+                    TOKENS.positive,
+                    format!("Stock ready at {}", resolver.location_name(*station)),
+                );
+            }
+            Stock::Missing {
+                station,
+                units,
+                multibuy,
+                unlisted,
+                ..
+            } => {
+                let place = station.map_or_else(
+                    || "no usable station".to_string(),
+                    |id| resolver.location_name(id),
+                );
+                ui.colored_label(
+                    TOKENS.warning,
+                    format!(
+                        "Missing {} {} at {place}",
+                        widgets::format_count(*units),
+                        if *units == 1 { "unit" } else { "units" }
+                    ),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            !multibuy.is_empty(),
+                            egui::Button::new("Copy Multibuy shortfall"),
+                        )
+                        .on_hover_text("Paste into the EVE market Multibuy window")
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(multibuy.clone());
+                        tracing::debug!(
+                            "[UI] copied doctrine shortfall lines={}",
+                            multibuy.lines().count()
+                        );
+                    }
+                    if *unlisted > 0 {
+                        ui.colored_label(
+                            TOKENS.warning,
+                            format!("{unlisted} unnamed lines left out"),
+                        );
+                    }
+                });
+                ui.label(widgets::numeric_text(multibuy.as_str()));
+            }
+            Stock::Unknown(reason) => {
+                ui.colored_label(TOKENS.text_muted, *reason);
+            }
+        }
+        match &check.skills {
+            Skills::Ready => {
+                ui.colored_label(TOKENS.positive, "Skills trained");
+            }
+            Skills::Gap { seconds, skills } => {
+                ui.colored_label(
+                    TOKENS.cyan_telemetry,
+                    format!(
+                        "Skill gap {} · {skills} {}",
+                        doctrine_span(*seconds),
+                        if *skills == 1 { "skill" } else { "skills" }
+                    ),
+                );
+            }
+            Skills::Unknown(reason) => {
+                ui.colored_label(TOKENS.text_muted, reason);
+            }
+        }
+    });
+}
+
+/// The opt-in reply. The preview is the exact text that would be copied,
+/// and the copy button stays off until the pilot confirms they read it.
+fn doctrine_reply(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    pack: &DoctrinePack,
+    audit: &DoctrineAudit,
+    now: i64,
+) {
+    widgets::card(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            widgets::section_title(ui, "Readiness reply");
+            ui.colored_label(TOKENS.text_muted, "Optional · shared only when you copy it");
+        });
+        let reply = &mut state.doctrine.reply;
+        if reply.role.as_deref().is_none_or(|r| pack.role(r).is_none()) {
+            reply.role = pack.roles.first().map(|r| r.name.clone());
+        }
+        ui.horizontal_wrapped(|ui| {
+            let title = ui.label("Role");
+            egui::ComboBox::from_id_salt("doctrine_reply_role")
+                .selected_text(reply.role.clone().unwrap_or_default())
+                .show_ui(ui, |ui| {
+                    for role in &pack.roles {
+                        ui.selectable_value(&mut reply.role, Some(role.name.clone()), &role.name);
+                    }
+                })
+                .response
+                .labelled_by(title.id);
+            ui.checkbox(&mut reply.withdraw, "Withdraw from this plan");
+        });
+        let index = reply
+            .role
+            .as_deref()
+            .and_then(|r| pack.roles.iter().position(|role| role.name == r));
+        let best = index.and_then(|i| audit.best_tier(i));
+        let token = state.doctrine.reply_token(now);
+        let text = token.as_ref().map(|t| t.render()).unwrap_or_default();
+        let reply = &mut state.doctrine.reply;
+        if reply.shown != text {
+            reply.shown.clone_from(&text);
+            reply.consent = false;
+        }
+        if text.is_empty() {
+            ui.colored_label(
+                TOKENS.text_muted,
+                "No readiness to report for this role yet",
+            );
+            return;
+        }
+        if !reply.withdraw {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Best linked pilot");
+                ui.colored_label(
+                    doctrine_ink(best),
+                    best.map_or("Unknown", ReadinessTier::label),
+                );
+            });
+        }
+        egui::Frame::new()
+            .fill(TOKENS.bg_input)
+            .stroke(egui::Stroke::new(1.0_f32, TOKENS.stroke_hairline))
+            .corner_radius(egui::CornerRadius::same(TOKENS.radius_control))
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.add(egui::Label::new(widgets::numeric_text(text.as_str())).wrap());
+            });
+        ui.colored_label(
+            TOKENS.text_muted,
+            "These five fields are everything that is shared. No pilot, location, wallet or account detail is included.",
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(
+                &mut reply.consent,
+                "I read this text and choose to share it",
+            );
+            if ui
+                .add_enabled(reply.consent, egui::Button::new("Copy reply token"))
+                .clicked()
+            {
+                ui.ctx().copy_text(text.clone());
+                tracing::debug!("[UI] copied doctrine readiness reply");
+            }
+        });
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut egui::Ui,
@@ -5452,6 +5869,10 @@ pub fn show(
     }
     if state.fit_training.is_some() {
         super::fit_training::show(ui, state, sde);
+        return;
+    }
+    if state.doctrine.open {
+        show_doctrine_check(ui, state, resolver);
         return;
     }
     if state.variants.editor.is_some() {

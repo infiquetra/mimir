@@ -24,6 +24,20 @@
 
 ---
 
+## 2026-12-14
+
+### Check a doctrine pack locally and share only a five-field reply (#696)
+
+**Decision.** A doctrine pack is plain text: EFT blocks and Ship DNA lines, optionally grouped by `# Doctrine`, `# Revision`, `# Staging`, `# Form-up` and `# Role: Name xN` lines. The first fit under a role is its primary hull and later fits are permitted alternatives. The plan revision is the organizer's label plus a digest of the roles, seats and fit lines, so any edited fit produces a different revision. A reply token is the JSON rendering of one struct with exactly `plan_revision`, `selected_role`, `readiness_tier`, `expires_at` and `response_key`. The pilot sees that exact text and must tick a consent box before the copy button works. The response key is a digest of a random secret kept in local settings and the plan revision: one install answers one plan with one key. The organizer tally stores one reply per key, so a second answer from the same responder replaces the first and a repeated paste is refused. Every check on a reply runs in `Tally::check`, which takes `&self`, before anything is stored. Self-reported replies and checks of the organizer's own pilots are drawn as separate blocks and never summed.
+
+**Rationale.** A reply built from a struct that has no pilot, location, wallet or credential field cannot leak one, whatever the calling code holds. A content digest makes "same revision" mean "same fits" on both machines without a server. A per-install secret keeps the key from being matched to public character numbers and from linking two plans. A skill gap outranks missing stock in the single reported tier, because buying takes minutes and training takes days. Loaded charges have no stack size in EFT, so they count toward skills but not stock.
+
+**Rejected alternatives.** Deriving the key from the character number would let an organizer who knows candidate numbers work out which alt answered. A per-session secret would count the same responder twice after a restart. An opaque base64 token could not be audited by the pilot before sharing. Counting local pilots into the reply tally would mix verified and unverified numbers. Letting one key hold several seats for multiboxers was left out: the issue allows it only when explicitly split, and no split control exists yet.
+
+**Revisit when.** Reconsider the settings table as the secret's home if a reply ever grants anything, since today it is a pseudonym seed and not a credential. Reconsider one seat per key when organizers ask for an explicit multibox split. The pack grammar assumes Alliance Auth exports reach the pilot as concatenated EFT text. Revisit it if a real compendium export uses another shape.
+
+**Refs.** `src/fitting/doctrine.rs`, `src/app/doctrine_check.rs`, `src/app/shell/doctrine_check.rs`, `src/ui/fittings.rs`, `src/ui/corporation.rs`, `tests/ui_kittest/doctrine_check.rs`.
+
 ## 2026-12-13
 
 ### Compare session goals against current evidence (#688)

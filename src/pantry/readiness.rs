@@ -273,6 +273,37 @@ pub fn part_name(names: &NameResolver, id: i64) -> String {
     }
 }
 
+/// A Multibuy block for a known shortfall, plus the number of lines left
+/// out because their name never resolved (#696). Used where no station
+/// report exists, for example when a pilot holds nothing at a staging
+/// station.
+pub fn shortfall_block(names: &NameResolver, missing: &BTreeMap<i64, i64>) -> (String, usize) {
+    let lines: Vec<MissingItem> = missing
+        .iter()
+        .filter(|(_, &quantity)| quantity > 0)
+        .map(|(&type_id, &quantity)| MissingItem {
+            type_id,
+            type_name: part_name(names, type_id),
+            quantity,
+        })
+        .collect();
+    let unlisted = lines.iter().filter(|line| !is_multibuy_line(line)).count();
+    (build_multibuy_block(&lines), unlisted)
+}
+
+impl StationReport {
+    /// Units still missing at the destination, over every line.
+    pub fn missing_units(&self) -> i64 {
+        self.lines
+            .values()
+            .fold(0_i64, |sum, line| sum.saturating_add(line.missing))
+    }
+
+    pub fn missing_lines(&self) -> usize {
+        self.lines.values().filter(|line| line.missing > 0).count()
+    }
+}
+
 #[derive(Default)]
 struct Promises {
     others: i64,

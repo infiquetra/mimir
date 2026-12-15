@@ -1484,6 +1484,7 @@ pub struct AppState {
     pub skill_plan_confirm: Option<SkillPlanConfirm>,
     pub skill_plan_action: Option<SkillPlanAction>,
     pub fit_training: Option<super::fit_training::FitTraining>,
+    pub doctrine: super::doctrine_check::DoctrineCheck,
     pub duel: Option<super::duel::Duel>,
     pub duel_replay: Option<super::duel::Duel>,
     pub variants: super::variants::Workspace,
@@ -2085,6 +2086,7 @@ impl AppState {
         tracing::info!("[CHAR] removed pilot from roster");
         self.characters.retain(|c| c.character_id != character_id);
         self.fit_training = None;
+        self.doctrine.forget_pilots();
         self.duel = None;
         self.duel_replay = None;
         self.training_import = None;
@@ -2506,6 +2508,7 @@ impl AppState {
         self.demo_variants = Default::default();
         tracing::debug!("[DEMO] reset_for_mode_switch");
         self.fit_training = None;
+        self.doctrine = Default::default();
         self.duel = None;
         self.duel_replay = None;
         self.training_import = None;

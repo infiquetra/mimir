@@ -169,6 +169,7 @@ mod basket;
 mod chain;
 mod coverage;
 use crate::storage::coverage::Source;
+mod doctrine_check;
 mod fit_training;
 mod scout;
 mod session;
@@ -4509,6 +4510,7 @@ impl MimirApp {
         self.drain_coverage();
         self.drain_session();
         self.drain_fit_training();
+        self.drain_doctrine_check();
         self.drain_basket();
         self.drain_variants();
         if !self.state.portrait_requests.is_empty() {
@@ -8170,6 +8172,7 @@ impl MimirApp {
             || self.state.exploration_route_request.is_some()
             || self.state.impact_save.is_some()
             || self.state.skill_plan_action.is_some()
+            || self.state.doctrine.action.is_some()
             || self
                 .state
                 .fit_training

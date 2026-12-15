@@ -29,6 +29,38 @@
 
 ---
 
+## 2026-12-14
+
+### The bundled demo queues end before the demo clock (#696)
+
+**Context.** The doctrine self-check reuses the fit training estimate from #683 for its skill gap. In demo mode every pilot whose fit needs untrained skills showed an unknown skill result instead of a gap.
+
+**Evidence.** `assets/demo/skillqueue.json` ends its last queue entries on 2026-11-26 and at 2026-11-28T12:00:00Z. `AppState::now_utc` pins the demo clock to 2026-11-28T12:00:00Z. `queue_end` in `src/skills/training/fit.rs` refuses any entry whose finish is not after now, with "Queue dates are out of date. Refresh pilot skills." The unit test `fleet_fit_check_demo_one_click_audits_every_linked_pilot_offline` pins this result.
+
+**Mechanism.** A queue entry that has already finished cannot anchor an appended training estimate, so the estimator returns no ready date. The doctrine check passes that through as unknown and claims no tier.
+
+**Fix (or queued).** None in this change: the demo fixtures belong to another card, and inventing an empty queue would fabricate evidence. The headless UI tests build their own three pilots with empty queues to show all three tiers.
+
+**Generalizable rule.** A feature that composes an existing estimator inherits its refusals. Check what the bundled demo data makes that estimator say before designing the demo path around it.
+
+**Refs.** `src/app/doctrine_check.rs`, `src/app/shell/doctrine_check.rs`, `tests/ui_kittest/doctrine_check.rs`.
+
+### A new control in a pinned view breaks every screenshot of that view (#696)
+
+**Context.** The doctrine self-check needed entry points in the Fittings and Corporation views, whose screenshots other cards own.
+
+**Evidence.** `kittest.toml` sets `max_failed_pixels = 0`. `tests/snapshots/card_653/fitting_hangar_*.png` and `tests/snapshots/card_649/corporation_*.png` cover the whole visible pane.
+
+**Mechanism.** With a zero pixel budget, any visible widget added above the fold fails the owning card's screenshot test.
+
+**Fix (or queued).** The Fittings entry sits inside the existing Fit actions menu, which is closed in the screenshots, and in the empty state shown when a pilot has no saved fittings. The Corporation tally is appended below the last panel, under the fold.
+
+**Validation.** The full `ui_kittest` suite passes with the card 649 and card 653 screenshots unchanged.
+
+**Generalizable rule.** Add an entry point to a screenshot-pinned view through a closed menu or below the fold, or take ownership of the screenshot in the same change.
+
+**Refs.** `src/ui/fittings.rs`, `src/ui/corporation.rs`.
+
 ## 2026-12-13
 
 ### A saved comparison can outlive its reservation number (#688)

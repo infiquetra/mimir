@@ -526,6 +526,73 @@ pub(crate) fn absorb_stack(
     true
 }
 
+/// One fit inside a multi-fit compendium paste: its first line number
+/// (1-based) and its own text, ready for `parse_import`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FitBlock {
+    pub line: usize,
+    pub text: String,
+}
+
+/// A header opens a new fit: `[Hull, Name]`. `[Empty High slot]` has no
+/// comma and stays inside the current fit.
+fn is_fit_header(line: &str) -> bool {
+    line.strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .is_some_and(|inner| inner.contains(','))
+}
+
+/// A Ship DNA string stands alone on its line: digits, `:`, `;` and `_`
+/// only, starting with the hull number and ending with `::`.
+fn is_dna_line(line: &str) -> bool {
+    line.len() > 3
+        && line.ends_with("::")
+        && line.starts_with(|c: char| c.is_ascii_digit())
+        && line
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, ':' | ';' | '_'))
+}
+
+/// Split a compendium of concatenated EFT blocks and DNA lines into single
+/// fits (#696). `parse_eft` deliberately treats a second header as junk, so
+/// a doctrine pack is cut here first. Text before the first header that is
+/// not a DNA line becomes its own block, which then fails to parse instead
+/// of being dropped silently.
+pub fn split_fit_blocks(text: &str) -> Vec<FitBlock> {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let body = normalized.strip_prefix('\u{FEFF}').unwrap_or(&normalized);
+    let mut blocks: Vec<FitBlock> = Vec::new();
+    let mut open = false;
+    for (index, raw) in body.split('\n').enumerate() {
+        let line = raw.trim();
+        let line = line.strip_prefix('\u{FEFF}').unwrap_or(line);
+        if line.is_empty() {
+            if open {
+                if let Some(block) = blocks.last_mut() {
+                    block.text.push('\n');
+                }
+            }
+            continue;
+        }
+        let dna = is_dna_line(line);
+        if dna || is_fit_header(line) || !open {
+            blocks.push(FitBlock {
+                line: index + 1,
+                text: line.to_string(),
+            });
+            open = !dna;
+        } else if let Some(block) = blocks.last_mut() {
+            block.text.push('\n');
+            block.text.push_str(line);
+        }
+    }
+    for block in &mut blocks {
+        block.text.truncate(block.text.trim_end().len());
+    }
+    tracing::debug!("[FITTING] split_fit_blocks fits={}", blocks.len());
+    blocks
+}
+
 /// Parse EFT text against the bundled catalogue. Pure: no egui, no
 /// state, no network, no database.
 pub fn parse_eft(text: &str, types: &FittingTypes) -> EftImportOutcome {
