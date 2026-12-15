@@ -502,3 +502,54 @@ CREATE TABLE IF NOT EXISTS trade_gaps (
     before_id INTEGER NOT NULL,
     PRIMARY KEY (character_id, after_at, after_id)
 );
+-- Activity returns (#701): a pilot's local activity runs and the lines that
+-- make each one up. An observed event (journal line, transaction or mining
+-- log line) is unique per pilot, so it can count in at most one run. Manual
+-- lines carry no event. Everything cascades from `characters`.
+CREATE TABLE IF NOT EXISTS activity_runs (
+    run_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    character_id INTEGER NOT NULL REFERENCES characters(character_id) ON DELETE CASCADE,
+    activity TEXT NOT NULL,
+    started_at INTEGER NOT NULL CHECK (started_at > 0),
+    ended_at INTEGER CHECK (ended_at IS NULL OR ended_at >= started_at),
+    prep_secs INTEGER NOT NULL DEFAULT 0 CHECK (prep_secs BETWEEN 0 AND 86400),
+    travel_secs INTEGER NOT NULL DEFAULT 0 CHECK (travel_secs BETWEEN 0 AND 86400),
+    note TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS activity_lines (
+    line_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id INTEGER NOT NULL REFERENCES activity_runs(run_id) ON DELETE CASCADE,
+    character_id INTEGER NOT NULL REFERENCES characters(character_id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    part TEXT,
+    source TEXT,
+    event_id INTEGER,
+    at INTEGER NOT NULL,
+    cents INTEGER NOT NULL DEFAULT 0 CHECK (cents >= 0),
+    type_id INTEGER NOT NULL DEFAULT 0 CHECK (type_id >= 0),
+    name TEXT NOT NULL DEFAULT '',
+    units INTEGER NOT NULL DEFAULT 0 CHECK (units >= 0),
+    estimate INTEGER CHECK (estimate IS NULL OR estimate > 0),
+    estimated_at INTEGER,
+    CHECK ((source IS NULL) = (event_id IS NULL)),
+    UNIQUE (character_id, source, event_id)
+);
+-- Public loyalty store offers, kept until ESI's next daily renewal so a
+-- store is read at most once a day. No pilot data.
+CREATE TABLE IF NOT EXISTS loyalty_store_offers (
+    corporation_id INTEGER NOT NULL CHECK (corporation_id > 0),
+    offer_id INTEGER NOT NULL CHECK (offer_id > 0),
+    type_id INTEGER NOT NULL CHECK (type_id > 0),
+    quantity INTEGER NOT NULL CHECK (quantity > 0),
+    lp_cost INTEGER NOT NULL CHECK (lp_cost > 0),
+    isk_cost INTEGER NOT NULL CHECK (isk_cost >= 0),
+    ak_cost INTEGER NOT NULL DEFAULT 0 CHECK (ak_cost >= 0),
+    required_items TEXT NOT NULL,
+    PRIMARY KEY (corporation_id, offer_id)
+);
+CREATE TABLE IF NOT EXISTS loyalty_store_fetches (
+    corporation_id INTEGER PRIMARY KEY CHECK (corporation_id > 0),
+    fetched_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    rejected INTEGER NOT NULL DEFAULT 0
+);

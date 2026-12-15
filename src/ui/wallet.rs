@@ -15,6 +15,11 @@ use crate::app::wealth::{self, Action, Basis, Part, Reconciliation, Snapshot};
 use crate::esi::models::WalletJournalItem;
 use crate::names::resolver::NameResolver;
 
+mod activity_returns;
+mod lp_cash_out;
+pub use activity_returns::show_activity_returns;
+pub use lp_cash_out::show_lp_cash_out;
+
 /// Income/expense totals, per-ref-type nets, and top counterparties for a
 /// journal window. Counterparty names are resolved before they reach here.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -118,6 +123,8 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResolver) {
     ledger(ui, state, resolver);
     show_wealth(ui, state, resolver);
     show_trade(ui, state, resolver);
+    show_activity_returns(ui, state, resolver);
+    show_lp_cash_out(ui, state, resolver);
 }
 
 fn ledger(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResolver) {

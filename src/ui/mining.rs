@@ -225,6 +225,28 @@ pub fn show(
                 ui.label(mono(format!("Yield {:.1} m³", session.yield_m3)));
                 ui.label(mono(format!("Residue {:.1} m³", session.residue_m3)));
                 ui.label(mono(format!("Samples {}", session.samples)));
+                // Catalyst crits (#701): the bonus is inside the yield above;
+                // these rows split it out so a crit spike never reads as
+                // better base cycles.
+                if session.criticals > 0 {
+                    ui.label(mono(format!("Base yield {:.1} m³", session.base_m3())));
+                    ui.label(mono(format!(
+                        "Critical bonus {:.1} m³ from {} {}",
+                        session.critical_m3,
+                        session.criticals,
+                        if session.criticals == 1 {
+                            "crit"
+                        } else {
+                            "crits"
+                        }
+                    )));
+                }
+                if session.unplaced_residue_units > 0 {
+                    ui.label(small(format!(
+                        "{} residue units logged before any ore line",
+                        widgets::format_count(session.unplaced_residue_units)
+                    )));
+                }
                 if session.skipped_unknown_ore > 0 {
                     ui.label(small(format!(
                         "Skipped {} unknown ore lines",

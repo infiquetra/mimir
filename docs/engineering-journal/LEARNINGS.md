@@ -31,6 +31,22 @@
 
 ## 2026-12-15
 
+### EVE mining logs give residue in units, and their markup carries digits (#701)
+
+**Evidence.** `src/mining/ledger.rs` (`strip_markup`, `parse_mining_lines`, `catalyst_split`, `parse_mining_log_body`); tests `activity_returns_catalyst_lines_parse_without_reading_markup_digits`, `activity_returns_older_residue_is_units_not_cubic_metres`, `activity_returns_catalyst_crit_spike_stays_apart_from_base_yield_and_residue`. The three log forms ("You mined N units of X", "Critical mining success! You mined an additional N units of X", "Additional N units depleted from asteroid as residue", plus the older "with a lost residue of M units" suffix) match a public parser tested against real client logs (Harbinnon/eve-assistant PR #29).
+
+**Mechanism.** The client wraps numbers in `<color=...>` and `<font size=10>` tags, so a parser that reads the first digits can take the tag's 10 as the unit count. The older suffix reported residue in units, not cubic metres, so treating it as m³ understated residue by the ore's volume. The newer residue line names no ore at all; it belongs to the ore of the previous line from the same listener.
+
+**Generalizable rule.** Strip markup before reading any number from an EVE log body, convert units to volume with the ore's own volume, and place residue by the listener's last ore rather than guessing.
+
+### A live shell deletes stored pilots that look like demo pilots (#701)
+
+**Evidence.** `src/app/shell.rs` startup cleanup ("removing polluted demo character row"); the first run of `activity_returns_live_runs_persist_and_events_count_once_under_one_lock` failed with `FOREIGN KEY constraint failed` on `activity_runs` because its pilot was stored as "Aria Voss" with the demo id.
+
+**Mechanism.** Live mode removes any `characters` row whose id and name both match the bundled demo roster, to repair databases polluted by old demo seeding. A live-mode test that stores a demo pilot by name loses that row (and every cascading row) before the action under test runs.
+
+**Generalizable rule.** Live-mode shell tests must store pilots under names the demo bundle does not use.
+
 ### Raising an order's price pays the full broker fee on the increase (#691 repair)
 
 **Evidence.** PR #737 review P1-1: a buy order for 100 units raised from 50 to 100 ISK against a 99.99 bid, resold at 115, showed +142.50 ISK. EVE's rule adds the full 3% broker fee on the 5,000 ISK increase, giving -7.50. The EVE University Trading page (read 2026-12-15) gives the relist fee as (50% − 6% × Advanced Broker Relations) × broker rate × new order value, plus the full broker rate × any increase in order value, with a 100 ISK minimum on the whole fee. `SaleFees::modify_fee_cents` in `src/trade_calculator.rs` now follows that rule in integer parts per million. `realized_trade_return_raising_a_bid_pays_broker_fee_on_the_increase` and `realized_trade_return_modify_fee_uses_exact_integer_eve_rule` pin the example, plus the 150 × 66.70 ISK boundary: 1.5% is 150.075 ISK, which half-to-even rounds to 150.08, while the float path gave 150.07.

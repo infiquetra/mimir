@@ -7,6 +7,7 @@
 
 mod harness;
 
+mod activity_returns;
 mod ai_advisor;
 mod audio_spotter;
 mod basket;

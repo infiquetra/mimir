@@ -26,6 +26,26 @@
 
 ## 2026-12-15
 
+### Activity returns count each observed event once per pilot and keep unsold loot an estimate (#701, pending)
+
+**Decision.** A pilot's runs (Mining, Exploration, Abyssal, Combat/DED, LP cash-out) are local records with prep and travel time included in their length. Wallet journal lines, personal transactions and mining log lines become candidate events only for the run's own pilot and inside its window. An event that fits one run is suggested, an event that fits several runs is shown as ambiguous, and nothing counts until the pilot clicks. Storage enforces `UNIQUE(character_id, source, event_id)` in `activity_lines`, so a second assignment is a no-op even if the pure check is bypassed. Realized money is income plus matched sales minus costs and losses; loot keeps its per-unit estimate until a sale retires the oldest units one for one, and a sale beyond the loot earns nothing. Hourly figures exist only for closed runs with a length; open and zero-length runs are listed as unrated. Unpriced drops are counted and shown, never valued at 0 ISK. The comparison reports run count, median, range and (from 4 rated runs) quartiles of realized ISK per hour, with loss runs included and every figure opening onto its runs.
+
+**Rejected alternatives.** Assigning events automatically by time window (adjacent or overlapping runs would double count or silently guess); adding the appraisal and the realized sale (counts the same loot twice); pricing unpriced drops at 0 ISK (hides the gap and drags the median); leaving loss runs out of the spread (flatters risky activities); new CRUD in `src/storage/repositories.rs` (the card isolates its SQLite in `src/storage/activity_returns.rs`).
+
+**Revisit when.** Fleet payouts arrive as ESI events naming every member (the share could be suggested instead of typed), or ESI exposes loot drops directly.
+
+**Refs.** `src/app/activity_returns.rs`, `src/storage/activity_returns.rs`, `src/storage/schema.sql` (`activity_runs`, `activity_lines`), `src/app/shell/activity_returns.rs`, `src/ui/wallet/activity_returns.rs`, `src/app/activity_returns/tests.rs`, `tests/ui_kittest/activity_returns.rs`, issue #701.
+
+### LP cash-out ranks offers by depth-constrained net ISK per LP from the market basket's books (#701 absorbing #692, pending)
+
+**Decision.** Public loyalty store offers come from `GET /loyalty/stores/{corporation_id}/offers/` through the route-logging public client and a bounded parser that refuses missing, zero, negative, fractional or oversized costs and quantities. They are cached in SQLite until the next 11:05 UTC renewal; demo mode reads a bundled fixture and opens neither the database nor the network. A quote reads the chosen offers' products and trade-in items (at most 32 types) through the #684 basket client, keeps only executable orders, and refuses any book that `Snapshot::book` rejects (missing pages, incomplete, expired or another destination). Net ISK = (what live bids pay for the units they can take − sales tax) − required ISK − trade-in items, divided by the LP spent, all in integer hundredths. Trade-in items the pantry confirms at the hub are charged at what the bids would pay for them now after tax; everything else is charged at what buying it costs. Offers rank by the exact rate, with a liquid book ahead on ties; offers that cannot be priced stay listed with their reason.
+
+**Rejected alternatives.** Top-of-book price times quantity (a thin book with one high bid ranks a trap first); charging held trade-ins at 0 ISK (owned items have an opportunity cost); a separate order-book fetcher (the basket client already carries coverage and freshness rules); refreshing offers on every view (ESI renews the stores once a day).
+
+**Revisit when.** ESI publishes the offers cache expiry directly (the 11:05 UTC renewal is a third-party report, not verified against ESI headers here), or sell-order listing (with broker fees and time to fill) becomes an option beside the immediate sale.
+
+**Refs.** `src/esi/models.rs` (`parse_loyalty_offers`), `src/esi/endpoints.rs` (`get_loyalty_store_offers`, `demo_loyalty`), `assets/demo/loyalty_offers.json`, `src/industry_dag/make_vs_buy.rs` (`station_fill_cents`, `order_live`), `src/app/activity_returns/lp.rs`, `src/ui/wallet/lp_cash_out.rs`, issues #701 and #692.
+
 ### Repricing needs executable depth, and moves, gaps and fees stay explicit (#691 repair)
 
 **Decision.** These follow the PR #737 security review.

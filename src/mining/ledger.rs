@@ -1,6 +1,11 @@
 //! Pure mining ledger math: session yield/residue totals, compressed
 //! conversions, hub valuation, and ore-hold countdowns.
 //! No egui, network, or database work happens here.
+//!
+//! Since *Catalyst* one mining cycle can log three lines: the base yield,
+//! a critical success that adds bonus ore on top of it, and ore lost as
+//! residue. The bonus is counted in the mined total and also kept apart,
+//! and residue is never counted as mined ore (#701).
 
 use crate::daemon::{LogEvent, LogEventKind};
 use crate::fitting::dogma_catalogue::DogmaCatalogue;
@@ -15,8 +20,11 @@ pub const SPECIALIZED_ORE_HOLD_ATTRIBUTE_ID: i64 = 3272;
 #[derive(Debug, Clone, PartialEq)]
 pub struct MiningSample {
     pub ore_name: String,
+    /// Everything mined, critical bonus included.
     pub yield_m3: f64,
     pub residue_m3: f64,
+    /// The part of `yield_m3` that a critical success added.
+    pub critical_m3: f64,
 }
 
 /// Aggregated yield and residue for a session or fleet.
@@ -29,11 +37,17 @@ pub struct OreTotal {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SessionTotals {
+    /// Everything mined, critical bonus included: what fills the hold.
     pub yield_m3: f64,
     pub residue_m3: f64,
     pub samples: usize,
     pub by_ore: Vec<OreTotal>,
     pub skipped_unknown_ore: usize,
+    /// Bonus ore from critical successes, already inside `yield_m3`.
+    pub critical_m3: f64,
+    pub criticals: usize,
+    /// Residue units logged before any ore line named what was lost.
+    pub unplaced_residue_units: i64,
 }
 
 impl SessionTotals {
@@ -43,6 +57,222 @@ impl SessionTotals {
     pub fn residue_ratio(&self) -> f64 {
         residue_ratio(self.yield_m3, self.residue_m3)
     }
+    /// Ore from ordinary cycles, without critical bonus.
+    pub fn base_m3(&self) -> f64 {
+        (self.yield_m3.max(0.0) - self.critical_m3.max(0.0)).max(0.0)
+    }
+}
+
+/// Which part of a mining cycle one gamelog line reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CyclePart {
+    Base,
+    Critical,
+    Residue,
+}
+
+impl CyclePart {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Base => "base",
+            Self::Critical => "critical",
+            Self::Residue => "residue",
+        }
+    }
+
+    pub fn parse(key: &str) -> Option<Self> {
+        [Self::Base, Self::Critical, Self::Residue]
+            .into_iter()
+            .find(|part| part.key() == key)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Base => "Base yield",
+            Self::Critical => "Critical bonus",
+            Self::Residue => "Residue",
+        }
+    }
+}
+
+/// One part of a mining gamelog line. `ore` is `None` on the residue line,
+/// which names no ore: it belongs to the cycle logged just before it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MiningLine {
+    pub part: CyclePart,
+    pub units: i64,
+    pub ore: Option<String>,
+}
+
+/// The largest unit count one line may carry. Anything larger is not a
+/// mining cycle and is ignored rather than allowed to overflow totals.
+pub const MAX_LINE_UNITS: i64 = 1_000_000_000;
+
+/// Remove EVE client markup such as `<color=0x77ffffff>` and
+/// `<font size=10>` so the digits inside tags are never read as figures.
+pub fn strip_markup(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut in_tag = false;
+    for c in body.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' if in_tag => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Whole units such as `1,071`. Decimals, signs and values past
+/// [`MAX_LINE_UNITS`] are refused.
+fn whole_units(text: &str) -> Option<i64> {
+    let digits = text.replace(',', "");
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits
+        .parse::<i64>()
+        .ok()
+        .filter(|units| (1..=MAX_LINE_UNITS).contains(units))
+}
+
+fn ore_name(text: &str) -> Option<String> {
+    let name = text.trim().trim_end_matches(['.', '!']).trim();
+    (!name.is_empty() && name.chars().any(char::is_alphabetic)).then(|| name.to_string())
+}
+
+/// Parse one `(mining)` gamelog body into the parts it reports. The forms
+/// are `You mined N units of X`, which older clients follow with
+/// `with a lost residue of M units`, `Critical mining success! You mined an
+/// additional N units of X`, and `Additional N units depleted from asteroid
+/// as residue`. Markup is removed first. Anything else yields nothing.
+pub fn parse_mining_lines(body: &str) -> Vec<MiningLine> {
+    let text = strip_markup(body);
+    let lower = text.to_ascii_lowercase();
+    if let Some(rest) = lower
+        .strip_prefix("critical mining success! you mined an additional ")
+        .map(|_| &text["Critical mining success! You mined an additional ".len()..])
+    {
+        let Some((units, ore)) = rest.split_once(" units of ") else {
+            return Vec::new();
+        };
+        return match (whole_units(units), ore_name(ore)) {
+            (Some(units), Some(ore)) => vec![MiningLine {
+                part: CyclePart::Critical,
+                units,
+                ore: Some(ore),
+            }],
+            _ => Vec::new(),
+        };
+    }
+    if let Some(rest) = lower
+        .strip_prefix("additional ")
+        .filter(|rest| rest.ends_with(" units depleted from asteroid as residue"))
+    {
+        let units = &rest[..rest.len() - " units depleted from asteroid as residue".len()];
+        return whole_units(units)
+            .map(|units| MiningLine {
+                part: CyclePart::Residue,
+                units,
+                ore: None,
+            })
+            .into_iter()
+            .collect();
+    }
+    let Some(rest) = lower
+        .strip_prefix("you mined ")
+        .map(|_| &text["You mined ".len()..])
+    else {
+        return Vec::new();
+    };
+    let Some((units, tail)) = rest.split_once(" units of ") else {
+        return Vec::new();
+    };
+    let (ore, residue) = match tail.split_once(" with a lost residue of ") {
+        Some((ore, lost)) => (ore, lost.strip_suffix(" units").map(whole_units)),
+        None => (tail, None),
+    };
+    let (Some(units), Some(ore)) = (whole_units(units), ore_name(ore)) else {
+        return Vec::new();
+    };
+    let mut lines = vec![MiningLine {
+        part: CyclePart::Base,
+        units,
+        ore: Some(ore.clone()),
+    }];
+    if let Some(Some(lost)) = residue {
+        lines.push(MiningLine {
+            part: CyclePart::Residue,
+            units: lost,
+            ore: Some(ore),
+        });
+    }
+    lines
+}
+
+/// Base yield, critical bonus and residue kept apart, in units and, where
+/// the ore's volume is known, cubic metres.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CatalystSplit {
+    pub base_units: i64,
+    pub critical_units: i64,
+    pub residue_units: i64,
+    pub base_m3: f64,
+    pub critical_m3: f64,
+    pub residue_m3: f64,
+    /// Base cycles and critical successes seen.
+    pub cycles: usize,
+    pub criticals: usize,
+    /// Units whose ore volume is unknown, so their m³ is not counted.
+    pub unmeasured_units: i64,
+}
+
+impl CatalystSplit {
+    /// The share of mined ore that critical successes added, by volume.
+    pub fn critical_share(&self) -> Option<f64> {
+        let mined = self.base_m3 + self.critical_m3;
+        (mined > 0.0).then(|| self.critical_m3 / mined)
+    }
+
+    pub fn add(&mut self, line: &MiningLine, volume_per_unit: Option<f64>) {
+        let volume = volume_per_unit.filter(|v| v.is_finite() && *v > 0.0);
+        let m3 = volume.map(|v| line.units as f64 * v);
+        if m3.is_none() {
+            self.unmeasured_units = self.unmeasured_units.saturating_add(line.units);
+        }
+        let (units, total) = match line.part {
+            CyclePart::Base => {
+                self.cycles += 1;
+                (&mut self.base_units, &mut self.base_m3)
+            }
+            CyclePart::Critical => {
+                self.criticals += 1;
+                (&mut self.critical_units, &mut self.critical_m3)
+            }
+            CyclePart::Residue => (&mut self.residue_units, &mut self.residue_m3),
+        };
+        *units = units.saturating_add(line.units);
+        *total += m3.unwrap_or(0.0);
+    }
+}
+
+/// Split mining lines in log order. A residue line that names no ore takes
+/// the ore of the cycle logged before it.
+pub fn catalyst_split<'a>(
+    lines: impl IntoIterator<Item = &'a MiningLine>,
+    volume_of: &dyn Fn(&str) -> Option<f64>,
+) -> CatalystSplit {
+    let mut split = CatalystSplit::default();
+    let mut last: Option<&str> = None;
+    for line in lines {
+        let ore = line.ore.as_deref().or(last);
+        if line.part != CyclePart::Residue {
+            last = line.ore.as_deref();
+        }
+        split.add(line, ore.and_then(volume_of));
+    }
+    split
 }
 
 /// Exact residue share: `residue / max(yield + residue, 1e-9)`.
@@ -312,6 +542,8 @@ pub fn fleet_totals(characters: &[CharacterMiningTotals]) -> SessionTotals {
     for character in characters {
         out.yield_m3 += character.totals.yield_m3.max(0.0);
         out.residue_m3 += character.totals.residue_m3.max(0.0);
+        out.critical_m3 += character.totals.critical_m3.max(0.0);
+        out.criticals += character.totals.criticals;
         out.samples += character.totals.samples;
     }
     tracing::debug!("[MINING] fleet totals characters={}", characters.len());
@@ -426,7 +658,35 @@ pub fn parse_mining_log_body(
     body: &str,
     volume_of: &dyn Fn(&str) -> Option<f64>,
 ) -> Option<MiningSample> {
+    let stripped = strip_markup(body);
+    let body = stripped.as_str();
     let lower = ascii_lower_copy(body);
+    let lines = parse_mining_lines(body);
+    if let Some(mined) = lines.iter().find(|l| l.part != CyclePart::Residue) {
+        let ore_name = mined.ore.clone()?;
+        let volume = volume_of(&ore_name).filter(|v| v.is_finite() && *v > 0.0)?;
+        let yield_m3 = mined.units as f64 * volume;
+        // Older clients log the residue in units on the same line.
+        let residue_m3 = lines
+            .iter()
+            .find(|l| l.part == CyclePart::Residue)
+            .map_or(0.0, |l| l.units as f64 * volume);
+        let critical_m3 = if mined.part == CyclePart::Critical {
+            yield_m3
+        } else {
+            0.0
+        };
+        return Some(MiningSample {
+            ore_name,
+            yield_m3,
+            residue_m3,
+            critical_m3,
+        });
+    }
+    if !lines.is_empty() {
+        // A residue line names no ore; the session total places it.
+        return None;
+    }
     if lower.contains("units of") {
         let ore_name = ore_name_after_units(body)?;
         let units = units_before_units_of(body)?;
@@ -442,6 +702,7 @@ pub fn parse_mining_log_body(
             ore_name,
             yield_m3: units * volume,
             residue_m3,
+            critical_m3: 0.0,
         });
     }
     let yield_m3 = extract_m3_near(body, "yield")
@@ -455,12 +716,17 @@ pub fn parse_mining_log_body(
         ore_name: fixture_ore_name(body),
         yield_m3,
         residue_m3,
+        critical_m3: 0.0,
     })
 }
 
 fn accumulate(totals: &mut SessionTotals, sample: MiningSample) {
     totals.yield_m3 += sample.yield_m3.max(0.0);
     totals.residue_m3 += sample.residue_m3.max(0.0);
+    if sample.critical_m3 > 0.0 {
+        totals.critical_m3 += sample.critical_m3;
+        totals.criticals += 1;
+    }
     totals.samples += 1;
     if let Some(entry) = totals
         .by_ore
@@ -503,12 +769,50 @@ fn session_totals_scoped(
     volume_of: &dyn Fn(&str) -> Option<f64>,
 ) -> SessionTotals {
     let mut totals = SessionTotals::default();
+    // The ore each listener mined last: a residue line names none.
+    let mut last_ore: Vec<(Option<String>, String)> = Vec::new();
     for event in events.iter().filter(|e| e.kind == LogEventKind::Mining) {
         if !all_listeners && event.listener.as_deref() != listener {
             continue;
         }
+        let lines = parse_mining_lines(&event.body);
+        if let [MiningLine {
+            part: CyclePart::Residue,
+            units,
+            ore: None,
+        }] = lines.as_slice()
+        {
+            let ore = last_ore
+                .iter()
+                .find(|(who, _)| who == &event.listener)
+                .map(|(_, ore)| ore.clone());
+            match ore.as_deref().and_then(|name| {
+                volume_of(name)
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .map(|v| (name, v))
+            }) {
+                Some((name, volume)) => {
+                    let lost = *units as f64 * volume;
+                    totals.residue_m3 += lost;
+                    if let Some(entry) = totals.by_ore.iter_mut().find(|o| o.ore_name == name) {
+                        entry.residue_m3 += lost;
+                    }
+                }
+                None => {
+                    totals.unplaced_residue_units =
+                        totals.unplaced_residue_units.saturating_add(*units)
+                }
+            }
+            continue;
+        }
         match parse_mining_log_body(&event.body, volume_of) {
-            Some(sample) => accumulate(&mut totals, sample),
+            Some(sample) => {
+                match last_ore.iter_mut().find(|(who, _)| who == &event.listener) {
+                    Some((_, ore)) => ore.clone_from(&sample.ore_name),
+                    None => last_ore.push((event.listener.clone(), sample.ore_name.clone())),
+                }
+                accumulate(&mut totals, sample)
+            }
             None if ascii_lower_copy(&event.body).contains("units of") => {
                 totals.skipped_unknown_ore += 1
             }
@@ -516,8 +820,9 @@ fn session_totals_scoped(
         }
     }
     tracing::debug!(
-        "[MINING] session totals samples={} skipped_unknown={}",
+        "[MINING] session totals samples={} criticals={} skipped_unknown={}",
         totals.samples,
+        totals.criticals,
         totals.skipped_unknown_ore
     );
     totals
@@ -766,5 +1071,118 @@ mod tests {
         assert_eq!(hold_capacity_for_ship(&dogma, Some(17478)), Some(27500.0));
         assert_eq!(hold_capacity_for_ship(&dogma, Some(587)), None);
         assert_eq!(hold_capacity_for_ship(&dogma, None), None);
+    }
+
+    /// Bodies exactly as the client writes them, markup and all.
+    const BASE: &str = "<color=0x77ffffff>You mined <font size=12><color=#ff8dc169>1,071<color=0x77ffffff><font size=10> units of <color=#ffffffff><font size=12>Veldspar II-Grade";
+    const CRIT: &str = "<color=#fff0ff0>Critical mining success!<color=0x77ffffff><font size=10> You mined an additional <color=#fff0ff0><font size=12>2,142<color=0x77ffffff><font size=10> units of <color=#ffffffff><font size=12>Veldspar II-Grade";
+    const RESIDUE: &str = "<color=0x77ffffff>Additional <font size=12><color=#ffff5b>30<color=0x77ffffff><font size=10> units depleted from asteroid as residue";
+    const OLD: &str = "<color=0x77ffffff>You mined <font size=12>1830<font size=10> units of <font size=12>Veldspar<font size=10> with a lost residue of <font size=12>12<font size=10> units";
+
+    fn veldspar(name: &str) -> Option<f64> {
+        name.starts_with("Veldspar").then_some(0.1)
+    }
+
+    #[test]
+    fn activity_returns_catalyst_lines_parse_without_reading_markup_digits() {
+        assert_eq!(
+            parse_mining_lines(BASE),
+            vec![MiningLine {
+                part: CyclePart::Base,
+                units: 1_071,
+                ore: Some("Veldspar II-Grade".into()),
+            }]
+        );
+        assert_eq!(
+            parse_mining_lines(CRIT),
+            vec![MiningLine {
+                part: CyclePart::Critical,
+                units: 2_142,
+                ore: Some("Veldspar II-Grade".into()),
+            }]
+        );
+        assert_eq!(
+            parse_mining_lines(RESIDUE),
+            vec![MiningLine {
+                part: CyclePart::Residue,
+                units: 30,
+                ore: None,
+            }]
+        );
+        let old = parse_mining_lines(OLD);
+        assert_eq!(old.len(), 2);
+        assert_eq!((old[0].part, old[0].units), (CyclePart::Base, 1_830));
+        assert_eq!(
+            (old[1].part, old[1].units, old[1].ore.as_deref()),
+            (CyclePart::Residue, 12, Some("Veldspar"))
+        );
+        for junk in [
+            "You mined -5 units of Veldspar",
+            "You mined 1.5 units of Veldspar",
+            "You mined 99999999999999999999 units of Veldspar",
+            "Additional units depleted from asteroid as residue",
+            "Critical mining success! You mined an additional units of",
+            "Your Miner hits Veldspar",
+        ] {
+            assert!(parse_mining_lines(junk).is_empty(), "{junk}");
+        }
+    }
+
+    #[test]
+    fn activity_returns_catalyst_crit_spike_stays_apart_from_base_yield_and_residue() {
+        let lines: Vec<MiningLine> = [BASE, BASE, CRIT, RESIDUE, BASE]
+            .iter()
+            .flat_map(|body| parse_mining_lines(body))
+            .collect();
+        let split = catalyst_split(&lines, &veldspar);
+        assert_eq!(split.base_units, 3 * 1_071);
+        assert_eq!(split.critical_units, 2_142);
+        assert_eq!(split.residue_units, 30);
+        assert_eq!((split.cycles, split.criticals), (3, 1));
+        assert!((split.base_m3 - 321.3).abs() < 1e-9);
+        assert!((split.critical_m3 - 214.2).abs() < 1e-9);
+        assert!((split.residue_m3 - 3.0).abs() < 1e-9);
+        assert_eq!(split.unmeasured_units, 0);
+        // The spike is 40% of everything mined, never folded into base.
+        assert!((split.critical_share().unwrap() - 214.2 / 535.5).abs() < 1e-12);
+
+        // The live session total: crits fill the hold but stay countable,
+        // residue is lost ore measured through the ore mined before it.
+        let event = |body: &str| LogEvent {
+            source: LogSource::GameLog,
+            kind: LogEventKind::Mining,
+            timestamp: Some("2026.11.28 10:00:00".into()),
+            listener: Some("Aria".into()),
+            channel: None,
+            speaker: None,
+            body: body.into(),
+        };
+        let events: Vec<LogEvent> = [RESIDUE, BASE, CRIT, RESIDUE]
+            .into_iter()
+            .map(event)
+            .collect();
+        let totals = session_totals_for_listener(&events, Some("Aria"), &veldspar);
+        assert!((totals.yield_m3 - 321.3).abs() < 1e-9);
+        assert!((totals.critical_m3 - 214.2).abs() < 1e-9);
+        assert!((totals.base_m3() - 107.1).abs() < 1e-9);
+        assert!((totals.residue_m3 - 3.0).abs() < 1e-9);
+        assert_eq!(totals.criticals, 1);
+        // The first residue line came before any ore line.
+        assert_eq!(totals.unplaced_residue_units, 30);
+        // An unknown ore is never measured as m3 = units.
+        let unknown = catalyst_split(&parse_mining_lines(CRIT), &|_| None);
+        assert_eq!((unknown.critical_units, unknown.critical_m3), (2_142, 0.0));
+        assert_eq!(unknown.unmeasured_units, 2_142);
+    }
+
+    #[test]
+    fn activity_returns_older_residue_is_units_not_cubic_metres() {
+        let sample = parse_mining_log_body(OLD, &veldspar).expect("older line");
+        assert!((sample.yield_m3 - 183.0).abs() < 1e-9);
+        assert!((sample.residue_m3 - 1.2).abs() < 1e-9);
+        assert_eq!(sample.critical_m3, 0.0);
+        let crit = parse_mining_log_body(CRIT, &veldspar).expect("critical line");
+        assert_eq!(crit.critical_m3, crit.yield_m3);
+        assert!(parse_mining_log_body(RESIDUE, &veldspar).is_none());
     }
 }
