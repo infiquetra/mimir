@@ -502,3 +502,87 @@ CREATE TABLE IF NOT EXISTS trade_gaps (
     before_id INTEGER NOT NULL,
     PRIMARY KEY (character_id, after_at, after_id)
 );
+-- Activity returns (#701): a pilot's local activity runs and the lines that
+-- make each one up. An observed event (journal line, transaction or mining
+-- log line) is unique per pilot, so it can count in at most one run. Manual
+-- lines carry no event. Everything cascades from `characters`.
+CREATE TABLE IF NOT EXISTS activity_runs (
+    run_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    character_id INTEGER NOT NULL REFERENCES characters(character_id) ON DELETE CASCADE,
+    activity TEXT NOT NULL,
+    started_at INTEGER NOT NULL CHECK (started_at > 0),
+    ended_at INTEGER CHECK (ended_at IS NULL OR ended_at >= started_at),
+    prep_secs INTEGER NOT NULL DEFAULT 0 CHECK (prep_secs BETWEEN 0 AND 86400),
+    travel_secs INTEGER NOT NULL DEFAULT 0 CHECK (travel_secs BETWEEN 0 AND 86400),
+    note TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS activity_lines (
+    line_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id INTEGER NOT NULL REFERENCES activity_runs(run_id) ON DELETE CASCADE,
+    character_id INTEGER NOT NULL REFERENCES characters(character_id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    part TEXT,
+    source TEXT,
+    event_id INTEGER,
+    at INTEGER NOT NULL,
+    cents INTEGER NOT NULL DEFAULT 0 CHECK (cents >= 0),
+    type_id INTEGER NOT NULL DEFAULT 0 CHECK (type_id >= 0),
+    name TEXT NOT NULL DEFAULT '',
+    units INTEGER NOT NULL DEFAULT 0 CHECK (units >= 0),
+    estimate INTEGER CHECK (estimate IS NULL OR estimate > 0),
+    estimated_at INTEGER,
+    CHECK ((source IS NULL) = (event_id IS NULL)),
+    UNIQUE (character_id, source, event_id)
+);
+-- Public loyalty store offers, kept until ESI's next daily renewal so a
+-- store is read at most once a day. No pilot data.
+CREATE TABLE IF NOT EXISTS loyalty_store_offers (
+    corporation_id INTEGER NOT NULL CHECK (corporation_id > 0),
+    offer_id INTEGER NOT NULL CHECK (offer_id > 0),
+    type_id INTEGER NOT NULL CHECK (type_id > 0),
+    quantity INTEGER NOT NULL CHECK (quantity > 0),
+    lp_cost INTEGER NOT NULL CHECK (lp_cost > 0),
+    isk_cost INTEGER NOT NULL CHECK (isk_cost >= 0),
+    ak_cost INTEGER NOT NULL DEFAULT 0 CHECK (ak_cost >= 0),
+    required_items TEXT NOT NULL,
+    PRIMARY KEY (corporation_id, offer_id)
+);
+CREATE TABLE IF NOT EXISTS loyalty_store_fetches (
+    corporation_id INTEGER PRIMARY KEY CHECK (corporation_id > 0),
+    fetched_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    rejected INTEGER NOT NULL DEFAULT 0
+);
+
+-- Loss replacement (#697). At most one row per stored combat report:
+-- the parsed kill report bound to it, the reship plan (target fit,
+-- staging station, the station plan that holds its spares), the drops
+-- the pilot confirmed recovered, and the one reimbursement draft. Opening or repricing a
+-- loss rewrites this row in place. Nothing here writes to
+-- `aar_reports.evidence_at_generation`. The row goes when its report
+-- or its pilot goes. The pasted kill report text is never stored, and
+-- no price is stored: quotes are read fresh each time.
+CREATE TABLE IF NOT EXISTS aar_loss_replacements (
+    report_id INTEGER PRIMARY KEY REFERENCES aar_reports(report_id) ON DELETE CASCADE,
+    character_id INTEGER NOT NULL REFERENCES characters(character_id) ON DELETE CASCADE,
+    loss_json TEXT NOT NULL,
+    plan_json TEXT NOT NULL DEFAULT '',
+    recovered_json TEXT NOT NULL DEFAULT '',
+    draft_json TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_aar_loss_replacements_character
+    ON aar_loss_replacements (character_id);
+
+-- Which Stockpile plan holds the spares of which loss (#697). One loss
+-- has at most one plan and a plan belongs to at most one loss. The row is
+-- written in the same transaction as the plan, and it goes when the plan
+-- is released from anywhere, so a plan number that is used again is never
+-- taken for the old hold.
+CREATE TABLE IF NOT EXISTS aar_loss_holds (
+    report_id INTEGER PRIMARY KEY REFERENCES aar_loss_replacements(report_id) ON DELETE CASCADE,
+    character_id INTEGER NOT NULL,
+    plan_number INTEGER NOT NULL,
+    UNIQUE (character_id, plan_number),
+    FOREIGN KEY (character_id, plan_number) REFERENCES station_plans(character_id, plan_number) ON DELETE CASCADE
+);

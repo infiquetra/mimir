@@ -1030,3 +1030,73 @@ pub fn correlate(
     }
     outcome
 }
+
+/// Fights in one listener's combat log, newest first, as `(first second,
+/// last second, damage lines)`. Lines without a readable time are left
+/// out. Activity runs (#701) offer the newest as a Combat/DED or Abyssal
+/// run's times; nothing is assigned from it.
+pub fn encounter_spans(events: &[LogEvent], listener: &str) -> Vec<(i64, i64, usize)> {
+    let damage: Vec<DamageEvent> = events
+        .iter()
+        .filter(|e| e.listener.as_deref() == Some(listener))
+        .filter_map(parse_log_event)
+        .filter(|d| d.unix_seconds.is_some())
+        .collect();
+    let mut spans: Vec<(i64, i64, usize)> = segment_encounters(damage)
+        .into_iter()
+        .filter_map(|fight| {
+            let mut seconds = fight.events.iter().filter_map(|e| e.unix_seconds);
+            let first = seconds.next()?;
+            let (low, high) = seconds.fold((first, first), |(l, h), s| (l.min(s), h.max(s)));
+            Some((low, high, fight.events.len()))
+        })
+        .collect();
+    spans.reverse();
+    tracing::debug!(
+        fights = spans.len(),
+        "[AAR] combat spans offered as run times"
+    );
+    spans
+}
+
+#[cfg(test)]
+mod activity_returns_tests {
+    use super::*;
+    use crate::daemon::LogSource;
+
+    fn hit(ts: &str, listener: &str) -> LogEvent {
+        LogEvent {
+            source: LogSource::GameLog,
+            kind: LogEventKind::Combat,
+            timestamp: Some(ts.into()),
+            listener: Some(listener.into()),
+            channel: None,
+            speaker: None,
+            body: "120 to Pithi Arrogator - Light Missile - Hits".into(),
+        }
+    }
+
+    #[test]
+    fn activity_returns_encounter_spans_stay_with_the_listener_newest_first() {
+        let events = [
+            hit("2026.11.28 10:00:00", "Aria Voss"),
+            hit("2026.11.28 10:00:40", "Aria Voss"),
+            hit("2026.11.28 10:00:20", "Marcus Hale"),
+            hit("2026.11.28 10:05:00", "Aria Voss"),
+            LogEvent {
+                timestamp: Some("not a time".into()),
+                ..hit("", "Aria Voss")
+            },
+        ];
+        let at = |ts| parse_timestamp_seconds(ts).unwrap();
+        assert_eq!(
+            encounter_spans(&events, "Aria Voss"),
+            vec![
+                (at("2026.11.28 10:05:00"), at("2026.11.28 10:05:00"), 1),
+                (at("2026.11.28 10:00:00"), at("2026.11.28 10:00:40"), 2),
+            ]
+        );
+        assert_eq!(encounter_spans(&events, "Marcus Hale").len(), 1);
+        assert!(encounter_spans(&events, "Nobody").is_empty());
+    }
+}

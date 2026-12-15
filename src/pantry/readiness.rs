@@ -304,6 +304,48 @@ pub fn assembled_units(snapshot: &PantrySnapshot, key: StockKey) -> i64 {
     count
 }
 
+/// Free units of one part in one pilot's hangar at one station (#697).
+///
+/// This is the station planner's own count for a local pool: what the
+/// hangar holds, less the floor any plan protects there, less what plans
+/// have reserved. `own` names a plan whose reservations are not
+/// subtracted. A loss that already holds its spares passes its own plan,
+/// so it reads the same number before and after holding them and never
+/// counts those units as taken from itself.
+///
+/// `None` when the count for this part is uncertain or does not fit, and
+/// then no spare may be counted.
+pub fn free_spares(
+    snapshot: &PantrySnapshot,
+    ledger: &[Reservation],
+    key: StockKey,
+    own: Option<(i64, i64)>,
+) -> Option<i64> {
+    let stock = &snapshot.station_stock;
+    if stock.uncertain.contains(&(key.owner, key.kind)) {
+        return None;
+    }
+    let have = stock.units.get(&key).copied().unwrap_or_default().max(0);
+    let mut reserved = 0_i64;
+    let mut floor = 0_i64;
+    for held in ledger {
+        if Some(held.plan.key()) != own {
+            reserved = reserved.checked_add(held.claims.get(&key).copied().unwrap_or_default())?;
+        }
+        if held.plan.pilot == key.owner && held.plan.destination == key.station {
+            floor = floor.max(
+                held.plan
+                    .protected
+                    .get(&key.kind)
+                    .copied()
+                    .unwrap_or_default(),
+            );
+        }
+    }
+    let protected = floor.clamp(0, have);
+    Some((have - protected).saturating_sub(reserved.max(0)).max(0))
+}
+
 pub fn verified_station(names: &NameResolver, id: i64) -> bool {
     id > 0
         && names.cached(id).is_some()
@@ -694,5 +736,71 @@ mod tests {
         ]);
         assert_eq!(block, "Alpha x2\nZeta x1");
         assert_eq!(build_multibuy_block(&[]), "");
+    }
+
+    #[test]
+    fn loss_replacement_free_spares_leave_out_reserved_and_protected_units() {
+        use crate::pantry::indexer::{PantryItem, StockKey};
+        let item = |id: i64, kind: i64, station: i64, quantity: i64| PantryItem {
+            character_id: 7,
+            item_id: id,
+            type_id: kind,
+            location_id: station,
+            location_flag: "Hangar".into(),
+            location_type: "station".into(),
+            quantity,
+            ..Default::default()
+        };
+        let snapshot = PantrySnapshot::new(
+            vec![item(1, 2889, 60003760, 5), item(2, 2889, 60008494, 9)],
+            Vec::new(),
+        );
+        let key = StockKey {
+            kind: 2889,
+            owner: 7,
+            station: 60003760,
+        };
+        assert_eq!(free_spares(&snapshot, &[], key, None), Some(5));
+        let plan = |number: i64, protected: i64| StationPlan {
+            pilot: 7,
+            number,
+            destination: 60003760,
+            copies: 1,
+            hull: 587,
+            per_copy: BTreeMap::from([(587, 1), (2889, 2)]),
+            protected: BTreeMap::from([(2889, protected)]),
+        };
+        let ledger = vec![
+            Reservation {
+                plan: plan(1, 1),
+                claims: BTreeMap::from([(key, 2)]),
+            },
+            Reservation {
+                plan: plan(2, 0),
+                claims: BTreeMap::from([(key, 1)]),
+            },
+        ];
+        // Five held, one protected, three reserved by two plans.
+        assert_eq!(free_spares(&snapshot, &ledger, key, None), Some(1));
+        // Plan 2 is the caller's own: its unit is not taken from itself.
+        assert_eq!(free_spares(&snapshot, &ledger, key, Some((7, 2))), Some(2));
+        // Another pilot's plan with the same number is not the caller's.
+        assert_eq!(free_spares(&snapshot, &ledger, key, Some((8, 2))), Some(1));
+        // More promised than held never goes below zero.
+        let greedy = vec![Reservation {
+            plan: plan(3, 0),
+            claims: BTreeMap::from([(key, 50)]),
+        }];
+        assert_eq!(free_spares(&snapshot, &greedy, key, None), Some(0));
+        // Nothing held there at all.
+        let elsewhere = StockKey {
+            station: 60011866,
+            ..key
+        };
+        assert_eq!(free_spares(&snapshot, &[], elsewhere, None), Some(0));
+        // An uncertain count is no count.
+        let mut unsure = snapshot.clone();
+        unsure.station_stock.uncertain.insert((7, 2889));
+        assert_eq!(free_spares(&unsure, &[], key, None), None);
     }
 }

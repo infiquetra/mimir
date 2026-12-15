@@ -21,7 +21,7 @@ use crate::mining::ledger::{
 use crate::mining::survey_scanner::{
     crystal_profile_from_dogma, finite_belt_comparison, parse_survey_scan, survey_text_cache_key,
 };
-use crate::names::fitting_types::{FittingTypes, NameLookup};
+use crate::names::fitting_types::FittingTypes;
 use crate::names::resolver::NameResolver;
 
 fn mono(text: impl Into<String>) -> egui::RichText {
@@ -100,12 +100,18 @@ fn draw_bar(ui: &mut egui::Ui, label: &str, fraction: f64, color: egui::Color32)
     painter.rect_filled(fill, TOKENS.radius_control, color);
 }
 
-fn ore_volume(fitting_types: Option<&FittingTypes>, ore_name: &str) -> Option<f64> {
+/// Volume per unit from the bundled catalogue: the exact name, the type the
+/// resolved names give it, or a Catalyst grade's base ore.
+fn ore_volume(
+    fitting_types: Option<&FittingTypes>,
+    resolver: &NameResolver,
+    ore_name: &str,
+) -> Option<f64> {
     let types = fitting_types?;
-    match types.lookup(ore_name) {
-        NameLookup::Found(row) => row.volume.filter(|v| *v > 0.0),
-        _ => None,
-    }
+    let resolved = resolver
+        .inventory_type(ore_name, types)
+        .map(|(type_id, _)| type_id);
+    crate::mining::ledger::catalogue_ore_volume(types, resolved, ore_name)
 }
 
 /// Cached per-unit hub quotes for the ores actually in play. The
@@ -146,7 +152,7 @@ pub fn show(
     );
     tracing::debug!("[MINING] mining view render demo={}", state.demo);
 
-    let volume_of = |name: &str| ore_volume(fitting_types, name);
+    let volume_of = |name: &str| ore_volume(fitting_types, resolver, name);
     let listener = state.active_character().map(|c| c.name.clone());
     let session =
         session_totals_for_listener(&state.recent_log_events, listener.as_deref(), &volume_of);
@@ -188,7 +194,7 @@ pub fn show(
     // type's price over its 100-unit raw volume equivalent.
     let mut per_m3_prices: HashMap<String, f64> = HashMap::new();
     for ore in &session.by_ore {
-        let volume = ore_volume(fitting_types, &ore.ore_name);
+        let volume = ore_volume(fitting_types, resolver, &ore.ore_name);
         if let (Some(price), Some(volume)) = (per_unit_prices.get(&ore.ore_name), volume) {
             if let Some(per_m3) = price_per_m3_from_unit(*price, volume) {
                 per_m3_prices.insert(ore.ore_name.clone(), per_m3);
@@ -225,6 +231,40 @@ pub fn show(
                 ui.label(mono(format!("Yield {:.1} m³", session.yield_m3)));
                 ui.label(mono(format!("Residue {:.1} m³", session.residue_m3)));
                 ui.label(mono(format!("Samples {}", session.samples)));
+                // Catalyst crits (#701): the bonus is inside the yield above;
+                // these rows split it out so a crit spike never reads as
+                // better base cycles.
+                if session.criticals > 0 {
+                    ui.label(mono(format!("Base yield {:.1} m³", session.base_m3())));
+                    ui.label(mono(format!(
+                        "Critical bonus {:.1} m³ from {} {}",
+                        session.critical_m3,
+                        session.criticals,
+                        if session.criticals == 1 {
+                            "crit"
+                        } else {
+                            "crits"
+                        }
+                    )));
+                }
+                if session.unplaced_residue_units > 0 {
+                    ui.label(small(format!(
+                        "{} residue units with no measured ore before them",
+                        widgets::format_count(session.unplaced_residue_units)
+                    )));
+                }
+                if session.unknown_ore_units > 0 {
+                    ui.label(small(format!(
+                        "{} units of ore with no known volume, kept out of m3",
+                        widgets::format_count(session.unknown_ore_units)
+                    )));
+                }
+                if session.malformed_lines > 0 {
+                    ui.label(small(format!(
+                        "{} mining lines with unreadable counts, not counted",
+                        session.malformed_lines
+                    )));
+                }
                 if session.skipped_unknown_ore > 0 {
                     ui.label(small(format!(
                         "Skipped {} unknown ore lines",

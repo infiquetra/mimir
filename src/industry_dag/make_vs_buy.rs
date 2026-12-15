@@ -253,6 +253,98 @@ pub fn station_fill(
     }
 }
 
+/// How far ahead of the quote time an order's issue date may be before it
+/// is refused: room for the market server's clock running a little ahead,
+/// never minutes.
+pub const ORDER_CLOCK_SKEW_SECS: i64 = 30;
+
+/// True while an order is on the market at `now` by its own issue date and
+/// duration: issued no later than `now` (within [`ORDER_CLOCK_SKEW_SECS`])
+/// and expiring after it. An order whose issue date cannot be read is not
+/// counted.
+pub fn order_live(order: &RegionalOrder, now: i64) -> bool {
+    chrono::DateTime::parse_from_rfc3339(order.issued.trim())
+        .ok()
+        .map(|issued| issued.timestamp())
+        .filter(|issued| *issued <= now.saturating_add(ORDER_CLOCK_SKEW_SECS))
+        .map(|issued| issued.saturating_add(order.duration.clamp(0, 365).saturating_mul(86_400)))
+        .is_some_and(|expires| expires > now)
+}
+
+/// Units and hundredths of ISK an immediate trade can execute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CentsFill {
+    pub wanted: i64,
+    pub filled: i64,
+    pub cents: i64,
+}
+
+impl CentsFill {
+    pub fn complete(&self) -> bool {
+        self.wanted > 0 && self.filled == self.wanted
+    }
+}
+
+/// The integer twin of [`station_fill`] over live orders only: selling
+/// consumes bids, buying consumes asks, best price first, and an order
+/// whose minimum lot is larger than what is left is skipped. Each order
+/// is priced in whole cents. `None` when an amount leaves the cents range.
+pub fn station_fill_cents(
+    orders: &[RegionalOrder],
+    station: i64,
+    type_id: i64,
+    quantity: i64,
+    selling: bool,
+    now: i64,
+) -> Option<CentsFill> {
+    let mut matching: Vec<(i64, &RegionalOrder)> = orders
+        .iter()
+        .filter(|o| {
+            station > 0
+                && type_id > 0
+                && o.location_id == station
+                && o.type_id == type_id
+                && o.is_buy_order == selling
+                && o.volume_remain > 0
+                && o.min_volume >= 0
+                && order_live(o, now)
+        })
+        .filter_map(|o| {
+            crate::trade_calculator::isk_cents(o.price)
+                .filter(|c| *c > 0)
+                .map(|c| (c, o))
+        })
+        .collect();
+    matching.sort_by(|(a, x), (b, y)| {
+        let price = a.cmp(b);
+        (if selling { price.reverse() } else { price })
+            .then_with(|| x.issued.cmp(&y.issued))
+            .then(x.order_id.cmp(&y.order_id))
+    });
+    let wanted = quantity.max(0);
+    let mut remaining = wanted;
+    let mut cents: i128 = 0;
+    for (price, order) in matching {
+        if remaining == 0 {
+            break;
+        }
+        let take = remaining.min(order.volume_remain);
+        if take < order.min_volume.min(order.volume_remain) {
+            continue;
+        }
+        cents += i128::from(price) * i128::from(take);
+        remaining -= take;
+    }
+    let cents = i64::try_from(cents)
+        .ok()
+        .filter(|c| *c <= crate::trade_calculator::MAX_CENTS)?;
+    Some(CentsFill {
+        wanted,
+        filled: wanted - remaining,
+        cents,
+    })
+}
+
 /// A batch quote: either a complete fill or an honest badge.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BatchQuote {
@@ -1197,5 +1289,112 @@ mod tests {
         // There is nothing to compare, so nothing is quoted.
         assert_eq!(swap_cost(&asks(20), &buy, &wait), None);
         assert_eq!(swap_cost(&asks(23), &buy, &wait), None);
+    }
+
+    #[test]
+    fn activity_returns_cents_depth_skips_expired_unreadable_and_oversized_lots() {
+        let now = 1_795_867_200; // 2026-11-28 12:00 UTC
+        let order =
+            |id, price, volume_remain, min_volume, buy, issued: &str, duration| RegionalOrder {
+                order_id: id,
+                location_id: 1,
+                type_id: 34,
+                price,
+                volume_remain,
+                min_volume,
+                is_buy_order: buy,
+                issued: issued.into(),
+                duration,
+                ..Default::default()
+            };
+        let fresh = "2026-11-27T12:00:00Z";
+        let orders = [
+            order(1, 5.0, 10, 1, true, fresh, 90),
+            // Expired yesterday: never sets the price.
+            order(2, 9.0, 100, 1, true, "2026-08-01T00:00:00Z", 30),
+            // No readable issue date: not counted.
+            order(3, 8.0, 100, 1, true, "soon", 90),
+            // Needs 50 at once, more than is left to sell after order 1.
+            order(4, 4.5, 60, 50, true, fresh, 90),
+            order(5, 4.0, 30, 1, true, fresh, 90),
+            order(6, 6.0, 30, 1, false, fresh, 90),
+        ];
+        let sell = station_fill_cents(&orders, 1, 34, 25, true, now).unwrap();
+        assert_eq!(
+            sell,
+            CentsFill {
+                wanted: 25,
+                filled: 25,
+                cents: 10 * 500 + 15 * 400
+            }
+        );
+        assert!(sell.complete());
+        let thin = station_fill_cents(&orders, 1, 34, 100, true, now).unwrap();
+        // 10 at 5.00, then order 4 takes 60 (its minimum is 50), then 30 at 4.00.
+        assert_eq!(
+            (thin.filled, thin.cents),
+            (100, 10 * 500 + 60 * 450 + 30 * 400)
+        );
+        let deeper = station_fill_cents(&orders, 1, 34, 200, true, now).unwrap();
+        assert_eq!(deeper.filled, 100);
+        assert!(!deeper.complete());
+        let buy = station_fill_cents(&orders, 1, 34, 5, false, now).unwrap();
+        assert_eq!(buy.cents, 3_000);
+        assert_eq!(
+            station_fill_cents(&orders, 0, 34, 5, false, now)
+                .unwrap()
+                .filled,
+            0
+        );
+        assert!(!station_fill_cents(&orders, 1, 34, 0, true, now)
+            .unwrap()
+            .complete());
+        let huge = [order(9, 1e9, 1_000_000, 1, true, fresh, 90)];
+        assert_eq!(station_fill_cents(&huge, 1, 34, 1_000_000, true, now), None);
+        assert!(order_live(&orders[0], now));
+        assert!(!order_live(&orders[1], now));
+        assert!(!order_live(&orders[2], now));
+    }
+
+    #[test]
+    fn activity_returns_orders_issued_after_the_quote_or_expired_by_it_never_count() {
+        let now = 1_795_867_200; // 2026-11-28 12:00:00 UTC
+        let at = |secs: i64| {
+            chrono::DateTime::from_timestamp(secs, 0)
+                .unwrap()
+                .to_rfc3339()
+        };
+        let bid = |issued: i64, duration: i64| RegionalOrder {
+            order_id: 1,
+            location_id: 1,
+            type_id: 34,
+            price: 10.0,
+            volume_remain: 5,
+            min_volume: 1,
+            is_buy_order: true,
+            issued: at(issued),
+            duration,
+            ..Default::default()
+        };
+        // Issued exactly at the quote, or a clock skew up to 30 s ahead.
+        assert!(order_live(&bid(now, 1), now));
+        assert!(order_live(&bid(now + ORDER_CLOCK_SKEW_SECS, 1), now));
+        // Past the skew, and two minutes ahead, the bid is not on the market.
+        assert!(!order_live(&bid(now + ORDER_CLOCK_SKEW_SECS + 1, 1), now));
+        assert!(!order_live(&bid(now + 120, 90), now));
+        // Expiry: live a second before it, gone at it.
+        assert!(order_live(&bid(now - 86_400 + 1, 1), now));
+        assert!(!order_live(&bid(now - 86_400, 1), now));
+        // A future bid adds nothing to a fill; the issued-now bid fills it.
+        let book = [
+            RegionalOrder {
+                order_id: 2,
+                price: 50.0,
+                ..bid(now + 120, 90)
+            },
+            bid(now, 90),
+        ];
+        let fill = station_fill_cents(&book, 1, 34, 10, true, now).unwrap();
+        assert_eq!((fill.filled, fill.cents), (5, 5_000));
     }
 }

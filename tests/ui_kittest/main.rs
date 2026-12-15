@@ -7,6 +7,7 @@
 
 mod harness;
 
+mod activity_returns;
 mod ai_advisor;
 mod audio_spotter;
 mod basket;
@@ -29,6 +30,7 @@ mod fit_variants;
 mod hauling;
 mod hud_and_multibox;
 mod intel_overlay;
+mod loss_replacement;
 mod mining_hud;
 mod packaged_demo;
 mod pantry;
