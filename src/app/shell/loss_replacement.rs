@@ -886,9 +886,12 @@ mod tests {
                 .with_writer(std::io::sink)
                 .finish(),
         );
+        // No timestamps: their digits would now and then spell one of
+        // the numbers looked for below.
         let subscriber = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::TRACE)
             .with_ansi(false)
+            .without_time()
             .with_writer(Capture(captured.clone()))
             .finish();
         let (text, refused, roster) = tracing::subscriber::with_default(subscriber, || {

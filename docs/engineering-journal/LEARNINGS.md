@@ -343,6 +343,14 @@
 
 **Generalizable rule.** Tie a confirmation to the revision of what was confirmed. Use the time only for display and age checks.
 
+### A captured log line's timestamp can spell the number a test looks for (#697 review repair)
+
+**Evidence.** `loss_replacement_request_and_logs_carry_no_private_canary` in `src/app/shell/loss_replacement.rs` asserts that the captured log holds no "4770", a number pasted as an item label. It passed alone and failed once in three full library runs. The capture held 129 lines, each starting with a time such as `12:46:50.920358Z`, and "4770" appeared nowhere else in it. The capture is now made with `.without_time()`, and the test passed 200 runs in a row.
+
+**Mechanism.** `tracing_subscriber::fmt()` writes a microsecond timestamp on every line. By calculation, not measurement: six changing digits give three places for a four-digit run, so 129 lines contain a given one in about 4 runs in 100 (3 × 129 ÷ 10,000).
+
+**Generalizable rule.** Capture logs without timestamps when a test searches them for digits, and prefer canaries long enough that chance cannot produce them.
+
 ### `saturating_sub` on a signed integer does not stop at zero (#697)
 
 **Evidence.** `net_to_buy` in `src/combat_aar/loss_replacement.rs` was first written as `required.saturating_sub(spares)`. With 4 units needed and 50 spares it returned -46, and the buy list would have carried a negative quantity. `loss_replacement_recoveries_are_capped_by_what_dropped` caught it. The function now clamps with `.max(0)`.
