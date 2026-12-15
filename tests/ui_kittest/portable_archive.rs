@@ -9,11 +9,14 @@ use egui_kittest::{
 use mimir::app::portable_archive::{Action, Env, Tab};
 use mimir::app::state::AppState;
 use mimir::names::sde::Sde;
-use mimir::storage::portable_archive::Target;
+use mimir::storage::portable_archive::{Disk, Target};
 use mimir::storage::repositories::CharacterRow;
+use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
 static SDE: LazyLock<Sde> = LazyLock::new(|| Sde::load_bundled().expect("bundled skills"));
+/// No pilot's skill queue was refused. Demo mode never touches `Disk`.
+static NOBODY: BTreeSet<i64> = BTreeSet::new();
 
 const ARIA: i64 = 90_000_001;
 const MARCUS: i64 = 90_000_002;
@@ -29,6 +32,8 @@ fn drain(state: &mut AppState) {
         dogma: dogma.as_deref(),
         now: state.now_utc(),
         home: None,
+        queue_refused: &NOBODY,
+        files: &Disk,
     };
     state.portable_archive.drain_demo(&env);
 }
@@ -121,11 +126,13 @@ fn portable_archive_export_preview_lists_every_item_and_replaces_pilot_names() {
             "Hauler basics",
             "Fit variants",
             "Rifter long web",
-            "Rifter · 2 slots · 1 rolled",
+            // The fit a variant came from is named: its name travels too.
+            "Rifter · 2 slots · 1 rolled · from fit Rifter fleet",
             "Session goals",
             "Rifter session goal",
             "2 item types · Jita",
-            "Aria Voss, Marcus Hale",
+            // The owner of a shared goal is named apart from its pilots.
+            "Owner Aria Voss · pilots Aria Voss, Marcus Hale",
         ] {
             h.get_by_label(label);
         }
@@ -150,7 +157,12 @@ fn portable_archive_export_preview_lists_every_item_and_replaces_pilot_names() {
         h.get_by_label("Write archive · 1 item");
         click(&mut h, "Select all");
         h.get_by_label("Aria Voss is written as Pilot 1 · Marcus Hale is written as Pilot 2");
-        h.get_by_label_contains("Never in the file: sign-in tokens, pilot names and numbers");
+        // What travels as typed is said plainly, and so is what stays.
+        h.get_by_label_contains(
+            "Written exactly as shown above: every plan name, variant name and fit name.",
+        );
+        h.get_by_label_contains("Left behind: plan descriptions, fit descriptions, sign-in data");
+        assert!(h.query_by_label_contains("Never in the file").is_none());
         assert_clean(&h, size);
         h.check_accessibility();
 
@@ -160,7 +172,16 @@ fn portable_archive_export_preview_lists_every_item_and_replaces_pilot_names() {
         let held = porter.demo.as_ref().unwrap().file.as_ref().unwrap();
         let text = String::from_utf8(held.clone()).unwrap();
         assert!(text.contains("Tackle basics") && text.contains("Pilot 2"));
-        for private in ["Aria", "Marcus", "90000001", "90000002", "scopes"] {
+        // "Small guns first" is a demo plan's description. It stays behind.
+        for private in [
+            "Aria",
+            "Marcus",
+            "90000001",
+            "90000002",
+            "scopes",
+            "Small guns first",
+            "description",
+        ] {
             assert!(!text.contains(private), "{private}");
         }
         assert_clean(&h, size);
@@ -174,7 +195,9 @@ fn portable_archive_restore_needs_an_explicit_pilot_for_every_archive_pilot() {
         write_all(&mut h);
         open(&mut h);
         for label in [
-            "5 items from 2 pilots · checked, unchanged since it was written",
+            "5 items from 2 pilots · the checksum matches the file contents",
+            "Owner Pilot 1 · pilots Pilot 1, Pilot 2",
+            "Rifter · 2 slots · 1 rolled · from fit Rifter fleet",
             "Who receives each pilot's items",
             "2 skill plans · 1 fit variant · 1 session goal",
             "1 skill plan · 1 session goal",
@@ -273,7 +296,7 @@ fn portable_archive_rejected_archives_say_why_and_open_nothing() {
         .unwrap();
     let text = String::from_utf8(held.clone()).unwrap();
     click(&mut h, "Restore from file");
-    let cases: [(Vec<u8>, &str); 5] = [
+    let cases: [(Vec<u8>, &str); 6] = [
         (
             held[..held.len() / 2].to_vec(),
             "This file is damaged or incomplete. Nothing was restored.",
@@ -284,7 +307,12 @@ fn portable_archive_rejected_archives_say_why_and_open_nothing() {
         ),
         (
             text.replace("Tackle basics", "Tackle basicz").into_bytes(),
-            "This archive was changed after it was written. Nothing was restored.",
+            "This archive's checksum does not match its contents. Nothing was restored.",
+        ),
+        (
+            text.replace("\"version\": 1", "\"version\": 1, \"version\": 1")
+                .into_bytes(),
+            "This file names a field twice. Vardis does not read it. Nothing was restored.",
         ),
         (
             text.replace("\"pilots\": [", "\"character_id\": 1, \"pilots\": [")
@@ -307,6 +335,8 @@ fn portable_archive_rejected_archives_say_why_and_open_nothing() {
             dogma: None,
             now: state.now_utc(),
             home: None,
+            queue_refused: &NOBODY,
+            files: &Disk,
         };
         state.portable_archive.open_bytes(Ok(bytes), &env);
         h.run_steps(3);
@@ -417,6 +447,8 @@ fn portable_archive_snapshots() {
                         dogma: None,
                         now: state.now_utc(),
                         home: None,
+                        queue_refused: &NOBODY,
+                        files: &Disk,
                     };
                     let cut = held[..held.len() / 2].to_vec();
                     state.portable_archive.open_bytes(Ok(cut), &env);

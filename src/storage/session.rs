@@ -111,18 +111,21 @@ pub fn save(
 
 /// Insert one goal with no station claim, inside the caller's write
 /// transaction. The portable archive restore (#704) uses this so a restored
-/// goal passes the same pilot permission check as a saved one.
+/// goal passes the same pilot checks as a saved one: stored permissions, and
+/// `refused`, which answers whether the game refused a pilot's skill queue
+/// during this run.
 pub(super) fn insert_in(
     tx: &Transaction<'_>,
     owner: i64,
     pilots: &BTreeSet<i64>,
     payload: &str,
+    refused: &dyn Fn(i64) -> bool,
 ) -> AppResult<i64> {
     if owner <= 0 || pilots.is_empty() || payload.len() > 256 * 1024 || payload.trim().is_empty() {
         return Err(unavailable());
     }
     for &pilot in pilots {
-        if pilot <= 0 || !allowed(tx, pilot)? {
+        if pilot <= 0 || !allowed(tx, pilot)? || refused(pilot) {
             return Err(unavailable());
         }
     }

@@ -168,13 +168,14 @@ pub struct SkillPlan {
 }
 
 /// The fields of a plan that may leave this machine in a portable archive
-/// (#704): its text and its ordered skill targets. The owner, the storage
-/// number and the timestamps stay behind.
+/// (#704): its name and its ordered skill targets. The description stays
+/// behind with the owner, the storage number and the timestamps. It is
+/// free-form notes, and the export list has no room to show it in full, so
+/// it could leave without the pilot having read it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PortablePlan {
     pub name: String,
-    pub description: String,
     pub entries: Vec<PortableEntry>,
 }
 
@@ -199,31 +200,38 @@ impl PortablePlan {
             .collect()
     }
 
-    /// The stored form of the text is already trimmed, so a portable plan
+    /// The stored form of the name is already trimmed, so a portable plan's
     /// must be too. Entry order is the plan order and is kept as written.
     pub fn valid(&self) -> bool {
         let plan = SkillPlan {
             name: self.name.clone(),
-            description: self.description.clone(),
             entries: self.entries(),
             ..Default::default()
         };
         self.entries.len() <= PORTABLE_ENTRY_LIMIT
             && self.entries.iter().all(|entry| entry.skill > 0)
             && self.name.trim() == self.name
-            && self.description.trim() == self.description
             && !self.name.chars().any(char::is_control)
             && validate_plan(&plan).is_ok()
     }
 }
 
 impl SkillPlan {
+    /// Naming every field makes a field added later a compile error here,
+    /// so it cannot reach an archive without a decision.
     pub fn portable(&self) -> PortablePlan {
+        let Self {
+            plan_id: _,
+            character_id: _,
+            name,
+            description: _,
+            created_at: _,
+            updated_at: _,
+            entries,
+        } = self;
         PortablePlan {
-            name: self.name.clone(),
-            description: self.description.clone(),
-            entries: self
-                .entries
+            name: name.clone(),
+            entries: entries
                 .iter()
                 .map(|entry| PortableEntry {
                     skill: entry.skill_id,

@@ -16,7 +16,7 @@
 //!   "sha256": "<hex SHA-256 of the compact JSON form of `content`>",
 //!   "content": {
 //!     "pilots": ["Pilot 1", "Pilot 2"],
-//!     "skill_plans":   [{ "pilot": 0, "item": { "name", "description", "entries": [{ "skill", "level" }] } }],
+//!     "skill_plans":   [{ "pilot": 0, "item": { "name", "entries": [{ "skill", "level" }] } }],
 //!     "fit_variants":  [{ "pilot": 0, "item": { "name", "revision", "fit_name", "ship", "items", "baseline_charges", "slots", "implant" } }],
 //!     "session_goals": [{ "owner": 0, "pilots": { "0": { "origin", "deferred" } }, "hull", "parts", "station", "budget", "preparation", "per_gate", "ceiling", "extractor", "fit_first" }]
 //!   }
@@ -28,19 +28,24 @@
 //! each position becomes. Numbers inside `content` are public game type and
 //! trade hub identifiers.
 //!
-//! Left out on purpose: sign-in tokens and granted scopes, character and
-//! account numbers, pilot names, the game's own fitting numbers and fit
-//! descriptions, pilot skill snapshots, saved training, stock, price and route
-//! results of a session goal, station claims, plan timestamps, and every
-//! other table.
+//! Text the pilot typed travels exactly as typed: plan names, variant names
+//! and the name of the fit a variant was made from. The export and restore
+//! previews show every one of them. A variant also carries the game data
+//! release it was made against.
 //!
-//! Unknown fields, a newer `version`, a wrong `sha256`, or any value outside
-//! its bounds reject the whole archive before any database write.
+//! Left out on purpose: sign-in tokens and granted scopes, character and
+//! account numbers, pilot names, plan descriptions, the game's own fitting
+//! numbers and fit descriptions, pilot skill snapshots, saved training, stock,
+//! price and route results of a session goal, station claims, plan timestamps,
+//! and every other table.
+//!
+//! Unknown fields, a field named twice, a newer `version`, a wrong `sha256`,
+//! or any value outside its bounds reject the whole archive before any
+//! database write. The checksum is not keyed: it shows the contents match the
+//! checksum stored beside them, not who wrote the file.
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
-use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -48,7 +53,7 @@ use rusqlite::{Connection, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{create_private_file, private_file_exists, repositories, session};
+use super::{repositories, session};
 use crate::app::session::{Basis, Checkpoint, Choice, Goal};
 use crate::error::{AppError, AppResult};
 use crate::fitting::variants::{Portable as PortableVariant, Variant, NAME_LIMIT as VARIANT_NAME};
@@ -232,6 +237,8 @@ pub enum Rejection {
     Newer,
     Contents,
     Checksum,
+    /// An object names one field twice. Readers disagree on which one counts.
+    Repeated,
 }
 
 impl std::fmt::Display for Rejection {
@@ -242,7 +249,8 @@ impl std::fmt::Display for Rejection {
             Self::NotArchive => "This file is not a Vardis archive.",
             Self::Newer => "This archive was made by a newer Vardis. Update Vardis to open it.",
             Self::Contents => "This archive holds contents Vardis does not accept.",
-            Self::Checksum => "This archive was changed after it was written.",
+            Self::Checksum => "This archive's checksum does not match its contents.",
+            Self::Repeated => "This file names a field twice. Vardis does not read it.",
         })
     }
 }
@@ -289,6 +297,20 @@ pub fn encode(content: &Content) -> Result<Vec<u8>, Rejection> {
     Ok(bytes)
 }
 
+/// The count bound a selection breaks, in words shown to the pilot as
+/// written. `None` when every count is within its bound.
+pub fn limit_reason(content: &Content) -> Option<String> {
+    [
+        (content.skill_plans.len(), ITEM_LIMIT, "skill plans"),
+        (content.fit_variants.len(), ITEM_LIMIT, "fit variants"),
+        (content.session_goals.len(), ITEM_LIMIT, "session goals"),
+        (content.pilots.len(), PILOT_LIMIT, "pilots"),
+    ]
+    .into_iter()
+    .find(|(count, limit, _)| count > limit)
+    .map(|(_, limit, noun)| format!("One archive holds at most {limit} {noun}."))
+}
+
 pub fn decode(bytes: &[u8]) -> Result<Content, Rejection> {
     let result = decode_inner(bytes);
     match &result {
@@ -298,10 +320,67 @@ pub fn decode(bytes: &[u8]) -> Result<Content, Rejection> {
     result
 }
 
+/// Any JSON value, read only to refuse an object that names a field twice.
+/// A general JSON reader keeps the last of two equal names, so the checks
+/// below would pass contents that another reader sees differently.
+struct Distinct;
+
+impl<'de> Deserialize<'de> for Distinct {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{Error, MapAccess, SeqAccess, Visitor};
+        struct Check;
+        impl<'de> Visitor<'de> for Check {
+            type Value = Distinct;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Distinct, E> {
+                Ok(Distinct)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Distinct, E> {
+                Ok(Distinct)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Distinct, E> {
+                Ok(Distinct)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Distinct, E> {
+                Ok(Distinct)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Distinct, E> {
+                Ok(Distinct)
+            }
+            fn visit_unit<E>(self) -> Result<Distinct, E> {
+                Ok(Distinct)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Distinct, A::Error> {
+                while items.next_element::<Distinct>()?.is_some() {}
+                Ok(Distinct)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> Result<Distinct, A::Error> {
+                let mut seen = BTreeSet::new();
+                while let Some(name) = fields.next_key::<String>()? {
+                    if !seen.insert(name) {
+                        return Err(A::Error::custom("a field is named twice"));
+                    }
+                    fields.next_value::<Distinct>()?;
+                }
+                Ok(Distinct)
+            }
+        }
+        deserializer.deserialize_any(Check)
+    }
+}
+
 fn decode_inner(bytes: &[u8]) -> Result<Content, Rejection> {
     if bytes.len() > MAX_BYTES {
         return Err(Rejection::TooLarge);
     }
+    // Only the repeated-name check above reports a data error here. Anything
+    // else that fails is not well-formed JSON.
+    serde_json::from_slice::<Distinct>(bytes).map_err(|error| match error.classify() {
+        serde_json::error::Category::Data => Rejection::Repeated,
+        _ => Rejection::Damaged,
+    })?;
     let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| Rejection::Damaged)?;
     let header = value.as_object().ok_or(Rejection::NotArchive)?;
     if header.get("format").and_then(|format| format.as_str()) != Some(FORMAT) {
@@ -380,93 +459,209 @@ pub fn checked_path(text: &str, home: Option<&Path>) -> Result<PathBuf, FileErro
     Ok(path)
 }
 
-/// A path this app may not look at is a permission problem. Anything else
-/// the check refuses is a link or something that is not a regular file.
-fn refused(error: &std::io::Error) -> FileError {
-    match error.kind() {
-        std::io::ErrorKind::PermissionDenied => FileError::Io,
-        _ => FileError::Unsafe,
+/// Reads and writes archive files. The app uses [`Disk`]. A test puts its
+/// own in the way to see what is held while a file is read or written.
+pub trait Files {
+    fn write(&self, path: &Path, bytes: &[u8]) -> Result<(), FileError>;
+    fn read(&self, path: &Path) -> Result<Vec<u8>, FileError>;
+}
+
+/// The real file system.
+pub struct Disk;
+
+impl Files for Disk {
+    fn write(&self, path: &Path, bytes: &[u8]) -> Result<(), FileError> {
+        write_file(path, bytes)
+    }
+
+    fn read(&self, path: &Path) -> Result<Vec<u8>, FileError> {
+        read_file(path)
     }
 }
 
-/// Create a new owner-only file. An existing file is never replaced, and a
-/// link anywhere in the path is refused before anything is created.
+#[cfg(unix)]
+mod pinned {
+    //! A folder held open by descriptor. A path is walked once, one part at
+    //! a time, never through a link. Every later step names a file inside
+    //! the descriptor, so replacing any part of the path with a link or
+    //! another folder afterwards cannot move a read or a write elsewhere.
+    use super::{FileError, MAX_BYTES};
+    use rustix::fd::OwnedFd;
+    use rustix::fs::{self, AtFlags, FileType, Mode, OFlags, CWD};
+    use rustix::io::Errno;
+    use std::ffi::OsStr;
+    use std::fs::File;
+    use std::io::Read;
+    use std::path::{Component, Path};
+
+    const FOLDER: OFlags = OFlags::RDONLY
+        .union(OFlags::DIRECTORY)
+        .union(OFlags::NOFOLLOW)
+        .union(OFlags::CLOEXEC);
+
+    pub(super) struct Folder(OwnedFd);
+
+    fn kind(dir: &OwnedFd, name: &OsStr) -> Result<FileType, Errno> {
+        let stat = fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        Ok(FileType::from_raw_mode(stat.st_mode))
+    }
+
+    /// macOS reaches its temporary folders through two fixed system links.
+    /// Start from where they point, so no link is followed for them.
+    #[cfg(target_os = "macos")]
+    fn start(path: &Path) -> std::borrow::Cow<'_, Path> {
+        for linked in ["tmp", "var"] {
+            if let Ok(rest) = path.strip_prefix(Path::new("/").join(linked)) {
+                return Path::new("/private").join(linked).join(rest).into();
+            }
+        }
+        path.into()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn start(path: &Path) -> std::borrow::Cow<'_, Path> {
+        path.into()
+    }
+
+    impl Folder {
+        pub(super) fn pin(path: &Path) -> Result<Self, FileError> {
+            if !path.is_absolute() {
+                return Err(FileError::Path);
+            }
+            let mut dir = fs::openat(CWD, "/", FOLDER, Mode::empty()).map_err(|_| FileError::Io)?;
+            for part in start(path).components() {
+                let name = match part {
+                    Component::RootDir => continue,
+                    Component::Normal(name) => name,
+                    _ => return Err(FileError::Path),
+                };
+                dir = match fs::openat(&dir, name, FOLDER, Mode::empty()) {
+                    Ok(next) => next,
+                    // Ask what is there instead of trusting the error
+                    // number, which differs between systems for a link.
+                    Err(_) => {
+                        return Err(match kind(&dir, name) {
+                            Err(Errno::NOENT) => FileError::NoFolder,
+                            Ok(FileType::Directory) | Err(_) => FileError::Io,
+                            Ok(_) => FileError::Unsafe,
+                        })
+                    }
+                };
+            }
+            Ok(Self(dir))
+        }
+
+        /// Create a new owner-only file and hand it to `fill`. An existing
+        /// name is never opened, link or not.
+        ///
+        /// When `fill` fails the incomplete file is removed, but only while
+        /// the name still leads to the file this call created. The file is
+        /// kept open across that check so its number cannot be reused. A
+        /// name that now leads elsewhere belongs to someone else and stays.
+        pub(super) fn create(
+            &self,
+            name: &OsStr,
+            fill: impl FnOnce(&mut File) -> std::io::Result<()>,
+        ) -> Result<(), FileError> {
+            let flags =
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let mut file = match fs::openat(&self.0, name, flags, Mode::RUSR | Mode::WUSR) {
+                Ok(file) => File::from(file),
+                Err(Errno::EXIST) => {
+                    return Err(match kind(&self.0, name) {
+                        Ok(FileType::RegularFile) => FileError::Exists,
+                        _ => FileError::Unsafe,
+                    })
+                }
+                Err(_) => return Err(FileError::Io),
+            };
+            let made = fs::fstat(&file).map(|stat| (stat.st_dev, stat.st_ino));
+            let filled = fill(&mut file)
+                .and_then(|()| file.sync_all())
+                // The new name itself must reach the disk too.
+                .and_then(|()| fs::fsync(&self.0).map_err(Into::into));
+            if filled.is_ok() {
+                return Ok(());
+            }
+            let there = fs::statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW)
+                .map(|stat| (stat.st_dev, stat.st_ino));
+            let ours = matches!((&made, &there), (Ok(made), Ok(there)) if made == there);
+            if !ours || fs::unlinkat(&self.0, name, AtFlags::empty()).is_err() {
+                tracing::warn!("[DB] an incomplete portable archive was not removed");
+            }
+            Err(FileError::Io)
+        }
+
+        /// Read a whole file. A link or a pipe under the name is refused at
+        /// the open itself, and the opened file is checked, not the name.
+        pub(super) fn read(&self, name: &OsStr) -> Result<Vec<u8>, FileError> {
+            let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+            let file = match fs::openat(&self.0, name, flags, Mode::empty()) {
+                Ok(file) => File::from(file),
+                Err(_) => {
+                    return Err(match kind(&self.0, name) {
+                        Err(Errno::NOENT) => FileError::Missing,
+                        Ok(FileType::RegularFile) | Err(_) => FileError::Io,
+                        Ok(_) => FileError::Unsafe,
+                    })
+                }
+            };
+            let meta = file.metadata().map_err(|_| FileError::Io)?;
+            if !meta.is_file() {
+                return Err(FileError::Unsafe);
+            }
+            if meta.len() > MAX_BYTES as u64 {
+                return Err(FileError::TooLarge);
+            }
+            let mut bytes = Vec::new();
+            file.take(MAX_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| FileError::Io)?;
+            if bytes.len() > MAX_BYTES {
+                return Err(FileError::TooLarge);
+            }
+            Ok(bytes)
+        }
+    }
+}
+
+/// The folder and the file name of a checked path.
+#[cfg(unix)]
+fn parts(path: &Path) -> Result<(&Path, &std::ffi::OsStr), FileError> {
+    path.parent().zip(path.file_name()).ok_or(FileError::Path)
+}
+
+/// Create a new owner-only file. An existing file is never replaced, a
+/// missing folder is never created, and a link anywhere in the path is
+/// refused before anything is created.
+#[cfg(unix)]
 pub fn write_file(path: &Path, bytes: &[u8]) -> Result<(), FileError> {
-    match private_file_exists(path) {
-        Ok(false) => {}
-        Ok(true) => return Err(FileError::Exists),
-        Err(error) => return Err(refused(&error)),
-    }
-    // A chosen folder is used as it is. Vardis does not create it.
-    let folder = path.parent().ok_or(FileError::Path)?;
-    if !fs::symlink_metadata(folder).is_ok_and(|meta| meta.is_dir()) {
-        return Err(FileError::NoFolder);
-    }
-    let mut file = match create_private_file(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            return Err(FileError::Exists)
-        }
-        Err(_) => return Err(FileError::Io),
-    };
-    if file
-        .write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .is_err()
-    {
-        drop(file);
-        // The file was created by this call, so removing it loses nothing.
-        if fs::remove_file(path).is_err() {
-            tracing::warn!("[DB] could not remove an incomplete portable archive");
-        }
-        return Err(FileError::Io);
-    }
+    use std::io::Write;
+    let (folder, name) = parts(path)?;
+    pinned::Folder::pin(folder)?.create(name, |file| file.write_all(bytes))?;
     tracing::info!(bytes = bytes.len(), "[DB] portable archive written");
     Ok(())
 }
 
+/// Read a whole archive file once. Every later step works on these bytes, so
+/// the file cannot change between the preview and the restore.
 #[cfg(unix)]
-fn open_without_following(path: &Path) -> std::io::Result<File> {
-    use rustix::fs::OFlags;
-    use std::os::unix::fs::OpenOptionsExt;
-    // A link swapped in after the check fails to open. A pipe cannot hang the read.
-    let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK;
-    File::options()
-        .read(true)
-        .custom_flags(flags.bits() as i32)
-        .open(path)
+pub fn read_file(path: &Path) -> Result<Vec<u8>, FileError> {
+    let (folder, name) = parts(path)?;
+    let bytes = pinned::Folder::pin(folder)?.read(name)?;
+    tracing::debug!(bytes = bytes.len(), "[DB] portable archive file read");
+    Ok(bytes)
+}
+
+/// Without a way to hold a folder open, no archive file is used at all.
+#[cfg(not(unix))]
+pub fn write_file(_: &Path, _: &[u8]) -> Result<(), FileError> {
+    Err(FileError::Io)
 }
 
 #[cfg(not(unix))]
-fn open_without_following(path: &Path) -> std::io::Result<File> {
-    File::open(path)
-}
-
-/// Read a whole archive file once. Every later step works on these bytes, so
-/// the file cannot change between the preview and the restore.
-pub fn read_file(path: &Path) -> Result<Vec<u8>, FileError> {
-    match private_file_exists(path) {
-        Ok(true) => {}
-        Ok(false) => return Err(FileError::Missing),
-        Err(error) => return Err(refused(&error)),
-    }
-    let file = open_without_following(path).map_err(|_| FileError::Unsafe)?;
-    let meta = file.metadata().map_err(|_| FileError::Io)?;
-    if !meta.is_file() {
-        return Err(FileError::Unsafe);
-    }
-    if meta.len() > MAX_BYTES as u64 {
-        return Err(FileError::TooLarge);
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| FileError::Io)?;
-    if bytes.len() > MAX_BYTES {
-        return Err(FileError::TooLarge);
-    }
-    tracing::debug!(bytes = bytes.len(), "[DB] portable archive file read");
-    Ok(bytes)
+pub fn read_file(_: &Path) -> Result<Vec<u8>, FileError> {
+    Err(FileError::Io)
 }
 
 // ---------------------------------------------------------------------------
@@ -482,6 +677,37 @@ pub struct Inventory {
     pub goals: Vec<(i64, Goal)>,
     /// Stored rows that could not be read back as a valid item.
     pub left_out: usize,
+    /// Pilots asked for whose items are not listed, because they are not
+    /// signed in here or their sign-in was revoked.
+    pub withheld: usize,
+}
+
+/// Where a pilot's sign-in stands on this installation. Read from storage
+/// each time, never from what a view remembered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    Good,
+    /// No pilot row with a sign-in behind it.
+    Unlinked,
+    /// The game refused this pilot's sign-in for some source (#681). Stored
+    /// scopes say nothing once that has happened.
+    Revoked,
+}
+
+fn standing(conn: &Connection, pilot: i64) -> AppResult<Standing> {
+    let (linked, revoked): (bool, bool) = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM characters JOIN token_meta USING (character_id)
+                        WHERE character_id = ?1 AND character_id > 0),
+                EXISTS (SELECT 1 FROM decision_coverage
+                        WHERE character_id = ?1 AND status = 'revoked')",
+        [pilot],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok(match (linked, revoked) {
+        (false, _) => Standing::Unlinked,
+        (true, true) => Standing::Revoked,
+        (true, false) => Standing::Good,
+    })
 }
 
 /// Positions in an [`Inventory`] the pilot ticked.
@@ -545,13 +771,24 @@ fn stored_goals(conn: &Connection, owner: i64) -> AppResult<Vec<StoredGoal>> {
         .collect())
 }
 
-/// List what `pilots` own, in the order each list shows it.
+/// List what `pilots` own, in the order each list shows it. A pilot who is
+/// not signed in here, or whose sign-in was revoked, contributes nothing: not
+/// as an owner and not as a member of someone else's goal.
 pub fn inventory(conn: &Connection, pilots: &[i64]) -> AppResult<Inventory> {
     // One read snapshot. Dropping it writes nothing.
     let snapshot = conn.unchecked_transaction()?;
-    let known: BTreeSet<i64> = pilots.iter().copied().collect();
     let mut found = Inventory::default();
+    let mut known = BTreeSet::new();
     for &pilot in pilots {
+        match standing(&snapshot, pilot)? {
+            Standing::Good => known.insert(pilot),
+            Standing::Unlinked | Standing::Revoked => {
+                found.withheld += 1;
+                false
+            }
+        };
+    }
+    for &pilot in pilots.iter().filter(|pilot| known.contains(pilot)) {
         for plan in repositories::list_skill_plans(&snapshot, pilot)? {
             let plan = plan.portable();
             if plan.valid() {
@@ -567,8 +804,12 @@ pub fn inventory(conn: &Connection, pilots: &[i64]) -> AppResult<Inventory> {
             }
         }
         for goal in stored_goals(&snapshot, pilot)? {
-            match goal.filter(|(members, _)| members.is_subset(&known)) {
-                Some((_, goal)) => found.goals.push((pilot, goal)),
+            match goal {
+                // A goal that involves a withheld pilot is withheld with them.
+                Some((members, goal)) if members.is_subset(&known) => {
+                    found.goals.push((pilot, goal));
+                }
+                Some(_) => {}
                 None => found.left_out += 1,
             }
         }
@@ -578,6 +819,7 @@ pub fn inventory(conn: &Connection, pilots: &[i64]) -> AppResult<Inventory> {
         variants = found.variants.len(),
         goals = found.goals.len(),
         left_out = found.left_out,
+        withheld = found.withheld,
         "[DB] portable archive inventory read"
     );
     Ok(found)
@@ -659,13 +901,19 @@ pub enum Target {
     Pilot(i64),
 }
 
-/// The destination's own game data. An item naming a type it does not know
-/// is held back, never stored half understood.
-pub trait Catalogue {
+/// What the destination knows that its storage does not hold: its game data,
+/// and what the game has refused its pilots during this run.
+pub trait Destination {
+    /// An item naming a type this game data does not know is held back,
+    /// never stored half understood.
     fn skill(&self, id: i64) -> bool;
     fn item(&self, id: i64) -> bool;
     /// Whether a rolled attribute exists on the module in this game data.
     fn roll_attribute(&self, module: i64, attribute: i64) -> bool;
+    /// The game refused this pilot's skill queue during this run. An
+    /// ordinary session goal cannot be saved for such a pilot, whatever
+    /// scopes are still stored, so a restored one is refused the same way.
+    fn queue_refused(&self, pilot: i64) -> bool;
 }
 
 /// What a restore does with one archive item.
@@ -689,12 +937,34 @@ impl Fate {
     }
 }
 
-/// One fate per archive item, in archive order.
+/// One fate per archive item, in archive order, for one archive and one set
+/// of pilot choices. Only [`preview`] makes one that a restore accepts.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Preview {
     pub plans: Vec<Fate>,
     pub variants: Vec<Fate>,
     pub goals: Vec<Fate>,
+    /// Ties the fates to the exact contents and the exact pilot choices they
+    /// were worked out for. Equal fates for other contents or other choices
+    /// make a different preview.
+    seal: String,
+}
+
+fn seal(content: &Content, mapping: &[Target]) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"vardis-restore-confirmation-1\n");
+    hash.update(checksum(content).unwrap_or_default());
+    for target in mapping {
+        hash.update(match target {
+            Target::Unset => "\nunset".to_string(),
+            Target::Skip => "\nskip".to_string(),
+            Target::Pilot(pilot) => format!("\npilot {pilot}"),
+        });
+    }
+    hash.finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 impl Preview {
@@ -715,9 +985,14 @@ pub enum Refusal {
     Shared,
     /// The chosen pilot is not signed in on this installation.
     Unlinked(usize),
+    /// The chosen pilot's sign-in was revoked. Nothing is restored to them.
+    Revoked(usize),
     /// The chosen pilot's sign-in does not allow session goals.
     Unauthorized(usize),
-    /// Storage no longer matches the preview the pilot confirmed.
+    /// The contents break a bound of the format.
+    Invalid,
+    /// The contents, the pilot choices or storage no longer match the
+    /// preview the pilot confirmed.
     Changed,
     Storage(AppError),
 }
@@ -754,10 +1029,20 @@ fn pilot_of(mapping: &[Target], position: usize) -> Option<i64> {
     }
 }
 
-/// Read-only. Every mapped pilot must be a signed-in pilot of this
-/// installation, and a pilot taking part in a session goal must hold the
-/// permissions a saved goal needs.
-fn authorize(conn: &Connection, content: &Content, mapping: &[Target]) -> Result<(), Refusal> {
+/// Read-only. The contents must be within the format's bounds. Every
+/// mapped pilot must be signed in here with a sign-in that was not revoked,
+/// whatever they receive. A pilot taking part in a session goal must also
+/// hold the permissions a saved goal needs and must not have had their skill
+/// queue refused.
+fn authorize(
+    conn: &Connection,
+    content: &Content,
+    mapping: &[Target],
+    destination: &dyn Destination,
+) -> Result<(), Refusal> {
+    if !content.valid() {
+        return Err(Refusal::Invalid);
+    }
     if mapping.len() != content.pilots.len() || mapping.contains(&Target::Unset) {
         return Err(Refusal::Unmapped);
     }
@@ -769,14 +1054,10 @@ fn authorize(conn: &Connection, content: &Content, mapping: &[Target]) -> Result
         if !chosen.insert(pilot) {
             return Err(Refusal::Shared);
         }
-        let linked: bool = conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM characters JOIN token_meta USING (character_id)
-             WHERE character_id = ?1 AND character_id > 0)",
-            [pilot],
-            |row| row.get(0),
-        )?;
-        if !linked {
-            return Err(Refusal::Unlinked(position));
+        match standing(conn, pilot)? {
+            Standing::Good => {}
+            Standing::Unlinked => return Err(Refusal::Unlinked(position)),
+            Standing::Revoked => return Err(Refusal::Revoked(position)),
         }
     }
     for goal in &content.session_goals {
@@ -788,7 +1069,7 @@ fn authorize(conn: &Connection, content: &Content, mapping: &[Target]) -> Result
         }
         for &position in goal.pilots.keys() {
             let allowed = match pilot_of(mapping, position) {
-                Some(pilot) => session::allowed(conn, pilot)?,
+                Some(pilot) => session::allowed(conn, pilot)? && !destination.queue_refused(pilot),
                 None => false,
             };
             if !allowed {
@@ -860,7 +1141,7 @@ fn settle_all(
     conn: &Connection,
     content: &Content,
     mapping: &[Target],
-    catalogue: &dyn Catalogue,
+    destination: &dyn Destination,
 ) -> AppResult<(Preview, Vec<Step>)> {
     let mut steps = Vec::new();
 
@@ -873,7 +1154,7 @@ fn settle_all(
         if !item
             .entries
             .iter()
-            .all(|entry| catalogue.skill(entry.skill))
+            .all(|entry| destination.skill(entry.skill))
         {
             plan_fates[index] = Fate::HeldBack;
             continue;
@@ -889,7 +1170,7 @@ fn settle_all(
             same_name(
                 stored.iter().map(|plan| (plan.name.as_str(), Some(plan))),
                 name,
-                |plan| plan.description == item.description && plan.entries == item.entries,
+                |plan| plan.entries == item.entries,
             )
         })?;
         if fate.adds() {
@@ -913,10 +1194,10 @@ fn settle_all(
             slot.roll.as_ref().is_none_or(|roll| {
                 roll.attributes
                     .keys()
-                    .all(|&attribute| catalogue.roll_attribute(slot.type_id, attribute))
+                    .all(|&attribute| destination.roll_attribute(slot.type_id, attribute))
             })
         });
-        if !rolls_fit || !item.types().all(|id| catalogue.item(id)) {
+        if !rolls_fit || !item.types().all(|id| destination.item(id)) {
             variant_fates[index] = Fate::HeldBack;
             continue;
         }
@@ -954,7 +1235,7 @@ fn settle_all(
         let Some((owner, goal)) = item.to_goal(|position| pilot_of(mapping, position)) else {
             continue;
         };
-        if !item.types().all(|id| catalogue.item(id)) {
+        if !item.types().all(|id| destination.item(id)) {
             goal_fates[index] = Fate::HeldBack;
             continue;
         }
@@ -979,8 +1260,20 @@ fn settle_all(
         plans: plan_fates,
         variants: variant_fates,
         goals: goal_fates,
+        seal: seal(content, mapping),
     };
     Ok((preview, steps))
+}
+
+/// Every check a restore depends on, against storage as `conn` sees it now.
+fn checked(
+    conn: &Connection,
+    content: &Content,
+    mapping: &[Target],
+    destination: &dyn Destination,
+) -> Result<(Preview, Vec<Step>), Refusal> {
+    authorize(conn, content, mapping, destination)?;
+    Ok(settle_all(conn, content, mapping, destination)?)
 }
 
 /// Say what a restore would do. Reads only.
@@ -988,38 +1281,47 @@ pub fn preview(
     conn: &Connection,
     content: &Content,
     mapping: &[Target],
-    catalogue: &dyn Catalogue,
+    destination: &dyn Destination,
 ) -> Result<Preview, Refusal> {
     // One read snapshot. Dropping it writes nothing.
     let snapshot = conn.unchecked_transaction()?;
-    authorize(&snapshot, content, mapping)?;
-    let (preview, _) = settle_all(&snapshot, content, mapping, catalogue)?;
+    let (preview, _) = checked(&snapshot, content, mapping, destination)?;
     tracing::debug!(adding = preview.adding(), "[DB] portable restore previewed");
     Ok(preview)
 }
 
 /// Restore exactly what `confirmed` showed, or nothing.
 ///
-/// The mapping is checked before the write lock is taken. Everything after
-/// that happens in one `BEGIN IMMEDIATE` transaction: the mapping is checked
-/// again, the preview is worked out again and must equal `confirmed`, and
-/// only then are rows inserted. Existing rows are never updated or deleted.
-/// Any error drops the transaction, which rolls every insert back.
+/// `confirmed` belongs to one archive and one set of pilot choices. Before
+/// the write lock is asked for, the contents are checked, every chosen pilot
+/// is checked, and the preview is worked out again from the contents, the
+/// choices and storage: it must equal `confirmed`. All of that is then done a
+/// second time inside one `BEGIN IMMEDIATE` transaction, and only then are
+/// rows inserted. Existing rows are never updated or deleted. Any error drops
+/// the transaction, which rolls every insert back.
 pub fn restore(
     conn: &Connection,
     content: &Content,
     mapping: &[Target],
-    catalogue: &dyn Catalogue,
+    destination: &dyn Destination,
     confirmed: &Preview,
     now: DateTime<Utc>,
 ) -> Result<Receipt, Refusal> {
-    authorize(conn, content, mapping)?;
+    let stale = || {
+        tracing::debug!("[DB] portable restore refused: not what the preview showed");
+        Refusal::Changed
+    };
+    {
+        let snapshot = conn.unchecked_transaction()?;
+        let (current, _) = checked(&snapshot, content, mapping, destination)?;
+        if current != *confirmed {
+            return Err(stale());
+        }
+    }
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    authorize(&tx, content, mapping)?;
-    let (current, steps) = settle_all(&tx, content, mapping, catalogue)?;
+    let (current, steps) = checked(&tx, content, mapping, destination)?;
     if current != *confirmed {
-        tracing::debug!("[DB] portable restore refused: storage changed since preview");
-        return Err(Refusal::Changed);
+        return Err(stale());
     }
     let stamp = now.to_rfc3339();
     let mut receipt = Receipt::default();
@@ -1030,7 +1332,8 @@ pub fn restore(
                     &tx,
                     pilot,
                     &plan.name,
-                    &plan.description,
+                    // A plan description never travels (see the module text).
+                    "",
                     &plan.entries(),
                     &stamp,
                 )?;
@@ -1055,7 +1358,8 @@ pub fn restore(
                     goal,
                 };
                 let payload = serde_json::to_string(&checkpoint).map_err(AppError::from)?;
-                session::insert_in(&tx, owner, &members, &payload)?;
+                let refused = |pilot| destination.queue_refused(pilot);
+                session::insert_in(&tx, owner, &members, &payload, &refused)?;
                 receipt.goals += 1;
             }
         }
@@ -1068,4 +1372,163 @@ pub fn restore(
         "[DB] portable archive restored"
     );
     Ok(receipt)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::pinned::Folder;
+    use super::{read_file, write_file, FileError};
+    use std::ffi::OsStr;
+    use std::fs;
+    use std::io::{Error, Write};
+    use std::os::unix::fs::symlink;
+
+    fn name(text: &str) -> &OsStr {
+        OsStr::new(text)
+    }
+
+    /// A folder is walked to once. Changing what its path leads to after
+    /// that moves nothing: the file is created in, and read from, the folder
+    /// that was walked to.
+    #[test]
+    fn portable_plan_restore_files_stay_in_the_folder_first_reached_when_its_path_is_swapped() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (chosen, moved, elsewhere) = (
+            root.join("chosen"),
+            root.join("moved"),
+            root.join("elsewhere"),
+        );
+        fs::create_dir(&chosen).unwrap();
+        fs::create_dir(&elsewhere).unwrap();
+        fs::write(elsewhere.join("plans.json"), b"theirs").unwrap();
+        let folder = Folder::pin(&chosen).unwrap();
+
+        // The path becomes a link to another folder.
+        fs::rename(&chosen, &moved).unwrap();
+        symlink(&elsewhere, &chosen).unwrap();
+        folder
+            .create(name("new.json"), |file| file.write_all(b"mine"))
+            .unwrap();
+        assert_eq!(fs::read(moved.join("new.json")).unwrap(), b"mine");
+        assert!(!elsewhere.join("new.json").exists());
+        fs::write(moved.join("plans.json"), b"ours").unwrap();
+        assert_eq!(folder.read(name("plans.json")).unwrap(), b"ours");
+        // Walking the same path again meets the link and stops.
+        assert_eq!(
+            write_file(&chosen.join("again.json"), b"x"),
+            Err(FileError::Unsafe)
+        );
+        assert_eq!(
+            read_file(&chosen.join("plans.json")),
+            Err(FileError::Unsafe)
+        );
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 1);
+
+        // The path becomes a different real folder.
+        fs::remove_file(&chosen).unwrap();
+        fs::create_dir(&chosen).unwrap();
+        folder
+            .create(name("third.json"), |file| file.write_all(b"mine"))
+            .unwrap();
+        assert!(moved.join("third.json").exists());
+        assert_eq!(fs::read_dir(&chosen).unwrap().count(), 0);
+
+        // A link higher up the path is refused as well as one at its end.
+        fs::create_dir(moved.join("inner")).unwrap();
+        symlink(&moved, root.join("alias")).unwrap();
+        let through = root.join("alias").join("inner");
+        assert!(matches!(Folder::pin(&through), Err(FileError::Unsafe)));
+        assert_eq!(
+            write_file(&through.join("plans.json"), b"x"),
+            Err(FileError::Unsafe)
+        );
+        assert_eq!(fs::read_dir(moved.join("inner")).unwrap().count(), 0);
+        assert!(matches!(
+            Folder::pin(&root.join("absent").join("inner")),
+            Err(FileError::NoFolder)
+        ));
+        assert!(matches!(
+            Folder::pin(std::path::Path::new("relative")),
+            Err(FileError::Path)
+        ));
+    }
+
+    /// A write that fails removes the incomplete file, and only that file.
+    /// Whatever else has taken the name in the meantime is left alone.
+    #[test]
+    fn portable_plan_restore_failed_write_removes_only_the_file_it_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let folder = Folder::pin(&root).unwrap();
+        let full = || Err(Error::other("disk full"));
+
+        // Nothing else happened: the half-written file is removed.
+        let result = folder.create(name("a.json"), |file| {
+            file.write_all(b"half")?;
+            assert!(root.join("a.json").exists());
+            full()
+        });
+        assert_eq!(result, Err(FileError::Io));
+        assert!(!root.join("a.json").exists());
+
+        // The name was taken by a new file before the write failed.
+        let result = folder.create(name("b.json"), |file| {
+            file.write_all(b"half")?;
+            fs::remove_file(root.join("b.json"))?;
+            fs::write(root.join("b.json"), b"someone else's")?;
+            full()
+        });
+        assert_eq!(result, Err(FileError::Io));
+        assert_eq!(fs::read(root.join("b.json")).unwrap(), b"someone else's");
+
+        // Another file was moved over the name.
+        let result = folder.create(name("c.json"), |file| {
+            file.write_all(b"half")?;
+            fs::write(root.join("staged"), b"moved in")?;
+            fs::rename(root.join("staged"), root.join("c.json"))?;
+            full()
+        });
+        assert_eq!(result, Err(FileError::Io));
+        assert_eq!(fs::read(root.join("c.json")).unwrap(), b"moved in");
+
+        // The name became a link to a file somewhere else. Neither the link
+        // nor what it points to is removed.
+        fs::write(root.join("kept"), b"kept").unwrap();
+        let result = folder.create(name("d.json"), |file| {
+            file.write_all(b"half")?;
+            fs::remove_file(root.join("d.json"))?;
+            symlink(root.join("kept"), root.join("d.json"))?;
+            full()
+        });
+        assert_eq!(result, Err(FileError::Io));
+        assert!(fs::symlink_metadata(root.join("d.json"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(root.join("kept")).unwrap(), b"kept");
+
+        // The name is simply gone: there is nothing to remove.
+        let result = folder.create(name("e.json"), |_| {
+            fs::remove_file(root.join("e.json"))?;
+            full()
+        });
+        assert_eq!(result, Err(FileError::Io));
+
+        let mut left: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["b.json", "c.json", "d.json", "kept"]);
+
+        // A write that succeeds leaves a complete owner-only file.
+        use std::os::unix::fs::PermissionsExt;
+        folder
+            .create(name("f.json"), |file| file.write_all(b"whole"))
+            .unwrap();
+        assert_eq!(fs::read(root.join("f.json")).unwrap(), b"whole");
+        let mode = fs::metadata(root.join("f.json")).unwrap().permissions();
+        assert_eq!(mode.mode() & 0o777, 0o600);
+    }
 }

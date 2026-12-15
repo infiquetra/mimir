@@ -4,20 +4,26 @@
 //! same frame. There is no worker, so no export or restore can be in flight
 //! while demo mode is switched. Demo mode runs against two stores held in
 //! memory and never reads or writes a file.
+//!
+//! Storage is held only while it is read or written. A file is read, written
+//! and synced with storage released. What a list or an opened archive shows
+//! belongs to the pilots and sign-ins it was read under: when those change it
+//! is dropped, and an export reads storage again before it writes anything.
 
 use crate::fitting::variants::Portable as PortableVariant;
 use crate::fitting::DogmaCatalogue;
 use crate::names::{sde::Sde, FittingTypes};
 use crate::skills::plans::{PortablePlan, SkillPlanEntry};
 use crate::storage::portable_archive::{
-    self as archive, alias, Catalogue, Content, Fate, Inventory, PortableGoal, Preview, Receipt,
-    Refusal, Selection, Target,
+    self as archive, alias, Content, Destination, Fate, Files, Inventory, PortableGoal, Preview,
+    Receipt, Refusal, Rejection, Selection, Target,
 };
 use crate::storage::repositories::{self, CharacterRow, TokenMetaRow};
 use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Mutex;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -66,7 +72,9 @@ fn bad(text: impl Into<String>) -> Option<Notice> {
 /// game type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
+    /// The item's name as typed. It travels exactly as shown.
     pub title: String,
+    /// What the item holds, including any other text that travels with it.
     pub detail: String,
     /// Local pilot names on export. Archive positions on restore.
     pub pilots: String,
@@ -161,6 +169,11 @@ pub struct Demo {
     pub file: Option<Vec<u8>>,
 }
 
+/// Each pilot in the roster, and whether the game has refused them access to
+/// something. A list or an opened archive is only good for the roster and
+/// sign-ins it was read under.
+pub type Access = Vec<(i64, bool)>;
+
 #[derive(Debug, Default)]
 pub struct Porter {
     pub action: Option<Action>,
@@ -172,6 +185,7 @@ pub struct Porter {
     pub opened: Option<Opened>,
     pub restore_notice: Option<Notice>,
     pub demo: Option<Demo>,
+    access: Option<Access>,
 }
 
 /// The destination's game data and pilots for one run.
@@ -183,9 +197,13 @@ pub struct Env<'a> {
     pub now: DateTime<Utc>,
     /// Expands a leading `~/` in a typed path. Unused in demo mode.
     pub home: Option<&'a Path>,
+    /// Pilots whose skill queue the game refused during this run.
+    pub queue_refused: &'a BTreeSet<i64>,
+    /// Where archive files are read and written. Unused in demo mode.
+    pub files: &'a dyn Files,
 }
 
-impl Catalogue for Env<'_> {
+impl Destination for Env<'_> {
     fn skill(&self, id: i64) -> bool {
         self.sde.contains(id)
     }
@@ -205,6 +223,10 @@ impl Catalogue for Env<'_> {
                 .is_some_and(|row| row.category_id == 7)
                 && dogma.attribute(module, attribute).is_some()
         })
+    }
+
+    fn queue_refused(&self, pilot: i64) -> bool {
+        self.queue_refused.contains(&pilot)
     }
 }
 
@@ -240,6 +262,9 @@ impl Env<'_> {
         }
     }
 
+    /// A variant carries two more pieces of text besides its name: the name
+    /// of the fit it was made from and the game data release. Both are shown
+    /// in full, so nothing typed leaves or arrives unseen.
     fn variant_row(&self, variant: &PortableVariant, pilots: String) -> Row {
         let rolled = variant
             .slots
@@ -253,6 +278,12 @@ impl Env<'_> {
         );
         if rolled > 0 {
             detail.push_str(&format!(" · {rolled} rolled"));
+        }
+        if !variant.fit_name.is_empty() {
+            detail.push_str(&format!(" · from fit {}", variant.fit_name));
+        }
+        if !variant.revision.is_empty() {
+            detail.push_str(&format!(" · game data {}", variant.revision));
         }
         Row {
             title: variant.name.clone(),
@@ -288,14 +319,10 @@ impl Env<'_> {
             goals: inventory
                 .goals
                 .iter()
-                .map(|(_, goal)| {
-                    let members: Vec<String> = goal.pilots.keys().map(|&id| name(id)).collect();
-                    self.goal_row(
-                        goal.hull,
-                        goal.parts.len(),
-                        goal.station,
-                        members.join(", "),
-                    )
+                .map(|(owner, goal)| {
+                    let members = goal.pilots.keys().map(|&id| name(id)).collect();
+                    let pilots = goal_pilots(name(*owner), members);
+                    self.goal_row(goal.hull, goal.parts.len(), goal.station, pilots)
                 })
                 .collect(),
         }
@@ -317,17 +344,23 @@ impl Env<'_> {
                 .session_goals
                 .iter()
                 .map(|goal: &PortableGoal| {
-                    let members: Vec<String> = goal.pilots.keys().map(|&p| alias(p)).collect();
-                    self.goal_row(
-                        goal.hull,
-                        goal.parts.len(),
-                        goal.station,
-                        members.join(", "),
-                    )
+                    let members = goal.pilots.keys().map(|&p| alias(p)).collect();
+                    let pilots = goal_pilots(alias(goal.owner), members);
+                    self.goal_row(goal.hull, goal.parts.len(), goal.station, pilots)
                 })
                 .collect(),
         }
     }
+}
+
+/// Who a session goal involves. The pilot who saved it owns it and need not
+/// be one of the pilots it compares, so the owner is named apart from them
+/// unless the goal is the owner's alone.
+pub(crate) fn goal_pilots(owner: String, members: Vec<String>) -> String {
+    if members == [owner.clone()] {
+        return owner;
+    }
+    format!("Owner {owner} · pilots {}", members.join(", "))
 }
 
 /// The words shown beside one item once a restore has been previewed.
@@ -372,7 +405,7 @@ impl Demo {
         let (first, second) = (pilots.first()?, pilots.get(1));
         let open = || -> Option<Connection> {
             let conn = crate::storage::db::open_in_memory().ok()?;
-            for pilot in pilots.iter().take(2) {
+            for pilot in pilots {
                 repositories::upsert_character(&conn, pilot).ok()?;
                 let meta = TokenMetaRow {
                     character_id: pilot.character_id,
@@ -500,7 +533,61 @@ enum Medium<'a> {
     Memory(&'a mut Option<Vec<u8>>),
 }
 
+/// Storage for one run. Live storage is shared with the rest of the app, so
+/// it is held only for the length of one read or one transaction.
+#[derive(Clone, Copy)]
+enum Store<'a> {
+    Live(&'a Mutex<Connection>),
+    Memory(&'a Connection),
+}
+
+impl Store<'_> {
+    /// `None` when live storage cannot be reached.
+    fn with<R>(&self, work: impl FnOnce(&Connection) -> R) -> Option<R> {
+        match self {
+            Self::Memory(conn) => Some(work(conn)),
+            Self::Live(shared) => shared.lock().ok().map(|conn| work(&conn)),
+        }
+    }
+}
+
+const UNAVAILABLE: &str = "Vardis storage is not available. Nothing was changed.";
+
 impl Porter {
+    /// Whether anything read from storage or from a file is being shown.
+    pub fn holding(&self) -> bool {
+        self.listing.is_some() || self.opened.is_some()
+    }
+
+    /// Drop everything read from storage or from a file, and anything asked
+    /// for but not yet run. Called when a pilot is removed.
+    pub fn forget(&mut self) {
+        let held = self.holding();
+        self.action = None;
+        self.listing = None;
+        self.opened = None;
+        self.export_notice = None;
+        self.restore_notice = None;
+        if held {
+            tracing::debug!("[UI] portable archive list and opened archive dropped");
+            let notice = bad("Your pilots or their sign-ins changed. Start again.");
+            match self.tab {
+                Tab::Export => self.export_notice = notice,
+                Tab::Restore => self.restore_notice = notice,
+            }
+        }
+    }
+
+    /// Record the roster and its sign-ins as they are this frame. Whatever
+    /// is being shown was read under the last ones recorded. If they differ
+    /// it is dropped, together with any request made against it.
+    pub fn observe(&mut self, access: Access) {
+        if self.holding() && self.access.as_ref() != Some(&access) {
+            self.forget();
+        }
+        self.access = Some(access);
+    }
+
     /// Demo mode. Both stores and the archive itself stay in memory.
     pub fn drain_demo(&mut self, env: &Env<'_>) {
         if self.demo.is_none() {
@@ -509,6 +596,7 @@ impl Porter {
                 tab: self.tab,
                 action: self.action.take(),
                 demo: Demo::new(env.pilots),
+                access: self.access.take(),
                 ..Default::default()
             };
         }
@@ -521,8 +609,8 @@ impl Porter {
         };
         self.step(
             action,
-            &demo.here,
-            &demo.fresh,
+            Store::Memory(&demo.here),
+            Store::Memory(&demo.fresh),
             env,
             Medium::Memory(&mut demo.file),
         );
@@ -530,8 +618,9 @@ impl Porter {
     }
 
     /// Live mode. Returns what a restore added so the shell can reload the
-    /// lists that show it.
-    pub fn drain_live(&mut self, conn: &Connection, env: &Env<'_>) -> Option<Receipt> {
+    /// lists that show it. `storage` is locked only inside each step that
+    /// reads or writes it, never across a file read, write or sync.
+    pub fn drain_live(&mut self, storage: &Mutex<Connection>, env: &Env<'_>) -> Option<Receipt> {
         if self.demo.is_some() {
             // Demo stores and anything read from them never meet live storage.
             *self = Self {
@@ -541,7 +630,8 @@ impl Porter {
             return None;
         }
         let action = self.action.take()?;
-        self.step(action, conn, conn, env, Medium::Disk)
+        let storage = Store::Live(storage);
+        self.step(action, storage, storage, env, Medium::Disk)
     }
 
     /// Live storage could not be reached. Drop the request and say so.
@@ -549,24 +639,27 @@ impl Porter {
         if self.action.take().is_none() {
             return;
         }
-        let notice = bad("Vardis storage is not available. Nothing was changed.");
+        self.say_unavailable();
+    }
+
+    fn say_unavailable(&mut self) {
         match self.tab {
-            Tab::Export => self.export_notice = notice,
-            Tab::Restore => self.restore_notice = notice,
+            Tab::Export => self.export_notice = bad(UNAVAILABLE),
+            Tab::Restore => self.restore_notice = bad(UNAVAILABLE),
         }
     }
 
     fn step(
         &mut self,
         action: Action,
-        source: &Connection,
-        destination: &Connection,
+        source: Store<'_>,
+        destination: Store<'_>,
         env: &Env<'_>,
         medium: Medium<'_>,
     ) -> Option<Receipt> {
         match action {
             Action::List => self.list(source, env),
-            Action::Write => self.write(env, medium),
+            Action::Write => self.write(source, env, medium),
             Action::Open => self.open(env, medium),
             Action::Preview => self.preview(destination, env),
             Action::Restore => return self.restore(destination, env),
@@ -578,47 +671,104 @@ impl Porter {
         None
     }
 
-    fn list(&mut self, conn: &Connection, env: &Env<'_>) {
-        self.export_notice = None;
+    /// Read what the roster's pilots have saved. `None` means the read
+    /// failed and the reason is already on screen.
+    fn inventory(&mut self, source: Store<'_>, env: &Env<'_>) -> Option<Inventory> {
         let pilots: Vec<i64> = env.pilots.iter().map(|p| p.character_id).collect();
-        match archive::inventory(conn, &pilots) {
-            Ok(inventory) => {
-                let rows = env.export_rows(&inventory);
-                if inventory.left_out > 0 {
-                    self.export_notice = bad(format!(
-                        "{} could not be read and cannot be exported.",
-                        counted(inventory.left_out, "saved item")
-                    ));
-                }
-                self.listing = Some(Listing {
-                    inventory,
-                    rows,
-                    selection: Selection::default(),
-                });
-            }
-            Err(error) => {
+        match source.with(|conn| archive::inventory(conn, &pilots)) {
+            Some(Ok(inventory)) => Some(inventory),
+            Some(Err(error)) => {
                 tracing::warn!("[DB] portable archive inventory failed: {error}");
                 self.listing = None;
                 self.export_notice = bad("Your saved items could not be read.");
+                None
+            }
+            None => {
+                self.listing = None;
+                self.export_notice = bad(UNAVAILABLE);
+                None
             }
         }
     }
 
-    fn write(&mut self, env: &Env<'_>, medium: Medium<'_>) {
-        let Some(listing) = &self.listing else {
+    /// Show an inventory with nothing ticked.
+    fn show(&mut self, inventory: Inventory, env: &Env<'_>) {
+        let mut problems = Vec::new();
+        if inventory.left_out > 0 {
+            problems.push(format!(
+                "{} could not be read and cannot be exported.",
+                counted(inventory.left_out, "saved item")
+            ));
+        }
+        if inventory.withheld > 0 {
+            problems.push(format!(
+                "{} must sign in again before their items can be exported.",
+                counted(inventory.withheld, "pilot")
+            ));
+        }
+        self.export_notice = (!problems.is_empty())
+            .then(|| bad(problems.join(" ")))
+            .flatten();
+        self.listing = Some(Listing {
+            rows: env.export_rows(&inventory),
+            inventory,
+            selection: Selection::default(),
+        });
+    }
+
+    fn list(&mut self, source: Store<'_>, env: &Env<'_>) {
+        self.export_notice = None;
+        if let Some(inventory) = self.inventory(source, env) {
+            self.show(inventory, env);
+        }
+    }
+
+    fn write(&mut self, source: Store<'_>, env: &Env<'_>, medium: Medium<'_>) {
+        let Some(selection) = self.listing.as_ref().map(|l| l.selection.clone()) else {
             return;
         };
-        // The bytes come from what the list showed, not from a second read.
-        let (content, _) = archive::compose(&listing.inventory, &listing.selection);
+        if selection.is_empty() {
+            self.export_notice = bad("Tick at least one item to export.");
+            return;
+        }
+        // The list on screen is only what storage held when it was read. A
+        // pilot may have been removed or lost access since, and an item may
+        // have been edited or deleted. Read again now, and write only if
+        // nothing differs from what the pilot ticked against.
+        let Some(current) = self.inventory(source, env) else {
+            return;
+        };
+        if self.listing.as_ref().map(|l| &l.inventory) != Some(&current) {
+            tracing::info!("[DB] portable archive write refused: storage changed since the list");
+            self.show(current, env);
+            self.export_notice = bad(
+                "Your saved items or pilots changed since this list was read. \
+                 Tick what you want again. Nothing was written.",
+            );
+            return;
+        }
+        let (content, _) = archive::compose(&current, &selection);
         let count = content.len();
+        if let Some(reason) = archive::limit_reason(&content) {
+            self.export_notice = bad(format!("{reason} Untick some items. Nothing was written."));
+            return;
+        }
         let bytes = match archive::encode(&content) {
             Ok(bytes) => bytes,
             Err(reason) => {
                 tracing::warn!(?reason, "[DB] portable archive could not be encoded");
-                self.export_notice = bad("Tick at least one item to export.");
+                self.export_notice = bad(match reason {
+                    Rejection::TooLarge => {
+                        "These items make a file larger than 4 MB. Untick some items. \
+                         Nothing was written."
+                    }
+                    _ => "These items could not be written as an archive. Nothing was written.",
+                });
                 return;
             }
         };
+        // Storage is not held from here on: writing and syncing a file can
+        // take as long as the disk likes.
         self.export_notice = match medium {
             Medium::Memory(file) => {
                 *file = Some(bytes);
@@ -629,7 +779,7 @@ impl Porter {
             }
             Medium::Disk => {
                 let written = archive::checked_path(&self.export_path, env.home)
-                    .and_then(|path| archive::write_file(&path, &bytes));
+                    .and_then(|path| env.files.write(&path, &bytes));
                 match written {
                     Ok(()) => good(format!(
                         "Archive written · {}. Only you can read the file.",
@@ -641,6 +791,7 @@ impl Porter {
         };
     }
 
+    /// Storage is not touched: an archive is read and checked on its own.
     fn open(&mut self, env: &Env<'_>, medium: Medium<'_>) {
         self.opened = None;
         let bytes = match medium {
@@ -648,7 +799,7 @@ impl Porter {
                 .clone()
                 .ok_or_else(|| "Write a demo archive on the Export tab first.".to_string()),
             Medium::Disk => archive::checked_path(&self.restore_path, env.home)
-                .and_then(|path| archive::read_file(&path))
+                .and_then(|path| env.files.read(&path))
                 .map_err(|error| error.to_string()),
         };
         self.open_bytes(bytes, env);
@@ -686,11 +837,17 @@ impl Porter {
             Refusal::Unlinked(position) => {
                 format!("{} is not signed in here.", chosen(*position))
             }
+            Refusal::Revoked(position) => format!(
+                "{}'s sign-in was revoked. Sign in again, choose another pilot or skip {}.",
+                chosen(*position),
+                alias(*position)
+            ),
             Refusal::Unauthorized(position) => format!(
                 "{}'s sign-in does not allow session goals. Choose another pilot or skip {}.",
                 chosen(*position),
                 alias(*position)
             ),
+            Refusal::Invalid => Rejection::Contents.to_string(),
             Refusal::Changed => {
                 "Your saved items changed since this preview. Check it again.".to_string()
             }
@@ -701,31 +858,37 @@ impl Porter {
         }
     }
 
-    fn preview(&mut self, conn: &Connection, env: &Env<'_>) {
+    fn preview(&mut self, destination: Store<'_>, env: &Env<'_>) {
         let Some(opened) = &mut self.opened else {
             return;
         };
         opened.preview = None;
         opened.problem = None;
-        match archive::preview(conn, &opened.content, &opened.mapping, env) {
-            Ok(preview) => opened.preview = Some(preview),
-            Err(refusal) => opened.problem = Some(Self::refusal(opened, env, &refusal)),
+        let result =
+            destination.with(|conn| archive::preview(conn, &opened.content, &opened.mapping, env));
+        match result {
+            Some(Ok(preview)) => opened.preview = Some(preview),
+            Some(Err(refusal)) => opened.problem = Some(Self::refusal(opened, env, &refusal)),
+            None => opened.problem = Some(UNAVAILABLE.to_string()),
         }
     }
 
-    fn restore(&mut self, conn: &Connection, env: &Env<'_>) -> Option<Receipt> {
+    fn restore(&mut self, destination: Store<'_>, env: &Env<'_>) -> Option<Receipt> {
         let opened = self.opened.as_mut()?;
         let confirmed = opened.preview.take()?;
-        let result = archive::restore(
-            conn,
-            &opened.content,
-            &opened.mapping,
-            env,
-            &confirmed,
-            env.now,
-        );
+        let (content, mapping) = (&opened.content, &opened.mapping);
+        // One hold on storage for the restore and, if it was refused as
+        // stale, for the preview that replaces the stale one.
+        let result = destination.with(|conn| {
+            let done = archive::restore(conn, content, mapping, env, &confirmed, env.now);
+            let again = match &done {
+                Err(Refusal::Changed) => archive::preview(conn, content, mapping, env).ok(),
+                _ => None,
+            };
+            (done, again)
+        });
         match result {
-            Ok(receipt) => {
+            Some((Ok(receipt), _)) => {
                 self.opened = None;
                 self.restore_notice = good(format!(
                     "Restored {}. Nothing you already had was changed.",
@@ -733,13 +896,14 @@ impl Porter {
                 ));
                 Some(receipt)
             }
-            Err(refusal) => {
+            Some((Err(refusal), again)) => {
                 opened.problem = Some(Self::refusal(opened, env, &refusal));
                 // Show what the same choices mean against storage as it is now.
-                if matches!(refusal, Refusal::Changed) {
-                    opened.preview =
-                        archive::preview(conn, &opened.content, &opened.mapping, env).ok();
-                }
+                opened.preview = again;
+                None
+            }
+            None => {
+                opened.problem = Some(UNAVAILABLE.to_string());
                 None
             }
         }

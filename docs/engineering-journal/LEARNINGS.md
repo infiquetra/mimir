@@ -111,6 +111,46 @@
 
 **Generalizable rule.** When one value is stored twice, find out which copy the rest of the app treats as the truth before validating either.
 
+### `O_NOFOLLOW` guards the last part of a path and nothing above it (#704)
+
+**Evidence.** Security review of PR #738, first finding. `pinned::Folder` in `src/storage/portable_archive.rs`, and `portable_plan_restore_files_stay_in_the_folder_first_reached_when_its_path_is_swapped`.
+
+**Mechanism.** The first version checked every folder of the path with `symlink_metadata`, then opened the file by its full path with `O_NOFOLLOW`. The check and the open each walk the path again from the root. Between them a folder above the file can be renamed away and a link put in its place, and `O_NOFOLLOW` does not object because the link is not the last part. The fix opens each folder in turn with `openat` and `O_DIRECTORY | O_NOFOLLOW`, keeps the last descriptor, and creates or opens the file by name inside it. The test renames the folder and puts a link where it was after the descriptor is taken: the file still lands in the renamed folder.
+
+**Generalizable rule.** A path checked and then used is walked twice. Hold the folder by descriptor and name the file inside it.
+
+### Removing a file you created is only safe if it is still the file you created (#704)
+
+**Evidence.** Same review finding. `Folder::create` and `portable_plan_restore_failed_write_removes_only_the_file_it_created`.
+
+**Mechanism.** After a failed write the first version called `remove_file(path)` with the comment "the file was created by this call". That was true of the file and not of the name: by then the name could lead to a file someone else put there. The fix records the device and file number from the descriptor it created, looks the name up again without following a link, and unlinks only when they match. The created file stays open across that comparison, because a file number can be reused once nothing holds the old file.
+
+**Generalizable rule.** Clean up by identity, not by name, and keep the thing open while you compare.
+
+### A confirmation that compares outcomes confirms any input with the same outcome (#704)
+
+**Evidence.** Security review of PR #738, sixth finding. `seal` in `src/storage/portable_archive.rs`, and `portable_plan_restore_confirmation_is_bound_to_contents_and_exact_pilot_choices`.
+
+**Mechanism.** A restore compared the preview it worked out under the write lock with the one the pilot confirmed. A preview held only what happens to each item. Sending pilot 1's items to the second local pilot and pilot 2's to the first gives the same outcomes as the other way round on an empty destination, so a preview confirmed for one passed for the other. The preview now carries a hash of the archive's checksum and of every pilot choice, and equality includes it.
+
+**Generalizable rule.** What a person confirmed is the inputs and the result together. Compare both.
+
+### A reader that keeps the last of two equal JSON names hides the first from every later check (#704)
+
+**Evidence.** Security review of PR #738. `Distinct` in `src/storage/portable_archive.rs` and the repeated-field cases in `portable_plan_restore_rejects_newer_damaged_and_altered_archives`.
+
+**Mechanism.** `decode` parsed into `serde_json::Value`, which keeps the last value when an object names a field twice, and then checked the version, the unknown fields and the checksum on that. A file with `"version": 2, "version": 1` passed as version 1, and its checksum matched, because the checksum was computed from the parsed form. Another reader could take the first value. A first pass now reads the bytes only to refuse a repeated name. It tells a repeat from broken JSON by the error's category: a repeat is the only data error that pass can raise.
+
+**Generalizable rule.** Validate the bytes for anything the parser quietly resolves before validating what the parser returns.
+
+### A thread-local log capture misses lines first reached on another thread (#704)
+
+**Evidence.** `portable_plan_restore_logs_carry_no_pilot_or_game_type_number` in `src/app/shell/portable_archive.rs` passed alone and failed with "missing log line: [DB] portable archive written" when the other tests ran beside it.
+
+**Mechanism.** `tracing` decides once per log line whether anyone listens and caches the answer for the whole process. While exactly one logger exists, it asks the default logger of the thread that reaches the line first. A different test's thread has none, so the cached answer is "nobody", and the capturing thread never sees the line. With two or more loggers alive it asks every one of them instead. The test holds a second, silent `Dispatch` for its whole length. A capture test that only asserts something is absent would pass for the wrong reason without this, so the test also asserts the lines it expects are present.
+
+**Generalizable rule.** A test that proves a log line is absent must first prove the capture sees lines at all, from the same paths, with other tests running.
+
 ## 2026-12-14
 
 ### A cascade purge needs a trigger to remove the parent it empties (#690)

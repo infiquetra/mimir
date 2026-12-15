@@ -210,12 +210,13 @@ mod portable {
     use mimir::fitting::variants::Variant;
     use mimir::skills::plans::SkillPlanEntry;
     use mimir::storage::portable_archive::{
-        self as archive, Catalogue, Content, Fate, FileError, Preview, Refusal, Rejection,
+        self as archive, Content, Destination, Fate, FileError, Preview, Refusal, Rejection,
         Selection, Target,
     };
     use mimir::storage::repositories::{self as repo, variants, CharacterRow, TokenMetaRow};
     use mimir::storage::{db, session};
     use rusqlite::{types::Value, Connection};
+    use std::cell::{Cell, RefCell};
     use std::collections::{BTreeMap, BTreeSet};
 
     const SCOPES: &str =
@@ -239,22 +240,61 @@ mod portable {
         chrono::DateTime::from_timestamp(1_797_250_000, 0).unwrap()
     }
 
-    /// Game data that knows everything except the listed numbers.
+    /// A destination whose game data knows everything except the listed
+    /// numbers, and whose pilots' skill queues the game has not refused
+    /// unless a test says so.
     #[derive(Default)]
     struct Known {
         missing: BTreeSet<i64>,
         missing_roll: Option<i64>,
+        /// Pilots whose skill queue the game refused.
+        refused: BTreeSet<i64>,
+        /// Answer "refused" from this many questions on, for any pilot: a
+        /// refusal that arrives while a restore is under way.
+        refuse_after: Option<usize>,
+        asked: Cell<usize>,
+        /// Runs once, the first time game data is asked about. A restore
+        /// asks only after the checks it makes before taking the write lock
+        /// have passed, so this is something happening between those checks
+        /// and the lock.
+        between: RefCell<Option<Box<dyn FnOnce()>>>,
     }
 
-    impl Catalogue for Known {
+    impl Known {
+        fn fire(&self) {
+            if let Some(event) = self.between.borrow_mut().take() {
+                event();
+            }
+        }
+
+        fn with_event(event: impl FnOnce() + 'static) -> Self {
+            Self {
+                between: RefCell::new(Some(Box::new(event))),
+                ..Default::default()
+            }
+        }
+
+        fn fired(&self) -> bool {
+            self.between.borrow().is_none()
+        }
+    }
+
+    impl Destination for Known {
         fn skill(&self, id: i64) -> bool {
+            self.fire();
             !self.missing.contains(&id)
         }
         fn item(&self, id: i64) -> bool {
+            self.fire();
             !self.missing.contains(&id)
         }
         fn roll_attribute(&self, _module: i64, attribute: i64) -> bool {
             self.missing_roll != Some(attribute)
+        }
+        fn queue_refused(&self, pilot: i64) -> bool {
+            let asked = self.asked.get();
+            self.asked.set(asked + 1);
+            self.refused.contains(&pilot) || self.refuse_after.is_some_and(|from| asked >= from)
         }
     }
 
@@ -277,6 +317,26 @@ mod portable {
             },
         )
         .unwrap();
+    }
+
+    /// Record what the game last said about one source of a pilot's data.
+    fn coverage(conn: &Connection, pilot: i64, source: &str, status: &str) {
+        conn.execute(
+            "INSERT INTO decision_coverage
+                 (character_id, source, region, type_id, status, requested_at, completed_at, pages)
+             VALUES (?1, ?2, 0, 0, ?3, 1, 1, 0)",
+            rusqlite::params![pilot, source, status],
+        )
+        .unwrap();
+    }
+
+    /// A destination in a file, so a second connection can reach it.
+    fn destination_file(dir: &tempfile::TempDir) -> (Connection, std::path::PathBuf) {
+        let path = dir.path().join("vardis.db");
+        let conn = db::open_db(&path).unwrap();
+        pilot(&conn, NEW_ARIA, "Aria on the laptop", SCOPES);
+        pilot(&conn, NEW_BRANN, "Brann on the laptop", SCOPES);
+        (conn, path)
     }
 
     fn store(pilots: [(i64, &str); 2]) -> Connection {
@@ -306,6 +366,14 @@ mod portable {
     /// A saved goal's pilots, payload and station claim.
     type GoalRow = (BTreeSet<i64>, Checkpoint, Option<(i64, i64)>);
     type Edit = Box<dyn Fn(&mut Content)>;
+
+    /// The same plans as they arrive: a description never travels.
+    fn undescribed(plans: Vec<PlanText>) -> Vec<PlanText> {
+        plans
+            .into_iter()
+            .map(|(name, _, entries)| (name, String::new(), entries))
+            .collect()
+    }
 
     /// Name, description and ordered targets, in the order the list shows.
     fn plans(conn: &Connection, owner: i64) -> Vec<PlanText> {
@@ -434,7 +502,7 @@ mod portable {
             &conn,
             ARIA,
             "Gunnery ladder",
-            "Small guns first",
+            "canary-plan-note small guns first",
             &[(GUNNERY, 5), (MECHANICS, 3)],
         );
         plan(
@@ -543,9 +611,11 @@ mod portable {
         assert!(preview.all().all(|fate| *fate == Fate::Add));
         assert_eq!(added, 5);
 
-        // Plan order, entry order and levels are the source's.
-        assert_eq!(plans(&to, NEW_ARIA), plans(&from, ARIA));
-        assert_eq!(plans(&to, NEW_BRANN), plans(&from, BRANN));
+        // Plan order, entry order and levels are the source's. The source's
+        // description of a plan is not: it stays where it was written.
+        assert_eq!(plans(&from, ARIA)[1].1, "canary-plan-note small guns first");
+        assert_eq!(plans(&to, NEW_ARIA), undescribed(plans(&from, ARIA)));
+        assert_eq!(plans(&to, NEW_BRANN), undescribed(plans(&from, BRANN)));
         assert_eq!(plans(&to, NEW_ARIA)[0].0, "Tackle");
         assert_eq!(
             plans(&to, NEW_ARIA)[0].2,
@@ -594,8 +664,8 @@ mod portable {
             &content,
             &[Target::Pilot(NEW_BRANN), Target::Pilot(NEW_ARIA)],
         );
-        assert_eq!(plans(&swapped, NEW_BRANN), plans(&from, ARIA));
-        assert_eq!(plans(&swapped, NEW_ARIA), plans(&from, BRANN));
+        assert_eq!(plans(&swapped, NEW_BRANN), undescribed(plans(&from, ARIA)));
+        assert_eq!(plans(&swapped, NEW_ARIA), undescribed(plans(&from, BRANN)));
         assert_eq!(goals(&swapped, NEW_BRANN).len(), 1);
     }
 
@@ -623,6 +693,27 @@ mod portable {
         let (preview, added) = restore(&fresh, &doubled, &BOTH);
         assert_eq!(added, 5);
         assert_eq!(preview.all().filter(|f| **f == Fate::Duplicate).count(), 3);
+
+        // A plan with the same name and targets is the same plan, whatever
+        // the pilot wrote about it here. Their notes are left as they are.
+        let noted = destination();
+        plan(
+            &noted,
+            NEW_BRANN,
+            "Hauler basics",
+            "my own notes",
+            &[(MECHANICS, 4)],
+        );
+        let (preview, added) = restore(&noted, &content, &BOTH);
+        assert_eq!((added, &preview.plans[2]), (4, &Fate::Duplicate));
+        assert_eq!(
+            plans(&noted, NEW_BRANN),
+            [(
+                "Hauler basics".to_string(),
+                "my own notes".to_string(),
+                vec![(MECHANICS, 4)]
+            )]
+        );
     }
 
     #[test]
@@ -712,6 +803,7 @@ mod portable {
             let known = Known {
                 missing: missing.into_iter().collect(),
                 missing_roll,
+                ..Default::default()
             };
             let to = destination();
             let preview = archive::preview(&to, &content, &BOTH, &known).unwrap();
@@ -810,9 +902,55 @@ mod portable {
             assert_eq!(archive::decode(&rebuilt(edit)), Err(Rejection::Contents));
         }
 
+        // A field named twice is refused wherever it is. A reader that keeps
+        // the last of the two would otherwise pass each of these: the last
+        // value is the true one, so the version and the checksum both hold.
+        for (once, twice) in [
+            ("\"version\": 1", "\"version\": 1,\n  \"version\": 1"),
+            ("\"version\": 1", "\"version\": 2,\n  \"version\": 1"),
+            (
+                "\"format\": \"vardis-portable-archive\"",
+                "\"format\": \"other\", \"format\": \"vardis-portable-archive\"",
+            ),
+            (
+                "\"name\": \"Tackle\"",
+                "\"name\": \"Something else\", \"name\": \"Tackle\"",
+            ),
+            ("\"HiSlot0\": {", "\"HiSlot0\": {}, \"HiSlot0\": {"),
+            ("\"pilots\": [", "\"pilots\": [], \"pilots\": ["),
+        ] {
+            assert!(text.contains(once), "{once}");
+            let doubled = text.replacen(once, twice, 1);
+            assert_eq!(
+                archive::decode(doubled.as_bytes()),
+                Err(Rejection::Repeated),
+                "{twice}"
+            );
+        }
+        assert_eq!(
+            archive::decode(br#"{"a": 1, "b": {"c": 1, "c": 1}}"#),
+            Err(Rejection::Repeated)
+        );
+        // Equal names in different objects are not a repeat.
+        assert!(archive::decode(text.as_bytes()).is_ok());
+
         // Too large is refused before parsing.
         let huge = vec![b' '; archive::MAX_BYTES + 1];
         assert_eq!(archive::decode(&huge), Err(Rejection::TooLarge));
+    }
+
+    /// Move a fitted row and its slot to another slot name, in both lists, so
+    /// the two still agree with each other.
+    fn reslot(content: &mut Content, from: &str, to: &str) {
+        let variant = &mut content.fit_variants[0].item;
+        for item in variant.items.iter_mut().filter(|item| item.flag == from) {
+            item.flag = to.into();
+        }
+        let slot = variant.slots.remove(from).unwrap();
+        variant.slots.insert(to.into(), slot);
+        if let Some(charge) = variant.baseline_charges.remove(from) {
+            variant.baseline_charges.insert(to.into(), charge);
+        }
     }
 
     /// Contents with a correct checksum that still break a bound. Each is
@@ -837,6 +975,22 @@ mod portable {
             .unwrap()
         };
         assert_eq!(archive::decode(&sealed(&content)).as_ref(), Ok(&content));
+        // The slot rules are not stricter than the game: every real slot
+        // name is accepted, so the refusals below are about the bad value.
+        for (from, to) in [
+            ("HiSlot0", "HiSlot7"),
+            ("MedSlot0", "LoSlot7"),
+            ("HiSlot0", "RigSlot2"),
+            ("MedSlot0", "SubSystemSlot3"),
+        ] {
+            let mut moved = content.clone();
+            reslot(&mut moved, from, to);
+            assert_eq!(
+                archive::decode(&sealed(&moved)).as_ref(),
+                Ok(&moved),
+                "{to}"
+            );
+        }
 
         let edits: Vec<(&str, Edit)> = vec![
             (
@@ -872,6 +1026,49 @@ mod portable {
                     let slot = c.fit_variants[0].item.slots["HiSlot0"].clone();
                     c.fit_variants[0].item.slots.insert("HiSlot7".into(), slot);
                 }),
+            ),
+            (
+                "a fitted slot holding no module",
+                Box::new(|c| c.fit_variants[0].item.items[0].quantity = 0),
+            ),
+            (
+                "a fitted slot holding two modules",
+                Box::new(|c| c.fit_variants[0].item.items[0].quantity = 2),
+            ),
+            (
+                "a cargo row of nothing",
+                Box::new(|c| c.fit_variants[0].item.items[2].quantity = 0),
+            ),
+            (
+                "a cargo row larger than any stack",
+                Box::new(|c| c.fit_variants[0].item.items[2].quantity = 2_147_483_648),
+            ),
+            (
+                "one slot fitted twice",
+                Box::new(|c| {
+                    let again = c.fit_variants[0].item.items[0].clone();
+                    c.fit_variants[0].item.items.push(again);
+                }),
+            ),
+            (
+                "a ninth high slot, named in both lists",
+                Box::new(|c| reslot(c, "HiSlot0", "HiSlot8")),
+            ),
+            (
+                "a fourth rig slot, named in both lists",
+                Box::new(|c| reslot(c, "MedSlot0", "RigSlot3")),
+            ),
+            (
+                "a slot number written with a leading zero",
+                Box::new(|c| reslot(c, "MedSlot0", "MedSlot00")),
+            ),
+            (
+                "a slot name with no number",
+                Box::new(|c| reslot(c, "MedSlot0", "MedSlot")),
+            ),
+            (
+                "a row in a place the game does not define",
+                Box::new(|c| c.fit_variants[0].item.items[2].flag = "Hangar".into()),
             ),
             (
                 "a roll value outside its range",
@@ -918,7 +1115,48 @@ mod portable {
                 Err(Rejection::Contents),
                 "{what}"
             );
+            // Contents handed straight to a restore are checked there too.
+            let to = destination();
+            let known = Known::default();
+            let mapping = vec![Target::Skip; bad.pilots.len()];
+            assert!(
+                matches!(
+                    archive::preview(&to, &bad, &mapping, &known),
+                    Err(Refusal::Invalid)
+                ),
+                "{what}"
+            );
+            assert!(
+                matches!(
+                    archive::restore(&to, &bad, &mapping, &known, &Preview::default(), when()),
+                    Err(Refusal::Invalid)
+                ),
+                "{what}"
+            );
         }
+
+        // A count past its bound is named, so the pilot is told the reason.
+        assert_eq!(archive::limit_reason(&content), None);
+        let mut many = content.clone();
+        let one = many.skill_plans[0].clone();
+        many.skill_plans = (0..501)
+            .map(|n| {
+                let mut plan = one.clone();
+                plan.item.name = format!("Plan {n}");
+                plan
+            })
+            .collect();
+        assert_eq!(
+            archive::limit_reason(&many).as_deref(),
+            Some("One archive holds at most 500 skill plans.")
+        );
+        assert_eq!(archive::encode(&many), Err(Rejection::Contents));
+        let mut crowded = content.clone();
+        crowded.pilots = (0..65).map(archive::alias).collect();
+        assert_eq!(
+            archive::limit_reason(&crowded).as_deref(),
+            Some("One archive holds at most 64 pilots.")
+        );
     }
 
     #[test]
@@ -976,21 +1214,15 @@ mod portable {
         assert_eq!(dump(&to), before);
 
         // A pilot whose scopes are still listed but whose asset access was
-        // recorded as revoked (#681) is refused the same way.
-        to.execute(
-            "INSERT INTO decision_coverage
-                 (character_id, source, region, type_id, status, requested_at, completed_at, pages)
-             VALUES (?1, 'assets', 0, 0, 'revoked', 1, 1, 0)",
-            [NEW_BRANN],
-        )
-        .unwrap();
-        let revoked = dump(&to);
+        // recorded as missing (#681) cannot take part in a session goal.
+        coverage(&to, NEW_BRANN, "assets", "missing_scope");
+        let denied = dump(&to);
         assert!(matches!(attempt(&BOTH), Refusal::Unauthorized(1)));
         assert!(matches!(
             archive::preview(&to, &content, &BOTH, &known),
             Err(Refusal::Unauthorized(1))
         ));
-        assert_eq!(dump(&to), revoked);
+        assert_eq!(dump(&to), denied);
 
         // Skipping the pilot who lacks permission is an explicit way through:
         // their plan and the goal they take part in stay out.
@@ -1109,12 +1341,15 @@ mod portable {
         let (bytes, content) = export(&from, &[ARIA, BRANN]);
         let text = String::from_utf8(bytes).unwrap();
 
-        // The scan is live: what is meant to be there is found.
+        // The scan is live: what is meant to be there is found. These four
+        // are every piece of text an archive carries besides slot names: the
+        // plan name, the variant name, the name of its fit, and the game data
+        // release. The export list shows each of them.
         for expected in [
             "Gunnery ladder",
-            "Small guns first",
             "Kiting webs",
             "Rifter fleet",
+            "sde-test-1",
         ] {
             assert!(text.contains(expected), "{expected}");
         }
@@ -1132,9 +1367,13 @@ mod portable {
             "scopes",
             "token",
             "expires",
-            // The game's fitting number, the fit note, and the skill snapshot.
-            "987650321",
+            // What the pilot wrote about a plan and about a fit.
+            "canary-plan-note",
+            "small guns first",
             "canary-fit-note",
+            "description",
+            // The game's fitting number and the skill snapshot.
+            "987650321",
             "55512345",
             "77001234",
             "45255111",
@@ -1157,7 +1396,6 @@ mod portable {
             "updated_at",
             "character_id",
             "fitting_id",
-            "description\": \"canary",
         ];
         for value in SECRETS.iter().chain(&private) {
             assert!(!text.contains(value), "archive contains {value}");
@@ -1199,7 +1437,6 @@ mod portable {
             ".content.skill_plans.pilot",
             ".content.skill_plans.item",
             ".content.skill_plans.item.name",
-            ".content.skill_plans.item.description",
             ".content.skill_plans.item.entries",
             ".content.skill_plans.item.entries.skill",
             ".content.skill_plans.item.entries.level",
@@ -1317,7 +1554,288 @@ mod portable {
         .unwrap();
         let found = archive::inventory(&from, &[ARIA, BRANN]).unwrap();
         assert_eq!(found.variants.len(), 2);
-        assert_eq!(found.left_out, 1);
+        assert_eq!((found.left_out, found.withheld), (1, 0));
+
+        // A pilot whose sign-in the game revoked contributes nothing, as an
+        // owner or as a member of another pilot's goal, and is counted. So
+        // does a pilot this installation has no sign-in for.
+        assert_eq!((found.plans.len(), found.goals.len()), (3, 1));
+        coverage(&from, BRANN, "jobs", "revoked");
+        let found = archive::inventory(&from, &[ARIA, BRANN, 999]).unwrap();
+        assert_eq!((found.left_out, found.withheld), (1, 2));
+        assert!(found.plans.iter().all(|(owner, _)| *owner == ARIA));
+        assert!(found.variants.iter().all(|(owner, _)| *owner == ARIA));
+        assert_eq!((found.plans.len(), found.variants.len()), (2, 1));
+        assert!(found.goals.is_empty(), "the shared goal names Brann");
+        let all = Selection {
+            plans: (0..found.plans.len()).collect(),
+            variants: (0..found.variants.len()).collect(),
+            goals: BTreeSet::new(),
+        };
+        let (content, locals) = archive::compose(&found, &all);
+        assert_eq!(locals, [ARIA]);
+        assert_eq!(content.pilots, ["Pilot 1"]);
+    }
+
+    /// The pilot who saved a goal owns it and need not be one of the pilots
+    /// it compares. Both travel, each under their own position.
+    #[test]
+    fn portable_plan_restore_keeps_a_goal_owner_who_is_not_one_of_its_pilots() {
+        let from = store([(ARIA, "Aria Voss"), (BRANN, "Brann Kade")]);
+        let mut solo = goal(ARIA, BRANN, 90);
+        solo.pilots.remove(&BRANN);
+        save_goal(&from, BRANN, &solo);
+        let (_, content) = export(&from, &[BRANN, ARIA]);
+        let sent = &content.session_goals[0];
+        assert_eq!(content.pilots, ["Pilot 1", "Pilot 2"]);
+        assert_eq!(sent.owner, 0);
+        assert_eq!(sent.pilots.keys().copied().collect::<Vec<_>>(), [1]);
+
+        let to = destination();
+        // Brann's position goes to the new Brann, Aria's to the new Aria.
+        let mapping = [Target::Pilot(NEW_BRANN), Target::Pilot(NEW_ARIA)];
+        restore(&to, &content, &mapping);
+        assert!(goals(&to, NEW_ARIA).is_empty());
+        let (members, checkpoint, _) = goals(&to, NEW_BRANN).remove(0);
+        assert_eq!(members, BTreeSet::from([NEW_ARIA]));
+        assert_eq!(
+            checkpoint.goal.pilots.keys().copied().collect::<Vec<_>>(),
+            [NEW_ARIA]
+        );
+        // Skipping the owner skips the goal, even though its pilot is mapped.
+        let fresh = destination();
+        let skip = [Target::Skip, Target::Pilot(NEW_ARIA)];
+        let (preview, added) = restore(&fresh, &content, &skip);
+        assert_eq!((added, &preview.goals[0]), (0, &Fate::Skipped));
+    }
+
+    /// The rule for a destination pilot holds for every pilot who receives
+    /// anything, and holds at both checks: before the write lock is asked
+    /// for, and again inside the transaction.
+    #[test]
+    fn portable_plan_restore_refuses_revoked_pilots_and_refused_queues_before_and_inside_the_lock()
+    {
+        let from = source();
+        let (_, content) = export(&from, &[ARIA, BRANN]);
+        // An archive with nothing but one skill plan.
+        let found = archive::inventory(&from, &[ARIA, BRANN]).unwrap();
+        let only = Selection {
+            plans: BTreeSet::from([2]),
+            ..Default::default()
+        };
+        let (plan_only, _) = archive::compose(&found, &only);
+        assert_eq!((plan_only.len(), plan_only.skill_plans.len()), (1, 1));
+        let to_brann = [Target::Pilot(NEW_BRANN)];
+        let known = Known::default();
+
+        // Before the lock. Another connection holds the write lock, so a
+        // refusal that is not "storage busy" was decided without it.
+        let dir = tempfile::tempdir().unwrap();
+        let (to, path) = destination_file(&dir);
+        to.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let good_plan = archive::preview(&to, &plan_only, &to_brann, &known).unwrap();
+        let good = archive::preview(&to, &content, &BOTH, &known).unwrap();
+        let holder = db::open_db(&path).unwrap();
+
+        // The game revoked Brann's sign-in for a source that neither plans
+        // nor session goals read. Their stored scopes are untouched.
+        coverage(&to, NEW_BRANN, "jobs", "revoked");
+        let before = dump(&to);
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(matches!(
+            archive::preview(&to, &plan_only, &to_brann, &known),
+            Err(Refusal::Revoked(0))
+        ));
+        assert!(matches!(
+            archive::restore(&to, &plan_only, &to_brann, &known, &good_plan, when()),
+            Err(Refusal::Revoked(0))
+        ));
+        assert!(matches!(
+            archive::restore(&to, &content, &BOTH, &known, &good, when()),
+            Err(Refusal::Revoked(1))
+        ));
+        holder.execute_batch("ROLLBACK").unwrap();
+        assert!(plans(&to, NEW_BRANN).is_empty());
+        assert_eq!(dump(&to), before);
+        // The other pilot can still be chosen for the same plan.
+        let (_, added) = restore(&to, &plan_only, &[Target::Pilot(NEW_ARIA)]);
+        assert_eq!(added, 1);
+
+        // A refused skill queue blocks a session goal even though every
+        // stored scope and coverage row still allows it.
+        let dir = tempfile::tempdir().unwrap();
+        let (to, path) = destination_file(&dir);
+        to.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let good = archive::preview(&to, &content, &BOTH, &known).unwrap();
+        let before = dump(&to);
+        let refused = Known {
+            refused: BTreeSet::from([NEW_BRANN]),
+            ..Default::default()
+        };
+        let holder = db::open_db(&path).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(matches!(
+            archive::preview(&to, &content, &BOTH, &refused),
+            Err(Refusal::Unauthorized(1))
+        ));
+        assert!(matches!(
+            archive::restore(&to, &content, &BOTH, &refused, &good, when()),
+            Err(Refusal::Unauthorized(1))
+        ));
+        holder.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(dump(&to), before);
+        // A plan needs no skill queue, so the plan-only archive still goes.
+        let dir_plan = tempfile::tempdir().unwrap();
+        let (plain, _) = destination_file(&dir_plan);
+        let preview = archive::preview(&plain, &plan_only, &to_brann, &refused).unwrap();
+        let receipt = archive::restore(&plain, &plan_only, &to_brann, &refused, &preview, when());
+        assert_eq!(receipt.unwrap().total(), 1);
+
+        // Inside the lock. The refusal arrives after the checks made before
+        // the lock have passed: the goal has two pilots, so those checks ask
+        // twice. The third question is the first one asked under the lock.
+        let late = Known {
+            refuse_after: Some(2),
+            ..Default::default()
+        };
+        assert!(matches!(
+            archive::restore(&to, &content, &BOTH, &late, &good, when()),
+            Err(Refusal::Unauthorized(0))
+        ));
+        assert_eq!(late.asked.get(), 3);
+        assert!(to.is_autocommit());
+        assert_eq!(dump(&to), before);
+        // Later still: both checks pass and the insert itself asks last.
+        // Everything already inserted in the transaction is rolled back.
+        let latest = Known {
+            refuse_after: Some(4),
+            ..Default::default()
+        };
+        assert!(matches!(
+            archive::restore(&to, &content, &BOTH, &latest, &good, when()),
+            Err(Refusal::Storage(_))
+        ));
+        assert_eq!(latest.asked.get(), 5);
+        assert!(to.is_autocommit());
+        assert_eq!(dump(&to), before);
+
+        // A sign-in revoked between the first check and the lock is seen by
+        // the check inside the lock. A second connection records it at that
+        // moment.
+        let other = db::open_db(&path).unwrap();
+        let revoking = Known::with_event(move || coverage(&other, NEW_BRANN, "jobs", "revoked"));
+        let good_plan = archive::preview(&to, &plan_only, &to_brann, &known).unwrap();
+        let result = archive::restore(&to, &plan_only, &to_brann, &revoking, &good_plan, when());
+        assert!(revoking.fired());
+        assert!(matches!(result, Err(Refusal::Revoked(0))), "{result:?}");
+        assert!(plans(&to, NEW_BRANN).is_empty());
+        let rows: i64 = to
+            .query_row("SELECT COUNT(*) FROM skill_plans", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
+    }
+
+    /// A preview answers for one archive and one set of pilot choices. It
+    /// confirms nothing else, however alike the outcome looks.
+    #[test]
+    fn portable_plan_restore_confirmation_is_bound_to_contents_and_exact_pilot_choices() {
+        let (_, content) = export(&source(), &[ARIA, BRANN]);
+        let dir = tempfile::tempdir().unwrap();
+        let (to, path) = destination_file(&dir);
+        to.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let known = Known::default();
+        let swapped = [Target::Pilot(NEW_BRANN), Target::Pilot(NEW_ARIA)];
+
+        // Either way round, every item would be added: the outcomes are
+        // identical, item for item.
+        let confirmed = archive::preview(&to, &content, &BOTH, &known).unwrap();
+        let other_way = archive::preview(&to, &content, &swapped, &known).unwrap();
+        let fates = |preview: &Preview| preview.all().cloned().collect::<Vec<_>>();
+        assert_eq!(fates(&confirmed), fates(&other_way));
+        assert_eq!(fates(&confirmed), vec![Fate::Add; 5]);
+        assert_ne!(confirmed, other_way);
+        // A preview is the same each time it is worked out for the same thing.
+        assert_eq!(
+            confirmed,
+            archive::preview(&to, &content, &BOTH, &known).unwrap()
+        );
+
+        // Different contents with the same outcome, too.
+        let mut edited = content.clone();
+        edited.skill_plans[0].item.entries[0].level = 1;
+        let for_edited = archive::preview(&to, &edited, &BOTH, &known).unwrap();
+        assert_eq!(fates(&confirmed), fates(&for_edited));
+        assert_ne!(confirmed, for_edited);
+
+        // Each mismatch is refused before the write lock is asked for, which
+        // another connection is holding.
+        let before = dump(&to);
+        let holder = db::open_db(&path).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        for (what, contents, choices) in [
+            ("the pilots swapped", &content, &swapped[..]),
+            ("other contents", &edited, &BOTH[..]),
+            ("a pilot skipped", &content, &[BOTH[0], Target::Skip][..]),
+        ] {
+            let result = archive::restore(&to, contents, choices, &known, &confirmed, when());
+            assert!(
+                matches!(result, Err(Refusal::Changed)),
+                "{what}: {result:?}"
+            );
+        }
+        // The confirmed archive and choices get as far as the lock.
+        assert!(matches!(
+            archive::restore(&to, &content, &BOTH, &known, &confirmed, when()),
+            Err(Refusal::Storage(_))
+        ));
+        holder.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(dump(&to), before);
+
+        // Storage that changed after the preview is also caught before the
+        // lock: the change is committed, then the lock is held.
+        plan(&to, NEW_ARIA, "Tackle", "", &[(GUNNERY, 1)]);
+        let changed = dump(&to);
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(matches!(
+            archive::restore(&to, &content, &BOTH, &known, &confirmed, when()),
+            Err(Refusal::Changed)
+        ));
+        holder.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(dump(&to), changed);
+
+        // And caught inside the lock when it changes between the first check
+        // and the lock. A second connection saves a plan under a name the
+        // archive also uses, at that moment.
+        let confirmed = archive::preview(&to, &content, &BOTH, &known).unwrap();
+        assert_eq!(confirmed.plans[0], Fate::Rename("Tackle (imported)".into()));
+        let other = db::open_db(&path).unwrap();
+        let racing = Known::with_event(move || {
+            plan(&other, NEW_BRANN, "Hauler basics", "", &[(GUNNERY, 2)]);
+        });
+        let result = archive::restore(&to, &content, &BOTH, &racing, &confirmed, when());
+        assert!(racing.fired());
+        assert!(matches!(result, Err(Refusal::Changed)), "{result:?}");
+        assert!(to.is_autocommit());
+        // Only the racing plan is new. Nothing from the archive went in.
+        assert_eq!(plans(&to, NEW_ARIA).len(), 1);
+        assert_eq!(
+            plans(&to, NEW_BRANN),
+            [(
+                "Hauler basics".to_string(),
+                String::new(),
+                vec![(GUNNERY, 2)]
+            )]
+        );
+        assert!(variants::list(&to, NEW_ARIA).unwrap().is_empty());
+        assert!(goals(&to, NEW_ARIA).is_empty());
+
+        // The confirmed choices, checked against storage as it now is, go in.
+        let (current, added) = restore(&to, &content, &BOTH);
+        assert_eq!(added, 5);
+        assert_eq!(
+            current.plans[2],
+            Fate::Rename("Hauler basics (imported)".into())
+        );
     }
 
     #[test]

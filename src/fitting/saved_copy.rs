@@ -50,7 +50,7 @@ const SLOT_FLAGS: [(&str, u32, ImportSection); 5] = [
 /// else — including service slots, view catch-alls, and prefix
 /// lookalikes the ESI enum rejects — is a counted skip, never a
 /// guess.
-fn section_for_flag(flag: &str) -> Option<ImportSection> {
+pub(super) fn section_for_flag(flag: &str) -> Option<ImportSection> {
     match flag {
         "DroneBay" => return Some(ImportSection::Drones),
         "FighterBay" => return Some(ImportSection::Fighters),
@@ -105,7 +105,7 @@ fn record_skip(
 
 /// True when the section holds fitted slots (quantity exactly 1);
 /// stacked sections hold merged totals instead.
-fn is_slot_section(section: ImportSection) -> bool {
+pub(super) fn is_slot_section(section: ImportSection) -> bool {
     matches!(
         section,
         ImportSection::Low

@@ -2,6 +2,8 @@
 //! two modules of the same type can have different rolls and states.
 mod comparison;
 mod roll;
+use super::eft::MAX_STACK_QUANTITY;
+use super::saved_copy::{is_slot_section, section_for_flag};
 use super::{dogma_catalogue::is_slot_flag, DogmaCatalogue, ImportedFitting, ModuleState};
 use crate::esi::models::{CharacterFitting, CharacterSkills};
 pub use comparison::{Comparison, Metric, Values};
@@ -162,31 +164,34 @@ fn roll_value_ok(attribute: i64, value: f64) -> bool {
 impl Portable {
     /// Structural checks that need no game data. A portable variant that
     /// passes can always be rebuilt and saved.
+    ///
+    /// Rows follow the rules a saved fit is copied under: a flag is one the
+    /// game defines, with its slot number in range, a fitted slot holds
+    /// exactly one module, and anything in a bay is a positive stack. No
+    /// slot is fitted twice, so the slot list is the fitted rows one for one.
     pub fn valid(&self) -> bool {
-        let slot_flags: std::collections::BTreeSet<&str> = self
-            .items
-            .iter()
-            .map(|item| item.flag.as_str())
-            .filter(|flag| is_slot_flag(flag))
-            .collect();
+        let mut fitted = std::collections::BTreeSet::new();
+        let rows = self.items.iter().all(|item| {
+            item.type_id > 0
+                && match section_for_flag(&item.flag) {
+                    Some(section) if is_slot_section(section) => {
+                        item.quantity == 1 && fitted.insert(item.flag.as_str())
+                    }
+                    Some(_) => (1..=MAX_STACK_QUANTITY).contains(&item.quantity),
+                    None => false,
+                }
+        });
         let name = self.name.trim();
-        name == self.name
+        rows && name == self.name
             && !name.is_empty()
             && plain(name, NAME_LIMIT)
             && plain(&self.fit_name, 200)
             && plain(&self.revision, 80)
             && self.ship > 0
             && self.items.len() <= ITEM_LIMIT
-            && self.items.iter().all(|item| {
-                item.type_id > 0
-                    && (0..=i64::from(i32::MAX)).contains(&item.quantity)
-                    && !item.flag.is_empty()
-                    && item.flag.len() <= 32
-                    && item.flag.chars().all(|c| c.is_ascii_alphanumeric())
-            })
-            && self.slots.len() == slot_flags.len()
+            && self.slots.len() == fitted.len()
             && self.slots.iter().all(|(flag, slot)| {
-                slot_flags.contains(flag.as_str())
+                fitted.contains(flag.as_str())
                     && slot.type_id > 0
                     && slot.charge.is_none_or(|id| id > 0)
                     && slot.roll.as_ref().is_none_or(|roll| {

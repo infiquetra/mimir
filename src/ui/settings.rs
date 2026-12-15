@@ -1000,7 +1000,7 @@ pub fn show_portable_archive(ui: &mut egui::Ui, state: &mut AppState) {
             let Some(listing) = listing else {
                 ui.label(quiet(
                     "Take your skill plans, fit variants and session goals to another Mac. \
-                     The file holds no sign-in data and no pilot names."
+                     Vardis adds no sign-in data and writes each pilot as Pilot 1, Pilot 2."
                         .to_string(),
                 ));
                 if ui.button("Choose items to export").clicked() {
@@ -1072,8 +1072,13 @@ pub fn show_portable_archive(ui: &mut egui::Ui, state: &mut AppState) {
                 ui.label(quiet(replaced.join(" · ")));
             }
             ui.label(quiet(
-                "Never in the file: sign-in tokens, pilot names and numbers, wallet, assets, \
-                 trained skills, maps and settings."
+                "Written exactly as shown above: every plan name, variant name and fit name. \
+                 Read them before you share the file."
+                    .to_string(),
+            ));
+            ui.label(quiet(
+                "Left behind: plan descriptions, fit descriptions, sign-in data, wallet, \
+                 assets and trained skills."
                     .to_string(),
             ));
             ui.horizontal(|ui| {
@@ -1139,7 +1144,7 @@ pub fn show_portable_archive(ui: &mut egui::Ui, state: &mut AppState) {
             return;
         };
         ui.label(quiet(format!(
-            "{} from {} · checked, unchanged since it was written",
+            "{} from {} · the checksum matches the file contents",
             counted(opened.content.len(), "item"),
             counted(opened.content.pilots.len(), "pilot")
         )));

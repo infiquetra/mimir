@@ -2078,6 +2078,7 @@ impl AppState {
     /// integrator's job via `delete_requested_id`.
     pub fn remove_character(&mut self, character_id: i64) {
         self.session = Default::default();
+        self.portable_archive.forget();
         self.deadlines.forget(character_id);
         if self.active_character_id == Some(character_id) {
             self.basket.reset_pilot();
