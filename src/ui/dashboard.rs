@@ -516,9 +516,9 @@ fn welcome(ui: &mut egui::Ui, state: &mut AppState) {
                             .strong()
                             .color(theme::ACCENT_CYAN),
                     );
-                    if ui.add_enabled(!state.auth.is_busy(), start).clicked() {
+                    let idle = !state.auth.is_busy() && !state.profile_cloner.working();
+                    if ui.add_enabled(idle, start).clicked() && state.set_demo_mode(true) {
                         tracing::debug!("[STARTUP] offline demo requested from dashboard");
-                        crate::demo::data::seed_demo_state(state);
                         if state.fittings_selected_fitting_id.is_some() {
                             state.switch_view(View::Fittings);
                         }

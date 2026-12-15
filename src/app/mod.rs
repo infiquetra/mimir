@@ -5,6 +5,7 @@ pub mod deadlines;
 pub mod doctrine_check;
 pub mod duel;
 pub mod fit_training;
+pub mod profile_cloner;
 pub mod scout;
 pub mod session;
 pub mod shell;

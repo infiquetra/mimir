@@ -33,6 +33,7 @@ pub mod names;
 pub mod pantry;
 pub mod portraits;
 pub mod production_chain;
+pub mod profile_cloner;
 pub mod reaction_calculator;
 pub mod sde;
 pub mod skills;

@@ -55,6 +55,48 @@
 
 **Generalizable rule.** When a privacy delete can fail, keep a pending purge list that every read path honors until the delete has committed and been verified.
 
+### Undo a failed batch from what is on disk, and only where it still holds what the batch wrote (#707)
+
+**Evidence.** `a_mid_batch_write_failure_puts_back_only_what_the_batch_changed` in `tests/profile_cloner_roundtrip.rs` fails the third of four targets two ways. When the rename fails, two files need restoring. When the rename lands and the call then reports an error, as a failed folder sync does, three files need restoring. `a_file_edited_by_another_program_during_a_failed_batch_is_left_alone` saves a file from outside the batch at three moments, and the first version of the undo overwrote it in two of them.
+
+**Mechanism.** A rename followed by a folder sync is two system calls behind one result, so a counter of completed writes treats the third target as untouched in the last case. Comparing each target with its saved bytes fixes that, but the first version applied the comparison to every planned target and restored anything that differed. A file the batch had not reached, saved by another program meanwhile, also differs, so it was overwritten. `undo` in `src/profile_cloner/mod.rs` now considers only targets the batch tried to replace, and puts one back only if its bytes equal what the batch wrote. Anything else is left alone and counted as not restored.
+
+**Generalizable rule.** Roll back by comparing current state with saved state, but treat only two states as yours: the bytes you wrote, and the bytes you saved. Any third state belongs to someone else.
+
+### Write everything a rollback needs before the first step that cannot be taken back (#707)
+
+**Evidence.** `a_disk_that_stays_full_never_leaves_the_profile_partly_changed` and `rolling_back_on_a_full_disk_needs_no_new_file`. The earlier test injected a single failed write, passed, and hid the defect: the undo wrote a fresh temporary file, which fails on the same full disk.
+
+**Mechanism.** A full disk is a condition that persists, and a recovery path that allocates will fail for the same reason the forward path did. `commit` in `src/profile_cloner/mod.rs` writes the new content and a rollback copy of every target as sibling files before the first target is replaced. Replacing and putting back are then renames and removals only. The disk test double keeps failing every new file once its limit is reached, and the test asserts that no file is created after the first target moves. Not verified: whether APFS on a completely full volume can still refuse a rename.
+
+**Generalizable rule.** Test a persistent fault as persistent. A fault injected once proves the forward path fails cleanly and says nothing about whether recovery can run under the same condition.
+
+### Resetting a state struct to its default can disown work that is still running (#707)
+
+**Evidence.** `demo_mode_cannot_be_entered_or_left_while_a_live_worker_is_paused` and `a_mode_switch_that_skips_the_gate_still_cannot_disown_the_worker` in `src/app/shell/profile_cloner.rs`, which hold a worker thread at a known point.
+
+**Mechanism.** `AppState::reset_for_mode_switch` replaced the profile cloner state with its default. That dropped the ticket matching a running worker to its result, so the worker kept changing real files and its report was discarded as stale. The demo switch now goes through `AppState::set_demo_mode`, which refuses while the worker runs, and the reset itself keeps the ticket so a caller that bypasses the switch still receives the report.
+
+**Generalizable rule.** A field that represents work in flight is not view state. A reset must either wait for it or carry it across.
+
+### Show a count and submit a set from the same function (#707)
+
+**Evidence.** `profile_cloner_clone_submits_only_the_rows_shown_as_different` in `tests/ui_kittest/profile_cloner.rs` and `only_confirmed_differences_are_written_and_stale_confirmations_write_nothing` in `tests/profile_cloner_roundtrip.rs`.
+
+**Mechanism.** The clone button counted the rows that differed but submitted every row, on the reasoning that the engine skips identical files anyway. A file shown as identical and then rewritten by another program was therefore overwritten outside the count the pilot saw. `Cloner::plan` in `src/app/profile_cloner.rs` now produces the submitted set, the button shows its length, and each entry carries the hashes of both files so the engine refuses if either has changed.
+
+**Generalizable rule.** What a confirmation displays and what it submits must be one value, and it must name the content confirmed, not only the file names.
+
+### The bundled interface font has no arrow glyph (#707)
+
+**Evidence.** The first run of `tests/ui_kittest/profile_cloner.rs` panicked in `epaint` with "No glyph for U+2192 in Proportional. Installed fonts: Ubuntu-Light, egui-icons" for a row labelled with a right arrow between two pilot names.
+
+**Mechanism.** egui 0.37 panics on a missing glyph instead of drawing a placeholder box, and the Vardis theme installs only the two fonts named in the message. The middle dot is present and already used across the app.
+
+**Fix.** The rows read "Aria Voss to Marcus Hale". The headless UI tests cover every label on the card.
+
+**Generalizable rule.** Render every new label in a headless UI test before trusting a symbol outside basic punctuation.
+
 ### The bundled demo queues end before the demo clock (#696)
 
 **Context.** The doctrine self-check reuses the fit training estimate from #683 for its skill gap. In demo mode every pilot whose fit needs untrained skills showed an unknown skill result instead of a gap.

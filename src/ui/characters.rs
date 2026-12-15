@@ -52,14 +52,14 @@ pub fn show(
             state.status_message =
                 "EVE SSO requested: your browser should open to login.eveonline.com.".to_string();
         }
+        let idle = !state.auth.is_busy() && !state.profile_cloner.working();
         if state.characters.is_empty()
             && ui
-                .add_enabled(!state.auth.is_busy(), egui::Button::new("Try demo"))
+                .add_enabled(idle, egui::Button::new("Try demo"))
                 .clicked()
         {
             tracing::info!("[DEMO] demo requested from Characters view");
-            state.demo = true;
-            crate::demo::data::seed_demo_state(state);
+            state.set_demo_mode(true);
         }
     });
     if state.auth == AuthState::Error {

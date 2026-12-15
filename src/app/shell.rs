@@ -171,6 +171,7 @@ mod coverage;
 use crate::storage::coverage::Source;
 mod doctrine_check;
 mod fit_training;
+mod profile_cloner;
 mod scout;
 mod session;
 mod variants;
@@ -178,6 +179,7 @@ mod wealth;
 
 enum BackendMsg {
     SessionChecked(Arc<()>, session::Evidence),
+    ProfileCloner(Arc<()>, Box<super::profile_cloner::Report>),
     QueueRefused {
         pilot: i64,
         generation: u64,
@@ -3852,6 +3854,9 @@ impl MimirApp {
                     }
                 }
                 BackendMsg::SessionChecked(ticket, evidence) => self.land_session(ticket, evidence),
+                BackendMsg::ProfileCloner(ticket, report) => {
+                    self.land_profile_cloner(&ticket, *report);
+                }
                 BackendMsg::QueueRefused {
                     pilot,
                     generation,
@@ -4517,6 +4522,7 @@ impl MimirApp {
         self.drain_basket();
         self.drain_variants();
         self.drain_wealth();
+        self.drain_profile_cloner();
         if !self.state.portrait_requests.is_empty() {
             self.start_portrait_fetches();
         }
@@ -8658,13 +8664,13 @@ impl MimirApp {
                         self.state.login_requested = true;
                         self.activate_view(View::Characters);
                     }
+                    let idle = !self.state.auth.is_busy() && !self.state.profile_cloner.working();
                     if ui
-                        .add_enabled(!self.state.auth.is_busy(), egui::Button::new("Try demo"))
+                        .add_enabled(idle, egui::Button::new("Try demo"))
                         .clicked()
                     {
                         tracing::info!("[DEMO] demo requested from rail");
-                        self.state.demo = true;
-                        crate::demo::data::seed_demo_state(&mut self.state);
+                        self.state.set_demo_mode(true);
                     }
                 }
                 let mut pilot = None;

@@ -31,6 +31,7 @@ mod mining_hud;
 mod packaged_demo;
 mod pantry;
 mod popouts;
+mod profile_cloner;
 mod radial_fit;
 mod sankey_dag;
 mod saved_plan_impact;
