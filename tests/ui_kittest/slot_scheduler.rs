@@ -13,12 +13,9 @@ use egui_kittest::{
     Harness,
 };
 use mimir::{
-    app::{
-        slot_scheduler::JobSkills,
-        state::{
-            AppState, BlueprintsData, IndustryData, IndustryJobsData, LoadState, SectionError,
-            SkillsData, View,
-        },
+    app::state::{
+        AppState, BlueprintsData, IndustryData, IndustryJobsData, LoadState, SectionError,
+        SkillsData, View,
     },
     esi::{
         endpoints::basket::Book,
@@ -44,10 +41,20 @@ const MINERALS: [i64; 3] = [34, 35, 36];
 const INDUSTRY: i64 = 3380;
 const MASS_PRODUCTION: i64 = 3387;
 
+const ADVANCED_MASS_PRODUCTION: i64 = 24625;
+/// A station that is not the one the order is built in.
+const OTHER_STATION: i64 = 60_008_494;
+
 #[derive(Clone, Copy, PartialEq)]
 enum Scene {
     /// Both pilots are read and the order has three days.
     OnTime,
+    /// The on-time order before the facility bonus is entered.
+    NoBonus,
+    /// The on-time order with Marcus's blaster copy in another station.
+    Away,
+    /// Aria has every slot and forty one-run blaster copies.
+    ManyJobs,
     /// The same order with two days, and the basket priced.
     Late,
     /// The battery copy is short of runs and one pilot is unread.
@@ -63,10 +70,17 @@ struct Panel {
     sde: Sde,
 }
 
+/// The station the order is built in: the basket's default hub.
+fn station() -> i64 {
+    AppState::new(true).basket.hub.destination.station
+}
+
+/// A blueprint in the hangar of the station the order is built in.
 fn blueprint(item_id: i64, type_id: i64, runs: i64, me: i64, te: i64) -> CharacterBlueprint {
     CharacterBlueprint {
         item_id,
         type_id,
+        location_id: station(),
         quantity: if runs == -1 { -1 } else { -2 },
         runs,
         material_efficiency: me,
@@ -126,7 +140,15 @@ fn panel(scene: Scene, size: (f32, f32)) -> Harness<'static, Panel> {
     // Aria: Industry V and one level of Mass Production, so two
     // manufacturing slots. She holds the only battery blueprint.
     state.skills = LoadState::Ready(SkillsData {
-        skills: skills(&[(INDUSTRY, 5), (MASS_PRODUCTION, 1)]),
+        skills: if scene == Scene::ManyJobs {
+            skills(&[
+                (INDUSTRY, 5),
+                (MASS_PRODUCTION, 5),
+                (ADVANCED_MASS_PRODUCTION, 5),
+            ])
+        } else {
+            skills(&[(INDUSTRY, 5), (MASS_PRODUCTION, 1)])
+        },
         queue: Vec::new(),
     });
     let battery = if scene == Scene::Blocked {
@@ -136,10 +158,20 @@ fn panel(scene: Scene, size: (f32, f32)) -> Harness<'static, Panel> {
     };
     let aria = bundle(
         Vec::new(),
-        vec![
-            battery,
-            blueprint(1_040_000_000_002, BLASTER_BLUEPRINT, -1, 10, 20),
-        ],
+        if scene == Scene::ManyJobs {
+            // Forty one-run copies: one job each.
+            std::iter::once(battery)
+                .chain(
+                    (0..40)
+                        .map(|at| blueprint(1_040_000_000_100 + at, BLASTER_BLUEPRINT, 1, 10, 20)),
+                )
+                .collect()
+        } else {
+            vec![
+                battery,
+                blueprint(1_040_000_000_002, BLASTER_BLUEPRINT, -1, 10, 20),
+            ]
+        },
     );
     // Marcus: one manufacturing slot, busy for two more hours, and
     // a two-run blaster copy.
@@ -165,11 +197,21 @@ fn panel(scene: Scene, size: (f32, f32)) -> Harness<'static, Panel> {
                 end_date: "2026-11-28T14:00:00Z".into(),
                 ..Default::default()
             }],
-            vec![blueprint(1_040_000_000_003, BLASTER_BLUEPRINT, 2, 0, 0)],
+            vec![CharacterBlueprint {
+                location_id: if scene == Scene::Away {
+                    OTHER_STATION
+                } else {
+                    station()
+                },
+                ..blueprint(1_040_000_000_003, BLASTER_BLUEPRINT, 2, 0, 0)
+            }],
         )
     };
     let scheduler = &mut state.slot_scheduler;
     scheduler.open = true;
+    if scene != Scene::NoBonus {
+        scheduler.time_bonus_percent = "0".into();
+    }
     scheduler.lead_hours = 6;
     scheduler.deadline = match scene {
         Scene::Late => "2026-11-30 12:00".into(),
@@ -223,7 +265,6 @@ fn panel(scene: Scene, size: (f32, f32)) -> Harness<'static, Panel> {
                 let sde = &panel.sde;
                 panel.state.sync_slot_scheduler(
                     Some(&panel.industry),
-                    JobSkills::bundled(),
                     &|skill| sde.skill_name_quiet(skill),
                     now,
                 );
@@ -472,6 +513,19 @@ fn slot_scheduler_opens_from_the_industry_view_in_the_demo() {
         .click();
     h.run_steps(4);
     h.get_by_label("Order schedule");
+    // Nothing is scheduled until the facility's bonus is stated.
+    h.get_by_label("Blocked \u{00b7} facility time bonus not entered \u{00b7} no finish time");
+    h.get_by_label(mimir::ui::industry::schedule::BONUS_HINT);
+    let bonus = h.get_by_role_and_label(
+        egui::accesskit::Role::TextInput,
+        mimir::ui::industry::schedule::BONUS_LABEL,
+    );
+    bonus.focus();
+    bonus.set_text_value_accesskit("0");
+    h.run_steps(4);
+    assert!(h
+        .query_by_label(mimir::ui::industry::schedule::BONUS_HINT)
+        .is_none());
     // Neither demo pilot owns the blueprints for the demo product,
     // so the demo says so and shows no finish time.
     h.get_by_label("Blocked \u{00b7} 2 stages cannot run \u{00b7} no finish time");
@@ -487,6 +541,113 @@ fn slot_scheduler_opens_from_the_industry_view_in_the_demo() {
     harness::assert_structural(&h, View::Industry, size);
 }
 
+#[test]
+fn slot_scheduler_needs_the_facility_bonus_before_any_verdict() {
+    for size in harness::VIEWPORTS {
+        let mut h = panel(Scene::NoBonus, size);
+        // The badge, and no row per stage repeating the reason.
+        assert_eq!(h.query_all_by_label("Blocked").count(), 1);
+        h.get_by_label("Blocked \u{00b7} facility time bonus not entered \u{00b7} no finish time");
+        h.get_by_label(mimir::ui::industry::schedule::BONUS_HINT);
+        assert_eq!(starts_with(&h, "Finishes"), 0);
+        assert_eq!(starts_with(&h, "Schedule timeline"), 0);
+        assert!(h.query_by_label("On time").is_none());
+        assert_clean(&h, size);
+        // A value outside what the game gives is not an answer.
+        let bonus = h.get_by_role_and_label(
+            egui::accesskit::Role::TextInput,
+            mimir::ui::industry::schedule::BONUS_LABEL,
+        );
+        bonus.focus();
+        bonus.set_text_value_accesskit("90");
+        h.run_steps(3);
+        assert!(h.state().state.text_input_focused);
+        h.get_by_label(mimir::ui::industry::schedule::BONUS_HINT);
+        assert!(h.query_by_label("On time").is_none());
+        // Zero, stated, is one: the schedule is the on-time order.
+        let scheduler = &mut h.state_mut().state.slot_scheduler;
+        scheduler.time_bonus_percent = "0".into();
+        scheduler.touch();
+        h.run_steps(3);
+        h.get_by_label("On time");
+        h.get_by_label("Finishes 01 Dec 06:56 UTC \u{00b7} 5 h 4 m before the deadline");
+        assert!(h
+            .query_by_label(mimir::ui::industry::schedule::BONUS_HINT)
+            .is_none());
+        assert_clean(&h, size);
+    }
+}
+
+#[test]
+fn slot_scheduler_a_blueprint_elsewhere_is_left_out_unless_assumed_moved() {
+    let size = harness::VIEWPORTS[1];
+    let mut h = panel(Scene::Away, size);
+    // Marcus's two-run copy is in another station. Aria's original
+    // does all forty blaster runs, and the panel says what it left out.
+    h.get_by_label("On time");
+    h.get_by_label("1 blueprint is at another location \u{00b7} left out");
+    h.get_by_label(format!("{BLASTER_NAME} \u{00d7} 40 runs").as_str());
+    assert!(h
+        .query_by_label("Marcus Hale \u{00b7} slot 1 \u{00b7} copy")
+        .is_none());
+    // Only the buy-instead comparison is a what-if so far.
+    assert_eq!(h.query_all_by_label("What if").count(), 1);
+    // The explicit what-if uses it, is labelled as one, and is not
+    // a verdict.
+    let hub = h.state().state.basket.hub.name;
+    h.get_by_label(
+        format!("Assume blueprints and job output elsewhere are moved to {hub}").as_str(),
+    )
+    .click();
+    h.run_steps(3);
+    h.get_by_label("Unverified");
+    h.get_by_label("Assumes 1 item is already moved to the station \u{00b7} the move is not timed");
+    h.get_by_label("Marcus Hale \u{00b7} slot 1 \u{00b7} copy");
+    // The option's own badge, beside the buy-instead comparison's.
+    assert_eq!(h.query_all_by_label("What if").count(), 2);
+    assert!(h.query_by_label("On time").is_none());
+    assert!(h
+        .query_by_label("1 blueprint is at another location \u{00b7} left out")
+        .is_none());
+    assert_clean(&h, size);
+}
+
+#[test]
+fn slot_scheduler_lists_every_job_and_numbers_copies_of_one_blueprint() {
+    let size = harness::VIEWPORTS[1];
+    let mut h = panel(Scene::ManyJobs, size);
+    // Marcus's two-run copy takes two blasters; 38 of Aria's
+    // one-run copies take the rest, one job each. Then the battery.
+    h.get_by_label("40 jobs \u{00b7} scroll the list for all of them");
+    h.get_by_label("Schedule timeline \u{00b7} 40 jobs on 12 slots \u{00b7} now to +3 d");
+    // Copies of the one blueprint type are told apart by their
+    // place among them, never by an item id.
+    h.get_by_label("Aria Voss \u{00b7} slot 1 \u{00b7} copy 1 of 38");
+    h.get_by_label("Aria Voss \u{00b7} slot 2 \u{00b7} copy 2 of 38");
+    assert_clean(&h, size);
+    // The battery job starts last, so it is past the rows in view.
+    let battery = format!("{BATTERY_NAME} \u{00d7} 40 runs");
+    assert!(h.query_by_label(battery.as_str()).is_none());
+    // Scrolling the list reaches it: every job is listed.
+    h.get_by_label("Aria Voss \u{00b7} slot 1 \u{00b7} copy 1 of 38")
+        .hover();
+    h.run_steps(2);
+    for _ in 0..6 {
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -400.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run_steps(2);
+    }
+    h.get_by_label(battery.as_str());
+    h.get_by_label("Aria Voss \u{00b7} slot 1 \u{00b7} original");
+    assert!(starts_with(&h, "Aria Voss \u{00b7} slot") > 1);
+    assert_clean(&h, size);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn slot_scheduler_state_snapshots() {
@@ -498,6 +659,9 @@ fn slot_scheduler_state_snapshots() {
         ("feasible", Scene::OnTime),
         ("deadline_missed", Scene::Late),
         ("blocked", Scene::Blocked),
+        ("facility_bonus_needed", Scene::NoBonus),
+        ("blueprint_elsewhere", Scene::Away),
+        ("many_jobs", Scene::ManyJobs),
     ] {
         for size in harness::VIEWPORTS {
             let mut h = panel(scene, size);

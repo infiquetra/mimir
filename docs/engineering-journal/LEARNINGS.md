@@ -31,6 +31,46 @@
 
 ## 2026-12-15
 
+### A default that fills a missing fact turns "unknown" into "On time" (#693 review repair)
+
+**Evidence.** The review of PR #740 found eleven ways the first order schedule gave a firm verdict from a fact it did not have. Four were plain defaults: a blank facility bonus read as 0%, a blueprint with no skill rows read as "needs no skill", a product with no recipe read as "buy it", and a blueprint anywhere read as "at the facility". Each has a regression test now, for example `production_deadline_no_facility_bonus_or_unknown_skill_needs_block_every_stage` and `production_deadline_a_product_with_no_recipe_is_not_bought_without_intent` in `src/industry_dag/slot_scheduler/tests.rs`.
+
+**Mechanism.** Every one was written as `unwrap_or(<the value that lets the schedule continue>)`. The value that lets the schedule continue is also the value that makes the order look best, so the fallback and the wrong answer are the same line.
+
+**Generalizable rule.** In anything that ends in a verdict, give a missing input its own type state (`Option`, a blocked reason) all the way to the verdict. Search the change for `unwrap_or` and `unwrap_or_default` on an input and ask what the badge says when that branch runs.
+
+### Compare evidence with its own owner's clock, not the oldest clock in the set (#693 review repair)
+
+**Evidence.** `production_deadline_each_finished_job_is_judged_against_its_own_pilots_stock_read`. The first version kept one stock read time for all scheduled pilots, the earliest. A job that Aria had already delivered into her stock ended after Marcus's older, empty stock read, so it looked undelivered and its output was counted a second time.
+
+**Mechanism.** Taking the minimum of several read times looks like the cautious choice, and for a freshness check it is. For the question "could this event already be inside that read" it is the opposite: the older the time, the more events look as if they happened after it.
+
+**Generalizable rule.** When several owners each have their own observation time, keep the times per owner. A single combined time is only safe for the one question it was combined for.
+
+### A cache key is a list of everything that can change, and the list is never complete (#693 review repair)
+
+**Evidence.** The first version kept a report until a hash of its inputs changed. The hash left out the quote's expiry and the catalogue's contents, and it rounded the clock down to the minute, so for up to 60 seconds it could show an expired quote's price, a replaced recipe's schedule, or "On time" for a job that missed by 59 seconds. `production_deadline_an_expired_quote_or_replaced_catalogue_is_never_answered_from_before` and `production_deadline_the_exact_second_decides_the_verdict` in `src/app/slot_scheduler/tests.rs`.
+
+**Mechanism.** The solve is cheap next to the cost of being wrong, and the result depends on the clock anyway. Once the clock is exact the key changes every second, so the cache saved nothing and only added a way to be stale.
+
+**Fix.** The report is rebuilt whenever the second or any outside input changes. The only thing still skipped is a repeat within the same second with the same inputs, and that check includes a content fingerprint of the catalogue and each quote's read and expiry times.
+
+**Generalizable rule.** Before caching a derived answer, measure the recompute. If it fits the frame budget, recompute; a cache is a second source of truth that someone has to keep honest.
+
+### Price two plans in full and subtract; never price the difference (#693 review repair)
+
+**Evidence.** `production_deadline_swap_cost_prices_each_plans_whole_quantity_across_the_asks` in `src/industry_dag/make_vs_buy.rs`. Waiting buys 24 ore; buying four parts buys 20 ore and the parts. Ore is asked at 5 for 20 units and 50 for the next four. Pricing "four fewer ore" at the cheapest asks gives 380 extra; the true difference is 200, because those cheap units are the ones the other 20 use. With only 20 ore on the book the waiting plan cannot be filled at all and there is no comparison.
+
+**Mechanism.** An ask book is not linear: the cost of the last units depends on how many came before. A difference in quantity has no price of its own.
+
+**Generalizable rule.** With any stepped price (order books, tiered fees, volume discounts), compute each whole scenario and subtract the totals.
+
+### The repo's raw-identifier check forbids "#" before a digit in any label (#693 review repair)
+
+**Evidence.** `contains_raw_eve_id` in `tests/ui_kittest/harness.rs` returns true for any `#` followed by a digit. A job row reading "copy #1" failed `assert_clean` with "raw EVE id". The label is now "copy 1 of 38".
+
+**Generalizable rule.** Number things in the UI without a hash sign. Run the structural check on a new label before copying a format from a review comment.
+
 ### A lock that the plan's shape already satisfies is untested until a case splits the plan (#693)
 
 **Evidence.** Removing the line that marks a blueprint busy for a planned job (`insert(busy, interval)` in `src/industry_dag/slot_scheduler.rs`) left all twelve scheduler tests passing, including the 400-case property test that checks no blueprint holds two jobs at once. Removing the slot lock or the material-arrival wait failed four or five tests each. After adding an 800-run order on one original with five free slots to `production_deadline_efficiency_and_job_length_limits_apply_per_job`, removing the blueprint lock fails that test.

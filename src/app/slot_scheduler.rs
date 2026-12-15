@@ -6,134 +6,44 @@
 //! scheduler in `industry_dag::slot_scheduler`, and keeps the
 //! result with an honest account of how current that evidence is.
 //!
-//! A pilot's jobs and blueprints are only known once that pilot's
-//! Industry view has loaded in this run of the app. They are kept
-//! in memory, never written to disk, and a pilot whose industry
-//! has not been read is left out of the schedule and named, not
-//! assumed to be idle.
+//! A pilot's blueprints are only known once that pilot's Industry
+//! view has loaded in this run of the app. They are kept in memory,
+//! never written to disk, and a pilot whose industry has not been
+//! read is left out of the schedule and named, not assumed to be
+//! idle. A pilot's job list is only trusted while the coverage
+//! record for it is current and is the read the saved rows came
+//! from; access that was removed drops the rows.
+//!
+//! The schedule is rebuilt whenever the clock or anything it reads
+//! has changed. Nothing is kept across a change of second, so a
+//! quote that expired or a catalogue that was replaced can never
+//! be answered from an older result.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
-use serde::Deserialize;
-
+use super::coverage::{complete, denied};
 use super::state::{AppState, IndustryData, LoadState};
 use crate::esi::models::{CharacterBlueprint, CharacterSkills, IndustryJob};
 use crate::industry_dag::make_vs_buy::{station_fill, swap_cost};
 use crate::industry_dag::slot_scheduler::{
-    solve, Blueprint, LiveJob, LiveState, Order, Pilot, Problem, Schedule, SlotKind, Stock, Verdict,
+    solve, Blueprint, LiveJob, LiveState, Order, Pilot, Problem, Schedule, SlotKind, Stock,
+    Verdict, MAX_TIME_BONUS,
 };
 use crate::names::industry_ref::IndustryRef;
 use crate::pantry::indexer::StockKey;
 use crate::production_chain::{order_recipes, parse_quantity};
 use crate::storage::coverage::Source;
 
-/// How long a pilot's jobs and blueprints are taken as current
-/// after they were read. ESI serves blueprints from a cache of the
-/// same length.
+/// How long a pilot's blueprint list is taken as current after it
+/// was read. ESI serves blueprints from a cache of the same length.
+/// Job lists follow their coverage record instead.
 pub const INDUSTRY_FRESH_SECS: i64 = 3_600;
 /// How long an asset read may back the free-stock option.
 pub const STOCK_FRESH_SECS: i64 = 86_400;
 /// Choices for how long anything bought takes to reach the facility.
 pub const LEAD_HOURS: [i64; 4] = [0, 6, 24, 72];
 pub const MAX_LINES: usize = 12;
-
-#[derive(Deserialize)]
-struct SkillRow {
-    #[serde(rename = "typeId")]
-    type_id: i64,
-    #[serde(rename = "activityId")]
-    activity_id: i64,
-    #[serde(rename = "skillId")]
-    skill_id: i64,
-    level: i64,
-}
-
-#[derive(Deserialize)]
-struct ProductRow {
-    #[serde(rename = "typeId")]
-    type_id: i64,
-    #[serde(rename = "activityId")]
-    activity_id: i64,
-}
-
-#[derive(Deserialize)]
-struct SkillFile {
-    #[serde(default)]
-    skills: Vec<SkillRow>,
-    #[serde(default)]
-    products: Vec<ProductRow>,
-}
-
-/// The skills each blueprint needs for each activity, from the
-/// bundled industry file. `lists` tells a blueprint that needs no
-/// skill from one the file does not know.
-#[derive(Debug, Default)]
-pub struct JobSkills {
-    rows: HashMap<(i64, i64), Vec<(i64, i64)>>,
-    listed: HashSet<(i64, i64)>,
-}
-
-impl JobSkills {
-    pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
-        let file: SkillFile = serde_json::from_str(json)?;
-        let mut out = Self::default();
-        // Only manufacturing and reaction rows are ever asked for.
-        for row in file.products {
-            if SlotKind::of(row.activity_id).is_some() {
-                out.listed.insert((row.type_id, row.activity_id));
-            }
-        }
-        for row in file.skills {
-            if SlotKind::of(row.activity_id).is_some()
-                && row.skill_id > 0
-                && (1..=5).contains(&row.level)
-            {
-                out.rows
-                    .entry((row.type_id, row.activity_id))
-                    .or_default()
-                    .push((row.skill_id, row.level));
-            }
-        }
-        for skills in out.rows.values_mut() {
-            skills.sort_unstable();
-        }
-        Ok(out)
-    }
-
-    /// Parsed once per process, on the first schedule.
-    pub fn bundled() -> Option<&'static Self> {
-        static SHARED: std::sync::OnceLock<Option<JobSkills>> = std::sync::OnceLock::new();
-        SHARED
-            .get_or_init(
-                || match Self::from_json(include_str!("../../assets/sde/industry.json")) {
-                    Ok(skills) => {
-                        tracing::debug!(
-                            "[INDUSTRY] job skill requirements loaded blueprints={}",
-                            skills.rows.len()
-                        );
-                        Some(skills)
-                    }
-                    Err(error) => {
-                        tracing::warn!("[INDUSTRY] job skill requirements unavailable: {error}");
-                        None
-                    }
-                },
-            )
-            .as_ref()
-    }
-
-    pub fn required(&self, blueprint_type_id: i64, activity_id: i64) -> Vec<(i64, i64)> {
-        self.rows
-            .get(&(blueprint_type_id, activity_id))
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    pub fn lists(&self, blueprint_type_id: i64, activity_id: i64) -> bool {
-        self.listed.contains(&(blueprint_type_id, activity_id))
-    }
-}
 
 /// One pilot's jobs and blueprints as last read in this run.
 #[derive(Debug, Clone, Default)]
@@ -173,8 +83,23 @@ impl Gap {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Doubt {
     Offline,
-    StaleIndustry { pilot: i64 },
-    StaleSkills { pilot: i64 },
+    /// The pilot's blueprint list was read over an hour ago.
+    StaleBlueprints {
+        pilot: i64,
+    },
+    /// The pilot's job list is not current, or the saved rows are
+    /// not the read its coverage record vouches for.
+    StaleJobs {
+        pilot: i64,
+    },
+    StaleSkills {
+        pilot: i64,
+    },
+    /// The pilot asked to count blueprints or job output that are
+    /// somewhere else as if they were at the facility.
+    AssumedTransfer {
+        items: usize,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,7 +132,7 @@ pub enum Status {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Report {
-    /// The minute the schedule starts from.
+    /// The second the schedule starts from.
     pub now: i64,
     pub orders: Vec<Order>,
     /// The order is the production chain's current selection, not
@@ -221,8 +146,6 @@ pub struct Report {
     /// `None` until the basket quote covers every type involved.
     pub extra_isk: Vec<Option<f64>>,
     pub stock: StockUse,
-    /// Jobs whose blueprint the bundled skill list does not know.
-    pub unlisted_skills: usize,
     /// Names of the skills a blocked stage is short of.
     pub skill_names: BTreeMap<i64, String>,
 }
@@ -257,10 +180,15 @@ pub fn parse_deadline(text: &str) -> Result<Option<i64>, BadDeadline> {
         .ok_or(BadDeadline)
 }
 
-/// Parse a facility time bonus percent: at least 0, below 100.
+/// The largest facility time bonus the game gives, as a percent.
+pub const MAX_BONUS_PERCENT: f64 = MAX_TIME_BONUS * 100.0;
+
+/// Parse a facility time bonus percent: 0 to 65.28. Blank text is
+/// not zero: it is no answer, and nothing is scheduled without one.
 pub fn parse_bonus(text: &str) -> Option<f64> {
     let percent: f64 = text.trim().parse().ok()?;
-    (percent.is_finite() && (0.0..100.0).contains(&percent)).then_some(percent / 100.0)
+    (percent.is_finite() && (0.0..=MAX_BONUS_PERCENT + 1e-9).contains(&percent))
+        .then_some((percent / 100.0).min(MAX_TIME_BONUS))
 }
 
 #[derive(Debug, Clone)]
@@ -273,17 +201,26 @@ pub struct SlotScheduler {
     pub lines: Vec<Order>,
     pub deadline: String,
     pub lead_hours: i64,
+    /// Blank until the pilot states the facility's bonus.
     pub time_bonus_percent: String,
     pub use_stock: bool,
+    /// What-if: count blueprints and job output that are somewhere
+    /// else as if they were already at the facility.
+    pub assume_transfer: bool,
     /// Products the pilot chose to buy instead of build.
     pub buy: BTreeSet<i64>,
     pub left_out: BTreeSet<i64>,
     seen: BTreeMap<i64, Seen>,
     skills: BTreeMap<i64, BTreeMap<i64, i64>>,
-    key: Option<u64>,
+    /// The job read last asked for from the saved coverage store,
+    /// per pilot, so a read that cannot be loaded is tried once.
+    asked: BTreeMap<i64, i64>,
     /// The second and the outside inputs last looked at, so a
     /// frame that changed nothing gathers nothing.
     glance: Option<(i64, u64)>,
+    /// The outcome last logged, so a schedule that is rebuilt each
+    /// second logs only when its answer changes.
+    logged: Option<u64>,
     pub report: Option<std::sync::Arc<Report>>,
 }
 
@@ -295,14 +232,16 @@ impl Default for SlotScheduler {
             lines: Vec::new(),
             deadline: String::new(),
             lead_hours: LEAD_HOURS[0],
-            time_bonus_percent: "0".into(),
+            time_bonus_percent: String::new(),
             use_stock: false,
+            assume_transfer: false,
             buy: BTreeSet::new(),
             left_out: BTreeSet::new(),
             seen: BTreeMap::new(),
             skills: BTreeMap::new(),
-            key: None,
+            asked: BTreeMap::new(),
             glance: None,
+            logged: None,
             report: None,
         }
     }
@@ -326,6 +265,7 @@ impl SlotScheduler {
         (jobs.is_some(), blueprints.is_some(), partial).hash(&mut hasher);
         for job in jobs.iter().flat_map(|data| &data.jobs) {
             (job.job_id, &job.status, &job.end_date, job.runs).hash(&mut hasher);
+            (job.facility_id, job.location_id, job.output_location_id).hash(&mut hasher);
         }
         for blueprint in blueprints.iter().flat_map(|data| &data.blueprints) {
             (
@@ -334,6 +274,7 @@ impl SlotScheduler {
                 blueprint.runs,
                 blueprint.material_efficiency,
                 blueprint.time_efficiency,
+                blueprint.location_id,
             )
                 .hash(&mut hasher);
         }
@@ -379,11 +320,35 @@ impl SlotScheduler {
         self.seen.contains_key(&pilot)
     }
 
+    /// Whether to load a known pilot's job rows from the saved
+    /// coverage store: the coverage record holds a read (`at`) that
+    /// is not the one the saved rows came from. Each read is asked
+    /// for once, so a payload that cannot be loaded is not retried
+    /// every frame; the pilot then stays unverified.
+    pub fn wants_jobs(&mut self, pilot: i64, at: i64) -> bool {
+        let stale = self
+            .seen
+            .get(&pilot)
+            .is_some_and(|seen| seen.jobs.is_none() || seen.jobs_at != at);
+        stale && self.asked.insert(pilot, at) != Some(at)
+    }
+
+    /// Replace a known pilot's job rows with the read made at `at`.
+    pub fn note_jobs(&mut self, pilot: i64, jobs: Vec<IndustryJob>, at: i64) -> bool {
+        let Some(seen) = self.seen.get_mut(&pilot) else {
+            return false;
+        };
+        seen.jobs = Some(jobs);
+        seen.jobs_at = at;
+        self.glance = None;
+        true
+    }
+
     pub fn forget(&mut self, pilot: i64) {
         self.seen.remove(&pilot);
         self.skills.remove(&pilot);
         self.left_out.remove(&pilot);
-        self.key = None;
+        self.asked.remove(&pilot);
         self.glance = None;
         self.report = None;
     }
@@ -406,7 +371,10 @@ impl SlotScheduler {
     }
 }
 
-fn live_jobs(owner: i64, jobs: &[IndustryJob]) -> Vec<LiveJob> {
+/// `station` is the facility the order is built in. A job delivers
+/// there when it runs there: its output lands in the facility it
+/// ran in, in a hangar or a container.
+fn live_jobs(owner: i64, jobs: &[IndustryJob], station: i64) -> Vec<LiveJob> {
     jobs.iter()
         .filter_map(|job| {
             let state = match job.status.as_str() {
@@ -434,9 +402,30 @@ fn live_jobs(owner: i64, jobs: &[IndustryJob]) -> Vec<LiveJob> {
                 runs: job.runs,
                 end,
                 state,
+                output_here: station > 0
+                    && [job.facility_id, job.location_id, job.output_location_id]
+                        .contains(&station),
             })
         })
         .collect()
+}
+
+/// Whether something at `location` is in `station`: directly, or
+/// inside containers the owner's asset read places there. Without
+/// that read a container cannot be placed, and the answer is no.
+fn in_station(location: i64, station: i64, owner: i64, boxes: &HashMap<(i64, i64), i64>) -> bool {
+    let mut at = location;
+    // A container in a ship in a hangar is three steps.
+    for _ in 0..4 {
+        if station > 0 && at == station {
+            return true;
+        }
+        match boxes.get(&(owner, at)) {
+            Some(&outer) => at = outer,
+            None => return false,
+        }
+    }
+    false
 }
 
 fn levels(skills: &CharacterSkills) -> BTreeMap<i64, i64> {
@@ -478,7 +467,9 @@ impl AppState {
             .ok_or("Reservations unread · open Pantry")?;
         let station = self.basket.hub.destination.station;
         let mut units: BTreeMap<i64, i64> = BTreeMap::new();
-        let mut seen = i64::MAX;
+        // Each pilot's own read times: one pilot's finished job is
+        // judged against that pilot's stock, never another's.
+        let mut seen = BTreeMap::new();
         let mut jobs_seen = BTreeMap::new();
         for &owner in owners {
             let at = *pantry
@@ -490,7 +481,7 @@ impl AppState {
             {
                 return Err("Stock older than 24 h · refresh assets");
             }
-            seen = seen.min(at);
+            seen.insert(owner, at);
             if let Some(known) = scheduler.seen.get(&owner) {
                 jobs_seen.insert(owner, known.jobs_at);
             }
@@ -533,17 +524,66 @@ impl AppState {
         })
     }
 
+    /// Bring the other pilots' saved job rows up to the read their
+    /// coverage record vouches for. Those lists are refreshed in the
+    /// background and kept in the coverage store, so the rows held
+    /// here fall behind the record without this. `load` reads one
+    /// pilot's saved rows; it is called at most once per new read,
+    /// and never in the demo or while the panel is closed. Returns
+    /// how many pilots' rows were replaced.
+    pub fn refresh_scheduled_jobs(
+        &mut self,
+        load: &dyn Fn(i64) -> Option<Vec<IndustryJob>>,
+    ) -> usize {
+        if self.demo || !self.slot_scheduler.open {
+            return 0;
+        }
+        let mut replaced = 0;
+        let others: Vec<i64> = self
+            .characters
+            .iter()
+            .map(|character| character.character_id)
+            .filter(|&id| self.active_character_id != Some(id))
+            .collect();
+        for id in others {
+            let Some(at) = self
+                .coverage
+                .records
+                .get(&(id, Source::Jobs))
+                .filter(|record| complete(record.status))
+                .and_then(|record| record.observed_at)
+            else {
+                continue;
+            };
+            if !self.slot_scheduler.wants_jobs(id, at) {
+                continue;
+            }
+            match load(id) {
+                Some(rows) => {
+                    tracing::debug!(
+                        "[INDUSTRY] order schedule took a saved job list rows={}",
+                        rows.len()
+                    );
+                    replaced += usize::from(self.slot_scheduler.note_jobs(id, rows, at));
+                }
+                None => {
+                    tracing::debug!("[INDUSTRY] order schedule could not load a saved job list");
+                }
+            }
+        }
+        replaced
+    }
+
     /// Recompute the order schedule when anything it reads has
     /// changed. Returns whether it did.
     pub fn sync_slot_scheduler(
         &mut self,
         industry: Option<&IndustryRef>,
-        job_skills: Option<&JobSkills>,
         skill_name: &dyn Fn(i64) -> String,
         clock: i64,
     ) -> bool {
         let mut scheduler = std::mem::take(&mut self.slot_scheduler);
-        let changed = self.schedule(&mut scheduler, industry, job_skills, skill_name, clock);
+        let changed = self.schedule(&mut scheduler, industry, skill_name, clock);
         self.slot_scheduler = scheduler;
         changed
     }
@@ -552,7 +592,6 @@ impl AppState {
         &self,
         scheduler: &mut SlotScheduler,
         industry: Option<&IndustryRef>,
-        job_skills: Option<&JobSkills>,
         skill_name: &dyn Fn(i64) -> String,
         clock: i64,
     ) -> bool {
@@ -560,9 +599,9 @@ impl AppState {
         scheduler.seen.retain(|pilot, _| roster.contains(pilot));
         scheduler.skills.retain(|pilot, _| roster.contains(pilot));
         scheduler.left_out.retain(|pilot| roster.contains(pilot));
+        scheduler.asked.retain(|pilot, _| roster.contains(pilot));
         let (Some(industry), true) = (industry, scheduler.open) else {
             let had = scheduler.report.take().is_some();
-            scheduler.key = None;
             scheduler.glance = None;
             return had;
         };
@@ -577,17 +616,48 @@ impl AppState {
             self.offline,
             self.skills.as_ready().map(|data| data.skills.skills.len()),
             self.coverage.skills.len(),
+            // A replaced catalogue is a different catalogue even
+            // when the release name did not change.
+            industry.fingerprint(),
+            &self.sde_release,
         )
             .hash(&mut outside);
+        for character in &self.characters {
+            for source in [Source::Jobs, Source::Skills] {
+                let id = character.character_id;
+                let record = self.coverage.records.get(&(id, source));
+                (
+                    id,
+                    record.map(|r| (r.status, r.observed_at, r.expires_at, r.retry_at)),
+                    self.coverage.pending(id, source),
+                )
+                    .hash(&mut outside);
+            }
+        }
+        if let Some(snapshot) = &self.basket.snapshot {
+            (
+                std::sync::Arc::as_ptr(snapshot) as usize,
+                snapshot.destination.region,
+                snapshot.destination.station,
+            )
+                .hash(&mut outside);
+            for (kind, book) in &snapshot.books {
+                (
+                    kind,
+                    book.observed_at,
+                    book.expires_at,
+                    book.pages,
+                    book.orders.len(),
+                )
+                    .hash(&mut outside);
+            }
+        }
         (
-            self.basket
-                .snapshot
-                .as_ref()
-                .map(|snapshot| std::sync::Arc::as_ptr(snapshot) as usize),
+            self.basket.hub.destination.region,
             self.basket.hub.destination.station,
             self.pantry
                 .as_ready()
-                .map(|pantry| (&pantry.revisions, &pantry.observed)),
+                .map(|pantry| (&pantry.revisions, &pantry.observed, pantry.fingerprint)),
         )
             .hash(&mut outside);
         if scheduler.use_stock {
@@ -600,11 +670,13 @@ impl AppState {
             self.station_ledger.is_some().hash(&mut outside);
         }
         let glance = (clock, outside.finish());
-        if scheduler.glance == Some(glance) && scheduler.key.is_some() {
+        if scheduler.glance == Some(glance) && scheduler.report.is_some() {
             return false;
         }
         scheduler.glance = Some(glance);
-        let now = clock - clock.rem_euclid(60);
+        // The exact second. Rounding it down would start jobs in
+        // the past and could turn a missed deadline into a met one.
+        let now = clock;
         let implicit = scheduler.lines.is_empty();
         let orders: Vec<Order> = if implicit {
             self.industry_chain_selected_type_id
@@ -616,11 +688,10 @@ impl AppState {
             scheduler.lines.clone()
         };
         if orders.is_empty() {
-            let had = scheduler.report.take().is_some();
-            scheduler.key = None;
-            return had;
+            return scheduler.report.take().is_some();
         }
 
+        let station = self.basket.hub.destination.station;
         let mut problem = Problem {
             now,
             orders: orders.clone(),
@@ -630,16 +701,47 @@ impl AppState {
             live: Vec::new(),
             stock: None,
             purchase_lead: scheduler.lead_hours.max(0) * 3_600,
-            time_bonus: parse_bonus(&scheduler.time_bonus_percent).unwrap_or(0.0),
+            time_bonus: parse_bonus(&scheduler.time_bonus_percent),
+            assume_transfer: scheduler.assume_transfer,
         };
         let mut rows = Vec::new();
         let mut doubts = Vec::new();
         if self.offline {
             doubts.push(Doubt::Offline);
         }
+        // One physical blueprint belongs to the pilot whose list is
+        // the later read, whether or not that pilot is scheduled:
+        // an item that changed hands is not the earlier pilot's to
+        // use. The lower pilot id breaks a tie.
+        let mut holder: HashMap<i64, (i64, std::cmp::Reverse<i64>)> = HashMap::new();
+        for (&pilot, seen) in &scheduler.seen {
+            let claim = (seen.blueprints_at, std::cmp::Reverse(pilot));
+            for blueprint in seen.blueprints.iter().flatten() {
+                holder
+                    .entry(blueprint.item_id)
+                    .and_modify(|held| *held = (*held).max(claim))
+                    .or_insert(claim);
+            }
+        }
+        let mut passed_on = 0;
+        // Containers the asset read can place, built only when a
+        // blueprint is not directly in the facility's hangar.
+        let mut boxes: Option<HashMap<(i64, i64), i64>> = None;
         for character in &self.characters {
             let id = character.character_id;
             let included = !scheduler.left_out.contains(&id);
+            let jobs_read = self.coverage_status(id, Source::Jobs);
+            if !self.demo && denied(jobs_read) {
+                // Access was removed: rows read under it are not
+                // evidence of what the pilot is running now.
+                if let Some(seen) = scheduler.seen.get_mut(&id) {
+                    if seen.jobs.take().is_some() {
+                        tracing::debug!(
+                            "[INDUSTRY] order schedule dropped job rows after access was removed"
+                        );
+                    }
+                }
+            }
             let seen = scheduler.seen.get(&id);
             let skills = self.schedule_skills(scheduler, id);
             let gap = match (seen, &skills) {
@@ -659,7 +761,7 @@ impl AppState {
             };
             if let (None, Some(seen), Some(skills)) = (gap, seen, skills) {
                 let pilot = Pilot { id, skills };
-                let live = live_jobs(id, seen.jobs.as_deref().unwrap_or_default());
+                let live = live_jobs(id, seen.jobs.as_deref().unwrap_or_default(), station);
                 for (at, kind) in [SlotKind::Manufacturing, SlotKind::Reaction]
                     .into_iter()
                     .enumerate()
@@ -680,16 +782,50 @@ impl AppState {
                 }
                 if included {
                     if !self.demo {
-                        if now.saturating_sub(seen.jobs_at.min(seen.blueprints_at))
-                            > INDUSTRY_FRESH_SECS
+                        if now.saturating_sub(seen.blueprints_at) > INDUSTRY_FRESH_SECS {
+                            doubts.push(Doubt::StaleBlueprints { pilot: id });
+                        }
+                        // The saved rows count only while the record
+                        // for them is current and is the very read
+                        // they came from.
+                        let vouched = self
+                            .coverage
+                            .records
+                            .get(&(id, Source::Jobs))
+                            .and_then(|record| record.observed_at);
+                        if !complete(jobs_read)
+                            || !self.source_current(id, Source::Jobs)
+                            || vouched != Some(seen.jobs_at)
                         {
-                            doubts.push(Doubt::StaleIndustry { pilot: id });
+                            doubts.push(Doubt::StaleJobs { pilot: id });
                         }
                         if !self.source_current(id, Source::Skills) {
                             doubts.push(Doubt::StaleSkills { pilot: id });
                         }
                     }
                     for blueprint in seen.blueprints.as_deref().unwrap_or_default() {
+                        let claim = (seen.blueprints_at, std::cmp::Reverse(id));
+                        if holder.get(&blueprint.item_id) != Some(&claim) {
+                            passed_on += 1;
+                            continue;
+                        }
+                        let here = blueprint.location_id == station && station > 0
+                            || in_station(
+                                blueprint.location_id,
+                                station,
+                                id,
+                                boxes.get_or_insert_with(|| {
+                                    self.pantry
+                                        .as_ready()
+                                        .into_iter()
+                                        .flat_map(|pantry| &pantry.items)
+                                        .filter(|item| item.is_singleton)
+                                        .map(|item| {
+                                            ((item.character_id, item.item_id), item.location_id)
+                                        })
+                                        .collect()
+                                }),
+                            );
                         problem.blueprints.push(Blueprint {
                             item_id: blueprint.item_id,
                             type_id: blueprint.type_id,
@@ -697,6 +833,8 @@ impl AppState {
                             runs: (blueprint.runs != -1).then_some(blueprint.runs.max(0)),
                             me: blueprint.material_efficiency,
                             te: blueprint.time_efficiency,
+                            seen: seen.blueprints_at,
+                            here,
                         });
                     }
                     problem.live.extend(live);
@@ -711,7 +849,8 @@ impl AppState {
             let products: Vec<i64> = orders.iter().map(|order| order.product).collect();
             let buy: HashSet<i64> = scheduler.buy.iter().copied().collect();
             let mut kinds: BTreeSet<i64> = products.iter().copied().collect();
-            for recipe in order_recipes(industry, &products, &buy).unwrap_or_default() {
+            let recipes = order_recipes(industry, &products, &buy).unwrap_or_default();
+            for recipe in recipes.built {
                 kinds.insert(recipe.product_type_id);
                 kinds.extend(recipe.materials.iter().map(|&(type_id, _)| type_id));
             }
@@ -726,40 +865,17 @@ impl AppState {
         }
 
         let deadline = parse_deadline(&scheduler.deadline).ok().flatten();
-        let quotes = self
-            .basket
-            .snapshot
-            .as_ref()
-            .map_or(0, |snapshot| std::sync::Arc::as_ptr(snapshot) as usize);
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        format!("{problem:?}").hash(&mut hasher);
-        format!("{rows:?}{doubts:?}{stock:?}").hash(&mut hasher);
-        (deadline, quotes, implicit, job_skills.is_some()).hash(&mut hasher);
-        (
-            self.basket.hub.destination.region,
-            self.basket.hub.destination.station,
-        )
-            .hash(&mut hasher);
-        let key = hasher.finish();
-        if scheduler.key == Some(key) && scheduler.report.is_some() {
-            return false;
+        let mut schedule = solve(industry, &problem);
+        schedule.relisted += passed_on;
+        if schedule.assumed_here > 0 {
+            doubts.push(Doubt::AssumedTransfer {
+                items: schedule.assumed_here,
+            });
         }
-
-        let required = |blueprint: i64, activity: i64| {
-            job_skills.map_or_else(Vec::new, |skills| skills.required(blueprint, activity))
-        };
-        let schedule = solve(industry, &problem, &required);
-        let unlisted_skills = schedule
-            .jobs
-            .iter()
-            .map(|job| (job.blueprint_type_id, job.activity_id))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .filter(|&(blueprint, activity)| {
-                job_skills.is_none_or(|skills| !skills.lists(blueprint, activity))
-            })
-            .count();
         let destination = self.basket.hub.destination;
+        // One whole line across the visible asks at the station. A
+        // book that is missing, expired at this second, or too thin
+        // to fill the line gives no price.
         let ask = |type_id: i64, units: i64| -> Option<f64> {
             let book = self
                 .basket
@@ -770,13 +886,13 @@ impl AppState {
             let fill = station_fill(&book.orders, destination.station, type_id, units, false);
             (fill.complete && fill.total_cost.is_finite()).then_some(fill.total_cost)
         };
-        let extra_isk = schedule
+        let extra_isk: Vec<Option<f64>> = schedule
             .alternatives
             .iter()
-            .map(|alternative| swap_cost(&ask, &alternative.added, &alternative.removed))
+            .map(|alternative| swap_cost(&ask, &alternative.bought, &alternative.waited))
             .collect();
-        tracing::debug!(
-            "[INDUSTRY] order schedule solved lines={} pilots={} blueprints={} live_jobs={} jobs={} blocked={} alternatives={} finish_known={} doubts={} stock={:?} demo={}",
+        let mut outcome = std::collections::hash_map::DefaultHasher::new();
+        (
             orders.len(),
             problem.pilots.len(),
             problem.blueprints.len(),
@@ -785,10 +901,32 @@ impl AppState {
             schedule.blocked.len(),
             schedule.alternatives.len(),
             schedule.finish.is_some(),
+            schedule.verdict(deadline) == Verdict::Blocked,
+            deadline.zip(schedule.finish).map(|(by, at)| at > by),
             doubts.len(),
-            stock,
-            self.demo
-        );
+        )
+            .hash(&mut outcome);
+        format!("{stock:?}").hash(&mut outcome);
+        let outcome = outcome.finish();
+        if scheduler.logged != Some(outcome) {
+            scheduler.logged = Some(outcome);
+            tracing::debug!(
+                "[INDUSTRY] order schedule solved lines={} pilots={} blueprints={} live_jobs={} jobs={} blocked={} alternatives={} finish_known={} doubts={} elsewhere={} relisted={} stock={:?} demo={}",
+                orders.len(),
+                problem.pilots.len(),
+                problem.blueprints.len(),
+                problem.live.len(),
+                schedule.jobs.len(),
+                schedule.blocked.len(),
+                schedule.alternatives.len(),
+                schedule.finish.is_some(),
+                doubts.len(),
+                schedule.elsewhere,
+                schedule.relisted,
+                stock,
+                self.demo
+            );
+        }
         let skill_names = schedule
             .blocked
             .iter()
@@ -809,10 +947,8 @@ impl AppState {
             pilots: rows,
             extra_isk,
             stock,
-            unlisted_skills,
             skill_names,
         }));
-        scheduler.key = Some(key);
         true
     }
 }

@@ -3,9 +3,9 @@
 //! scheduler never runs inside a paint.
 
 use super::MimirApp;
-use crate::app::slot_scheduler::JobSkills;
 use crate::app::state::{BlueprintsData, IndustryData, IndustryJobsData, LoadState};
-use crate::storage::coverage::Source;
+use crate::esi::models::IndustryJob;
+use crate::storage::coverage::{payload, Source};
 
 impl MimirApp {
     pub(super) fn drain_slot_scheduler(&mut self) {
@@ -69,15 +69,18 @@ impl MimirApp {
                 state.demo
             );
         }
-        let job_skills = if state.slot_scheduler.open {
-            JobSkills::bundled()
-        } else {
-            None
-        };
+        // The other pilots' job lists are refreshed in the background
+        // and kept in the coverage store. Live mode only: the demo
+        // has no backends and never opens the store.
+        let backends = self.backends.as_ref();
+        state.refresh_scheduled_jobs(&|id| {
+            let db = backends?.db.lock().ok()?;
+            let body = payload(&db, id, Source::Jobs).ok()??;
+            serde_json::from_str::<Vec<IndustryJob>>(&body).ok()
+        });
         let sde = &self.sde;
         state.sync_slot_scheduler(
             self.industry_data.as_deref(),
-            job_skills,
             &|skill| sde.skill_name_quiet(skill),
             now,
         );

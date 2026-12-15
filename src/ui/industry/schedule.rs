@@ -6,7 +6,7 @@
 //! delay controls the finish. The scheduler runs in the shell
 //! pass; this module only reads its report and sets options.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::app::slot_scheduler::{
     parse_bonus, parse_deadline, Doubt, Report, Status, StockUse, LEAD_HOURS,
@@ -23,16 +23,22 @@ pub const OPEN_LABEL: &str = "Schedule this order";
 pub const ASSUMPTIONS_TITLE: &str = "Schedule assumptions";
 pub const CHOOSE_GUIDANCE: &str = "Choose a product and quantity above to schedule it.";
 pub const DEADLINE_HINT: &str = "Enter a UTC time like 2026-12-18 18:00.";
-pub const BONUS_HINT: &str = "Enter a percent of at least 0 and below 100.";
-pub const JOB_RENDER_MAX: usize = 24;
+pub const BONUS_HINT: &str =
+    "Enter the facility's job time bonus as a percent from 0 to 65.28. Enter 0 for a facility with no bonus.";
+pub const BONUS_LABEL: &str = "Facility time bonus (%)";
+pub const FACILITY_NEEDED: &str = "facility time bonus not entered";
+pub const TRANSFER_BADGE: &str = "What if";
+/// Job rows shown before the list scrolls.
+pub const JOB_ROWS_VISIBLE: usize = 12;
 
-const ASSUMPTIONS: [&str; 6] = [
+const ASSUMPTIONS: [&str; 7] = [
     "One schedule that can be run, not the fastest possible. Runs are spread across usable blueprints to finish soonest; differences in material efficiency are not optimised.",
-    "Job times use each blueprint's time efficiency and the facility bonus entered. Skill and implant time bonuses are not applied, so real jobs can finish sooner.",
-    "Blueprints, materials and products are assumed to be at one facility. Moving them between pilots or stations is not timed, apart from the purchase delay entered.",
-    "A limited-run copy inside a running job is left out until that job is delivered. A stack of packaged originals is scheduled as one blueprint.",
-    "Invention, copying and research are not scheduled, and a job's required skills come from the bundled industry data.",
-    "Buy-instead cost uses the basket's asks at its station, without job fees.",
+    "Job times use each blueprint's time efficiency and the facility bonus entered. Nothing is scheduled until that bonus is entered. Skill and implant time bonuses are not applied, so real jobs can finish sooner.",
+    "Every job runs at the basket's station. A blueprint somewhere else, and the output of a job running somewhere else, is left out unless the assumed-move option is on. Moving things is never timed, apart from the purchase delay entered.",
+    "A limited-run copy inside a job that is not delivered is left out until its blueprint list is read again. A stack of packaged originals is scheduled as one blueprint. A blueprint two pilots both list is scheduled once.",
+    "Invention, copying and research are not scheduled. A job whose required skills the industry data cannot state is blocked. A job of several runs is cut at 30 days; a single run longer than that is one job.",
+    "Raw materials are bought. A product with no usable recipe blocks the order unless you choose to buy it.",
+    "Buy-instead cost prices each plan's whole purchase of every type that differs, across the basket's asks at its station, without job fees.",
 ];
 
 pub fn clock(at: i64) -> String {
@@ -81,6 +87,15 @@ fn status_colors(status: Status) -> (egui::Color32, egui::Color32) {
 pub fn headline(report: &Report) -> String {
     let status = report.status();
     let Some(finish) = report.schedule.finish else {
+        // One missing answer blocks every stage alike: say it once.
+        if report
+            .schedule
+            .blocked
+            .iter()
+            .any(|stage| stage.reason == Block::Facility)
+        {
+            return format!("Blocked \u{00b7} {FACILITY_NEEDED} \u{00b7} no finish time");
+        }
         return match report.schedule.blocked.len() {
             0 => "Blocked \u{00b7} nothing to schedule \u{00b7} no finish time".to_owned(),
             count => format!(
@@ -126,12 +141,43 @@ pub fn job_title(job: &Job, names: &Names) -> String {
     )
 }
 
-pub fn job_place(job: &Job, names: &Names) -> String {
+/// Local numbers for physical blueprints that would otherwise read
+/// the same in the job list: two or more of one type, held by one
+/// pilot, all originals or all copies. Each gets its place among
+/// them, from 1, and how many there are, so they can be told apart
+/// without showing an item id.
+pub fn copy_numbers(jobs: &[Job]) -> BTreeMap<i64, (usize, usize)> {
+    let mut alike: BTreeMap<(i64, i64, bool), BTreeSet<i64>> = BTreeMap::new();
+    for job in jobs {
+        alike
+            .entry((job.pilot, job.blueprint_type_id, job.original))
+            .or_default()
+            .insert(job.blueprint_item_id);
+    }
+    alike
+        .into_values()
+        .filter(|items| items.len() > 1)
+        .flat_map(|items| {
+            let total = items.len();
+            items
+                .into_iter()
+                .enumerate()
+                .map(move |(at, item)| (item, (at + 1, total)))
+        })
+        .collect()
+}
+
+pub fn job_place(job: &Job, numbers: &BTreeMap<i64, (usize, usize)>, names: &Names) -> String {
+    let kind = if job.original { "original" } else { "copy" };
+    // No "#": the app never shows a number that could pass for an id.
+    let which = match numbers.get(&job.blueprint_item_id) {
+        Some((number, total)) => format!("{kind} {number} of {total}"),
+        None => kind.to_owned(),
+    };
     format!(
-        "{} \u{00b7} slot {} \u{00b7} {}",
+        "{} \u{00b7} slot {} \u{00b7} {which}",
         (names.pilot)(job.pilot),
-        job.slot + 1,
-        if job.original { "original" } else { "copy" }
+        job.slot + 1
     )
 }
 
@@ -173,7 +219,7 @@ pub fn block_text(stage: &Blocked, report: &Report, names: &Names) -> String {
     let why = match stage.reason {
         Block::NoRecipe => "no usable recipe in the industry data".to_owned(),
         Block::NoBlueprint if report.schedule.copies_in_use > 0 => {
-            "the only blueprint is a copy inside a running job".to_owned()
+            "the only blueprint is a copy inside a job not yet delivered".to_owned()
         }
         Block::NoBlueprint => "no scheduled pilot has a usable blueprint".to_owned(),
         Block::RunsShort { have, need } => format!("copies hold {have} of {need} runs"),
@@ -195,6 +241,9 @@ pub fn block_text(stage: &Blocked, report: &Report, names: &Names) -> String {
             format!("paused jobs hold every slot of {}", (names.pilot)(pilot))
         }
         Block::NoJobTime => "no job time in the industry data".to_owned(),
+        Block::SkillsUnknown => "required skills unknown in the industry data".to_owned(),
+        Block::Facility => FACILITY_NEEDED.to_owned(),
+        Block::Elsewhere => "every blueprint is at another location".to_owned(),
         Block::Upstream { product } => {
             format!("waits on blocked {}", (names.item)(product))
         }
@@ -259,9 +308,17 @@ pub fn alternative_text(alternative: &Alternative, extra: Option<f64>, names: &N
 pub fn doubt_text(doubt: Doubt, names: &Names) -> String {
     match doubt {
         Doubt::Offline => "Offline \u{00b7} evidence not refreshed".to_owned(),
-        Doubt::StaleIndustry { pilot } => format!(
-            "{} \u{00b7} jobs and blueprints read over 1 h ago \u{00b7} reopen that pilot's Industry view",
+        Doubt::StaleBlueprints { pilot } => format!(
+            "{} \u{00b7} blueprints read over 1 h ago \u{00b7} select that pilot, then use Refresh in the top bar",
             (names.pilot)(pilot)
+        ),
+        Doubt::StaleJobs { pilot } => format!(
+            "{} \u{00b7} job list not current \u{00b7} select that pilot, then use Refresh in the top bar",
+            (names.pilot)(pilot)
+        ),
+        Doubt::AssumedTransfer { items } => format!(
+            "Assumes {} already moved to the station \u{00b7} the move is not timed",
+            plural(items, "item is", "items are")
         ),
         Doubt::StaleSkills { pilot } => {
             format!("{} \u{00b7} skills not current", (names.pilot)(pilot))
@@ -420,6 +477,7 @@ enum Act {
     RemoveLine(usize),
     Lead(i64),
     Stock(bool),
+    Transfer(bool),
     Buy(i64),
     Build(i64),
     Pilot(i64, bool),
@@ -504,6 +562,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, item: &dyn Fn(i64) -> Strin
             tracing::debug!("[UI] order schedule use_stock={on}");
             scheduler.use_stock = on;
         }
+        Some(Act::Transfer(on)) => {
+            tracing::debug!("[UI] order schedule assume_transfer={on}");
+            scheduler.assume_transfer = on;
+        }
         Some(Act::Buy(_)) | Some(Act::Build(_)) => {
             let buying = matches!(act, Some(Act::Buy(_)));
             if let Some(Act::Buy(product)) | Some(Act::Build(product)) = act {
@@ -566,15 +628,37 @@ fn body(ui: &mut egui::Ui, report: &Report, names: &Names, act: &mut Option<Act>
             plural(count, "finished job", "finished jobs")
         )));
     }
-    if report.unlisted_skills > 0 {
+    if schedule.elsewhere > 0 {
         ui.label(warn(format!(
-            "Skill needs unchecked for {}",
-            plural(report.unlisted_skills, "blueprint type", "blueprint types")
+            "{} at another location \u{00b7} left out",
+            plural(schedule.elsewhere, "blueprint is", "blueprints are")
+        )));
+    }
+    if schedule.output_elsewhere > 0 {
+        ui.label(warn(format!(
+            "{} somewhere else \u{00b7} its output is not counted",
+            plural(
+                schedule.output_elsewhere,
+                "running job delivers",
+                "running jobs deliver"
+            )
+        )));
+    }
+    if schedule.relisted > 0 {
+        ui.label(warn(format!(
+            "{} listed by two pilots \u{00b7} scheduled once, for the later read",
+            plural(schedule.relisted, "blueprint is", "blueprints are")
         )));
     }
     timeline(ui, report, names);
 
-    for stage in &schedule.blocked {
+    // The headline already says the facility bonus is missing; a
+    // row per stage would repeat it for every product.
+    for stage in schedule
+        .blocked
+        .iter()
+        .filter(|stage| stage.reason != Block::Facility)
+    {
         ui.horizontal_wrapped(|ui| {
             widgets::badge(ui, "Blocked", theme::NEGATIVE_BG, theme::NEGATIVE);
             ui.label(block_text(stage, report, names));
@@ -602,27 +686,44 @@ fn body(ui: &mut egui::Ui, report: &Report, names: &Names, act: &mut Option<Act>
         });
     }
 
-    if schedule.jobs.len() > JOB_RENDER_MAX {
-        ui.label(small(format!(
-            "Showing {JOB_RENDER_MAX} of {} jobs.",
-            schedule.jobs.len()
-        )));
-    }
     let mut order: Vec<usize> = (0..schedule.jobs.len()).collect();
     order.sort_by_key(|&at| (schedule.jobs[at].start, schedule.jobs[at].finish, at));
-    for at in order.into_iter().take(JOB_RENDER_MAX) {
+    let numbers = copy_numbers(&schedule.jobs);
+    let row = |ui: &mut egui::Ui, at: usize| {
         let job = &schedule.jobs[at];
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                widgets::numeric_text(format!("{} to {}", clock(job.start), clock(job.finish)))
-                    .color(theme::ACCENT_CYAN),
-            );
-            let (bg, fg) = kind_colors(job.kind);
-            widgets::badge(ui, job.kind.label(), bg, fg);
-            ui.label(egui::RichText::new(job_title(job, names)).strong());
-            ui.label(job_place(job, names));
-            ui.label(small(wait_text(job.wait, names)));
-        });
+        ui.label(
+            widgets::numeric_text(format!("{} to {}", clock(job.start), clock(job.finish)))
+                .color(theme::ACCENT_CYAN),
+        );
+        let (bg, fg) = kind_colors(job.kind);
+        widgets::badge(ui, job.kind.label(), bg, fg);
+        ui.label(egui::RichText::new(job_title(job, names)).strong());
+        ui.label(job_place(job, &numbers, names));
+        ui.label(small(wait_text(job.wait, names)));
+    };
+    if order.len() <= JOB_ROWS_VISIBLE {
+        for at in order {
+            ui.horizontal_wrapped(|ui| row(ui, at));
+        }
+    } else {
+        // Every job is listed. Past a screenful the list scrolls
+        // inside the panel, and only the rows in view are laid out.
+        // Rows there are one line each, so a long row scrolls
+        // sideways instead of widening the panel.
+        ui.label(small(format!(
+            "{} \u{00b7} scroll the list for all of them",
+            plural(order.len(), "job", "jobs")
+        )));
+        let height = ui.spacing().interact_size.y;
+        egui::ScrollArea::both()
+            .id_salt("order_schedule_jobs")
+            .max_height((height + ui.spacing().item_spacing.y) * JOB_ROWS_VISIBLE as f32)
+            .auto_shrink([false, true])
+            .show_rows(ui, height, order.len(), |ui, rows| {
+                for at in &order[rows] {
+                    ui.horizontal(|ui| row(ui, *at));
+                }
+            });
     }
     if !schedule.purchases.is_empty() {
         let arrive = if schedule.purchase_at <= report.now {
@@ -744,12 +845,14 @@ fn controls(
             }
         });
         ui.horizontal(|ui| {
-            ui.label(small("Facility time bonus (%)"));
+            ui.label(small(BONUS_LABEL));
             let field = ui.add(
-                egui::TextEdit::singleline(&mut scheduler.time_bonus_percent).desired_width(44.0),
+                egui::TextEdit::singleline(&mut scheduler.time_bonus_percent)
+                    .hint_text("0")
+                    .desired_width(44.0),
             );
             field.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Facility time bonus (%)")
+                egui::WidgetInfo::labeled(egui::Role::TextInput, true, BONUS_LABEL)
             });
             changed |= field.changed();
             focused |= field.has_focus();
@@ -762,6 +865,23 @@ fn controls(
         }
         if changed {
             scheduler.touch();
+        }
+    });
+    // A row of its own, so its long label wraps instead of widening
+    // the panel. The option is a what-if and is badged as one while on.
+    ui.horizontal_wrapped(|ui| {
+        if scheduler.assume_transfer {
+            widgets::badge(
+                ui,
+                TRANSFER_BADGE,
+                TOKENS.bg_brass_tint,
+                theme::ACCENT_BRASS,
+            );
+        }
+        let mut moved = scheduler.assume_transfer;
+        let label = format!("Assume blueprints and job output elsewhere are moved to {hub}");
+        if ui.checkbox(&mut moved, label).changed() {
+            *act = Some(Act::Transfer(moved));
         }
     });
     if parse_deadline(&scheduler.deadline).is_err() {

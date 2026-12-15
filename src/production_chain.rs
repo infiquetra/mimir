@@ -39,7 +39,7 @@
 //! `quantity_required` values — so the oracle tests above keep
 //! asserting the same literals.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::names::industry_ref::IndustryRef;
 
@@ -402,14 +402,40 @@ pub struct Recipe {
     pub level: usize,
 }
 
+/// The recipes an order builds, and the products it cannot.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OrderRecipes {
+    /// Sorted by level, then product.
+    pub built: Vec<Recipe>,
+    /// Products that should be buildable but whose recipe this
+    /// catalogue cannot give: several blueprints make them, the
+    /// tree was cut short there, or their only recipe is unusable.
+    /// They are not raw materials, so buying them is a choice the
+    /// pilot has to make, not a default.
+    pub unresolved: BTreeSet<i64>,
+}
+
 fn recipe_walk(
     industry_data: &IndustryRef,
     node: &ChainNode,
     level: usize,
     buy_type_ids: &HashSet<i64>,
     recipes: &mut BTreeMap<i64, Recipe>,
+    unresolved: &mut BTreeSet<i64>,
 ) -> Option<()> {
-    if node.kind != ChainNodeKind::Produced || buy_type_ids.contains(&node.type_id) {
+    if buy_type_ids.contains(&node.type_id) {
+        return Some(());
+    }
+    if node.kind != ChainNodeKind::Produced {
+        if matches!(
+            node.kind,
+            ChainNodeKind::MultipleBlueprints | ChainNodeKind::Truncated
+        ) || !industry_data
+            .unusable_production_blueprints(node.type_id)
+            .is_empty()
+        {
+            unresolved.insert(node.type_id);
+        }
         return Some(());
     }
     if let Some(known) = recipes.get_mut(&node.type_id) {
@@ -452,7 +478,14 @@ fn recipe_walk(
         );
     }
     for child in &node.dependencies {
-        recipe_walk(industry_data, child, level + 1, buy_type_ids, recipes)?;
+        recipe_walk(
+            industry_data,
+            child,
+            level + 1,
+            buy_type_ids,
+            recipes,
+            unresolved,
+        )?;
     }
     Some(())
 }
@@ -460,23 +493,32 @@ fn recipe_walk(
 /// The recipes a multi-line order builds, shared between lines:
 /// a product two lines both need appears once, so its demand can
 /// be summed into one batch instead of one batch per line. A
-/// product in `buy_type_ids`, and every honest tree leaf (raw,
-/// cycle, ambiguous, truncated), has no recipe and is bought.
-/// Sorted by level, then product. `None` when a product id is
-/// invalid or the tree and the data disagree.
+/// product in `buy_type_ids` and every raw or cycle leaf has no
+/// recipe. A leaf that is not raw (ambiguous, truncated, or with
+/// an unusable recipe) is returned as unresolved instead, so the
+/// caller can refuse to treat it as a purchase. `None` when a
+/// product id is invalid or the tree and the data disagree.
 pub fn order_recipes(
     industry_data: &IndustryRef,
     products: &[i64],
     buy_type_ids: &HashSet<i64>,
-) -> Option<Vec<Recipe>> {
+) -> Option<OrderRecipes> {
     let mut recipes: BTreeMap<i64, Recipe> = BTreeMap::new();
+    let mut unresolved = BTreeSet::new();
     for &product in products {
         let tree = build_chain_for_plan(industry_data, product, 1, buy_type_ids)?;
-        recipe_walk(industry_data, &tree, 0, buy_type_ids, &mut recipes)?;
+        recipe_walk(
+            industry_data,
+            &tree,
+            0,
+            buy_type_ids,
+            &mut recipes,
+            &mut unresolved,
+        )?;
     }
-    let mut out: Vec<Recipe> = recipes.into_values().collect();
-    out.sort_by_key(|recipe| (recipe.level, recipe.product_type_id));
-    Some(out)
+    let mut built: Vec<Recipe> = recipes.into_values().collect();
+    built.sort_by_key(|recipe| (recipe.level, recipe.product_type_id));
+    Some(OrderRecipes { built, unresolved })
 }
 
 /// The renderer's one call: parse the quantity text and build the chain,
@@ -537,7 +579,9 @@ mod tests {
         // the depth the other's tree reaches it; the repeat inside
         // each tree is a cycle leaf and is bought.
         let data = fixture();
-        let recipes = order_recipes(&data, &[400, 401, 300], &HashSet::new()).expect("recipes");
+        let found = order_recipes(&data, &[400, 401, 300], &HashSet::new()).expect("recipes");
+        assert!(found.unresolved.is_empty());
+        let recipes = found.built;
         let rows: Vec<_> = recipes
             .iter()
             .map(|r| {
@@ -564,19 +608,29 @@ mod tests {
         let alone = order_recipes(&data, &[400], &HashSet::new()).expect("recipes");
         assert_eq!(
             alone
+                .built
                 .iter()
                 .map(|r| (r.product_type_id, r.level))
                 .collect::<Vec<_>>(),
             vec![(400, 0), (401, 1)]
         );
         // A bought intermediate has no recipe and hides its inputs.
-        let bought = order_recipes(&data, &[300], &HashSet::from([200])).expect("recipes");
+        let bought = order_recipes(&data, &[300], &HashSet::from([200]))
+            .expect("recipes")
+            .built;
         assert_eq!(bought.len(), 1);
         assert_eq!(bought[0].materials, vec![(200, 2), (34, 5)]);
-        // An ambiguous product (600 has two blueprints) is a leaf.
-        assert!(order_recipes(&data, &[600], &HashSet::new())
-            .expect("leaf")
-            .is_empty());
+        // An ambiguous product (600 has two blueprints) has no one
+        // recipe. It is reported as unresolved, not as a raw material,
+        // unless the caller chose to buy it.
+        let ambiguous = order_recipes(&data, &[600], &HashSet::new()).expect("leaf");
+        assert!(ambiguous.built.is_empty());
+        assert_eq!(ambiguous.unresolved, BTreeSet::from([600]));
+        let chosen = order_recipes(&data, &[600], &HashSet::from([600])).expect("leaf");
+        assert!(chosen.built.is_empty() && chosen.unresolved.is_empty());
+        // A raw material is neither built nor unresolved.
+        let raw = order_recipes(&data, &[34], &HashSet::new()).expect("leaf");
+        assert!(raw.built.is_empty() && raw.unresolved.is_empty());
         assert_eq!(order_recipes(&data, &[0], &HashSet::new()), None);
     }
 
