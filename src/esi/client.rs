@@ -624,6 +624,18 @@ impl EsiClient {
         path: &str,
         route: &'static str,
     ) -> AppResult<T> {
+        self.public_get_redacted_with_headers(path, route)
+            .await
+            .map(|(value, _)| value)
+    }
+
+    /// [`Self::public_get_redacted`] with the response headers, so a caller
+    /// can keep a copy only as long as the response says it is current.
+    pub(super) async fn public_get_redacted_with_headers<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        route: &'static str,
+    ) -> AppResult<(T, reqwest::header::HeaderMap)> {
         self.check_error_limit(route)?;
         tracing::debug!("[ESI] GET {}", route);
         let response = Self::with_esi_headers(self.http.get(self.build_url(path)))
@@ -641,6 +653,7 @@ impl EsiClient {
         // A single module contains a small attribute list. Bound decoded
         // bytes too, including chunked responses with no declared length.
         const LIMIT: usize = 256 * 1024;
+        let headers = response.headers().clone();
         let mut response = response;
         let mut body = Vec::new();
         while let Some(chunk) = response
@@ -656,7 +669,7 @@ impl EsiClient {
         let value = serde_json::from_slice(&body)
             .map_err(|_| EsiError::Decode("invalid public response".into()))?;
         tracing::debug!("[ESI] request ok route={} status={}", route, status);
-        Ok(value)
+        Ok((value, headers))
     }
 
     pub async fn public_get_page<T: DeserializeOwned>(

@@ -26,6 +26,53 @@
 
 ## 2026-12-15
 
+### Activity returns count each observed event once per pilot and keep unsold loot an estimate (#701, pending)
+
+**Decision.** A pilot's runs (Mining, Exploration, Abyssal, Combat/DED, LP cash-out) are local records with prep and travel time included in their length. Wallet journal lines, personal transactions and mining log lines become candidate events only for the run's own pilot and inside its window. An event that fits one run is suggested, an event that fits several runs is shown as ambiguous, and nothing counts until the pilot clicks. Storage enforces `UNIQUE(character_id, source, event_id)` in `activity_lines`, so a second assignment is a no-op even if the pure check is bypassed. Realized money is income plus matched sales minus costs and losses; loot keeps its per-unit estimate until a sale retires the oldest units one for one, and a sale beyond the loot earns nothing. Hourly figures exist only for closed runs with a length; open and zero-length runs are listed as unrated. Unpriced drops are counted and shown, never valued at 0 ISK. The comparison reports run count, median, range and (from 4 rated runs) quartiles of realized ISK per hour, with loss runs included and every figure opening onto its runs.
+
+**Rejected alternatives.** Assigning events automatically by time window (adjacent or overlapping runs would double count or silently guess); adding the appraisal and the realized sale (counts the same loot twice); pricing unpriced drops at 0 ISK (hides the gap and drags the median); leaving loss runs out of the spread (flatters risky activities); new CRUD in `src/storage/repositories.rs` (the card isolates its SQLite in `src/storage/activity_returns.rs`).
+
+**Revisit when.** Fleet payouts arrive as ESI events naming every member (the share could be suggested instead of typed), or ESI exposes loot drops directly.
+
+**Refs.** `src/app/activity_returns.rs`, `src/storage/activity_returns.rs`, `src/storage/schema.sql` (`activity_runs`, `activity_lines`), `src/app/shell/activity_returns.rs`, `src/ui/wallet/activity_returns.rs`, `src/app/activity_returns/tests.rs`, `tests/ui_kittest/activity_returns.rs`, issue #701.
+
+### LP cash-out ranks offers by depth-constrained net ISK per LP from the market basket's books (#701 absorbing #692, pending)
+
+**Decision.** Public loyalty store offers come from `GET /loyalty/stores/{corporation_id}/offers/` through the route-logging public client and a bounded parser that refuses missing, zero, negative, fractional or oversized costs and quantities. They are cached in SQLite until the response's own `Cache-Control: max-age` or `Expires` says they expire (an hour, or the 11:05 UTC renewal if sooner, only when neither header is sent; never more than a day), and an expired copy is shown but never ranked; demo mode reads a bundled fixture and opens neither the database nor the network. A quote reads the chosen offers' products and trade-in items (at most 32 types) through the #684 basket client, keeps only executable orders, and refuses any book that `Snapshot::book` rejects (missing pages, incomplete, expired or another destination). Net ISK = (what live bids pay for the units they can take − sales tax) − required ISK − trade-in items, divided by the LP spent, all in integer hundredths. Free trade-in units the pantry confirms at the hub, while the pilot's assets coverage is current and after #682 reservations and protected floors, are charged at what the bids would pay for them now after tax; everything else is charged at what buying it costs. Offers whose bids take every unit rank before partial fills, then by the exact rate; offers that cannot be priced stay listed with their reason.
+
+**Rejected alternatives.** Top-of-book price times quantity (a thin book with one high bid ranks a trap first); charging held trade-ins at 0 ISK (owned items have an opportunity cost); a separate order-book fetcher (the basket client already carries coverage and freshness rules); refreshing offers on every view (ESI renews the stores once a day).
+
+**Revisit when.** Sell-order listing (with broker fees and time to fill) becomes an option beside the immediate sale.
+
+**Refs.** `src/esi/models.rs` (`parse_loyalty_offers`), `src/esi/endpoints.rs` (`get_loyalty_store_offers`, `demo_loyalty`), `assets/demo/loyalty_offers.json`, `src/industry_dag/make_vs_buy.rs` (`station_fill_cents`, `order_live`), `src/app/activity_returns/lp.rs`, `src/ui/wallet/lp_cash_out.rs`, issues #701 and #692.
+
+### Activity returns and LP cash-out repair: stable event identity, strict windows, verified inputs (#701, PR #742 review)
+
+**Decision.** These follow the PR #742 review (9 P1, 8 P2).
+- A mining log line gets its occurrence number when it enters the shell's 100-line log ring (`LogIds`, fed from `push_log_event`), and its event id hashes listener, time, text, part, that number and its place in the line. Eviction never renumbers a survivor.
+- Only events inside a run's window are suggested or counted in bulk. A sale after a closed run ended is a separate late sale the pilot confirms one at a time (`Action::ConfirmLateSale`).
+- A sale takes only loot acquired by its own time and not taken by a sale counted before it (sales go in the order they were counted). A sale that would take nothing is refused. Typed loot keeps the acquisition time the pilot gives (default: the run's end).
+- Wallet rows and log lines with no readable time are counted per source and shown, never offered.
+- Run and line times keep their seconds. "Times from last fight" uses the first and last hit exactly.
+- A repeated trade-in item is combined (checked, capped) when parsed and again when priced.
+- LP holdings are read every frame offers are chosen, keyed by pilot, hub and trade-in set. They count only while assets coverage is current, after reservations and protected floors. Sales tax uses skills only while skills coverage is current, otherwise Accounting 0, and the basis is labelled.
+- The ranking shows the LP each offer needs against the balance, says "hypothetical" without one, and forgets a store whose balance is gone.
+- An order issued more than 30 s after the quote time, or expired by it, never fills.
+- Automatic ore estimates come only from a current verified hub book (live) or the bundled demo quotes (demo), dated when read; a quote that lands, changes or expires rebuilds the candidates.
+- Catalyst ore grades ("Veldspar II-Grade") take their base ore's volume from the bundled catalogue; an unknown ore or an unreadable line clears the listener's ore context, and its units and following residue stay apart from every m³. A malformed count in a known mining form is refused, never read by the older loose parser.
+
+**Rejected alternatives.**
+- Deriving the occurrence number from ring position: the same line changes identity when an earlier twin is evicted.
+- Suggesting late sales with a warning: "Count all" would still sweep them in.
+- Time-ordered sale matching: re-adding an earlier sale would silently strip credit from one counted later.
+- Rejecting a whole offer for a repeated trade-in: ESI may legitimately list an item twice.
+- Ranking partial fills by rate with a warning: the copy promised complete fills first.
+- Using the demo price map in live mode: it is never filled there, and has no date.
+
+**Revisit when.** The daemon tailer replays old log lines after a restart (then occurrence numbers need persisting), or the bundled catalogue gains the Catalyst grade names (then the exact name wins and the base-ore fallback can go).
+
+**Refs.** `src/app/activity_returns.rs` (`LogIds`, `fits_late`, `assign_late_sale`, `sale_match`, `fifo`, `observe`, `Unreadable`), `src/app/activity_returns/lp.rs` (`held_at`, `HeldStock`, `FeeBasis`, `lp_held`, `lp_fees`), `src/esi/endpoints.rs` (`loyalty_offers_expiry`), `src/esi/client.rs` (`public_get_redacted_with_headers`), `src/esi/models.rs` (`combine_required_items`), `src/industry_dag/make_vs_buy.rs` (`order_live`, `ORDER_CLOCK_SKEW_SECS`), `src/mining/ledger.rs` (`catalogue_ore_volume`, `malformed_mining_line`), `src/app/shell/activity_returns.rs`, `src/ui/wallet/{activity_returns,lp_cash_out}.rs`, `src/ui/mining.rs`; LEARNINGS 2026-12-15 #701 repair entries.
+
 ### Repricing needs executable depth, and moves, gaps and fees stay explicit (#691 repair)
 
 **Decision.** These follow the PR #737 security review.

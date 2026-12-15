@@ -165,6 +165,7 @@ impl BackendSender {
     }
 }
 
+mod activity_returns;
 mod basket;
 mod chain;
 mod colony_forecast;
@@ -4536,6 +4537,7 @@ impl MimirApp {
         self.drain_variants();
         self.drain_wealth();
         self.drain_trade();
+        self.drain_activity();
         self.drain_profile_cloner();
         self.drain_portable_archive();
         if !self.state.portrait_requests.is_empty() {

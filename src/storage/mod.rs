@@ -1,6 +1,7 @@
 //! Local storage: rusqlite database plus typed repositories. No token
 //! values are stored in this layer (see `repositories::TokenMetaRow`).
 
+pub mod activity_returns;
 pub mod coverage;
 pub mod db;
 pub mod portable_archive;

@@ -1363,6 +1363,7 @@ pub struct AppState {
     pub basket: super::basket::BasketState,
     pub wealth: super::wealth::WealthState,
     pub trade: super::trade_reconciliation::TradeState,
+    pub activity: super::activity_returns::ActivityState,
     pub market_book_quantity: String,
     // View-local planetary UI state. The selected planet lives
     // outside `LoadState<PlanetaryData>` so a failed detail fetch
@@ -1824,6 +1825,7 @@ impl AppState {
         if previous != Some(character_id) {
             self.session = Default::default();
             self.basket.reset_pilot();
+            self.activity.switch_pilot();
             self.coverage.cancel();
             self.wealth.cancel_quotes();
             self.clear_private_drafts();
@@ -2090,6 +2092,7 @@ impl AppState {
         self.coverage.forget(character_id);
         self.wealth.remove(character_id);
         self.trade.remove(character_id);
+        self.activity.remove(character_id);
         self.clear_private_drafts();
         if let Some(ledger) = &mut self.station_ledger {
             ledger.retain(|r| r.plan.pilot != character_id);
@@ -2532,6 +2535,7 @@ impl AppState {
         self.coverage = Default::default();
         self.wealth.reset();
         self.trade.reset();
+        self.activity.reset();
         self.clear_private_drafts();
         self.demo_variants = Default::default();
         tracing::debug!("[DEMO] reset_for_mode_switch");
@@ -2801,11 +2805,13 @@ impl AppState {
             tracing::debug!("[MINING] mining session start stamped");
         }
         self.daemon_event_count = self.daemon_event_count.saturating_add(1);
+        self.activity.log_ids.ingest(&event);
         self.recent_log_events.push(event);
         if self.recent_log_events.len() > RECENT_LOG_EVENTS_CAP {
             let excess = self.recent_log_events.len() - RECENT_LOG_EVENTS_CAP;
             self.recent_log_events.drain(..excess);
         }
+        self.activity.log_ids.trim(self.recent_log_events.len());
     }
 
     /// Receive one new classification from an authorized clipboard read.
