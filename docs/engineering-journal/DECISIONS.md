@@ -26,70 +26,52 @@
 
 ## 2026-12-15
 
-### A stored loss is reached by its report, owns its hold through a link row, and stores no text it would not share (#697 review repair)
+### Activity returns count each observed event once per pilot and keep unsold loot an estimate (#701, pending)
 
-**Decision.** The review of PR #741 found fourteen defects. These rules replace the matching bullets of the entry below.
-- **Reaching a loss.** A bound loss is held on the desk by its stored report, not by the fight selected in the combat report. The pilot's stored losses are listed from `aar_loss_replacements` and any of them can be opened with no fight in the log, including from the empty combat report.
-- **Requests.** Every click is queued with the pilot and the fight key or stored report that was on screen. A request that no longer matches what the desk holds is dropped and says so. A sheet worked out for another loss is not drawn.
-- **Holds.** Which Stockpile plan holds a loss's spares is one row in a new table, `aar_loss_holds`, with a foreign key to the plan and to the loss, both cascading. The plan, that row and the loss's reship plan are written in one transaction. Release reads that row inside its transaction and does nothing without it. `Plan.held`, a copy of the plan kept in the loss's JSON, is gone.
-- **Typed text.** The insurance line and the note are judged whole, before any label is put in front of them. A line that holds a log line, a link, a path, a credential, an identifier or another linked pilot's name is left out of the request entirely, is not written to storage whether ticked or not, and stays only in the editor with the reason shown next to it.
-- **Amounts.** "Loss value" and "Replacement cost" are a total and a count of unpriced items. They name no item, ship, station or trade hub. The panel still lists the unpriced items for the pilot.
-- **Names.** A pasted item or ship name that reads as an identifier is shown as "Unknown Item" with its count. A name that only carries a number is masked when the item catalogue does not know it. A variant part is named only when it is known to be an item (the rule `part_name` in `src/pantry/readiness.rs` uses).
-- **Binding.** A paste with a repeated or out-of-order header, or a second time line, is refused. The comparison fit vouches for the ship only in the fight it was attached under. The comparison is made again when Bind runs, and a confirmation is dropped when the selected fight changes.
-- **Recoveries.** A unit kept elsewhere is counted against one hangar reading, named by its revision and its time. Any other reading voids it.
-- **Variants.** A roll belongs to one slot: rolled and ordinary units of one module are separate lines. "Leave out cargo" changes what is bought and never what was lost. The desk reads the variant library again after a save or delete there and when it is reopened.
-- **Buy list.** There is no Multibuy text without a reship station, and nothing is copied from a sheet that is older than the plan.
-- **Text boxes.** Each of the panel's three text boxes has an identity that names the mode, the pilot, the fight or loss and a desk scope that is never used twice. When the scope changes, what egui remembers for the old boxes is removed. The paste box keeps no undo history at all.
+**Decision.** A pilot's runs (Mining, Exploration, Abyssal, Combat/DED, LP cash-out) are local records with prep and travel time included in their length. Wallet journal lines, personal transactions and mining log lines become candidate events only for the run's own pilot and inside its window. An event that fits one run is suggested, an event that fits several runs is shown as ambiguous, and nothing counts until the pilot clicks. Storage enforces `UNIQUE(character_id, source, event_id)` in `activity_lines`, so a second assignment is a no-op even if the pure check is bypassed. Realized money is income plus matched sales minus costs and losses; loot keeps its per-unit estimate until a sale retires the oldest units one for one, and a sale beyond the loot earns nothing. Hourly figures exist only for closed runs with a length; open and zero-length runs are listed as unrated. Unpriced drops are counted and shown, never valued at 0 ISK. The comparison reports run count, median, range and (from 4 rated runs) quartiles of realized ISK per hour, with loss runs included and every figure opening onto its runs.
 
-**Rejected alternatives.**
-- Keeping the desk keyed by the fight and widening the log ring: the ring is a session buffer, and a restart empties it whatever its size.
-- Verifying a hold by comparing the stored plan with the reservation list: two losses with the same fit produce equal plans, and plan numbers are reused after a release.
-- Redacting the private part of a typed line and keeping the rest: what survives a partial redaction is hard to predict, and the pilot would share a line they did not write.
-- Storing the raw draft and scrubbing on the way out: the review's canaries reached `draft_json` that way.
-- Naming unpriced items in the amount line: that discloses the fit under a tick that only promised a number.
-- Refusing every item name that contains a number in the parser: "1000 Aurum Token" is a real item, and the parser has no catalogue.
+**Rejected alternatives.** Assigning events automatically by time window (adjacent or overlapping runs would double count or silently guess); adding the appraisal and the realized sale (counts the same loot twice); pricing unpriced drops at 0 ISK (hides the gap and drags the median); leaving loss runs out of the spread (flatters risky activities); new CRUD in `src/storage/repositories.rs` (the card isolates its SQLite in `src/storage/activity_returns.rs`).
 
-**Rationale.** Each change removes a place where two things were assumed to be the same: a fight key and a loss, a plan number and its owner, a timestamp and a reading, a module type and one module, a ticked amount and the items behind it.
+**Revisit when.** Fleet payouts arrive as ESI events naming every member (the share could be suggested instead of typed), or ESI exposes loot drops directly.
 
-**Revisit when.**
-- Stockpile gains its own notion of who owns a plan, which would replace `aar_loss_holds`.
-- The combat report keeps fights beyond the session log, which would let a stored loss show its fight again.
-- A real item name is found that the text rules refuse. `loss_replacement_checks_leave_every_catalogue_item_name_alone` lists the one known case.
+**Refs.** `src/app/activity_returns.rs`, `src/storage/activity_returns.rs`, `src/storage/schema.sql` (`activity_runs`, `activity_lines`), `src/app/shell/activity_returns.rs`, `src/ui/wallet/activity_returns.rs`, `src/app/activity_returns/tests.rs`, `tests/ui_kittest/activity_returns.rs`, issue #701.
 
-**Refs.** PR #741 review (11 blocking and 3 nonblocking findings); `src/app/loss_replacement.rs` (`Queued`, `Subject`, `ask_loss`, `follow`, `lines`, `hold`, `release`, `basis`), `src/storage/loss_replacement.rs` (`list`, `open`, `hold`, `release`, `demo_sync`), `src/storage/schema.sql` (`aar_loss_holds`), `src/combat_aar/loss_replacement.rs` (`vet`, `find_unsafe`, `clean_name`, `numbered`, `Seen`), `src/ui/combat_aar.rs` (`loss_text_id`, `forget_loss_text`); LEARNINGS 2026-12-15 #697 review repair entries.
+### LP cash-out ranks offers by depth-constrained net ISK per LP from the market basket's books (#701 absorbing #692, pending)
 
-### Replace a combat loss from a pasted kill report, frozen evidence and spares that are proven free (#697)
+**Decision.** Public loyalty store offers come from `GET /loyalty/stores/{corporation_id}/offers/` through the route-logging public client and a bounded parser that refuses missing, zero, negative, fractional or oversized costs and quantities. They are cached in SQLite until the response's own `Cache-Control: max-age` or `Expires` says they expire (an hour, or the 11:05 UTC renewal if sooner, only when neither header is sent; never more than a day), and an expired copy is shown but never ranked; demo mode reads a bundled fixture and opens neither the database nor the network. A quote reads the chosen offers' products and trade-in items (at most 32 types) through the #684 basket client, keeps only executable orders, and refuses any book that `Snapshot::book` rejects (missing pages, incomplete, expired or another destination). Net ISK = (what live bids pay for the units they can take − sales tax) − required ISK − trade-in items, divided by the LP spent, all in integer hundredths. Free trade-in units the pantry confirms at the hub, while the pilot's assets coverage is current and after #682 reservations and protected floors, are charged at what the bids would pay for them now after tax; everything else is charged at what buying it costs. Offers whose bids take every unit rank before partial fills, then by the exact rate; offers that cannot be priced stay listed with their reason.
 
-**Decision.**
-- The loss comes from the text the game copies with "Copy Kill Information", pasted by the pilot. Only the victim, ship, system, time and item lines are kept. The involved parties and the pasted text itself are never stored.
-- A loss is bound to one fight of the combat report through a new table, `aar_loss_replacements`, keyed by the stored report. If the fight has no stored report yet, one is inserted once and never rewritten. The loss, the reship plan, the confirmed recoveries and the request draft are separate columns updated in place, so importing the same kill report twice or repricing changes nothing in `aar_reports`.
-- Binding needs the pilot, the ship and the time to match the selected fight. A difference, or a fight with no fit attached to vouch for the ship, needs the pilot's explicit confirmation. Editing the pasted text withdraws that confirmation.
-- The pilot reships into the exact lost fit or into a saved fit variant (#689).
-- Units to buy are `needed − (free station spares + confirmed recoveries kept elsewhere)`, never below zero. Free spares come from the Stockpile arithmetic (#682): hangar units at the reship station, less the protected floor and other plans' reservations. A dropped item counts for nothing until the pilot confirms it recovered. A recovered unit already back in the hangar is shown but not subtracted, because the hangar count already holds it. A unit kept elsewhere stops counting when the hangar is read again.
-- No spare is counted when hangar coverage is stale or revoked (#681), the reading is over a day old, reservations are not loaded, the place is not a verified station, or the count for that part is uncertain. The reason is shown.
-- Abyssal modules, mutaplasmids, blueprint copies and unrecognised names are never priced, never put in the Multibuy list and listed apart. A part with no quote, an expired quote or too few units on sale is listed the same way. Totals over a gap read "At least".
-- Prices are read only when the pilot clicks, from executable sell orders (#684) at the reship station when it is a trade hub, otherwise at a hub the pilot picks.
-- The reimbursement request is built from ticked fields and two typed lines, passed through a scrubber, previewed in a label that cannot be selected, and copied only after the pilot ticks consent for that exact text. Nothing is sent anywhere, and the app makes no eligibility or payout ruling.
-- Holding spares writes one Stockpile plan and reuses its number, so repeating it never adds a second reservation. A loss whose spares are held cannot be removed until they are released.
-- Demo keeps all of this in its own in-memory database.
+**Rejected alternatives.** Top-of-book price times quantity (a thin book with one high bid ranks a trap first); charging held trade-ins at 0 ISK (owned items have an opportunity cost); a separate order-book fetcher (the basket client already carries coverage and freshness rules); refreshing offers on every view (ESI renews the stores once a day).
+
+**Revisit when.** Sell-order listing (with broker fees and time to fill) becomes an option beside the immediate sale.
+
+**Refs.** `src/esi/models.rs` (`parse_loyalty_offers`), `src/esi/endpoints.rs` (`get_loyalty_store_offers`, `demo_loyalty`), `assets/demo/loyalty_offers.json`, `src/industry_dag/make_vs_buy.rs` (`station_fill_cents`, `order_live`), `src/app/activity_returns/lp.rs`, `src/ui/wallet/lp_cash_out.rs`, issues #701 and #692.
+
+### Activity returns and LP cash-out repair: stable event identity, strict windows, verified inputs (#701, PR #742 review)
+
+**Decision.** These follow the PR #742 review (9 P1, 8 P2).
+- A mining log line gets its occurrence number when it enters the shell's 100-line log ring (`LogIds`, fed from `push_log_event`), and its event id hashes listener, time, text, part, that number and its place in the line. Eviction never renumbers a survivor.
+- Only events inside a run's window are suggested or counted in bulk. A sale after a closed run ended is a separate late sale the pilot confirms one at a time (`Action::ConfirmLateSale`).
+- A sale takes only loot acquired by its own time and not taken by a sale counted before it (sales go in the order they were counted). A sale that would take nothing is refused. Typed loot keeps the acquisition time the pilot gives (default: the run's end).
+- Wallet rows and log lines with no readable time are counted per source and shown, never offered.
+- Run and line times keep their seconds. "Times from last fight" uses the first and last hit exactly.
+- A repeated trade-in item is combined (checked, capped) when parsed and again when priced.
+- LP holdings are read every frame offers are chosen, keyed by pilot, hub and trade-in set. They count only while assets coverage is current, after reservations and protected floors. Sales tax uses skills only while skills coverage is current, otherwise Accounting 0, and the basis is labelled.
+- The ranking shows the LP each offer needs against the balance, says "hypothetical" without one, and forgets a store whose balance is gone.
+- An order issued more than 30 s after the quote time, or expired by it, never fills.
+- Automatic ore estimates come only from a current verified hub book (live) or the bundled demo quotes (demo), dated when read; a quote that lands, changes or expires rebuilds the candidates.
+- Catalyst ore grades ("Veldspar II-Grade") take their base ore's volume from the bundled catalogue; an unknown ore or an unreadable line clears the listener's ore context, and its units and following residue stay apart from every m³. A malformed count in a known mining form is refused, never read by the older loose parser.
 
 **Rejected alternatives.**
-- Fetching the killmail from ESI or zKillboard: a network call from a list view, and a second private scope, for data the pilot can paste.
-- Storing the loss inside `aar_reports.report_json`: that row is the frozen evidence, and coaching rewrites it.
-- Subtracting every recovered unit: a unit back in the hangar would be counted twice.
-- Assuming drops were scooped: the pilot would under-buy.
-- Pricing an unquoted part at zero or at an estimate: the totals would look complete.
-- A free-text request with a scrub pass only: a ticked-field allowlist is the control, and the scrubber is the backstop for the two typed lines.
-- A new tab on the combat report: the tab row is in the existing card #641 snapshots, so the panel opens from the fit tab.
+- Deriving the occurrence number from ring position: the same line changes identity when an earlier twin is evicted.
+- Suggesting late sales with a warning: "Count all" would still sweep them in.
+- Time-ordered sale matching: re-adding an earlier sale would silently strip credit from one counted later.
+- Rejecting a whole offer for a repeated trade-in: ESI may legitimately list an item twice.
+- Ranking partial fills by rate with a warning: the copy promised complete fills first.
+- Using the demo price map in live mode: it is never filled there, and has no date.
 
-**Rationale.** Each figure fails toward buying more and claiming less: unproven spares count as zero, unpriced parts stay out of totals, and the request holds only what the pilot ticked and read.
+**Revisit when.** The daemon tailer replays old log lines after a restart (then occurrence numbers need persisting), or the bundled catalogue gains the Catalyst grade names (then the exact name wins and the base-ore fallback can go).
 
-**Revisit when.**
-- The kill report text format is checked against a live client. The parser was written from memory of that format, not from a capture.
-- A reimbursement programme publishes a form the request could match.
-- Stockpile learns to track units outside station hangars, which would retire the "kept elsewhere" count.
-
-**Refs.** `src/combat_aar/loss_replacement.rs` (`parse_kill_report`, `compare`, `net`, `price`, `scrub`, `request`), `src/storage/loss_replacement.rs` (`bind`, `save_plan`, `save_draft`), `src/pantry/readiness.rs` (`free_spares`), `src/app/loss_replacement.rs` (`drain`, `sheet`, `stock_gate`, `hold`), `src/app/shell/loss_replacement.rs`, `src/ui/combat_aar.rs` (`show_loss_replacement`), `tests/ui_kittest/loss_replacement.rs`; LEARNINGS 2026-12-15 #697 entries.
+**Refs.** `src/app/activity_returns.rs` (`LogIds`, `fits_late`, `assign_late_sale`, `sale_match`, `fifo`, `observe`, `Unreadable`), `src/app/activity_returns/lp.rs` (`held_at`, `HeldStock`, `FeeBasis`, `lp_held`, `lp_fees`), `src/esi/endpoints.rs` (`loyalty_offers_expiry`), `src/esi/client.rs` (`public_get_redacted_with_headers`), `src/esi/models.rs` (`combine_required_items`), `src/industry_dag/make_vs_buy.rs` (`order_live`, `ORDER_CLOCK_SKEW_SECS`), `src/mining/ledger.rs` (`catalogue_ore_volume`, `malformed_mining_line`), `src/app/shell/activity_returns.rs`, `src/ui/wallet/{activity_returns,lp_cash_out}.rs`, `src/ui/mining.rs`; LEARNINGS 2026-12-15 #701 repair entries.
 
 ### Repricing needs executable depth, and moves, gaps and fees stay explicit (#691 repair)
 
@@ -239,6 +221,71 @@ A pilot's blueprints are kept in memory when that pilot's Industry view loads, a
 **Revisit when.** Pilots report schedules that a manual plan beats by a wide margin, most likely from material-efficiency differences between copies or from idle second slots. Revisit persistence if switching pilots to read their blueprints proves too much friction, and timed moves between stations if the untimed assumed-move option proves too coarse.
 
 **Refs.** `src/industry_dag/slot_scheduler.rs`, `src/app/slot_scheduler.rs`, `src/app/shell/slot_scheduler.rs`, `src/ui/industry/schedule.rs`, `order_recipes` in `src/production_chain.rs`, `swap_cost` in `src/industry_dag/make_vs_buy.rs`, the `production_deadline` tests, `tests/ui_kittest/slot_scheduler.rs`, `tests/snapshots/card_693/`, issue #693.
+
+### A stored loss is reached by its report, owns its hold through a link row, and stores no text it would not share (#697 review repair)
+
+**Decision.** The review of PR #741 found fourteen defects. These rules replace the matching bullets of the entry below.
+- **Reaching a loss.** A bound loss is held on the desk by its stored report, not by the fight selected in the combat report. The pilot's stored losses are listed from `aar_loss_replacements` and any of them can be opened with no fight in the log, including from the empty combat report.
+- **Requests.** Every click is queued with the pilot and the fight key or stored report that was on screen. A request that no longer matches what the desk holds is dropped and says so. A sheet worked out for another loss is not drawn.
+- **Holds.** Which Stockpile plan holds a loss's spares is one row in a new table, `aar_loss_holds`, with a foreign key to the plan and to the loss, both cascading. The plan, that row and the loss's reship plan are written in one transaction. Release reads that row inside its transaction and does nothing without it. `Plan.held`, a copy of the plan kept in the loss's JSON, is gone.
+- **Typed text.** The insurance line and the note are judged whole, before any label is put in front of them. A line that holds a log line, a link, a path, a credential, an identifier or another linked pilot's name is left out of the request entirely, is not written to storage whether ticked or not, and stays only in the editor with the reason shown next to it.
+- **Amounts.** "Loss value" and "Replacement cost" are a total and a count of unpriced items. They name no item, ship, station or trade hub. The panel still lists the unpriced items for the pilot.
+- **Names.** A pasted item or ship name that reads as an identifier is shown as "Unknown Item" with its count. A name that only carries a number is masked when the item catalogue does not know it. A variant part is named only when it is known to be an item (the rule `part_name` in `src/pantry/readiness.rs` uses).
+- **Binding.** A paste with a repeated or out-of-order header, or a second time line, is refused. The comparison fit vouches for the ship only in the fight it was attached under. The comparison is made again when Bind runs, and a confirmation is dropped when the selected fight changes.
+- **Recoveries.** A unit kept elsewhere is counted against one hangar reading, named by its revision and its time. Any other reading voids it.
+- **Variants.** A roll belongs to one slot: rolled and ordinary units of one module are separate lines. "Leave out cargo" changes what is bought and never what was lost. The desk reads the variant library again after a save or delete there and when it is reopened.
+- **Buy list.** There is no Multibuy text without a reship station, and nothing is copied from a sheet that is older than the plan.
+- **Text boxes.** Each of the panel's three text boxes has an identity that names the mode, the pilot, the fight or loss and a desk scope that is never used twice. When the scope changes, what egui remembers for the old boxes is removed. The paste box keeps no undo history at all.
+
+**Rejected alternatives.**
+- Keeping the desk keyed by the fight and widening the log ring: the ring is a session buffer, and a restart empties it whatever its size.
+- Verifying a hold by comparing the stored plan with the reservation list: two losses with the same fit produce equal plans, and plan numbers are reused after a release.
+- Redacting the private part of a typed line and keeping the rest: what survives a partial redaction is hard to predict, and the pilot would share a line they did not write.
+- Storing the raw draft and scrubbing on the way out: the review's canaries reached `draft_json` that way.
+- Naming unpriced items in the amount line: that discloses the fit under a tick that only promised a number.
+- Refusing every item name that contains a number in the parser: "1000 Aurum Token" is a real item, and the parser has no catalogue.
+
+**Rationale.** Each change removes a place where two things were assumed to be the same: a fight key and a loss, a plan number and its owner, a timestamp and a reading, a module type and one module, a ticked amount and the items behind it.
+
+**Revisit when.**
+- Stockpile gains its own notion of who owns a plan, which would replace `aar_loss_holds`.
+- The combat report keeps fights beyond the session log, which would let a stored loss show its fight again.
+- A real item name is found that the text rules refuse. `loss_replacement_checks_leave_every_catalogue_item_name_alone` lists the one known case.
+
+**Refs.** PR #741 review (11 blocking and 3 nonblocking findings); `src/app/loss_replacement.rs` (`Queued`, `Subject`, `ask_loss`, `follow`, `lines`, `hold`, `release`, `basis`), `src/storage/loss_replacement.rs` (`list`, `open`, `hold`, `release`, `demo_sync`), `src/storage/schema.sql` (`aar_loss_holds`), `src/combat_aar/loss_replacement.rs` (`vet`, `find_unsafe`, `clean_name`, `numbered`, `Seen`), `src/ui/combat_aar.rs` (`loss_text_id`, `forget_loss_text`); LEARNINGS 2026-12-15 #697 review repair entries.
+
+### Replace a combat loss from a pasted kill report, frozen evidence and spares that are proven free (#697)
+
+**Decision.**
+- The loss comes from the text the game copies with "Copy Kill Information", pasted by the pilot. Only the victim, ship, system, time and item lines are kept. The involved parties and the pasted text itself are never stored.
+- A loss is bound to one fight of the combat report through a new table, `aar_loss_replacements`, keyed by the stored report. If the fight has no stored report yet, one is inserted once and never rewritten. The loss, the reship plan, the confirmed recoveries and the request draft are separate columns updated in place, so importing the same kill report twice or repricing changes nothing in `aar_reports`.
+- Binding needs the pilot, the ship and the time to match the selected fight. A difference, or a fight with no fit attached to vouch for the ship, needs the pilot's explicit confirmation. Editing the pasted text withdraws that confirmation.
+- The pilot reships into the exact lost fit or into a saved fit variant (#689).
+- Units to buy are `needed − (free station spares + confirmed recoveries kept elsewhere)`, never below zero. Free spares come from the Stockpile arithmetic (#682): hangar units at the reship station, less the protected floor and other plans' reservations. A dropped item counts for nothing until the pilot confirms it recovered. A recovered unit already back in the hangar is shown but not subtracted, because the hangar count already holds it. A unit kept elsewhere stops counting when the hangar is read again.
+- No spare is counted when hangar coverage is stale or revoked (#681), the reading is over a day old, reservations are not loaded, the place is not a verified station, or the count for that part is uncertain. The reason is shown.
+- Abyssal modules, mutaplasmids, blueprint copies and unrecognised names are never priced, never put in the Multibuy list and listed apart. A part with no quote, an expired quote or too few units on sale is listed the same way. Totals over a gap read "At least".
+- Prices are read only when the pilot clicks, from executable sell orders (#684) at the reship station when it is a trade hub, otherwise at a hub the pilot picks.
+- The reimbursement request is built from ticked fields and two typed lines, passed through a scrubber, previewed in a label that cannot be selected, and copied only after the pilot ticks consent for that exact text. Nothing is sent anywhere, and the app makes no eligibility or payout ruling.
+- Holding spares writes one Stockpile plan and reuses its number, so repeating it never adds a second reservation. A loss whose spares are held cannot be removed until they are released.
+- Demo keeps all of this in its own in-memory database.
+
+**Rejected alternatives.**
+- Fetching the killmail from ESI or zKillboard: a network call from a list view, and a second private scope, for data the pilot can paste.
+- Storing the loss inside `aar_reports.report_json`: that row is the frozen evidence, and coaching rewrites it.
+- Subtracting every recovered unit: a unit back in the hangar would be counted twice.
+- Assuming drops were scooped: the pilot would under-buy.
+- Pricing an unquoted part at zero or at an estimate: the totals would look complete.
+- A free-text request with a scrub pass only: a ticked-field allowlist is the control, and the scrubber is the backstop for the two typed lines.
+- A new tab on the combat report: the tab row is in the existing card #641 snapshots, so the panel opens from the fit tab.
+
+**Rationale.** Each figure fails toward buying more and claiming less: unproven spares count as zero, unpriced parts stay out of totals, and the request holds only what the pilot ticked and read.
+
+**Revisit when.**
+- The kill report text format is checked against a live client. The parser was written from memory of that format, not from a capture.
+- A reimbursement programme publishes a form the request could match.
+- Stockpile learns to track units outside station hangars, which would retire the "kept elsewhere" count.
+
+**Refs.** `src/combat_aar/loss_replacement.rs` (`parse_kill_report`, `compare`, `net`, `price`, `scrub`, `request`), `src/storage/loss_replacement.rs` (`bind`, `save_plan`, `save_draft`), `src/pantry/readiness.rs` (`free_spares`), `src/app/loss_replacement.rs` (`drain`, `sheet`, `stock_gate`, `hold`), `src/app/shell/loss_replacement.rs`, `src/ui/combat_aar.rs` (`show_loss_replacement`), `tests/ui_kittest/loss_replacement.rs`; LEARNINGS 2026-12-15 #697 entries.
 
 ## 2026-12-14
 

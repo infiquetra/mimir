@@ -31,77 +31,37 @@
 
 ## 2026-12-15
 
-### egui keeps a text box's undo history under the box's identity (#697 review repair)
+### EVE mining logs give residue in units, and their markup carries digits (#701)
 
-**Evidence.** The loss panel's three text boxes used egui's default identities, which come from their position in the layout. The review of PR #741 found that after switching pilots the new pilot's box had the same identity, and pressing undo brought the earlier pilot's text back. `loss_replacement_undo_and_copy_bring_back_nothing_once_the_desk_moves_on` in `tests/ui_kittest/loss_replacement.rs` types into the boxes, moves the desk four ways (another pilot, a forgotten loss, a removed pilot, leaving the demo) and then presses undo, redo, select all and copy.
+**Evidence.** `src/mining/ledger.rs` (`strip_markup`, `parse_mining_lines`, `catalyst_split`, `parse_mining_log_body`); tests `activity_returns_catalyst_lines_parse_without_reading_markup_digits`, `activity_returns_older_residue_is_units_not_cubic_metres`, `activity_returns_catalyst_crit_spike_stays_apart_from_base_yield_and_residue`. The three log forms ("You mined N units of X", "Critical mining success! You mined an additional N units of X", "Additional N units depleted from asteroid as residue", plus the older "with a lost residue of M units" suffix) match a public parser tested against real client logs (Harbinnon/eve-assistant PR #29).
 
-**Mechanism.** `TextEdit` stores a `TextEditState` in the egui context under the widget's identity. The state holds an undo stack of whole earlier strings. Resetting the app's own string does not touch it, and a box drawn later under the same identity loads it.
+**Mechanism.** The client wraps numbers in `<color=...>` and `<font size=10>` tags, so a parser that reads the first digits can take the tag's 10 as the unit count. The older suffix reported residue in units, not cubic metres, so treating it as m³ understated residue by the ore's volume. The newer residue line names no ore at all; it belongs to the ore of the previous line from the same listener.
 
-**Generalizable rule.** Give a text box that can hold private text an identity that includes who and what it belongs to plus a value that is never reused, and remove the stored `TextEditState` when that changes. For text that must never be kept, clear the undo history every frame, as `src/ui/chain.rs` does.
+**Generalizable rule.** Strip markup before reading any number from an EVE log body, convert units to volume with the ore's own volume, and place residue by the listener's last ore rather than guessing.
 
-### A number that gets reused cannot say who owns a row (#697 review repair)
+### A live shell deletes stored pilots that look like demo pilots (#701)
 
-**Evidence.** The first build remembered a loss's spares hold by keeping a copy of the Stockpile plan in the loss's JSON and treating a reservation equal to that copy as its own. The review found that two losses of the same fit produce equal plans, and that after Stockpile releases plan 1 the next hold gets number 1 again, so loss A could release loss B's hold. `loss_replacement_a_loss_never_releases_a_hold_it_does_not_own` in `src/app/shell/loss_replacement.rs` reproduces that sequence. Ownership is now the row `aar_loss_holds(report_id, character_id, plan_number)` with a cascading foreign key to `station_plans`.
+**Evidence.** `src/app/shell.rs` startup cleanup ("removing polluted demo character row"); the first run of `activity_returns_live_runs_persist_and_events_count_once_under_one_lock` failed with `FOREIGN KEY constraint failed` on `activity_runs` because its pilot was stored as "Aria Voss" with the demo id.
 
-**Mechanism.** `reserve_station_plan_in` in `src/storage/repositories.rs` deletes and re-inserts the plan row, and a new hold takes the number after the pilot's highest plan, which is 1 again once every plan is released. Neither the number nor the plan's contents is unique over time. A row with a foreign key to the plan is deleted with it, so a reused number starts with no owner. Because the reserve step deletes the plan row first, the ownership row has to be inserted again in the same transaction.
+**Mechanism.** Live mode removes any `characters` row whose id and name both match the bundled demo roster, to repair databases polluted by old demo seeding. A live-mode test that stores a demo pilot by name loses that row (and every cascading row) before the action under test runs.
 
-**Generalizable rule.** Record ownership as a row whose lifetime the database ties to the thing owned, and write both in one transaction. Do not infer ownership from equal contents or a reusable number.
+**Generalizable rule.** Live-mode shell tests must store pilots under names the demo bundle does not use.
 
-### A list rebuilt from a session buffer cannot be the key to stored work (#697 review repair)
+### An event id built from a bounded ring's contents changes when the ring evicts (#701 repair)
 
-**Evidence.** The desk found a stored loss through the fight selected in the combat report. Fights are rebuilt from `state.recent_log_events`, capped at 100 events, and a fight's key is `started|events|incoming|outgoing|duration`. The review found a stored loss unreachable after a restart, and a queued Forget landing on another loss when the list shifted between drawing and upkeep. `loss_replacement_stored_loss_is_reopened_without_its_fight` and `loss_replacement_requests_for_another_loss_or_fight_do_nothing` cover both.
+**Evidence.** PR #742 review P1-1: two identical "You mined 50 units" lines in one second got occurrence numbers 0 and 1 from a count over the 100-line ring. After the second was counted in run A and the first was evicted, the survivor was renumbered 0, got the first line's id, and could be stored in run B. `LogIds` in `src/app/activity_returns.rs` now numbers each line once as `AppState::push_log_event` ingests it. Tests: `activity_returns_a_mining_line_keeps_its_identity_after_an_identical_one_leaves_the_ring`, and `activity_returns_an_evicted_twin_line_cannot_be_counted_in_a_second_run` in `src/app/shell/activity_returns.rs` (refused by the pure check and by SQLite's unique key).
 
-**Mechanism.** The key changes whenever an event of that fight leaves the buffer or a new one arrives, and the buffer is empty after a restart. An index into that list, read at upkeep time, is a different fight from the one that was on screen.
+**Mechanism.** Counting occurrences within whatever the ring holds now makes an event's identity depend on its neighbours, so identity moves whenever the window slides.
 
-**Generalizable rule.** Hold stored work by its stored identifier and list it from storage. Queue each request with the identifier that was on screen and drop it when the holder has moved on.
+**Generalizable rule.** Give an observed event its identity once, when it arrives, and never recompute it from a sliding window.
 
-### Real item names look like file names, paths and identifiers (#697 review repair)
+### Catalyst ore grade names are not in the bundled catalogue, and an unknown cycle must clear the ore context (#701 repair)
 
-**Evidence.** Stricter text rules for the review repair refused 30 names in the bundled item catalogue on their first run, among them "Boots.ini", "R.Db - Viziam", "Women's 'Excursion' Pants (black/blue/gold)", "[CNS] Kiirasha Final Broadcast Fragment" and "Address #298 Audio Fragment". A rule against names with a standalone number refused "1000 Aurum Token". The rules were narrowed until one name is left, "Address #298 Audio Fragment", which is shown as "Unknown Item". `loss_replacement_checks_leave_every_catalogue_item_name_alone` in `src/combat_aar/loss_replacement.rs` asserts exactly that list.
+**Evidence.** PR #742 review P1-9: "Veldspar II-Grade" (type 17470, which `assets/sde/fitting_types.json` still names "Concentrated Veldspar"; EVE Ref, read 2026-12-15) measured 0 m³, and the 30 residue units after it were charged to an earlier "Veldspar" cycle. `catalogue_ore_volume` and `session_totals_scoped` in `src/mining/ledger.rs`; tests `activity_returns_catalyst_grades_resolve_through_the_bundled_catalogue` (real bundled lookup, and every bundled ore variant shares its base ore's volume) and `activity_returns_residue_after_an_unknown_ore_is_never_charged_to_an_older_one` (two listeners).
 
-**Mechanism.** The parser has no catalogue, so it can only judge shape, and item names take almost every shape. Whether "Item 2889" is a name is a question about the catalogue, not about the text.
+**Mechanism.** The residue line names no ore, so it inherits the listener's last ore. The last ore was updated only when a cycle could be measured, so an unmeasured cycle left the previous ore in place to absorb its residue.
 
-**Generalizable rule.** Keep shape rules narrow enough that the full catalogue passes, assert the exact list of exceptions, and move any rule that needs to know real names to the layer that has the catalogue. This extends the entry "A scrubbing rule has to be run against the whole item catalogue" below.
-
-### A label put in front of text hides what the text starts with (#697 review repair)
-
-**Evidence.** The first build wrote `Note: ` in front of the pilot's note and then scrubbed the line. A chat line starts with a bracketed time, and the rule for that looked at the start of a line, so `Note: [ 2026.11.28 10:00:05 ] …` passed. Collapsing whitespace after matching names let "marcus  hale" pass the same way. `loss_replacement_typed_text_is_refused_before_it_is_labelled` lists 38 such inputs.
-
-**Mechanism.** A check that depends on position or spacing gives a different answer after the text is wrapped or tidied.
-
-**Generalizable rule.** Normalise first, check the raw field second, add labels last, and check the assembled result once more.
-
-### A time in seconds does not identify a reading (#697 review repair)
-
-**Evidence.** A recovered unit "kept elsewhere" was tied to the hangar reading's `observed_at`. Two readings in one second have the same time, so a unit moved into the hangar and read again was subtracted twice. `pantry_observations.revision` is numbered anew for every reading (`src/storage/schema.sql`). `loss_replacement_same_second_hangar_revision_voids_units_kept_elsewhere` covers the case: 4 needed, 2 spares, 1 stale confirmation, 2 to buy.
-
-**Mechanism.** The clock has one-second resolution and a refresh can complete faster than that.
-
-**Generalizable rule.** Tie a confirmation to the revision of what was confirmed. Use the time only for display and age checks.
-
-### `saturating_sub` on a signed integer does not stop at zero (#697)
-
-**Evidence.** `net_to_buy` in `src/combat_aar/loss_replacement.rs` was first written as `required.saturating_sub(spares)`. With 4 units needed and 50 spares it returned -46, and the buy list would have carried a negative quantity. `loss_replacement_recoveries_are_capped_by_what_dropped` caught it. The function now clamps with `.max(0)`.
-
-**Mechanism.** For `i64`, `saturating_sub` saturates at `i64::MIN`, not at zero. Only unsigned types saturate at zero. Quantities in this codebase are `i64` because ESI and SQLite carry them that way.
-
-**Generalizable rule.** When a signed quantity must not go negative, clamp it explicitly. `saturating_sub` only guards overflow.
-
-### A scoped `tracing` subscriber misses lines that another thread reached first (#697)
-
-**Evidence.** `loss_replacement_request_and_logs_carry_no_private_canary` in `src/app/shell/loss_replacement.rs` captures logs with `tracing::subscriber::with_default`. Run alone it captured every line. Run with the other 39 loss replacement tests it captured 1,381 bytes and none of the `[AAR]` lines, so its check that nothing private was logged passed over an empty capture. With `tracing-core` 0.1.36, when exactly one subscriber exists, a log line's on or off state is decided by the thread that reaches it first. A test thread with no subscriber switches it off for every thread. Creating a second live `tracing::Dispatch` makes the library ask every subscriber instead. The test does that and now also requires five named lines to be present, three runs in a row.
-
-**Mechanism.** The on or off state of each log line is cached process-wide, but a scoped subscriber is per thread. A test that only asserts absence cannot tell "nothing private was logged" from "nothing was captured".
-
-**Generalizable rule.** A log canary test must first prove that the lines it inspects were captured, and it must hold a second subscriber alive while other tests run in the same process.
-
-### A scrubbing rule has to be run against the whole item catalogue (#697)
-
-**Evidence.** The request scrubber in `src/combat_aar/loss_replacement.rs` first removed any run of seven or more digits as a game identifier. `loss_replacement_scrub_leaves_every_catalogue_item_name_alone` walks the bundled catalogue and failed on "Templis Dragonaurs Log 1220107-VC47", a real item. The threshold is now eight digits, which still covers character, station and structure identifiers.
-
-**Mechanism.** Item names are data the pilot ticked to share, and some contain long digit runs. A pattern tuned on a few examples removes them silently.
-
-**Generalizable rule.** Test a redaction pattern against every legitimate value it will meet, not only against the secrets it should remove.
+**Generalizable rule.** When a step cannot be interpreted, clear the context it would have replaced, rather than letting stale context absorb what follows.
 
 ### Raising an order's price pays the full broker fee on the increase (#691 repair)
 
@@ -334,6 +294,78 @@
 **Mechanism.** Material efficiency rounds up per job, not per run: ten ore a run at 10% is 18 for one two-run job and 20 for two one-run jobs. Choosing how to split runs by simulated start times would make the inputs of a stage depend on timing that depends on those inputs. Splitting from what is known before timing (which blueprints are usable and when running jobs release them) fixes each job's materials first, and times are then placed once.
 
 **Generalizable rule.** When a rounded quantity depends on batch size, fix the batches before computing anything that feeds back into them.
+
+### egui keeps a text box's undo history under the box's identity (#697 review repair)
+
+**Evidence.** The loss panel's three text boxes used egui's default identities, which come from their position in the layout. The review of PR #741 found that after switching pilots the new pilot's box had the same identity, and pressing undo brought the earlier pilot's text back. `loss_replacement_undo_and_copy_bring_back_nothing_once_the_desk_moves_on` in `tests/ui_kittest/loss_replacement.rs` types into the boxes, moves the desk four ways (another pilot, a forgotten loss, a removed pilot, leaving the demo) and then presses undo, redo, select all and copy.
+
+**Mechanism.** `TextEdit` stores a `TextEditState` in the egui context under the widget's identity. The state holds an undo stack of whole earlier strings. Resetting the app's own string does not touch it, and a box drawn later under the same identity loads it.
+
+**Generalizable rule.** Give a text box that can hold private text an identity that includes who and what it belongs to plus a value that is never reused, and remove the stored `TextEditState` when that changes. For text that must never be kept, clear the undo history every frame, as `src/ui/chain.rs` does.
+
+### A number that gets reused cannot say who owns a row (#697 review repair)
+
+**Evidence.** The first build remembered a loss's spares hold by keeping a copy of the Stockpile plan in the loss's JSON and treating a reservation equal to that copy as its own. The review found that two losses of the same fit produce equal plans, and that after Stockpile releases plan 1 the next hold gets number 1 again, so loss A could release loss B's hold. `loss_replacement_a_loss_never_releases_a_hold_it_does_not_own` in `src/app/shell/loss_replacement.rs` reproduces that sequence. Ownership is now the row `aar_loss_holds(report_id, character_id, plan_number)` with a cascading foreign key to `station_plans`.
+
+**Mechanism.** `reserve_station_plan_in` in `src/storage/repositories.rs` deletes and re-inserts the plan row, and a new hold takes the number after the pilot's highest plan, which is 1 again once every plan is released. Neither the number nor the plan's contents is unique over time. A row with a foreign key to the plan is deleted with it, so a reused number starts with no owner. Because the reserve step deletes the plan row first, the ownership row has to be inserted again in the same transaction.
+
+**Generalizable rule.** Record ownership as a row whose lifetime the database ties to the thing owned, and write both in one transaction. Do not infer ownership from equal contents or a reusable number.
+
+### A list rebuilt from a session buffer cannot be the key to stored work (#697 review repair)
+
+**Evidence.** The desk found a stored loss through the fight selected in the combat report. Fights are rebuilt from `state.recent_log_events`, capped at 100 events, and a fight's key is `started|events|incoming|outgoing|duration`. The review found a stored loss unreachable after a restart, and a queued Forget landing on another loss when the list shifted between drawing and upkeep. `loss_replacement_stored_loss_is_reopened_without_its_fight` and `loss_replacement_requests_for_another_loss_or_fight_do_nothing` cover both.
+
+**Mechanism.** The key changes whenever an event of that fight leaves the buffer or a new one arrives, and the buffer is empty after a restart. An index into that list, read at upkeep time, is a different fight from the one that was on screen.
+
+**Generalizable rule.** Hold stored work by its stored identifier and list it from storage. Queue each request with the identifier that was on screen and drop it when the holder has moved on.
+
+### Real item names look like file names, paths and identifiers (#697 review repair)
+
+**Evidence.** Stricter text rules for the review repair refused 30 names in the bundled item catalogue on their first run, among them "Boots.ini", "R.Db - Viziam", "Women's 'Excursion' Pants (black/blue/gold)", "[CNS] Kiirasha Final Broadcast Fragment" and "Address #298 Audio Fragment". A rule against names with a standalone number refused "1000 Aurum Token". The rules were narrowed until one name is left, "Address #298 Audio Fragment", which is shown as "Unknown Item". `loss_replacement_checks_leave_every_catalogue_item_name_alone` in `src/combat_aar/loss_replacement.rs` asserts exactly that list.
+
+**Mechanism.** The parser has no catalogue, so it can only judge shape, and item names take almost every shape. Whether "Item 2889" is a name is a question about the catalogue, not about the text.
+
+**Generalizable rule.** Keep shape rules narrow enough that the full catalogue passes, assert the exact list of exceptions, and move any rule that needs to know real names to the layer that has the catalogue. This extends the entry "A scrubbing rule has to be run against the whole item catalogue" below.
+
+### A label put in front of text hides what the text starts with (#697 review repair)
+
+**Evidence.** The first build wrote `Note: ` in front of the pilot's note and then scrubbed the line. A chat line starts with a bracketed time, and the rule for that looked at the start of a line, so `Note: [ 2026.11.28 10:00:05 ] …` passed. Collapsing whitespace after matching names let "marcus  hale" pass the same way. `loss_replacement_typed_text_is_refused_before_it_is_labelled` lists 38 such inputs.
+
+**Mechanism.** A check that depends on position or spacing gives a different answer after the text is wrapped or tidied.
+
+**Generalizable rule.** Normalise first, check the raw field second, add labels last, and check the assembled result once more.
+
+### A time in seconds does not identify a reading (#697 review repair)
+
+**Evidence.** A recovered unit "kept elsewhere" was tied to the hangar reading's `observed_at`. Two readings in one second have the same time, so a unit moved into the hangar and read again was subtracted twice. `pantry_observations.revision` is numbered anew for every reading (`src/storage/schema.sql`). `loss_replacement_same_second_hangar_revision_voids_units_kept_elsewhere` covers the case: 4 needed, 2 spares, 1 stale confirmation, 2 to buy.
+
+**Mechanism.** The clock has one-second resolution and a refresh can complete faster than that.
+
+**Generalizable rule.** Tie a confirmation to the revision of what was confirmed. Use the time only for display and age checks.
+
+### `saturating_sub` on a signed integer does not stop at zero (#697)
+
+**Evidence.** `net_to_buy` in `src/combat_aar/loss_replacement.rs` was first written as `required.saturating_sub(spares)`. With 4 units needed and 50 spares it returned -46, and the buy list would have carried a negative quantity. `loss_replacement_recoveries_are_capped_by_what_dropped` caught it. The function now clamps with `.max(0)`.
+
+**Mechanism.** For `i64`, `saturating_sub` saturates at `i64::MIN`, not at zero. Only unsigned types saturate at zero. Quantities in this codebase are `i64` because ESI and SQLite carry them that way.
+
+**Generalizable rule.** When a signed quantity must not go negative, clamp it explicitly. `saturating_sub` only guards overflow.
+
+### A scoped `tracing` subscriber misses lines that another thread reached first (#697)
+
+**Evidence.** `loss_replacement_request_and_logs_carry_no_private_canary` in `src/app/shell/loss_replacement.rs` captures logs with `tracing::subscriber::with_default`. Run alone it captured every line. Run with the other 39 loss replacement tests it captured 1,381 bytes and none of the `[AAR]` lines, so its check that nothing private was logged passed over an empty capture. With `tracing-core` 0.1.36, when exactly one subscriber exists, a log line's on or off state is decided by the thread that reaches it first. A test thread with no subscriber switches it off for every thread. Creating a second live `tracing::Dispatch` makes the library ask every subscriber instead. The test does that and now also requires five named lines to be present, three runs in a row.
+
+**Mechanism.** The on or off state of each log line is cached process-wide, but a scoped subscriber is per thread. A test that only asserts absence cannot tell "nothing private was logged" from "nothing was captured".
+
+**Generalizable rule.** A log canary test must first prove that the lines it inspects were captured, and it must hold a second subscriber alive while other tests run in the same process.
+
+### A scrubbing rule has to be run against the whole item catalogue (#697)
+
+**Evidence.** The request scrubber in `src/combat_aar/loss_replacement.rs` first removed any run of seven or more digits as a game identifier. `loss_replacement_scrub_leaves_every_catalogue_item_name_alone` walks the bundled catalogue and failed on "Templis Dragonaurs Log 1220107-VC47", a real item. The threshold is now eight digits, which still covers character, station and structure identifiers.
+
+**Mechanism.** Item names are data the pilot ticked to share, and some contain long digit runs. A pattern tuned on a few examples removes them silently.
+
+**Generalizable rule.** Test a redaction pattern against every legitimate value it will meet, not only against the secrets it should remove.
 
 ## 2026-12-14
 

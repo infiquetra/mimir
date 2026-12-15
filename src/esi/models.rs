@@ -1132,6 +1132,130 @@ pub struct EsiErrorBody {
     pub error: String,
 }
 
+/// One required trade-in item of a loyalty store offer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoyaltyRequiredItem {
+    pub type_id: i64,
+    pub quantity: i64,
+}
+
+/// One offer from a corporation's loyalty point store, from the public
+/// `GET /loyalty/stores/{corporation_id}/offers/`. Only values that passed
+/// [`parse_loyalty_offers`] are ever built: every count is positive and
+/// bounded, and `isk_cost` is whole ISK as ESI sends it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoyaltyOffer {
+    pub offer_id: i64,
+    pub type_id: i64,
+    pub quantity: i64,
+    pub lp_cost: i64,
+    pub isk_cost: i64,
+    /// Analysis kredits, a second currency. Most offers need none.
+    pub ak_cost: i64,
+    pub required_items: Vec<LoyaltyRequiredItem>,
+}
+
+/// Offers that passed every check, and how many entries were refused.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedOffers {
+    pub offers: Vec<LoyaltyOffer>,
+    pub rejected: usize,
+}
+
+/// Units an offer may hand out or ask for in one redemption.
+pub const MAX_OFFER_UNITS: i64 = 1_000_000;
+/// The largest LP price one offer may carry.
+pub const MAX_OFFER_LP: i64 = 1_000_000_000;
+/// The largest ISK price, in whole ISK, one offer may carry.
+pub const MAX_OFFER_ISK: i64 = 1_000_000_000_000;
+/// Trade-in lines one offer may require.
+pub const MAX_REQUIRED_ITEMS: usize = 32;
+/// Offers kept from one store. Later entries are refused.
+pub const MAX_STORE_OFFERS: usize = 5_000;
+
+fn bounded(value: Option<&serde_json::Value>, min: i64, max: i64) -> Option<i64> {
+    // `as_i64` refuses floats, strings, booleans and anything past i64.
+    value
+        .and_then(serde_json::Value::as_i64)
+        .filter(|v| (min..=max).contains(v))
+}
+
+/// One entry per trade-in item, in first-seen order. A store may list the
+/// same item twice; priced or held separately, both entries would read the
+/// same market depth and the same hangar stock. `None` when a combined
+/// quantity passes [`MAX_OFFER_UNITS`].
+pub fn combine_required_items(items: &[LoyaltyRequiredItem]) -> Option<Vec<LoyaltyRequiredItem>> {
+    let mut out: Vec<LoyaltyRequiredItem> = Vec::with_capacity(items.len());
+    for item in items {
+        match out.iter_mut().find(|o| o.type_id == item.type_id) {
+            Some(o) => {
+                o.quantity = o
+                    .quantity
+                    .checked_add(item.quantity)
+                    .filter(|q| *q <= MAX_OFFER_UNITS)?;
+            }
+            None => out.push(*item),
+        }
+    }
+    Some(out)
+}
+
+fn parse_offer(value: &serde_json::Value) -> Option<LoyaltyOffer> {
+    let offer = value.as_object()?;
+    let required_items = offer
+        .get("required_items")?
+        .as_array()
+        .filter(|items| items.len() <= MAX_REQUIRED_ITEMS)?
+        .iter()
+        .map(|item| {
+            let item = item.as_object()?;
+            Some(LoyaltyRequiredItem {
+                type_id: bounded(item.get("type_id"), 1, i64::MAX)?,
+                quantity: bounded(item.get("quantity"), 1, MAX_OFFER_UNITS)?,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let required_items = combine_required_items(&required_items)?;
+    let ak_cost = match offer.get("ak_cost") {
+        None | Some(serde_json::Value::Null) => 0,
+        some => bounded(some, 0, MAX_OFFER_LP)?,
+    };
+    Some(LoyaltyOffer {
+        offer_id: bounded(offer.get("offer_id"), 1, i64::MAX)?,
+        type_id: bounded(offer.get("type_id"), 1, i64::MAX)?,
+        quantity: bounded(offer.get("quantity"), 1, MAX_OFFER_UNITS)?,
+        // A zero LP price would divide ISK per LP by zero.
+        lp_cost: bounded(offer.get("lp_cost"), 1, MAX_OFFER_LP)?,
+        isk_cost: bounded(offer.get("isk_cost"), 0, MAX_OFFER_ISK)?,
+        ak_cost,
+        required_items,
+    })
+}
+
+/// Check a loyalty store response entry by entry. `None` when the body is
+/// not a list at all. An entry with a missing, negative, zero (where zero
+/// makes no sense), fractional or oversized figure is refused and counted,
+/// never clamped, and a repeated offer keeps its first copy.
+pub fn parse_loyalty_offers(value: &serde_json::Value) -> Option<ParsedOffers> {
+    let entries = value.as_array()?;
+    let mut out = ParsedOffers::default();
+    let mut seen = HashSet::new();
+    for entry in entries {
+        match parse_offer(entry) {
+            Some(offer) if out.offers.len() < MAX_STORE_OFFERS && seen.insert(offer.offer_id) => {
+                out.offers.push(offer)
+            }
+            _ => out.rejected += 1,
+        }
+    }
+    tracing::debug!(
+        offers = out.offers.len(),
+        rejected = out.rejected,
+        "[ESI] loyalty store offers checked"
+    );
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1676,5 +1800,90 @@ mod tests {
         assert_eq!(item.flag, "Cargo");
         assert_eq!(item.quantity, -3);
         assert_eq!(item.type_id, 36);
+    }
+
+    #[test]
+    fn activity_returns_repeated_trade_in_items_combine_or_refuse_the_offer() {
+        let body = serde_json::json!([
+            {"offer_id": 1, "type_id": 636, "quantity": 1, "lp_cost": 10, "isk_cost": 0,
+             "required_items": [{"type_id": 34, "quantity": 5},
+                                {"type_id": 35, "quantity": 1},
+                                {"type_id": 34, "quantity": 5}]},
+            {"offer_id": 2, "type_id": 636, "quantity": 1, "lp_cost": 10, "isk_cost": 0,
+             "required_items": [{"type_id": 34, "quantity": 1_000_000},
+                                {"type_id": 34, "quantity": 1}]}
+        ]);
+        let parsed = parse_loyalty_offers(&body).unwrap();
+        assert_eq!(parsed.offers.len(), 1);
+        assert_eq!(
+            parsed.offers[0].required_items,
+            vec![
+                LoyaltyRequiredItem {
+                    type_id: 34,
+                    quantity: 10
+                },
+                LoyaltyRequiredItem {
+                    type_id: 35,
+                    quantity: 1
+                },
+            ]
+        );
+        assert_eq!(parsed.rejected, 1, "a combined need past the limit");
+    }
+
+    #[test]
+    fn activity_returns_loyalty_offers_parse_refuses_unsafe_entries_without_panicking() {
+        let body = serde_json::json!([
+            {"offer_id": 1, "type_id": 636, "quantity": 5000, "lp_cost": 1000,
+             "isk_cost": 1000000, "ak_cost": 0,
+             "required_items": [{"type_id": 34, "quantity": 10}]},
+            // ak_cost is optional in the published schema.
+            {"offer_id": 2, "type_id": 1225, "quantity": 1, "lp_cost": 2500,
+             "isk_cost": 0, "required_items": []},
+            {"offer_id": 3, "type_id": 1, "quantity": 1, "lp_cost": 0,
+             "isk_cost": 1, "required_items": []},
+            {"offer_id": 4, "type_id": 1, "quantity": 1, "lp_cost": -5,
+             "isk_cost": 1, "required_items": []},
+            {"offer_id": 5, "type_id": 1, "quantity": 0, "lp_cost": 5,
+             "isk_cost": 1, "required_items": []},
+            {"offer_id": 6, "type_id": 1, "quantity": 1, "lp_cost": 5,
+             "isk_cost": -1, "required_items": []},
+            {"offer_id": 7, "type_id": 1, "quantity": 1, "lp_cost": 5,
+             "isk_cost": 18446744073709551615u64, "required_items": []},
+            {"offer_id": 8, "type_id": 1, "quantity": 1, "lp_cost": 5.5,
+             "isk_cost": 1, "required_items": []},
+            {"offer_id": 9, "type_id": 1, "quantity": 1, "lp_cost": "5",
+             "isk_cost": 1, "required_items": []},
+            {"offer_id": 10, "type_id": 1, "quantity": 1, "lp_cost": 5,
+             "isk_cost": 1},
+            {"offer_id": 11, "type_id": 1, "quantity": 1, "lp_cost": 5,
+             "isk_cost": 1, "required_items": [{"type_id": 34, "quantity": 0}]},
+            {"offer_id": 12, "type_id": 1, "quantity": 1, "lp_cost": 5,
+             "isk_cost": 1, "required_items": [{"type_id": 34}]},
+            {"offer_id": 13, "type_id": 1, "quantity": 2000000, "lp_cost": 5,
+             "isk_cost": 1, "required_items": []},
+            {"offer_id": 14, "type_id": 1, "quantity": 1, "lp_cost": 5,
+             "isk_cost": 1, "ak_cost": -1, "required_items": []},
+            {"offer_id": 1, "type_id": 2, "quantity": 1, "lp_cost": 5,
+             "isk_cost": 1, "required_items": []},
+            "not an offer",
+            null
+        ]);
+        let parsed = parse_loyalty_offers(&body).expect("a list");
+        assert_eq!(
+            parsed.offers.iter().map(|o| o.offer_id).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(parsed.rejected, 15);
+        assert_eq!(parsed.offers[0].required_items[0].quantity, 10);
+        assert_eq!(parsed.offers[1].ak_cost, 0);
+        assert!(parse_loyalty_offers(&serde_json::json!({"error": "x"})).is_none());
+        assert!(parse_loyalty_offers(&serde_json::json!("[]")).is_none());
+        let many: Vec<_> = (1..=40)
+            .map(|t| serde_json::json!({"type_id": t, "quantity": 1}))
+            .collect();
+        let too_many = serde_json::json!([{"offer_id": 1, "type_id": 1, "quantity": 1,
+            "lp_cost": 5, "isk_cost": 1, "required_items": many}]);
+        assert_eq!(parse_loyalty_offers(&too_many).unwrap().rejected, 1);
     }
 }

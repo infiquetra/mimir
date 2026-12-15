@@ -1,3 +1,4 @@
+pub mod activity_returns;
 pub mod basket;
 pub mod chain;
 pub mod colony_forecast;

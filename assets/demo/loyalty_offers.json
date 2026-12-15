@@ -1,0 +1,32 @@
+{
+  "stores": [
+    {
+      "corporation_id": 1000166,
+      "offers": [
+        {"offer_id": 101, "type_id": 636, "quantity": 5000, "lp_cost": 1000, "isk_cost": 200000, "ak_cost": 0,
+         "required_items": [{"type_id": 34, "quantity": 1000}]},
+        {"offer_id": 102, "type_id": 22119, "quantity": 1, "lp_cost": 2000, "isk_cost": 1000000, "ak_cost": 0,
+         "required_items": []},
+        {"offer_id": 103, "type_id": 1225, "quantity": 1, "lp_cost": 1500, "isk_cost": 500000, "ak_cost": 0,
+         "required_items": [{"type_id": 2048, "quantity": 2}]},
+        {"offer_id": 104, "type_id": 2456, "quantity": 10, "lp_cost": 800, "isk_cost": 100000, "ak_cost": 50,
+         "required_items": []},
+        {"offer_id": 105, "type_id": 16679, "quantity": 100, "lp_cost": 600, "isk_cost": 60000, "ak_cost": 0,
+         "required_items": []}
+      ]
+    }
+  ],
+  "orders": [
+    {"order_id": 7001, "type_id": 636, "location_id": 60003760, "system_id": 30000142, "price": 105.0, "volume_remain": 30000, "volume_total": 30000, "min_volume": 1, "is_buy_order": true, "issued": "2026-11-27T12:00:00Z", "duration": 90, "range": "station"},
+    {"order_id": 7002, "type_id": 636, "location_id": 60003760, "system_id": 30000142, "price": 100.0, "volume_remain": 40000, "volume_total": 40000, "min_volume": 1, "is_buy_order": true, "issued": "2026-11-27T12:00:00Z", "duration": 90, "range": "station"},
+    {"order_id": 7003, "type_id": 636, "location_id": 60003760, "system_id": 30000142, "price": 118.0, "volume_remain": 90000, "volume_total": 90000, "min_volume": 1, "is_buy_order": false, "issued": "2026-11-27T12:00:00Z", "duration": 90, "range": "region"},
+    {"order_id": 7011, "type_id": 34, "location_id": 60003760, "system_id": 30000142, "price": 4.0, "volume_remain": 500000, "volume_total": 500000, "min_volume": 1, "is_buy_order": false, "issued": "2026-11-27T12:00:00Z", "duration": 90, "range": "region"},
+    {"order_id": 7012, "type_id": 34, "location_id": 60003760, "system_id": 30000142, "price": 3.5, "volume_remain": 400000, "volume_total": 400000, "min_volume": 1, "is_buy_order": true, "issued": "2026-11-27T12:00:00Z", "duration": 90, "range": "station"},
+    {"order_id": 7021, "type_id": 22119, "location_id": 60003760, "system_id": 30000142, "price": 5000000.0, "volume_remain": 2, "volume_total": 2, "min_volume": 1, "is_buy_order": true, "issued": "2026-11-27T12:00:00Z", "duration": 90, "range": "station"},
+    {"order_id": 7022, "type_id": 22119, "location_id": 60003760, "system_id": 30000142, "price": 6500000.0, "volume_remain": 5, "volume_total": 5, "min_volume": 1, "is_buy_order": false, "issued": "2026-11-27T12:00:00Z", "duration": 90, "range": "region"},
+    {"order_id": 7031, "type_id": 1225, "location_id": 60003760, "system_id": 30000142, "price": 1200000.0, "volume_remain": 40, "volume_total": 40, "min_volume": 1, "is_buy_order": true, "issued": "2026-11-27T12:00:00Z", "duration": 90, "range": "station"},
+    {"order_id": 7041, "type_id": 2048, "location_id": 60003760, "system_id": 30000142, "price": 150000.0, "volume_remain": 100, "volume_total": 100, "min_volume": 1, "is_buy_order": false, "issued": "2026-11-27T12:00:00Z", "duration": 90, "range": "region"},
+    {"order_id": 7042, "type_id": 2048, "location_id": 60003760, "system_id": 30000142, "price": 120000.0, "volume_remain": 50, "volume_total": 50, "min_volume": 1, "is_buy_order": true, "issued": "2026-11-27T12:00:00Z", "duration": 90, "range": "station"},
+    {"order_id": 7051, "type_id": 2456, "location_id": 60003760, "system_id": 30000142, "price": 30000.0, "volume_remain": 1000, "volume_total": 1000, "min_volume": 1, "is_buy_order": true, "issued": "2026-11-27T12:00:00Z", "duration": 90, "range": "station"}
+  ]
+}
