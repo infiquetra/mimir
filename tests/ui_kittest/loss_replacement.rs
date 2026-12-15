@@ -975,6 +975,7 @@ fn loss_replacement_saved_loss_opens_from_the_list_with_an_empty_log() {
     assert_no_raw_ids(&h);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn loss_replacement_pixel_snapshots_linux() {
     if !harness::adapter_available_or_skip("card_697 pixel snapshots") {
