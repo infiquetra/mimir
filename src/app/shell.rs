@@ -173,6 +173,7 @@ mod fit_training;
 mod scout;
 mod session;
 mod variants;
+mod wealth;
 
 enum BackendMsg {
     SessionChecked(Arc<()>, session::Evidence),
@@ -4511,6 +4512,7 @@ impl MimirApp {
         self.drain_fit_training();
         self.drain_basket();
         self.drain_variants();
+        self.drain_wealth();
         if !self.state.portrait_requests.is_empty() {
             self.start_portrait_fetches();
         }

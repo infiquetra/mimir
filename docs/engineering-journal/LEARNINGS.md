@@ -29,6 +29,16 @@
 
 ---
 
+## 2026-12-14
+
+### A cascade purge needs a trigger to remove the parent it empties (#690)
+
+**Evidence.** `wealth_reconciliation_character_delete_cascades_private_history` in `src/storage/wealth.rs` deletes a pilot straight from `characters`, without the explicit list in `delete_character`. The snapshot that held only that pilot disappears, and no line row for the pilot remains.
+
+**Mechanism.** `wealth_owners` cascades from both `characters` and `wealth_snapshots`, and `wealth_lines` cascades from `wealth_owners`. Foreign keys can only delete children, so a snapshot whose last pilot was removed would survive as an empty header with a timestamp. SQLite fires `AFTER DELETE` triggers for rows removed by a foreign-key cascade, so the `wealth_owner_removed` trigger deletes a header once its last owner row is gone.
+
+**Generalizable rule.** When private child rows cascade from a person, check what each parent row still says once its children are gone, and remove it in the same statement.
+
 ## 2026-12-13
 
 ### A saved comparison can outlive its reservation number (#688)
