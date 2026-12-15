@@ -23,14 +23,21 @@ pub enum Basis {
     NotObserved,
     Partial,
     Denied,
+    /// The saved observation expired before the snapshot.
+    Stale,
+    /// Listings the asset view may also hold, so they are left out rather
+    /// than counted twice.
+    Conflict,
 }
 
 impl Basis {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 6] = [
         Self::Included,
         Self::NotObserved,
         Self::Partial,
         Self::Denied,
+        Self::Stale,
+        Self::Conflict,
     ];
 
     pub fn included(self) -> bool {
@@ -43,6 +50,8 @@ impl Basis {
             Self::NotObserved => "Not observed",
             Self::Partial => "Incomplete",
             Self::Denied => "Access denied",
+            Self::Stale => "Out of date",
+            Self::Conflict => "Overlaps holdings",
         }
     }
 
@@ -52,6 +61,8 @@ impl Basis {
             Self::NotObserved => "not_observed",
             Self::Partial => "partial",
             Self::Denied => "denied",
+            Self::Stale => "stale",
+            Self::Conflict => "conflict",
         }
     }
 
@@ -325,10 +336,24 @@ pub fn list(db: &Connection) -> AppResult<Vec<Snapshot>> {
     Ok(snapshots)
 }
 
-/// Remove one pilot's contributions from every snapshot while keeping the
-/// pilot linked. Snapshots left without any pilot disappear with it.
+/// Remove one pilot's contributions from every snapshot. Snapshots left
+/// without any pilot disappear with it. Succeeds only once a committed
+/// write leaves no row of that pilot behind.
 pub fn forget(db: &Connection, owner: i64) -> AppResult<usize> {
-    let removed = db.execute("DELETE FROM wealth_owners WHERE character_id = ?1", [owner])?;
+    let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+    let removed = tx.execute("DELETE FROM wealth_owners WHERE character_id = ?1", [owner])?;
+    let left: i64 = tx.query_row(
+        "SELECT (SELECT COUNT(*) FROM wealth_owners WHERE character_id = ?1)
+              + (SELECT COUNT(*) FROM wealth_lines WHERE character_id = ?1)",
+        [owner],
+        |row| row.get(0),
+    )?;
+    if left != 0 {
+        return Err(AppError::Message(
+            "[DB] wealth history purge left rows behind".to_owned(),
+        ));
+    }
+    tx.commit()?;
     tracing::debug!(removed, "[WALLET] forgot one pilot's wealth history");
     Ok(removed)
 }
@@ -493,10 +518,30 @@ mod tests {
             "a zero mark stands in for a quote"
         );
         assert!(save(&conn, &snapshot(1_000, &[ORION])).is_err());
+        let mut overlap = snapshot(1_000, &[LYRA]);
+        overlap.owners[0].orders = Basis::Conflict;
+        assert!(
+            save(&conn, &overlap).is_err(),
+            "overlapping listings stored"
+        );
         assert_eq!(
             count(&conn, "wealth_snapshots"),
             0,
             "failed saves roll back"
         );
+
+        // Isolated sources are kept as labels only and read back intact.
+        for basis in Basis::ALL {
+            assert_eq!(Basis::parse(basis.key()), Some(basis));
+        }
+        let mut isolated = snapshot(1_000, &[LYRA]);
+        isolated.owners[0].orders = Basis::Conflict;
+        isolated.owners[0].escrow = 0;
+        isolated.lines[0].listed = 0;
+        let id = save(&conn, &isolated).unwrap();
+        assert_eq!(list(&conn).unwrap(), vec![Snapshot { id, ..isolated }]);
+        let mut expired = snapshot(2_000, &[LYRA]);
+        expired.owners[0].holdings = Basis::Stale;
+        assert!(save(&conn, &expired).is_err(), "expired holdings stored");
     }
 }

@@ -279,6 +279,66 @@ fn wealth_reconciliation_single_snapshot_prompts_for_another() {
     h.get_by_label("Clear wealth history");
 }
 
+#[test]
+fn wealth_reconciliation_unpriced_transfer_reads_not_quoted() {
+    const MORPHITE: i64 = 11399;
+    let mut state = fixture(false);
+    state.wealth.history[0].lines.push(held(LYRA, MORPHITE, 7));
+    state.wealth.history[1].lines.push(held(ORION, MORPHITE, 7));
+    let names = {
+        let mut names = resolver();
+        names.insert(MORPHITE, "Morphite".into());
+        names
+    };
+    let size = harness::VIEWPORTS[0];
+    let mut h = Harness::builder()
+        .with_context_setup(mimir::ui::theme::apply)
+        .with_size(egui::vec2(size.0, size.1))
+        .with_step_dt(harness::STEP_DT)
+        .build_ui_state(
+            move |ui, state| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    mimir::ui::wallet::show_wealth(ui, state, &names);
+                });
+            },
+            state,
+        );
+    expand(&mut h);
+    h.get_by_label("Net worth +20.00 ISK");
+    for label in [
+        "Moved between your pilots · 10 units · 120.00 ISK at mark · net-neutral",
+        "Moved between your pilots · 7 units · Not quoted · net-neutral",
+        "Morphite",
+        "7 → 7",
+    ] {
+        assert!(has(&h, label), "missing {label:?}");
+    }
+    assert_eq!(
+        h.query_all_by_label("Not quoted").count(),
+        3,
+        "no value column shows zero for a type never quoted"
+    );
+    assert!(h.query_by_label_contains("17 units").is_none());
+    assert_clean(&h, size);
+}
+
+#[test]
+fn wealth_reconciliation_oldest_end_choice_keeps_the_comparison() {
+    let mut state = fixture(false);
+    let mut third = state.wealth.history[1].clone();
+    third.id = 3;
+    third.taken_at += 86_400;
+    state.wealth.history.push(third);
+    // A stale choice of the oldest view as the end of the comparison.
+    state.wealth.after = Some(1);
+    let mut h = panel(state, harness::VIEWPORTS[0]);
+    expand(&mut h);
+    for label in ["Compare from", "Compare to", "Wallet cash", "Total change"] {
+        assert!(has(&h, label), "missing {label:?}");
+    }
+    assert_clean(&h, harness::VIEWPORTS[0]);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn wealth_reconciliation_complete_and_degraded_snapshots() {

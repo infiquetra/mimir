@@ -535,6 +535,12 @@ pub fn show_wealth(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResol
                 ui.data_mut(|d| d.insert_temp(details_id, expanded));
             }
         });
+        if state.wealth.purge_pending() {
+            ui.colored_label(
+                TOKENS.warning,
+                "Removing a pilot's stored wealth history · retrying",
+            );
+        }
         if !expanded {
             return;
         }
@@ -607,6 +613,8 @@ fn controls(ui: &mut egui::Ui, state: &mut AppState) {
     });
 }
 
+/// Only valid pairs are offered: the end is never the oldest view, and the
+/// start is always earlier than the end.
 fn pickers(ui: &mut egui::Ui, state: &mut AppState, before: i64, after: i64) {
     let w = &mut state.wealth;
     let (mut from, mut to) = (before, after);
@@ -615,11 +623,16 @@ fn pickers(ui: &mut egui::Ui, state: &mut AppState, before: i64, after: i64) {
             ("wealth_from", "Compare from", &mut from),
             ("wealth_to", "Compare to", &mut to),
         ] {
+            let choices = if salt == "wealth_from" {
+                w.start_choices(after)
+            } else {
+                w.end_choices()
+            };
             let current = snapshot_label(&w.history, *value);
             let picker = egui::ComboBox::from_id_salt(salt)
                 .selected_text(current.clone())
                 .show_ui(ui, |ui| {
-                    for s in w.history.iter().rev() {
+                    for s in choices.iter().rev() {
                         ui.selectable_value(value, s.id, snapshot_label(&w.history, s.id));
                     }
                 });
@@ -678,13 +691,24 @@ fn breakdown(
     };
     widgets::badge(ui, &status, bg, ink);
     waterfall(ui, r);
-    if r.moved_units > 0 {
+    let priced = r.moved_units.saturating_sub(r.moved_unquoted);
+    if priced > 0 {
         muted(
             ui,
             &format!(
                 "Moved between your pilots · {} units · {} at mark · net-neutral",
-                widgets::format_count(r.moved_units),
+                widgets::format_count(priced),
                 widgets::format_isk(isk(r.moved_value))
+            ),
+        );
+    }
+    if r.moved_unquoted > 0 {
+        // No mark in either view: never shown as a value of zero.
+        muted(
+            ui,
+            &format!(
+                "Moved between your pilots · {} units · Not quoted · net-neutral",
+                widgets::format_count(r.moved_unquoted)
             ),
         );
     }
@@ -839,6 +863,18 @@ fn movers(ui: &mut egui::Ui, resolver: &NameResolver, r: &Reconciliation) {
                     widgets::format_count(t.before_units),
                     widgets::format_count(t.after_units)
                 )));
+                if t.before_price.is_none() && t.after_price.is_none() {
+                    // A type never quoted has no value here, not zero.
+                    for _ in 0..3 {
+                        ui.label(
+                            egui::RichText::new("Not quoted")
+                                .font(TOKENS.typography.small_font())
+                                .color(TOKENS.warning),
+                        );
+                    }
+                    ui.end_row();
+                    continue;
+                }
                 let other = t.coverage.saturating_add(t.unquoted);
                 for (amount, neutral) in [(t.quantity, false), (t.price, false), (other, true)] {
                     // Coverage and quote changes are never gains or losses.
@@ -869,11 +905,7 @@ fn pilots(ui: &mut egui::Ui, state: &mut AppState) {
                 .checkbox(&mut include, format!("Include {}", pilot.name))
                 .changed()
             {
-                if include {
-                    w.excluded.remove(&id);
-                } else {
-                    w.excluded.insert(id);
-                }
+                w.set_included(id, include);
             }
             let stored = w
                 .history

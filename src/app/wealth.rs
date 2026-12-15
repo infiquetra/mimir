@@ -10,9 +10,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::basket::{Hub, HUBS};
-use super::coverage::complete;
+use super::coverage::denied;
 use super::state::AppState;
 use crate::esi::endpoints::basket::MAX_TYPES;
+use crate::esi::models::CharacterOrder;
 use crate::industry_dag::make_vs_buy::basket::Snapshot as Quotes;
 use crate::storage::coverage::{Source, Status};
 pub use crate::storage::wealth::{
@@ -135,9 +136,13 @@ pub struct Reconciliation {
     pub before_total: i64,
     pub after_total: i64,
     pub parts: BTreeMap<Part, i64>,
+    /// Every unit that changed hands between selected pilots.
     pub moved_units: i64,
     /// Value of the moved units that had a mark. Never part of the change.
     pub moved_value: i64,
+    /// Moved units of types with no mark in either view. They have no
+    /// value at all here, which is different from a value of zero.
+    pub moved_unquoted: i64,
     pub types: Vec<TypeTrace>,
     pub changes: Vec<CoverageChange>,
     /// Sources left out of both views. They cannot explain any change.
@@ -291,7 +296,7 @@ pub fn reconcile(before: &Snapshot, after: &Snapshot) -> Reconciliation {
     let (ua, ub) = (units(before, &comparable), units(after, &comparable));
     let kinds: BTreeSet<i64> = ua.full.keys().chain(ub.full.keys()).copied().collect();
     let mut types = Vec::new();
-    let (mut moved_units, mut moved_value) = (0_i64, 0_i64);
+    let (mut moved_units, mut moved_value, mut moved_unquoted) = (0_i64, 0_i64, 0_i64);
     for kind in kinds {
         let get = |m: &BTreeMap<i64, i64>| m.get(&kind).copied().unwrap_or(0);
         let (qa, qb) = (get(&ua.comparable), get(&ub.comparable));
@@ -328,8 +333,9 @@ pub fn reconcile(before: &Snapshot, after: &Snapshot) -> Reconciliation {
         }
         let moved = gained.min(given);
         moved_units = moved_units.saturating_add(moved);
-        if let Some(mark) = pb.or(pa) {
-            moved_value = moved_value.saturating_add(value(moved, mark));
+        match pb.or(pa) {
+            Some(mark) => moved_value = moved_value.saturating_add(value(moved, mark)),
+            None => moved_unquoted = moved_unquoted.saturating_add(moved),
         }
 
         add(Part::Quantity, quantity);
@@ -370,6 +376,7 @@ pub fn reconcile(before: &Snapshot, after: &Snapshot) -> Reconciliation {
         parts,
         moved_units,
         moved_value,
+        moved_unquoted,
         types,
         changes,
         untracked,
@@ -410,6 +417,13 @@ pub fn mark(quotes: &Quotes, kind: i64, now: i64) -> Option<(f64, i64)> {
         .map(|price| (price, book.observed_at))
 }
 
+/// Seconds a personal order list stays current: the ESI cache time of
+/// the character orders route.
+pub const ORDERS_CURRENT: i64 = 1_200;
+
+/// Whether a pilot's Pantry holdings can be counted, and when they were
+/// observed. A saved status is trusted only while it is current: an
+/// expired, pending or retrying asset read is out of date, never included.
 fn holdings_basis(state: &AppState, owner: i64) -> (Basis, Option<i64>) {
     let Some(pantry) = state.pantry.as_ready() else {
         return (Basis::NotObserved, None);
@@ -417,22 +431,31 @@ fn holdings_basis(state: &AppState, owner: i64) -> (Basis, Option<i64>) {
     if pantry.step_up_character_ids.contains(&owner) {
         return (Basis::Denied, None);
     }
-    match state
+    let seeded = state.demo
+        && !state
+            .coverage
+            .records
+            .contains_key(&(owner, Source::Assets));
+    let basis = if seeded || state.source_current(owner, Source::Assets) {
+        Basis::Included
+    } else if !state
         .coverage
         .records
-        .get(&(owner, Source::Assets))
-        .map(|r| r.status)
+        .contains_key(&(owner, Source::Assets))
     {
-        Some(Status::MissingScope | Status::Revoked) => (Basis::Denied, None),
-        Some(Status::Partial) => (Basis::Partial, None),
-        Some(status) if !complete(status) => (Basis::NotObserved, None),
-        None if !state.demo => (Basis::NotObserved, None),
-        _ => pantry
-            .observed
-            .get(&owner)
-            .map_or((Basis::NotObserved, None), |at| {
-                (Basis::Included, Some(*at))
-            }),
+        Basis::NotObserved
+    } else {
+        match state.coverage_status(owner, Source::Assets) {
+            status if denied(status) => Basis::Denied,
+            Status::Partial => Basis::Partial,
+            Status::Failed | Status::Offline => Basis::NotObserved,
+            _ => Basis::Stale,
+        }
+    };
+    match (basis, pantry.observed.get(&owner)) {
+        (Basis::Included, Some(&at)) => (Basis::Included, Some(at)),
+        (Basis::Included, None) => (Basis::NotObserved, None),
+        (other, _) => (other, None),
     }
 }
 
@@ -447,29 +470,69 @@ fn cash(state: &AppState, owner: i64) -> Option<i64> {
         .and_then(cents)
 }
 
+fn issued(order: &CharacterOrder) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(&order.issued)
+        .ok()
+        .map(|t| t.timestamp())
+}
+
+fn listing(order: &CharacterOrder) -> bool {
+    !order.is_buy_order && order.type_id > 0 && order.volume_remain > 0
+}
+
 /// Orders are only known for the active pilot's loaded market view.
 /// Corporation orders draw on a corporation wallet and are left out.
-fn orders(state: &AppState, owner: i64) -> (Basis, Vec<&crate::esi::models::CharacterOrder>) {
+///
+/// Live listings are summed with held units only when the two views agree
+/// in time: the order list must be current and no older than the asset
+/// view (a listing cancelled in between would sit in both), and every
+/// listing of a held type must predate the asset view (a newer listing
+/// may still be counted as held). Otherwise the orders are isolated in
+/// coverage. `held` is the asset observation time and the held types.
+fn orders<'a>(
+    state: &'a AppState,
+    owner: i64,
+    held: Option<(i64, &BTreeSet<i64>)>,
+    now: i64,
+) -> (Basis, Vec<&'a CharacterOrder>) {
     let Some(market) = state.market.as_ready().filter(|m| {
         state.active_character_id == Some(owner) && m.selection.character_id == Some(owner)
     }) else {
         return (Basis::NotObserved, Vec::new());
     };
-    match &market.character_orders {
-        Ok(data) if data.truncated => (Basis::Partial, Vec::new()),
-        Ok(data) => (
-            Basis::Included,
-            data.orders.iter().filter(|o| !o.is_corporation).collect(),
-        ),
-        Err(e) if e.needs_reauthorize => (Basis::Denied, Vec::new()),
-        Err(_) => (Basis::NotObserved, Vec::new()),
+    let data = match &market.character_orders {
+        Ok(data) if data.truncated => return (Basis::Partial, Vec::new()),
+        Ok(data) => data,
+        Err(e) if e.needs_reauthorize => return (Basis::Denied, Vec::new()),
+        Err(_) => return (Basis::NotObserved, Vec::new()),
+    };
+    let open: Vec<&CharacterOrder> = data.orders.iter().filter(|o| !o.is_corporation).collect();
+    // Demo orders are seeded together with the demo hangars.
+    if state.demo {
+        return (Basis::Included, open);
     }
+    let Some(seen) = state.wealth.orders_seen.filter(|(id, _)| *id == owner) else {
+        return (Basis::NotObserved, Vec::new());
+    };
+    let at = seen.1;
+    if at > now || now.saturating_sub(at) > ORDERS_CURRENT {
+        return (Basis::Stale, Vec::new());
+    }
+    if let Some((held_at, kinds)) = held {
+        let overlaps = open
+            .iter()
+            .filter(|o| listing(o) && kinds.contains(&o.type_id))
+            .any(|o| at < held_at || issued(o).is_none_or(|t| t > held_at));
+        if overlaps {
+            return (Basis::Conflict, Vec::new());
+        }
+    }
+    (Basis::Included, open)
 }
 
-/// Build a dated view of the selected pilots from data already in memory.
-/// Nothing from an excluded source is copied. Returns `None` without any
-/// selected pilot.
-pub fn capture(state: &AppState, quotes: Option<&Quotes>, now: i64) -> Option<Snapshot> {
+/// The pilots, cash, escrow and units a snapshot taken now would hold,
+/// before any mark. Nothing from an excluded source is copied.
+fn view(state: &AppState, now: i64) -> Option<(Vec<Owner>, Vec<Line>)> {
     let selected: Vec<i64> = state
         .characters
         .iter()
@@ -489,13 +552,19 @@ pub fn capture(state: &AppState, quotes: Option<&Quotes>, now: i64) -> Option<Sn
     for &id in &selected {
         let balance = cash(state, id);
         let (held, observed_at) = holdings_basis(state, id);
-        let (listed, open) = orders(state, id);
+        let kinds: BTreeSet<i64> = holdings
+            .units
+            .iter()
+            .filter(|((owner, _, _), count)| *owner == id && **count > 0)
+            .map(|((_, kind, _), _)| *kind)
+            .collect();
+        let (listed, open) = orders(state, id, observed_at.map(|at| (at, &kinds)), now);
         let mut escrow = 0_i64;
         for order in &open {
             if order.is_buy_order {
                 let held = order.escrow.and_then(cents).filter(|v| *v > 0);
                 escrow = escrow.saturating_add(held.unwrap_or(0));
-            } else if order.type_id > 0 && order.volume_remain > 0 {
+            } else if listing(order) {
                 let entry = lines
                     .entry((id, order.type_id, order.location_id))
                     .or_default();
@@ -530,7 +599,7 @@ pub fn capture(state: &AppState, quotes: Option<&Quotes>, now: i64) -> Option<Sn
             entry.0 = entry.0.saturating_add(count);
         }
     }
-    let lines: Vec<Line> = lines
+    let lines = lines
         .into_iter()
         .filter(|(_, (held, listed))| held.saturating_add(*listed) > 0)
         .map(|((owner, type_id, place), (held, listed))| Line {
@@ -541,6 +610,14 @@ pub fn capture(state: &AppState, quotes: Option<&Quotes>, now: i64) -> Option<Sn
             listed,
         })
         .collect();
+    Some((owners, lines))
+}
+
+/// Build a dated view of the selected pilots from data already in memory.
+/// Nothing from an excluded source is copied. Returns `None` without any
+/// selected pilot.
+pub fn capture(state: &AppState, quotes: Option<&Quotes>, now: i64) -> Option<Snapshot> {
+    let (owners, lines) = view(state, now)?;
     let mut prices = BTreeMap::new();
     let mut priced_at: Option<i64> = None;
     if let Some(quotes) = quotes {
@@ -574,19 +651,18 @@ pub fn capture(state: &AppState, quotes: Option<&Quotes>, now: i64) -> Option<Sn
     })
 }
 
-/// Held types to quote, most valuable in the newest view first and then by
-/// units, capped at one market request batch.
-pub fn quote_types(state: &AppState) -> Vec<i64> {
+/// Types to quote for a snapshot taken now: every eligible held unit and
+/// every counted personal listing, ranked together by value in the newest
+/// view and then by units, and only then capped at one market request
+/// batch. A stack listed in full is therefore quoted like a held one.
+pub fn quote_types(state: &AppState, now: i64) -> Vec<i64> {
+    let Some((_, lines)) = view(state, now) else {
+        return Vec::new();
+    };
     let mut units: BTreeMap<i64, i64> = BTreeMap::new();
-    if let Some(pantry) = state.pantry.as_ready() {
-        for (&(owner, kind, _), &count) in
-            &crate::pantry::indexer::wealth_holdings(&pantry.items).units
-        {
-            if !state.wealth.excluded.contains(&owner) {
-                let entry = units.entry(kind).or_default();
-                *entry = entry.saturating_add(count);
-            }
-        }
+    for line in &lines {
+        let entry = units.entry(line.type_id).or_default();
+        *entry = entry.saturating_add(line.units());
     }
     let worth = |kind: i64| {
         state.wealth.history.last().map_or(0, |s| {
@@ -646,6 +722,13 @@ pub struct WealthState {
     pub confirm: Option<Action>,
     pub notice: Option<&'static str>,
     pub(crate) quoting: Option<Quoting>,
+    /// Pilot and time of the personal order list now in the market view.
+    pub(crate) orders_seen: Option<(i64, i64)>,
+    /// Pilots whose stored history must go but whose purge has not yet
+    /// committed. Every load hides them until it does.
+    pub(crate) purging: BTreeSet<i64>,
+    /// Earliest time to retry a purge that did not commit.
+    pub(crate) retry_at: i64,
     next_id: i64,
 }
 
@@ -663,6 +746,9 @@ impl Default for WealthState {
             confirm: None,
             notice: None,
             quoting: None,
+            orders_seen: None,
+            purging: BTreeSet::new(),
+            retry_at: 0,
             next_id: 1,
         }
     }
@@ -673,11 +759,59 @@ impl WealthState {
         self.quoting.is_some()
     }
 
-    /// The pair to compare: the chosen views when the earlier one really is
-    /// earlier, otherwise the newest view and the one before it.
+    /// A stored purge is still waiting to commit.
+    pub fn purge_pending(&self) -> bool {
+        !self.purging.is_empty()
+    }
+
+    /// Drop any pending market request. Its marks can then never land, so
+    /// a late answer cannot capture into history that changed meanwhile.
+    pub fn cancel_quotes(&mut self) {
+        if self.quoting.take().is_some() {
+            tracing::debug!("[WALLET] cancelled pending wealth marks");
+        }
+    }
+
+    /// Remember when the active pilot's personal orders were observed.
+    pub fn saw_orders(&mut self, data: &super::state::MarketData, now: i64) {
+        self.orders_seen = data
+            .selection
+            .character_id
+            .filter(|_| data.character_orders.is_ok())
+            .map(|id| (id, now));
+    }
+
+    /// Include or leave out a linked pilot. A changed selection cancels a
+    /// pending capture made for the old one.
+    pub fn set_included(&mut self, owner: i64, include: bool) {
+        let changed = if include {
+            self.excluded.remove(&owner)
+        } else {
+            self.excluded.insert(owner)
+        };
+        if changed {
+            self.cancel_quotes();
+        }
+    }
+
+    /// Views that can end a comparison: any but the oldest.
+    pub fn end_choices(&self) -> &[Snapshot] {
+        self.history.get(1..).unwrap_or_default()
+    }
+
+    /// Views that can start a comparison ending at `after`.
+    pub fn start_choices(&self, after: i64) -> &[Snapshot] {
+        let end = self.history.iter().position(|s| s.id == after).unwrap_or(0);
+        &self.history[..end]
+    }
+
+    /// The pair to compare: the chosen views when they form a valid pair,
+    /// otherwise the newest view and the one before it.
     pub fn pair(&self) -> Option<(&Snapshot, &Snapshot)> {
         let find = |id: Option<i64>| id.and_then(|id| self.history.iter().position(|s| s.id == id));
-        let after = find(self.after).unwrap_or(self.history.len().checked_sub(1)?);
+        let after = find(self.after)
+            .filter(|&a| a > 0)
+            .unwrap_or(self.history.len().checked_sub(1)?);
         let before = find(self.before)
             .filter(|&b| b < after)
             .or(after.checked_sub(1))?;
@@ -695,19 +829,32 @@ impl WealthState {
         self.after = None;
     }
 
+    /// Replace history with what storage returned, hiding every pilot whose
+    /// purge has not committed yet.
+    pub(crate) fn adopt(&mut self, mut history: Vec<Snapshot>) {
+        for owner in &self.purging {
+            for snapshot in &mut history {
+                snapshot.forget(*owner);
+            }
+        }
+        history.retain(|s| !s.owners.is_empty());
+        self.history = history;
+    }
+
     pub fn prune(&mut self) {
         let extra = self.history.len().saturating_sub(self.retained);
         self.history.drain(..extra);
     }
 
-    /// Drop every trace of a pilot from memory: its rows, any view left
-    /// without pilots, and any pending confirmation that named it.
+    /// Drop a pilot's contributions from memory: its rows, any view left
+    /// without pilots, and any pending confirmation that named it. The
+    /// pilot's include choice is kept, so a forgotten pilot that was left
+    /// out stays left out.
     pub fn forget(&mut self, owner: i64) {
         for snapshot in &mut self.history {
             snapshot.forget(owner);
         }
         self.history.retain(|s| !s.owners.is_empty());
-        self.excluded.remove(&owner);
         if matches!(self.confirm, Some(Action::Forget(id)) if id == owner) {
             self.confirm = None;
         }
@@ -716,11 +863,34 @@ impl WealthState {
         }
         tracing::debug!("[WALLET] dropped one pilot from wealth history");
     }
+
+    /// A pilot left the roster: forget it, drop its include choice and
+    /// order time, and cancel any capture that could still include it.
+    pub fn remove(&mut self, owner: i64) {
+        self.forget(owner);
+        self.excluded.remove(&owner);
+        if self.orders_seen.is_some_and(|(id, _)| id == owner) {
+            self.orders_seen = None;
+        }
+        self.cancel_quotes();
+    }
+
+    /// Mode switch: start over, but keep purges that have not committed.
+    pub fn reset(&mut self) {
+        let purging = std::mem::take(&mut self.purging);
+        let retry_at = self.retry_at;
+        *self = Self {
+            purging,
+            retry_at,
+            ..Self::default()
+        };
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::coverage::complete;
     use crate::app::state::{
         CharacterOrdersData, CharacterSummary, LoadState, MarketData, MarketSelection,
     };
@@ -919,6 +1089,7 @@ mod tests {
                 .insert((id, Source::Assets), record(id, Status::Complete));
         }
         state.active_character_id = pilots.first().copied();
+        state.coverage.clock = Some(NOW);
         let mut pantry = PantrySnapshot::new(items, Vec::new());
         for &id in pilots {
             pantry.observed.insert(id, NOW - 60);
@@ -942,6 +1113,25 @@ mod tests {
                 truncated: false,
             }),
         });
+        state.wealth.orders_seen = Some((owner, NOW - 30));
+    }
+
+    fn rfc3339(at: i64) -> String {
+        chrono::DateTime::from_timestamp(at, 0)
+            .unwrap()
+            .to_rfc3339()
+    }
+
+    /// Marks for exactly the types live quote selection asks for, as the
+    /// shell's market request would return them.
+    fn live_marks(state: &AppState, prices: &[(i64, f64)]) -> Quotes {
+        let asked = quote_types(state, NOW);
+        let known: Vec<(i64, f64)> = prices
+            .iter()
+            .copied()
+            .filter(|(kind, _)| asked.contains(kind))
+            .collect();
+        quotes(&known)
     }
 
     #[test]
@@ -1107,7 +1297,7 @@ mod tests {
             ..sell.clone()
         };
         orders(&mut after, LYRA, vec![sell, buy, corp, corp_sell]);
-        let b = capture(&after, Some(&marks), NOW).unwrap();
+        let b = capture(&after, Some(&live_marks(&after, &[(TRIT, 10.0)])), NOW).unwrap();
         assert_eq!(b.lines.len(), 1);
         assert_eq!((b.lines[0].held, b.lines[0].listed), (0, 10));
         assert_eq!(b.owners[0].escrow, 20_000, "corporation escrow is excluded");
@@ -1138,7 +1328,246 @@ mod tests {
         );
         s.wealth.excluded.insert(LYRA);
         assert!(capture(&s, None, NOW).is_none());
-        assert_eq!(quote_types(&s), Vec::<i64>::new());
+        assert_eq!(quote_types(&s, NOW), Vec::<i64>::new());
+    }
+
+    #[test]
+    fn wealth_reconciliation_expired_asset_status_is_out_of_date_not_loss() {
+        let items = vec![item(LYRA, 1, TRIT, JITA, 10)];
+        let marks = quotes(&[(TRIT, 10.0)]);
+        let before = capture(&state(&[LYRA], items.clone()), Some(&marks), NOW).unwrap();
+        assert_eq!(before.owners[0].holdings, Basis::Included);
+
+        // The saved status still says complete, but it expired.
+        let mut expired = state(&[LYRA], items.clone());
+        let saved = expired
+            .coverage
+            .records
+            .get_mut(&(LYRA, Source::Assets))
+            .unwrap();
+        saved.expires_at = Some(NOW - 1);
+        assert_eq!(saved.status, Status::Complete);
+        assert_eq!(quote_types(&expired, NOW), Vec::<i64>::new());
+        let after = capture(&expired, Some(&marks), NOW).unwrap();
+        assert_eq!(after.owners[0].holdings, Basis::Stale);
+        assert!(after.lines.is_empty(), "expired holdings are never copied");
+        let r = reconcile(&before, &after);
+        assert_eq!(r.total(), -10_000);
+        assert_eq!(r.part(Part::Coverage), r.total(), "not a loss");
+        assert_eq!(r.part(Part::Quantity), 0);
+        assert_eq!(r.changes[0].after, Some(Basis::Stale));
+
+        // A refresh in flight does not make the old status current either.
+        let mut pending = state(&[LYRA], items);
+        pending.coverage.records.remove(&(LYRA, Source::Assets));
+        let ticket = pending.coverage.begin(LYRA, Source::Assets, NOW, 1);
+        assert!(ticket.is_some());
+        pending
+            .coverage
+            .records
+            .insert((LYRA, Source::Assets), record(LYRA, Status::Complete));
+        let during = capture(&pending, None, NOW).unwrap();
+        assert_eq!(during.owners[0].holdings, Basis::Stale);
+    }
+
+    fn sell(type_id: i64, units: i64, issued_at: Option<i64>) -> CharacterOrder {
+        CharacterOrder {
+            type_id,
+            location_id: JITA,
+            price: 11.0,
+            volume_remain: units,
+            issued: issued_at.map(rfc3339).unwrap_or_default(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn wealth_reconciliation_incompatible_held_and_listed_times_are_never_summed() {
+        let marks = quotes(&[(TRIT, 10.0), (PYE, 5.0)]);
+        // Assets were observed at NOW - 60 and still show 10 Tritanium.
+        let held = || state(&[LYRA], vec![item(LYRA, 1, TRIT, JITA, 10)]);
+        let mut cached = held();
+        orders(&mut cached, LYRA, Vec::new());
+        let before = capture(&cached, Some(&marks), NOW).unwrap();
+
+        // The same 10 units were listed after that asset view.
+        let mut newer = held();
+        orders(&mut newer, LYRA, vec![sell(TRIT, 10, Some(NOW - 40))]);
+        let after = capture(&newer, Some(&marks), NOW).unwrap();
+        assert_eq!(after.owners[0].orders, Basis::Conflict);
+        assert_eq!(after.lines, vec![line(LYRA, TRIT, 10)], "counted once");
+        assert_eq!(net_worth(&after), 100_000 + 10_000, "never 20 units");
+        let r = reconcile(&before, &after);
+        assert_eq!(r.total(), 0);
+        assert!(r.changes.iter().all(|c| c.bucket == Bucket::Orders));
+        assert_eq!(r.part(Part::Quantity), 0);
+
+        // An order list older than the asset view may still show a listing
+        // that was cancelled back into the hangar.
+        let mut older = held();
+        orders(&mut older, LYRA, vec![sell(TRIT, 10, Some(NOW - 600))]);
+        older.wealth.orders_seen = Some((LYRA, NOW - 90));
+        assert_eq!(
+            capture(&older, None, NOW).unwrap().owners[0].orders,
+            Basis::Conflict
+        );
+        // A listing time that cannot be read cannot be trusted.
+        let mut unknown = held();
+        orders(&mut unknown, LYRA, vec![sell(TRIT, 10, None)]);
+        assert_eq!(
+            capture(&unknown, None, NOW).unwrap().owners[0].orders,
+            Basis::Conflict
+        );
+        // An expired order list is out of date, whatever it holds.
+        let mut stale = held();
+        orders(&mut stale, LYRA, vec![sell(PYE, 4, Some(NOW - 600))]);
+        stale.wealth.orders_seen = Some((LYRA, NOW - ORDERS_CURRENT - 1));
+        let view = capture(&stale, None, NOW).unwrap();
+        assert_eq!(view.owners[0].orders, Basis::Stale);
+        assert_eq!(view.owners[0].escrow, 0);
+        // Order times from another pilot's market view never apply.
+        stale.wealth.orders_seen = Some((ORION, NOW - 30));
+        assert_eq!(
+            capture(&stale, None, NOW).unwrap().owners[0].orders,
+            Basis::NotObserved
+        );
+
+        // Compatible views are summed: the listing predates the asset view,
+        // and a newer listing of a type not held cannot overlap.
+        let mut agreed = held();
+        orders(
+            &mut agreed,
+            LYRA,
+            vec![sell(TRIT, 5, Some(NOW - 600)), sell(PYE, 4, Some(NOW - 40))],
+        );
+        let both = capture(&agreed, Some(&marks), NOW).unwrap();
+        assert_eq!(both.owners[0].orders, Basis::Included);
+        let units: i64 = both.lines.iter().map(Line::units).sum();
+        assert_eq!(units, 10 + 5 + 4);
+    }
+
+    #[test]
+    fn wealth_reconciliation_listed_only_stock_is_quoted_through_live_selection() {
+        // The whole stack is listed: nothing of it is left in the hangar.
+        let mut listed = state(&[LYRA], Vec::new());
+        orders(&mut listed, LYRA, vec![sell(TRIT, 10, Some(NOW - 600))]);
+        assert_eq!(quote_types(&listed, NOW), vec![TRIT]);
+        let snap = capture(&listed, Some(&live_marks(&listed, &[(TRIT, 10.0)])), NOW).unwrap();
+        assert_eq!(snap.prices.get(&TRIT), Some(&10.0));
+        assert_eq!(net_worth(&snap), 100_000 + 10_000);
+
+        // Held and listed types are ranked together before the cap, so a
+        // large listing outranks many small held stacks.
+        let small: Vec<PantryItem> = (0..40)
+            .map(|n| item(LYRA, 100 + n, 1_000 + n, JITA, 1))
+            .collect();
+        let mut crowded = state(&[LYRA], small);
+        orders(&mut crowded, LYRA, vec![sell(TRIT, 500, Some(NOW - 600))]);
+        let asked = quote_types(&crowded, NOW);
+        assert_eq!(asked.len(), MAX_TYPES);
+        assert_eq!(asked[0], TRIT);
+    }
+
+    #[test]
+    fn wealth_reconciliation_unpriced_transfer_is_not_quoted_never_zero() {
+        const ODD: i64 = 99;
+        let a = snap(
+            1,
+            vec![owner(LYRA, 0), owner(ORION, 0)],
+            vec![line(LYRA, ODD, 10), line(LYRA, TRIT, 4)],
+            &[(TRIT, 10.0)],
+        );
+        let b = snap(
+            2,
+            vec![owner(LYRA, 0), owner(ORION, 0)],
+            vec![line(ORION, ODD, 10), line(ORION, TRIT, 4)],
+            &[(TRIT, 10.0)],
+        );
+        let r = reconcile(&a, &b);
+        assert_eq!(r.total(), 0);
+        assert!(Part::ALL.iter().all(|p| r.part(*p) == 0), "{r:?}");
+        assert_eq!(r.moved_units, 14);
+        assert_eq!(r.moved_unquoted, 10, "tracked apart from priced units");
+        assert_eq!(r.moved_value, 4_000, "only the quoted units have value");
+        let odd = r.types.iter().find(|t| t.type_id == ODD).unwrap();
+        assert_eq!((odd.before_price, odd.after_price), (None, None));
+        assert_eq!(odd.moved, 10);
+    }
+
+    fn pending(rt: &tokio::runtime::Runtime) -> (Quoting, tokio::sync::oneshot::Sender<Quotes>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let task = rt.spawn(std::future::pending::<()>());
+        (Quoting { rx, task }, tx)
+    }
+
+    #[test]
+    fn wealth_reconciliation_selection_changes_and_removal_cancel_late_marks() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut s = state(&[LYRA, ORION], Vec::new());
+        for change in 0..3 {
+            let (quoting, tx) = pending(&rt);
+            s.wealth.quoting = Some(quoting);
+            match change {
+                0 => s.wealth.set_included(ORION, false),
+                1 => s.set_active_character(ORION),
+                _ => s.remove_character(LYRA),
+            }
+            assert!(!s.wealth.quoting(), "change {change}");
+            assert!(
+                tx.send(quotes(&[(TRIT, 1.0)])).is_err(),
+                "a late answer has nowhere to land"
+            );
+        }
+        // Re-selecting an already included pilot is not a change.
+        let (quoting, _tx) = pending(&rt);
+        s.wealth.quoting = Some(quoting);
+        s.wealth.set_included(ORION, true);
+        s.wealth.set_included(ORION, true);
+        assert!(!s.wealth.quoting());
+        let (quoting, _tx) = pending(&rt);
+        s.wealth.quoting = Some(quoting);
+        s.wealth.set_included(ORION, true);
+        assert!(s.wealth.quoting(), "no change, no cancel");
+    }
+
+    #[test]
+    fn wealth_reconciliation_forget_keeps_an_explicit_exclusion() {
+        let mut s = state(&[LYRA, ORION], vec![item(ORION, 1, TRIT, JITA, 5)]);
+        s.wealth
+            .record(snap(1, vec![owner(LYRA, 1), owner(ORION, 2)], vec![], &[]));
+        s.wealth.set_included(ORION, false);
+        s.wealth.forget(ORION);
+        assert!(s.wealth.excluded.contains(&ORION), "still left out");
+        let next = capture(&s, None, NOW).unwrap();
+        assert!(next.owners.iter().all(|o| o.character_id == LYRA));
+        assert!(next.lines.is_empty());
+        // Leaving the roster drops the choice with the pilot.
+        s.remove_character(ORION);
+        assert!(!s.wealth.excluded.contains(&ORION));
+    }
+
+    #[test]
+    fn wealth_reconciliation_end_choices_never_hide_the_comparison() {
+        let mut w = WealthState::default();
+        for at in 1..=3 {
+            w.record(snap(at, vec![owner(LYRA, at)], vec![], &[]));
+        }
+        let ids: Vec<i64> = w.history.iter().map(|s| s.id).collect();
+        let ends: Vec<i64> = w.end_choices().iter().map(|s| s.id).collect();
+        assert_eq!(ends, ids[1..], "the oldest view cannot end a pair");
+        let starts: Vec<i64> = w.start_choices(ids[1]).iter().map(|s| s.id).collect();
+        assert_eq!(starts, ids[..1]);
+        // Even a stale choice of the oldest view keeps a valid pair.
+        w.after = Some(ids[0]);
+        w.before = Some(ids[2]);
+        let (a, b) = w.pair().unwrap();
+        assert_eq!((a.id, b.id), (ids[1], ids[2]));
+        w.after = Some(ids[1]);
+        let (a, b) = w.pair().unwrap();
+        assert_eq!((a.id, b.id), (ids[0], ids[1]));
     }
 
     /// Small deterministic generator, so the property check needs no crate.
@@ -1158,7 +1587,9 @@ mod tests {
                 Basis::Denied,
                 Basis::Partial,
                 Basis::NotObserved,
-            ][self.next(6) as usize]
+                Basis::Stale,
+                Basis::Conflict,
+            ][self.next(8) as usize]
         }
     }
 
@@ -1318,7 +1749,12 @@ mod tests {
         s.remove_character(LYRA);
         assert!(s.wealth.history.is_empty());
         s.wealth.record(snap(9, vec![owner(LYRA, 1)], vec![], &[]));
+        s.wealth.purging.insert(ORION);
         s.reset_for_mode_switch();
         assert!(s.wealth.history.is_empty() && !s.wealth.loaded);
+        assert!(
+            s.wealth.purging.contains(&ORION),
+            "an uncommitted purge survives a mode switch"
+        );
     }
 }
