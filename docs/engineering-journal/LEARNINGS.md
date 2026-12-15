@@ -55,6 +55,24 @@
 
 **Generalizable rule.** When a privacy delete can fail, keep a pending purge list that every read path honors until the delete has committed and been verified.
 
+### Undo a failed batch from what is on disk, not from which step failed (#707)
+
+**Evidence.** `a_mid_batch_write_failure_rolls_every_touched_file_back` in `tests/profile_cloner_roundtrip.rs` fails the third of four targets three ways. When the temporary file cannot be created or the rename fails, two files need restoring. When the rename lands and the call then reports an error, as a failed folder sync does, three files need restoring.
+
+**Mechanism.** A rename followed by a folder sync is two system calls behind one result. A counter of completed writes treats the third target as untouched in the last case and leaves cloned bytes in place after reporting a rollback. `undo` in `src/profile_cloner/mod.rs` instead reads each target and compares it with the bytes saved before the batch, so it is correct whichever call failed.
+
+**Generalizable rule.** When one reported failure can hide a completed side effect, roll back by comparing current state with the saved state for every item in the batch.
+
+### The bundled interface font has no arrow glyph (#707)
+
+**Evidence.** The first run of `tests/ui_kittest/profile_cloner.rs` panicked in `epaint` with "No glyph for U+2192 in Proportional. Installed fonts: Ubuntu-Light, egui-icons" for a row labelled with a right arrow between two pilot names.
+
+**Mechanism.** egui 0.37 panics on a missing glyph instead of drawing a placeholder box, and the Vardis theme installs only the two fonts named in the message. The middle dot is present and already used across the app.
+
+**Fix.** The rows read "Aria Voss to Marcus Hale". The headless UI tests cover every label on the card.
+
+**Generalizable rule.** Render every new label in a headless UI test before trusting a symbol outside basic punctuation.
+
 ## 2026-12-13
 
 ### A saved comparison can outlive its reservation number (#688)

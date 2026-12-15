@@ -170,6 +170,7 @@ mod chain;
 mod coverage;
 use crate::storage::coverage::Source;
 mod fit_training;
+mod profile_cloner;
 mod scout;
 mod session;
 mod variants;
@@ -177,6 +178,7 @@ mod wealth;
 
 enum BackendMsg {
     SessionChecked(Arc<()>, session::Evidence),
+    ProfileCloner(Arc<()>, Box<super::profile_cloner::Report>),
     QueueRefused {
         pilot: i64,
         generation: u64,
@@ -3851,6 +3853,9 @@ impl MimirApp {
                     }
                 }
                 BackendMsg::SessionChecked(ticket, evidence) => self.land_session(ticket, evidence),
+                BackendMsg::ProfileCloner(ticket, report) => {
+                    self.land_profile_cloner(&ticket, *report);
+                }
                 BackendMsg::QueueRefused {
                     pilot,
                     generation,
@@ -4515,6 +4520,7 @@ impl MimirApp {
         self.drain_basket();
         self.drain_variants();
         self.drain_wealth();
+        self.drain_profile_cloner();
         if !self.state.portrait_requests.is_empty() {
             self.start_portrait_fetches();
         }

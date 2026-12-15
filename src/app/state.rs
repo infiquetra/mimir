@@ -1192,6 +1192,8 @@ pub struct AppState {
     pub coverage: super::coverage::Coverage,
     pub deadlines: super::deadlines::Digest,
     pub session: super::session::Planner,
+    /// EVE client profile cloner in Settings (#707).
+    pub profile_cloner: super::profile_cloner::Cloner,
     pub dashboard: LoadState<CharacterPublicInfo>,
     pub character_detail: LoadState<CharacterPublicInfo>,
     pub skills: LoadState<SkillsData>,
@@ -2502,6 +2504,8 @@ impl AppState {
     /// `skill_catalogue_type_ids`).
     pub fn reset_for_mode_switch(&mut self) {
         self.session = Default::default();
+        // Drops the demo tree and disowns any live worker still running.
+        self.profile_cloner = Default::default();
         self.deadlines = Default::default();
         self.basket = Default::default();
         self.coverage = Default::default();

@@ -373,6 +373,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
     }
     show_popouts(ui, state);
     show_multibox(ui, state);
+    show_profile_cloner(ui, state);
     show_static_data(ui, state);
     show_telemetry_and_logs(ui, state);
 }
@@ -652,6 +653,305 @@ fn show_voice_forge(ui: &mut egui::Ui, state: &mut AppState) {
 }
 
 /// Installed static data and sync controls, also rendered independently in headless tests.
+fn counted(count: usize, noun: &str) -> String {
+    match count {
+        1 => format!("1 {noun}"),
+        count => format!("{count} {noun}s"),
+    }
+}
+
+/// EVE client profile cloner (#707). This view only queues actions. The shell
+/// runs them, against a virtual tree in demo mode.
+pub fn show_profile_cloner(ui: &mut egui::Ui, state: &mut AppState) {
+    use super::theme::{NEGATIVE, POSITIVE, POSITIVE_BG, TEXT_SECONDARY, WARNING, WARNING_BG};
+    use super::widgets::{badge, numeric_text};
+    use crate::app::profile_cloner::{label, size, time, Action, Cloner};
+    use crate::profile_cloner::{DatKind, Reason};
+
+    let pilots = &state.characters;
+    let busy = state.profile_cloner.busy();
+    let clear = state.profile_cloner.clear_to_write();
+    let Cloner {
+        scanned,
+        profiles,
+        selection,
+        preview,
+        bundles,
+        clients,
+        notice,
+        action,
+        demo,
+        ..
+    } = &mut state.profile_cloner;
+    let mut next = None;
+
+    super::widgets::card(ui, |ui| {
+        ui.horizontal(|ui| {
+            super::widgets::section_title(ui, "EVE client profiles");
+            match (*scanned, *clients) {
+                (false, _) => {}
+                (_, Some(0)) => badge(ui, "EVE closed", POSITIVE_BG, POSITIVE),
+                (_, Some(_)) => badge(ui, "EVE running", WARNING_BG, WARNING),
+                (_, None) => badge(ui, "EVE status unknown", WARNING_BG, WARNING),
+            }
+            if *scanned
+                && ui
+                    .add_enabled(!busy, egui::Button::new("Check again"))
+                    .on_hover_text("Reads the profile folders and looks for running EVE clients")
+                    .clicked()
+            {
+                next = Some(Action::Scan);
+            }
+            if busy {
+                ui.spinner();
+            }
+        });
+        if let Some(demo) = demo {
+            if ui
+                .checkbox(&mut demo.client_running, "Simulate a running EVE client")
+                .changed()
+            {
+                next = Some(Action::Scan);
+            }
+        }
+        if !*scanned {
+            ui.label(
+                egui::RichText::new(
+                    "Copy one pilot's window layout, overview, and shortcuts to your other \
+                     pilots. Every file is backed up before it changes.",
+                )
+                .color(TEXT_SECONDARY),
+            );
+            if ui
+                .add_enabled(!busy, egui::Button::new("Find EVE profiles"))
+                .clicked()
+            {
+                tracing::info!("[UI] EVE profile scan requested from Settings");
+                next = Some(Action::Scan);
+            }
+            return;
+        }
+
+        match *clients {
+            Some(0) => {}
+            running => {
+                egui::Frame::new()
+                    .fill(WARNING_BG)
+                    .stroke(egui::Stroke::new(1.0_f32, WARNING))
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            let (title, detail) = match running {
+                                Some(count) => (
+                                    "Quit EVE before cloning",
+                                    format!(
+                                        "{} running. EVE rewrites these files when it closes.",
+                                        counted(count, "client")
+                                    ),
+                                ),
+                                None => (
+                                    "Cloning is off",
+                                    "Vardis could not check for running EVE clients.".to_string(),
+                                ),
+                            };
+                            ui.label(egui::RichText::new(title).strong().color(WARNING));
+                            ui.label(detail);
+                        });
+                    });
+            }
+        }
+
+        let installs = profiles.iter().map(|p| p.install).max().unwrap_or(0);
+        ui.horizontal_wrapped(|ui| {
+            for profile in profiles.iter() {
+                let mut text = profile.name.clone();
+                if installs > 1 {
+                    text.push_str(&format!(" · install {}", profile.install));
+                }
+                if let Some(why) = profile.blocked {
+                    ui.add_enabled(
+                        false,
+                        egui::Button::selectable(false, format!("{text} · blocked")),
+                    )
+                    .on_disabled_hover_text(format!("Not used: {why}."));
+                    continue;
+                }
+                let of = |kind| profile.files.iter().filter(|f| f.kind == kind).count();
+                text.push_str(&format!(
+                    " · {} · {}",
+                    counted(of(DatKind::Character), "character"),
+                    counted(of(DatKind::Account), "account")
+                ));
+                let chosen = selection.profile.as_ref() == Some(&profile.dir);
+                if ui.selectable_label(chosen, text).clicked() && !chosen && !busy {
+                    selection.profile = Some(profile.dir.clone());
+                    selection.skipped.clear();
+                    next = Some(Action::Scan);
+                }
+            }
+        });
+        let Some(profile) = profiles
+            .iter()
+            .find(|profile| Some(&profile.dir) == selection.profile.as_ref())
+        else {
+            match notice {
+                Some(notice) => ui.colored_label(NEGATIVE, &notice.text),
+                None => ui.label("No EVE settings profiles found on this Mac."),
+            };
+            return;
+        };
+        let name = |file: &str| label(&profile.files, file, pilots);
+
+        ui.horizontal_wrapped(|ui| {
+            for (kind, title, slot) in [
+                (
+                    DatKind::Character,
+                    "Master character",
+                    &mut selection.character,
+                ),
+                (DatKind::Account, "Master account", &mut selection.account),
+            ] {
+                let current = slot.as_deref().map(name).unwrap_or_else(|| "None".into());
+                let caption = ui.label(title);
+                ui.add_enabled_ui(!busy, |ui| {
+                    egui::ComboBox::from_id_salt(title)
+                        .selected_text(current)
+                        .show_ui(ui, |ui| {
+                            for file in profile.files.iter().filter(|f| f.kind == kind) {
+                                let picked = slot.as_deref() == Some(file.name.as_str());
+                                if ui.selectable_label(picked, name(&file.name)).clicked()
+                                    && !picked
+                                {
+                                    *slot = Some(file.name.clone());
+                                    next = Some(Action::Scan);
+                                }
+                            }
+                        })
+                        .response
+                        .labelled_by(caption.id);
+                });
+                ui.add_space(12.0);
+            }
+        });
+
+        egui::Grid::new("profile_cloner_targets")
+            .num_columns(3)
+            .spacing([18.0, 4.0])
+            .show(ui, |ui| {
+                for file in &profile.files {
+                    let Some(source) = selection.source(file.kind).filter(|s| *s != file.name)
+                    else {
+                        continue;
+                    };
+                    let mut included = !selection.skipped.contains(&file.name);
+                    let route = format!("{} to {}", name(source), name(&file.name));
+                    if ui
+                        .add_enabled(!busy, egui::Checkbox::new(&mut included, route))
+                        .changed()
+                    {
+                        if included {
+                            selection.skipped.remove(&file.name);
+                        } else {
+                            selection.skipped.insert(file.name.clone());
+                        }
+                        next = Some(Action::Scan);
+                    }
+                    let row = preview.iter().find(|row| row.target == file.name);
+                    match row {
+                        Some(row) if row.identical => {
+                            ui.label(egui::RichText::new("Identical").color(TEXT_SECONDARY));
+                        }
+                        Some(row) => {
+                            ui.label(numeric_text(format!(
+                                "Differs · {} becomes {}",
+                                size(row.target_len),
+                                size(row.source_len)
+                            )));
+                        }
+                        None => {
+                            ui.label(egui::RichText::new("Skipped").color(TEXT_SECONDARY));
+                        }
+                    }
+                    let saved = file
+                        .modified
+                        .map(|at| format!("Saved {}", time(at)))
+                        .unwrap_or_else(|| "Save time unknown".to_string());
+                    ui.label(numeric_text(saved).color(TEXT_SECONDARY));
+                    ui.end_row();
+                }
+            });
+
+        let changing = preview.iter().filter(|row| !row.identical).count();
+        ui.horizontal_wrapped(|ui| {
+            let text = match changing {
+                0 => "Nothing to clone".to_string(),
+                count => format!("Clone to {}", counted(count, "file")),
+            };
+            if ui
+                .add_enabled(changing > 0 && clear && !busy, egui::Button::new(text))
+                .on_hover_text("Saves a backup of each changed file, then replaces it whole")
+                .clicked()
+            {
+                tracing::info!(targets = changing, "[UI] EVE profile clone requested");
+                next = Some(Action::Clone(
+                    preview
+                        .iter()
+                        .map(|row| (row.source.clone(), row.target.clone()))
+                        .collect(),
+                ));
+            }
+            if let Some(notice) = notice {
+                let color = if notice.good { POSITIVE } else { NEGATIVE };
+                ui.colored_label(color, &notice.text);
+            }
+        });
+
+        const SHOWN: usize = 4;
+        for (index, bundle) in bundles.iter().take(SHOWN).enumerate() {
+            ui.horizontal(|ui| {
+                let button = if index == 0 {
+                    "Roll back last change"
+                } else {
+                    "Restore"
+                };
+                if ui
+                    .add_enabled(clear && !busy, egui::Button::new(button))
+                    .on_hover_text(
+                        "Puts back every file in this backup. The files it replaces are \
+                         backed up first.",
+                    )
+                    .clicked()
+                {
+                    tracing::info!("[UI] EVE profile restore requested");
+                    next = Some(Action::Restore(bundle.id.clone()));
+                }
+                ui.label(numeric_text(format!(
+                    "Backup {} · before {} · {}",
+                    time(bundle.created),
+                    match bundle.reason {
+                        Reason::Clone => "clone",
+                        Reason::Restore => "restore",
+                    },
+                    counted(bundle.files.len(), "file")
+                )));
+            });
+        }
+        if bundles.len() > SHOWN {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} kept on disk",
+                    counted(bundles.len() - SHOWN, "older backup")
+                ))
+                .color(TEXT_SECONDARY),
+            );
+        }
+    });
+    if next.is_some() {
+        *action = next;
+    }
+}
+
 pub fn show_static_data(ui: &mut egui::Ui, state: &mut AppState) {
     super::widgets::card(ui, |ui| {
         super::widgets::section_title(ui, "Static data (SDE)");

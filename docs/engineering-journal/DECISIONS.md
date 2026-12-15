@@ -38,6 +38,18 @@
 
 **Refs.** `src/app/wealth.rs`, `src/storage/wealth.rs`, `src/app/shell/wealth.rs`, `src/ui/wallet.rs`, `src/pantry/indexer.rs` (`wealth_holdings`), `tests/ui_kittest/wealth.rs`.
 
+### Clone EVE client profiles as whole files behind one narrow file interface (#707)
+
+**Decision.** `src/profile_cloner/mod.rs` copies `core_char_<id>.dat` and `core_user_<id>.dat` byte for byte and never parses them. Cloning and restoring share one write path. It refuses when an EVE client runs or when that cannot be checked. It saves the files it will change into a timestamped backup folder, checks for a client again, replaces each target through a sibling temporary file and a rename, reads every target back, and on any failure puts the old bytes back. Every file operation goes through the seven-method `ProfileFs` trait, which names a folder and one entry inside it. The disk version walks the folder path one part at a time without following links and then works relative to that open folder. Demo mode uses the in-memory version, so it never resolves or touches a real folder. A profile folder is refused whole if it, any parent, or any entry in it is a symbolic link. Backups live under the Vardis data folder, keyed by a hash of the profile path, and a restore first backs up what it replaces. Live scans start only from the "Find EVE profiles" button and run on a worker thread whose report is accepted only by the request that started it.
+
+**Rationale.** The files are opaque and CCP permits whole-file copies, so byte equality is the entire correctness claim and a hash in the backup manifest can prove it. EVE rewrites these files when a client exits, which would silently undo a clone, so an unknown client state must refuse. A trait this small lets the same code run against disk, memory, and a test double that fails one chosen write. Rejecting any link in the folder is stricter than checking only the named files, and it matches the stop condition as written.
+
+**Rejected alternatives.** Checking `symlink_metadata` and then opening by path leaves a gap between the check and the open. Writing backups next to the settings files would put Vardis folders inside the EVE client's own tree. Tracking which step of a write failed in order to undo it gets the case wrong where a rename lands and the call still reports an error. Reusing the multibox window list for the client check would need the Screen Recording permission. Keeping the 0644 mode of replaced files would need an eighth file operation for no benefit to the same-user EVE client, so replaced files become private to the user (0600). Scanning automatically when Settings opens would read another application's folder without being asked.
+
+**Revisit when.** CCP changes the settings file names or stores profiles outside `~/Library/Application Support/CCP/EVE`. Reconsider the missing retention limit when backup folders grow large enough to matter, since nothing prunes them today. Reconsider path re-walking per operation if a threat model appears where another local user can swap real folders mid-batch.
+
+**Refs.** `src/profile_cloner/mod.rs`, `src/app/profile_cloner.rs`, `src/app/shell/profile_cloner.rs`, `src/ui/settings.rs` (`show_profile_cloner`), `tests/profile_cloner_roundtrip.rs`, `tests/ui_kittest/profile_cloner.rs`, `.github/workflows/ci.yml`, issue #707.
+
 ## 2026-12-13
 
 ### Compare session goals against current evidence (#688)
