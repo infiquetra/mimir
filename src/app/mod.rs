@@ -3,6 +3,7 @@ pub mod chain;
 pub mod colony_forecast;
 pub mod coverage;
 pub mod deadlines;
+pub mod doctrine_check;
 pub mod duel;
 pub mod fit_training;
 pub mod profile_cloner;

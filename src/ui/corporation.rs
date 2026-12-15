@@ -13,6 +13,7 @@
 
 use egui::{Pos2, Rect, RichText, Vec2};
 
+use crate::app::doctrine_check::Action as DoctrineAction;
 use crate::app::state::{AppState, LoadState, StepUpRequest};
 use crate::corporation::authority::{
     check_access_due, check_access_seconds_remaining, AccessDecision,
@@ -25,6 +26,7 @@ use crate::corporation::{
     format_countdown, format_isk_minor, format_observed_at, wallet_total, CorpCapability,
     CorpPanelState, PanelPayload,
 };
+use crate::fitting::doctrine::{ReadinessTier, RoleSeats};
 use crate::names::resolver::NameResolver;
 
 use super::tokens::TOKENS;
@@ -240,6 +242,258 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResolver) {
             }
         }
     }
+    show_doctrine_tally(ui, state);
+}
+
+/// One seat strip: ready, then preparing, then vacant, out of the seats
+/// the plan requires. Colors come from `TOKENS` only.
+fn seat_strip(ui: &mut egui::Ui, seats: &RoleSeats) {
+    let width = TOKENS.bar_min_width * 2.0;
+    let (rect, _) =
+        ui.allocate_exact_size(Vec2::new(width, TOKENS.bar_height), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, TOKENS.radius_control, TOKENS.bg_input);
+    painter.rect_stroke(
+        rect,
+        TOKENS.radius_control,
+        egui::Stroke::new(TOKENS.bar_stroke, TOKENS.stroke_hairline),
+        egui::StrokeKind::Inside,
+    );
+    let total = seats.required.max(1) as f32;
+    let ready = seats.ready.min(seats.required) as f32;
+    let preparing = seats
+        .preparing
+        .min(seats.required - seats.ready.min(seats.required)) as f32;
+    let mut left = rect.min.x;
+    for (share, color) in [
+        (ready / total, TOKENS.positive),
+        (preparing / total, TOKENS.cyan_telemetry),
+    ] {
+        let right = left + rect.width() * share;
+        if right - left > TOKENS.bar_fill_min {
+            painter.rect_filled(
+                Rect::from_min_max(Pos2::new(left, rect.min.y), Pos2::new(right, rect.max.y)),
+                TOKENS.radius_control,
+                color,
+            );
+        }
+        left = right;
+    }
+}
+
+/// Organizer role tally (#696). Self-reported replies and checks of the
+/// organizer's own linked pilots are drawn as two separate blocks and are
+/// never added together.
+pub fn show_doctrine_tally(ui: &mut egui::Ui, state: &mut AppState) {
+    let now = state.now_utc().timestamp();
+    let demo = state.demo;
+    // Counts from a check are shown only while that check is still current:
+    // a closed panel must not leave Ready counts behind once a read expires
+    // or a reservation changes.
+    let local: Option<Vec<(usize, usize)>> = state.doctrine_current().and_then(|(pack, audit)| {
+        let pinned = state.doctrine.organizer.tally.plan()?;
+        (pinned.revision == pack.revision).then(|| {
+            (0..pack.roles.len())
+                .map(|role| {
+                    let ready = audit
+                        .pilots
+                        .iter()
+                        .filter_map(|&pilot| audit.cell(role, pilot))
+                        .filter(|cell| cell.chosen().tier() == Some(ReadinessTier::Ready))
+                        .count();
+                    (ready, audit.pilots.len())
+                })
+                .collect()
+        })
+    });
+    let busy = state.doctrine.busy();
+    let doctrine = &mut state.doctrine;
+    let organizer = &mut doctrine.organizer;
+    super::widgets::card(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            super::widgets::section_title(ui, "Fleet doctrine readiness");
+            ui.label(
+                RichText::new("Local plan · nothing is sent")
+                    .size(TOKENS.typography.small)
+                    .color(TOKENS.text_muted),
+            );
+        });
+        if let Some(note) = &organizer.notice {
+            ui.colored_label(TOKENS.warning, note);
+        }
+        let Some(plan) = organizer.tally.shared_plan() else {
+            let title = ui.label("Doctrine pack to pin");
+            ui.add(
+                egui::TextEdit::multiline(&mut organizer.paste)
+                    .hint_text("Paste a doctrine pack with # Role lines and seat counts")
+                    .desired_rows(4)
+                    .desired_width(f32::INFINITY)
+                    .font(TOKENS.typography.mono_font()),
+            )
+            .labelled_by(title.id);
+            ui.horizontal_wrapped(|ui| {
+                let ready = !organizer.paste.trim().is_empty() && !busy;
+                if ui
+                    .add_enabled(ready, egui::Button::new("Pin doctrine revision"))
+                    .clicked()
+                {
+                    doctrine.action = Some(DoctrineAction::Pin);
+                }
+                if ui.button("Use example doctrine").clicked() {
+                    organizer.paste = crate::app::doctrine_check::EXAMPLE_PACK.into();
+                }
+            });
+            return;
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(&plan.name).strong());
+            ui.label(
+                RichText::new(format!("Revision {}", plan.revision))
+                    .font(TOKENS.typography.mono_font())
+                    .color(TOKENS.text_muted),
+            );
+            if let Some(at) = plan.form_up {
+                ui.label(
+                    RichText::new(format!("Form-up {}", format_observed_at(at)))
+                        .size(TOKENS.typography.small)
+                        .color(TOKENS.text_muted),
+                );
+            }
+            if ui.button("Copy plan file").clicked() {
+                ui.ctx().copy_text(plan.plan_text());
+                organizer.notice = Some("Plan file copied".into());
+            }
+            if ui
+                .add_enabled(!demo && !busy, egui::Button::new("Save plan file"))
+                .on_disabled_hover_text("Demo mode does not write files")
+                .clicked()
+            {
+                doctrine.action = Some(DoctrineAction::SavePlan);
+            }
+            if ui.button("Unpin plan").clicked() {
+                organizer.tally.unpin();
+                organizer.notice = None;
+                tracing::debug!("[CORP] doctrine plan unpinned");
+            }
+        });
+        if organizer.tally.plan().is_none() {
+            return;
+        }
+        let seats = organizer.tally.seats(now);
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Self-reported replies · not verified")
+                .size(TOKENS.typography.body)
+                .strong()
+                .color(TOKENS.warning),
+        );
+        egui::Grid::new("doctrine_seats")
+            .min_row_height(28.0)
+            .spacing([16.0, 4.0])
+            .show(ui, |ui| {
+                for row in &seats {
+                    ui.label(RichText::new(&row.role).strong());
+                    seat_strip(ui, row);
+                    let mut text = format!(
+                        "{} ready · {} preparing · {} vacant of {}",
+                        row.ready, row.preparing, row.vacant, row.required
+                    );
+                    if row.spare > 0 {
+                        text.push_str(&format!(" · {} spare", row.spare));
+                    }
+                    ui.label(
+                        RichText::new(text)
+                            .font(TOKENS.typography.mono_font())
+                            .color(if row.vacant == 0 {
+                                TOKENS.positive
+                            } else {
+                                TOKENS.text_primary
+                            }),
+                    );
+                    ui.end_row();
+                }
+            });
+        let (expired, withdrawn) = (organizer.tally.expired(now), organizer.tally.withdrawn(now));
+        if expired + withdrawn > 0 {
+            ui.label(
+                RichText::new(format!(
+                    "{expired} expired and {withdrawn} withdrawn replies are not counted"
+                ))
+                .size(TOKENS.typography.small)
+                .color(TOKENS.text_muted),
+            );
+        }
+        ui.horizontal_wrapped(|ui| {
+            let title = ui.label("Reply token");
+            ui.add(
+                egui::TextEdit::singleline(&mut organizer.reply)
+                    .hint_text("Paste one readiness reply")
+                    .desired_width(TOKENS.bar_max_width)
+                    .font(TOKENS.typography.mono_font()),
+            )
+            .labelled_by(title.id);
+            if ui
+                .add_enabled(
+                    !organizer.reply.trim().is_empty(),
+                    egui::Button::new("Add reply"),
+                )
+                .clicked()
+            {
+                organizer.add_reply(now);
+            }
+        });
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Checked on this machine · your linked pilots")
+                .size(TOKENS.typography.body)
+                .strong()
+                .color(TOKENS.positive),
+        );
+        match &local {
+            Some(rows) => {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs(30));
+                for (role, (ready, pilots)) in plan.roles.iter().zip(rows) {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} · {ready} of {pilots} linked pilots ready to undock",
+                            role.name
+                        ))
+                        .size(TOKENS.typography.small)
+                        .color(TOKENS.text_primary),
+                    );
+                }
+            }
+            None => {
+                ui.label(
+                    RichText::new("Run the doctrine self-check in Fittings for this revision")
+                        .size(TOKENS.typography.small)
+                        .color(TOKENS.text_muted),
+                );
+            }
+        }
+        ui.add_space(4.0);
+        let summary = plan.summary(Some(&seats));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Discord summary preview").strong());
+            if ui.button("Copy Discord summary").clicked() {
+                ui.ctx().copy_text(summary.clone());
+                organizer.notice = Some("Summary copied".into());
+            }
+        });
+        egui::Frame::new()
+            .fill(TOKENS.bg_input)
+            .stroke(egui::Stroke::new(TOKENS.bar_stroke, TOKENS.stroke_hairline))
+            .corner_radius(egui::CornerRadius::same(TOKENS.radius_control))
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(summary.trim_end())
+                        .font(TOKENS.typography.mono_font())
+                        .color(TOKENS.text_primary),
+                );
+            });
+    });
 }
 
 /// One horizontal gauge bar with a right-aligned value label.

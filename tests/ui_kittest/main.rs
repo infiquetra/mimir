@@ -21,6 +21,7 @@ mod coverage;
 mod deadlines;
 mod demo_startup;
 mod depth_validation;
+mod doctrine_check;
 mod duel;
 mod exploration;
 mod fit_training;

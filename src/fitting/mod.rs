@@ -7,6 +7,7 @@ pub mod bay_usage;
 pub mod breacher_dot;
 pub mod calibration;
 pub mod dna;
+pub mod doctrine;
 pub mod dogma_catalogue;
 pub mod dogma_pipeline;
 pub mod dps;
