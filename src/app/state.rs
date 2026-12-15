@@ -1190,6 +1190,7 @@ pub struct AppState {
     pub demo: bool,
     pub offline: bool,
     pub coverage: super::coverage::Coverage,
+    pub colony_forecast: super::colony_forecast::ColonyForecasts,
     pub deadlines: super::deadlines::Digest,
     pub session: super::session::Planner,
     /// EVE client profile cloner in Settings (#707).

@@ -665,7 +665,9 @@ pub fn evaluate(
                 .into_iter()
                 .flat_map(|d| d.entries.values())
                 .filter(|e| {
-                    e.kind == Kind::Colony
+                    // The colony subscription carries extractor expiries and
+                    // the forecast colony visit (#694); either can be urgent.
+                    matches!(e.kind, Kind::Colony | Kind::Visit)
                         && !e.cancelled
                         && !matches!(e.phase, Phase::Acknowledged | Phase::Snoozed(_))
                         && e.at > now

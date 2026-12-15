@@ -14,6 +14,7 @@ mod bookmap;
 mod campaigns;
 mod card_653;
 mod chain;
+mod colony_forecast;
 mod combat_aar;
 mod corporation;
 mod coverage;

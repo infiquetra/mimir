@@ -50,6 +50,18 @@
 
 **Refs.** `src/profile_cloner/mod.rs`, `src/app/profile_cloner.rs`, `src/app/shell/profile_cloner.rs`, `src/ui/settings.rs` (`show_profile_cloner`), `tests/profile_cloner_roundtrip.rs`, `tests/ui_kittest/profile_cloner.rs`, `.github/workflows/ci.yml`, issue #707.
 
+### Forecast a colony's first stall from verified routes only (#694)
+
+**Decision.** Planets forecasts the selected colony by stepping the last ESI colony state forward: extractor deliveries, factory completions, then transfers from storage along routes. A route counts only when it names a commodity, both pins exist and every hop including waypoints has a reported link. Stock behind any other route is never drawn. When two or more factories draw one commodity from one storage pin, the simulation runs once per strict order of service and reports the earliest and latest time across those runs. Any unrouted factory input or output, unlinked route or unknown schematic sets the colony to "Routes indeterminate". One colony visit reminder (`Kind::Visit`) replaces per-pin alerts. It rides on the existing "Extractor expiry" subscription, is withheld when routes are indeterminate and is cancelled when the colony was last read from ESI more than 72 hours ago.
+
+**Rationale.** ESI reports pin contents as of the colony's last in-game update and never the order in which a shared buffer serves its factories, so a single timestamp there would be invented. An installed schematic does not prove a wired route. A second subscription toggle would have changed the Reminders panel that #687 owns, and the session planner (#688) already treats a colony entry as its extractor review step.
+
+**Rejected alternatives.** Splitting a shared buffer evenly between factories gives one confident time with no evidence behind it. Treating a schematic as proof of wiring hides the most common broken colony. Trusting an old read for a precise reminder would fire on a colony the pilot may already have serviced. Folding modeled extractor yield into the observed contents would hide which warnings rest on a model; each warning is instead marked observed or modeled by comparing against a run with extraction switched off.
+
+**Revisit when.** Reconsider the strict-priority bounds if ESI exposes route creation order or cycle phase per factory, the 72 hour horizon if pilots report missed reminders on slow colonies, and the shared subscription if pilots ask to mute visits separately from extractor expiry.
+
+**Refs.** `src/app/colony_forecast.rs`, `src/app/colony_forecast/sim.rs`, `src/app/deadlines/evidence.rs`, `src/app/session.rs`, `src/ui/planets/forecast.rs`, `tests/ui_kittest/colony_forecast.rs`.
+
 ## 2026-12-13
 
 ### Compare session goals against current evidence (#688)

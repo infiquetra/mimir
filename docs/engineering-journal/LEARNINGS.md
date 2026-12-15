@@ -97,6 +97,36 @@
 
 **Generalizable rule.** Render every new label in a headless UI test before trusting a symbol outside basic punctuation.
 
+### A colony's wiring was parsed as untyped JSON (#694)
+
+**Context.** The colony forecast needs links and routes to decide which stock a factory can reach. The issue text assumed typed `PlanetRoute` rows already existed.
+
+**Evidence.** `PlanetColonyDetail.links` and `.routes` were `Vec<serde_json::Value>` in `src/esi/models.rs`, asserted only with `is_object()` in `tests/esi_models.rs`. Storage capacities and commodity volumes were read from the public ESI type endpoint on 2026-12-14: launchpad 10,000 m3, storage facility 12,000 m3, command center 500 m3; commodity tiers 0.005, 0.19, 0.75, 3 and 50 m3 per unit.
+
+**Mechanism.** The earlier Planets view only counted pins, so nothing read a route. ESI dates the whole colony by `last_update` on the colony list row, not on the detail, and does not simulate forward: contents are what the game last wrote, which can be days old on an untouched colony.
+
+**Fix.** Typed `PlanetLink` and `PlanetRoute` with serde defaults, pin roles and volumes as sorted tables in `src/names/planet_schematics.rs`, and a forecast that starts from `last_update` and replays cycles up to now before it reports anything.
+
+**Validation.** `planet_route_and_link_parse_the_wire_shape`, `colony_pin_roles_cover_every_bundled_factory_type_and_stay_sorted`, `commodity_volumes_cover_every_bundled_schematic_type`, and the `colony_intervention` tests.
+
+**What surprised.** A test fixture whose factory made a 50 m3 product filled its own launchpad and raised a real overflow warning the test had not expected. The fixture was wrong, not the forecast.
+
+**Generalizable rule.** Check the type of a field before planning on it, and size fixture goods with the real volumes or the model will correctly report a problem the test did not intend.
+
+**Refs.** `src/esi/models.rs`, `src/names/planet_schematics.rs`, `src/app/colony_forecast/tests.rs`.
+
+### Extractor yield follows a decaying curve with a fixed wave (#694)
+
+**Context.** Overflow from a running extractor cannot be dated from the average quantity per cycle ESI reports.
+
+**Evidence.** `Program::yield_at` in `src/app/colony_forecast/sim.rs`, checked against the open-source libdgmpp extractor model and the dogma constants 0.012 (decay) and 0.8 (noise) read from ESI on 2026-12-14. `colony_intervention_extractor_yield_follows_the_reference_curve` pins values computed independently.
+
+**Mechanism.** Each cycle yields `trunc(w * qty / (1 + 0.012 t) * (1 + 0.8 * wave))` with `w = cycle / 900 s`, `t = (k + 0.5) w` and a three-cosine wave phased by `qty^0.7`. Product lands at the end of a cycle, and no cycle starts unless it ends by the expiry time.
+
+**Generalizable rule.** Keep modeled extraction separate from observed contents and label every time that depends on it.
+
+**Refs.** `src/app/colony_forecast/sim.rs`, the DECISIONS entry of the same date.
+
 ## 2026-12-13
 
 ### A saved comparison can outlive its reservation number (#688)

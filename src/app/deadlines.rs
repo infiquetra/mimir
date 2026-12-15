@@ -45,9 +45,14 @@ pub enum Kind {
     Colony,
     Reported,
     Modeled,
+    /// One coalesced colony visit before its first forecast stall
+    /// (#694). It rides on the `Colony` subscription and has no
+    /// toggle of its own, so it is not in [`Kind::ALL`].
+    Visit,
 }
 
 impl Kind {
+    /// The kinds a pilot can subscribe to.
     pub const ALL: [Self; 6] = [
         Self::Skill,
         Self::Queue,
@@ -64,13 +69,21 @@ impl Kind {
             Self::Colony => "Extractor expiry",
             Self::Reported => "Reported fuel expiry",
             Self::Modeled => "Modeled fuel estimate",
+            Self::Visit => "Colony visit",
+        }
+    }
+    /// The subscription that switches this kind on.
+    pub fn subscription(self) -> Self {
+        match self {
+            Self::Visit => Self::Colony,
+            kind => kind,
         }
     }
     pub fn view(self) -> View {
         match self {
             Self::Skill | Self::Queue => View::Skills,
             Self::Job => View::Industry,
-            Self::Colony => View::Planets,
+            Self::Colony | Self::Visit => View::Planets,
             Self::Reported | Self::Modeled => View::Corporation,
         }
     }
@@ -83,6 +96,9 @@ impl Kind {
             Self::Reported => "Reported by the structure service. Verify current stock.",
             Self::Modeled => {
                 "Projection from observed Metenox stock and assumed burn rates. Verify in game."
+            }
+            Self::Visit => {
+                "Forecast first factory stall or storage overflow on this colony. Verify in game."
             }
         }
     }

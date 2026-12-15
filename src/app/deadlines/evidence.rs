@@ -1,6 +1,7 @@
 //! Read existing authorized observations. Subscribing never initiates an ESI read.
 use super::*;
 use crate::{
+    app::colony_forecast::TRUSTED_OBSERVATION_SECS,
     app::coverage::denied,
     config::EveConfig,
     corporation::{
@@ -20,7 +21,8 @@ impl Pilot {
         self.problems.insert(kind, why);
         // Revocation removes even the redacted calendar times. Never re-export
         // a previously visible event through a cancelled calendar record.
-        self.entries.retain(|_, d| d.kind != kind);
+        // A colony visit goes with the colony subscription it rides on.
+        self.entries.retain(|_, d| d.kind.subscription() != kind);
     }
 
     fn replace(
@@ -98,11 +100,26 @@ impl Pilot {
         let id = c.character_id;
         let active = app.active_character_id == Some(id);
         self.problems.clear();
+        let mut withdrawn = 0usize;
         for d in self.entries.values_mut() {
-            if !self.enabled.contains(&d.kind) && !d.cancelled {
+            // A colony visit is a forecast. Once the observation behind an
+            // undelivered one is older than the trusted span, it is withdrawn
+            // even when that colony is not loaded to recompute it.
+            let stale = d.kind == Kind::Visit
+                && matches!(d.phase, Phase::Pending | Phase::Snoozed(_))
+                && !d.observed.is_some_and(|at| {
+                    (0..=TRUSTED_OBSERVATION_SECS).contains(&now.saturating_sub(at))
+                });
+            if (stale || !self.enabled.contains(&d.kind.subscription())) && !d.cancelled {
                 d.cancelled = true;
                 d.sequence = d.sequence.saturating_add(1);
+                withdrawn += usize::from(stale);
             }
+        }
+        if withdrawn > 0 {
+            tracing::debug!(
+                "[PI] colony visit reminders withdrawn: stale observation count={withdrawn}"
+            );
         }
         let meta = db
             .map(|db| repo::get_token_meta(db, id))
@@ -134,8 +151,12 @@ impl Pilot {
             .transpose()?
             .unwrap_or_default();
         if self.grant != grant {
-            self.entries
-                .retain(|_, d| !matches!(d.kind, Kind::Colony | Kind::Modeled | Kind::Reported));
+            self.entries.retain(|_, d| {
+                !matches!(
+                    d.kind,
+                    Kind::Colony | Kind::Visit | Kind::Modeled | Kind::Reported
+                )
+            });
             self.grant = grant;
         }
 
@@ -237,11 +258,12 @@ impl Pilot {
             if let Some(p) = planets {
                 if let Ok(colonies) = &p.colonies {
                     for (key, d) in &mut self.entries {
-                        if d.kind == Kind::Colony
+                        if d.kind.subscription() == Kind::Colony
                             && !d.cancelled
-                            && !colonies
-                                .iter()
-                                .any(|c| key.starts_with(&format!("pin:{}:", c.planet_id)))
+                            && !colonies.iter().any(|c| {
+                                key.starts_with(&format!("pin:{}:", c.planet_id))
+                                    || key.starts_with(&format!("visit:{}:", c.planet_id))
+                            })
                         {
                             d.cancelled = true;
                             d.sequence = d.sequence.saturating_add(1);
@@ -270,6 +292,27 @@ impl Pilot {
                                     })
                                     .collect(),
                                 None,
+                                Some(&prefix),
+                            );
+                            // One visit per colony, at the earliest bound of its
+                            // first stall. The summary is absent for a stale
+                            // observation, unverified routes or a healthy colony,
+                            // and an absent summary withdraws the reminder: the
+                            // next snapshot clears a resolved warning by itself.
+                            let prefix = format!("visit:{}:", detail.selection.planet_id);
+                            let visit = app.colony_forecast.visit_summary(
+                                id,
+                                detail.selection.planet_id,
+                                now,
+                            );
+                            self.replace(
+                                Kind::Visit,
+                                now,
+                                visit
+                                    .iter()
+                                    .map(|v| (format!("{prefix}stall"), Some(v.window.earliest())))
+                                    .collect(),
+                                visit.map(|v| v.observed_at),
                                 Some(&prefix),
                             );
                         }

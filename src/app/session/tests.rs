@@ -90,6 +90,55 @@ fn session_next_step_only_achievable_subscribed_extractor_can_take_priority() {
 }
 
 #[test]
+fn colony_intervention_session_planner_treats_a_colony_visit_as_urgent() {
+    let (mut app, sde, dogma, types) = fixture();
+    let now = app.now_utc().timestamp();
+    let entry = |kind: &str, at: i64| {
+        serde_json::json!({"kind":kind,"at":at,"observed":now,"phase":"Pending",
+            "cancelled":false,"sequence":0,"attempt":0})
+    };
+    // A forecast colony visit in 5 minutes and an extractor expiry
+    // in 20: both ride on the colony subscription, and the planner
+    // picks the earlier one that still leaves the review time.
+    let pilot = serde_json::from_value(serde_json::json!({
+        "enabled":["Colony"],"namespace":"fictional","grant":1,
+        "entries":{
+            "visit:80:stall": entry("Visit", now + 5 * 60),
+            "pin:80:3": entry("Colony", now + 20 * 60)
+        }
+    }))
+    .unwrap();
+    app.deadlines.pilots.insert(VALE, pilot);
+    let choose = |app: &AppState| assess(app, &app.session, &types, &sde, &dogma).next;
+    app.session.goal.extractor = 4;
+    assert_eq!(
+        choose(&app),
+        Some(Step::ReviewExtractor(VALE, now + 5 * 60))
+    );
+    // With 6 minutes of review the visit is no longer reachable,
+    // so the extractor expiry behind it is the next urgent step.
+    app.session.goal.extractor = 6;
+    assert_eq!(
+        choose(&app),
+        Some(Step::ReviewExtractor(VALE, now + 20 * 60))
+    );
+    // A withdrawn visit is ignored.
+    app.session.goal.extractor = 4;
+    app.deadlines
+        .pilots
+        .get_mut(&VALE)
+        .unwrap()
+        .entries
+        .get_mut("visit:80:stall")
+        .unwrap()
+        .cancelled = true;
+    assert_eq!(
+        choose(&app),
+        Some(Step::ReviewExtractor(VALE, now + 20 * 60))
+    );
+}
+
+#[test]
 fn session_next_step_unknown_travel_and_overspending_never_pass() {
     let (mut app, sde, dogma, types) = fixture();
     app.session.goal.ceiling = Some(64);

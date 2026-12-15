@@ -5,6 +5,8 @@
 //! whitelist word, a fetched date, or a row count — never a raw
 //! numeric ID.
 
+pub mod forecast;
+
 use super::widgets;
 use crate::app::state::{AppState, LoadState, PlanetaryData, SectionError, StepUpRequest};
 use crate::config::EveConfig;
@@ -64,6 +66,20 @@ pub fn colony_rows(colonies: &[PlanetColony], resolver: &NameResolver) -> Vec<Co
     });
     tracing::debug!("[PI] colony rows={}", rows.len());
     rows
+}
+
+/// The name a colony is shown under: the planet's own resolved
+/// name when one is cached, otherwise its system and planet type
+/// as in the colonies list. Never the planet id.
+pub fn colony_label(colony: &PlanetColony, resolver: &NameResolver) -> String {
+    match resolver.cached(colony.planet_id) {
+        Some(name) if crate::names::resolver::is_displayable_name(name) => name.to_owned(),
+        _ => format!(
+            "{} \u{2014} {}",
+            resolver.location_name(colony.solar_system_id),
+            planet_type_label(&colony.planet_type)
+        ),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -817,6 +833,19 @@ fn show_detail_section(
                     }
                 }
             }
+            let colony_label = match &bundle.colonies {
+                Ok(colonies) => colonies
+                    .iter()
+                    .find(|colony| colony.planet_id == selected_planet)
+                    .map(|colony| colony_label(colony, resolver)),
+                Err(_) => None,
+            };
+            forecast::show(
+                ui,
+                state,
+                resolver,
+                colony_label.as_deref().unwrap_or("Unknown Location"),
+            );
             ui.heading("Pin types");
             let pin_rows = pin_type_counts(pins, resolver);
             if pin_rows.is_empty() {

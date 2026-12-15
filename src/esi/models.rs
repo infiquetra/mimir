@@ -953,17 +953,53 @@ pub struct PlanetColony {
 
 /// One colony's detail object from
 /// `GET /characters/{character_id}/planets/{planet_id}/`. `links`
-/// and `routes` are carried raw and never rendered, counted, or
-/// name-resolved; their lengths may appear in one `[PI]` info log
-/// line only.
+/// and `routes` are the colony's wiring: the forecast (#694) moves
+/// goods only along a route whose every hop is a reported link.
+/// Their pin ids are identity only, never rendered or
+/// name-resolved; counts may appear in `[PI]` log lines.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PlanetColonyDetail {
     #[serde(default)]
     pub pins: Vec<PlanetPin>,
     #[serde(default)]
-    pub links: Vec<serde_json::Value>,
+    pub links: Vec<PlanetLink>,
     #[serde(default)]
-    pub routes: Vec<serde_json::Value>,
+    pub routes: Vec<PlanetRoute>,
+}
+
+/// One physical link between two pins. Links are undirected for
+/// routing. `link_level` is carried and never rendered.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanetLink {
+    #[serde(default)]
+    pub source_pin_id: i64,
+    #[serde(default)]
+    pub destination_pin_id: i64,
+    #[serde(default)]
+    pub link_level: i64,
+}
+
+/// One standing route: `content_type_id` moves from the source pin
+/// to the destination pin through `waypoints` (intermediate pin
+/// ids, in order). Every field defaults, so a route missing its
+/// commodity parses with a zero `content_type_id` and is then
+/// reported as unverified instead of being guessed. `quantity` is
+/// the planned amount per transfer, carried raw; `route_id` and
+/// the pin ids are identity only, never rendered.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PlanetRoute {
+    #[serde(default)]
+    pub route_id: i64,
+    #[serde(default)]
+    pub source_pin_id: i64,
+    #[serde(default)]
+    pub destination_pin_id: i64,
+    #[serde(default)]
+    pub content_type_id: i64,
+    #[serde(default)]
+    pub quantity: f64,
+    #[serde(default)]
+    pub waypoints: Vec<i64>,
 }
 
 /// One pin inside a colony detail. `pin_id` is a per-instance
@@ -1417,7 +1453,7 @@ mod tests {
     }
 
     #[test]
-    fn planet_colony_detail_parses_pins_extractor_contents_and_raw_links_routes() {
+    fn planet_colony_detail_parses_pins_extractor_contents_links_and_routes() {
         let detail: PlanetColonyDetail = serde_json::from_str(
             r#"{"pins":[{"pin_id":700000011,"type_id":20001,"latitude":0.5,
                 "longitude":-0.25,"install_time":"2026-11-01T08:00:00Z",
@@ -1456,8 +1492,46 @@ mod tests {
         assert_eq!(pin.contents[1].amount, 250);
         assert_eq!(detail.links.len(), 1);
         assert_eq!(detail.routes.len(), 1);
-        assert!(detail.links[0].is_object());
-        assert!(detail.routes[0].is_object());
+        assert_eq!(detail.links[0].source_pin_id, 700000011);
+        assert_eq!(detail.links[0].destination_pin_id, 700000012);
+        // A route without its commodity keeps a zero type id; the
+        // forecast reports it as unverified, never as wired.
+        assert_eq!(detail.routes[0].source_pin_id, 700000011);
+        assert_eq!(detail.routes[0].content_type_id, 0);
+        assert!(detail.routes[0].waypoints.is_empty());
+    }
+
+    #[test]
+    fn planet_route_and_link_parse_the_wire_shape() {
+        let detail: PlanetColonyDetail = serde_json::from_str(
+            r#"{"links":[{"source_pin_id":11,"destination_pin_id":12,"link_level":3}],
+                "routes":[{"route_id":9001,"source_pin_id":11,"destination_pin_id":13,
+                "content_type_id":2268,"quantity":3000.0,"waypoints":[12]}]}"#,
+        )
+        .expect("parses");
+        assert_eq!(
+            detail.links,
+            vec![PlanetLink {
+                source_pin_id: 11,
+                destination_pin_id: 12,
+                link_level: 3,
+            }]
+        );
+        assert_eq!(
+            detail.routes,
+            vec![PlanetRoute {
+                route_id: 9001,
+                source_pin_id: 11,
+                destination_pin_id: 13,
+                content_type_id: 2268,
+                quantity: 3000.0,
+                waypoints: vec![12],
+            }]
+        );
+        let round_trip = serde_json::to_string(&detail).expect("serializes");
+        let again: PlanetColonyDetail = serde_json::from_str(&round_trip).expect("parses");
+        assert_eq!(again.routes, detail.routes);
+        assert_eq!(again.links, detail.links);
     }
 
     #[test]
