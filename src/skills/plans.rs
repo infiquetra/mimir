@@ -167,6 +167,81 @@ pub struct SkillPlan {
     pub entries: Vec<SkillPlanEntry>,
 }
 
+/// The fields of a plan that may leave this machine in a portable archive
+/// (#704): its name and its ordered skill targets. The description stays
+/// behind with the owner, the storage number and the timestamps. It is
+/// free-form notes, and the export list has no room to show it in full, so
+/// it could leave without the pilot having read it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortablePlan {
+    pub name: String,
+    pub entries: Vec<PortableEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortableEntry {
+    pub skill: i64,
+    pub level: i32,
+}
+
+/// More entries than any real plan holds. Bounds the work an archive can ask for.
+pub const PORTABLE_ENTRY_LIMIT: usize = 2_000;
+
+impl PortablePlan {
+    pub fn entries(&self) -> Vec<SkillPlanEntry> {
+        self.entries
+            .iter()
+            .map(|entry| SkillPlanEntry {
+                skill_id: entry.skill,
+                target_level: entry.level,
+            })
+            .collect()
+    }
+
+    /// The stored form of the name is already trimmed, so a portable plan's
+    /// must be too. Entry order is the plan order and is kept as written.
+    pub fn valid(&self) -> bool {
+        let plan = SkillPlan {
+            name: self.name.clone(),
+            entries: self.entries(),
+            ..Default::default()
+        };
+        self.entries.len() <= PORTABLE_ENTRY_LIMIT
+            && self.entries.iter().all(|entry| entry.skill > 0)
+            && self.name.trim() == self.name
+            && !self.name.chars().any(char::is_control)
+            && validate_plan(&plan).is_ok()
+    }
+}
+
+impl SkillPlan {
+    /// Naming every field makes a field added later a compile error here,
+    /// so it cannot reach an archive without a decision.
+    pub fn portable(&self) -> PortablePlan {
+        let Self {
+            plan_id: _,
+            character_id: _,
+            name,
+            description: _,
+            created_at: _,
+            updated_at: _,
+            entries,
+        } = self;
+        PortablePlan {
+            name: name.clone(),
+            entries: entries
+                .iter()
+                .map(|entry| PortableEntry {
+                    skill: entry.skill_id,
+                    level: entry.target_level,
+                })
+                .collect(),
+        }
+    }
+}
+
 /// Validation failure for one plan, without any user text in the kind
 /// (design section 10 logging rule: only the `reason=` token is logged
 /// for a rejection, never the offending name or description).

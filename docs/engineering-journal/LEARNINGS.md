@@ -31,6 +31,126 @@
 
 ## 2026-12-15
 
+### Raising an order's price pays the full broker fee on the increase (#691 repair)
+
+**Evidence.** PR #737 review P1-1: a buy order for 100 units raised from 50 to 100 ISK against a 99.99 bid, resold at 115, showed +142.50 ISK. EVE's rule adds the full 3% broker fee on the 5,000 ISK increase, giving -7.50. The EVE University Trading page (read 2026-12-15) gives the relist fee as (50% − 6% × Advanced Broker Relations) × broker rate × new order value, plus the full broker rate × any increase in order value, with a 100 ISK minimum on the whole fee. `SaleFees::modify_fee_cents` in `src/trade_calculator.rs` now follows that rule in integer parts per million. `realized_trade_return_raising_a_bid_pays_broker_fee_on_the_increase` and `realized_trade_return_modify_fee_uses_exact_integer_eve_rule` pin the example, plus the 150 × 66.70 ISK boundary: 1.5% is 150.075 ISK, which half-to-even rounds to 150.08, while the float path gave 150.07.
+
+**Mechanism.** A modification is charged on two values, the old order total and the new one. A model that only sees the new total cannot charge the increase. A raise is common for buy orders, because outbidding moves the price up. It is also what the break-even search crosses for any order.
+
+**Generalizable rule.** Price any order change from both its old and its new totals, and keep percentage fees as integer ratios when the result is rounded ties-to-even.
+
+### A recorded move must be resized against the sale it backs every time it is replayed (#691 repair)
+
+**Evidence.** PR #737 review P1-4. Orion buys before Lyra, Vega sells before Orion, and two moves are recorded: Orion to Vega, then Lyra to Orion. When the first move is undone or Vega is removed, the second move still took Lyra's unit, so Orion sold his own older lot and kept Lyra's as open stock. `realized_trade_return_moves_are_rechecked_against_the_sale_after_undo_or_removal` in `src/app/trade_reconciliation.rs` replays that chain through undo, reload and removal.
+
+**Mechanism.** A move is a claim about one sale's shortfall at one moment. Capping it only by the sender's stock treats it as an unconditional handover. Earlier edits to the chain change the shortfall without touching the move. `reconcile` now moves no more than the sale still lacks at that point, which is its units less what the receiver already holds.
+
+**Generalizable rule.** A stored correction that exists to fill a deficit must be re-derived against that deficit on every replay, not just capped by what the source can give.
+
+### A history walk that stops short must be checked against the history already stored (#691 repair)
+
+**Evidence.** PR #737 review P1-6. `get_wallet_transactions` keeps the rows it has when an older page fails or the four-page cap is reached. Without a check, a purchase stored from an earlier refresh could back a newer sale even though an intervening sale may have used it. `storage::trade_reconciliation::record` now records a gap when a batch of at least one full page starts newer than every stored transaction, and closes it once a later batch reaches back. `reconcile` sets the pilot's older lots aside at the gap. The evidence is three tests: `realized_trade_return_truncated_refresh_records_a_gap_until_history_meets`, `realized_trade_return_failed_older_transaction_page_keeps_the_newer_rows` (mock ESI server) and `realized_trade_return_history_gap_sets_older_lots_aside`.
+
+**Mechanism.** Pages walked back with `from_id` form one contiguous run from the newest row, so the run either meets the stored history or leaves a hole of unknown size. A walk can only stop short after a full page. A shorter batch is everything ESI still serves, so requiring a full page keeps casual traders whose last trade has simply aged out of ESI from being flagged.
+
+**Generalizable rule.** When a paginated read can stop early, compare where it ended with what is already persisted, and quarantine derived results across any hole until a later read closes it.
+
+### A background worker must not write before the frame loop accepts its result (#691 repair)
+
+**Evidence.** PR #737 review P1-8. The refresh worker stored trade rows before the frame loop's `self.state.demo` and generation check, so a refresh still in flight when the pilot switched to demo wrote to the live database. The rows are now stored by `accept_trade_wallet`, called only from the accepted branch of `BackendMsg::Refreshed`. `realized_trade_return_refresh_landing_after_demo_switch_writes_no_rows` stores one live refresh, switches to demo, lands a second refresh and finds no new row.
+
+**Mechanism.** The worker cannot see the mode switch. Only the frame loop knows whether a landing still belongs to the current live session, so a write made before that check acts on a decision nobody has made yet.
+
+**Generalizable rule.** Put every side effect of a background result behind the same acceptance check that decides whether its data is shown.
+
+### Ties to even needs integer rates, because skill-adjusted tax rates are not exact in binary (#691)
+
+**Evidence.** `sales_tax_rate` builds the rate as `0.075 * (1.0 - 0.11 * level)`. Measured over every gross from 0.01 to 3,999.99 ISK whose exact tax ends in half a cent, multiplying by that float rate missed the tie 2, 24, 48, 166 and 500 times at Accounting levels 1 to 5 (500 of 500 at level 5); routing through ISK and back (`÷ 100 × 100`) missed 615 of the ties below 2,000 ISK even at level 0. `sales_tax_cents` in `src/trade_calculator.rs` uses `cents_share(gross, 7_500 - 825 * level, 100_000)` instead, and `realized_trade_return_split_lot_cost_and_fees_round_half_even_and_conserve` pins it.
+
+**Mechanism.** Ties to even only acts on a value that is exactly half a cent. A rate like 0.03375 has no exact binary form, so the product lands a hair above or below the half and ordinary rounding decides it. The declared policy then silently becomes "round to nearest".
+
+**Generalizable rule.** When a currency rule depends on exact ties, keep amounts in integer minor units and apply percentages as integer ratios; a float rate can only promise approximately-half.
+
+### Split a cost by subtracting each share from the remainder, never by rounding parts independently (#691)
+
+**Evidence.** In `realized_trade_return_split_lot_cost_and_fees_round_half_even_and_conserve`, a 3-unit lot costing 1.00 ISK sells one unit at a time as 0.33, 0.34 and 0.33 ISK: the middle share is 0.335 of the 0.67 left, rounded half to even. The generated-ledger test checks over 200 random ledgers that matched cash plus unmatched cash equals each sale's gross and that every named fee lands on exactly one side.
+
+**Mechanism.** Rounding each third of 1.00 ISK on its own gives 0.33 three times and loses a cent. `take` in `src/app/trade_reconciliation.rs` computes the share of what is still in the lot and subtracts it, so the last unit always carries exactly what remains, and fee splits use the same `cents_share`.
+
+**Generalizable rule.** Allocate money by taking each part's rounded share of the current remainder and subtracting it, so the parts sum to the whole by construction rather than by luck.
+
+### A `let ... else` over two `take()` calls drops the value that was there (#704)
+
+**Evidence.** `portable_plan_restore_state_never_crosses_between_demo_and_live` in `src/app/shell/portable_archive.rs` failed with the demo stores missing after a frame that had no queued action.
+
+**Mechanism.** `drain_demo` in `src/app/portable_archive.rs` read `let (Some(action), Some(demo)) = (self.action.take(), self.demo.take()) else { return; }`. Both `take()` calls run before the pattern is tested. On an idle frame the action was `None`, the pattern failed, and the demo stores that had just been taken out were dropped. The next action rebuilt them empty of the pilot's demo archive. The drain now takes the action first and takes the stores only once there is work.
+
+**Generalizable rule.** Never pair two `take()` calls in one refutable pattern. Take the cheaper condition first and return before touching the second.
+
+### In WAL mode, an unchanged database file proves nothing about a rollback (#704)
+
+**Evidence.** `dump` in `tests/storage_roundtrip.rs`, used by `portable_plan_restore_leaves_every_row_unchanged_on_cancel_failure_and_stale_preview`.
+
+**Mechanism.** `storage::db::configure` puts every connection in WAL mode. In that mode the main database file changes only at a checkpoint, so comparing its bytes before and after a failed restore passes even if the restore had committed. The test compares every row of every table instead, including `sqlite_sequence`, where SQLite keeps the `AUTOINCREMENT` counters. A rolled-back insert that leaked a counter would show there and nowhere else.
+
+**Generalizable rule.** To show storage is unchanged, compare what the tables hold, and include the bookkeeping tables. Do not compare the file.
+
+### To prove a check runs before a write lock, hold the lock from a second connection (#704)
+
+**Evidence.** `portable_plan_restore_refuses_bad_pilot_mappings_before_taking_the_write_lock` in `tests/storage_roundtrip.rs`.
+
+**Mechanism.** The stop condition says a bad pilot mapping is rejected before a write transaction opens. A test that only checks the returned error cannot tell "rejected first" from "opened the transaction, then rejected". The test opens a second connection to the same file, runs `BEGIN IMMEDIATE` on it, and sets the first connection's busy timeout to zero. Each bad mapping still returns its own refusal. A permitted mapping returns a storage error, which shows the lock was really held and that only the permitted path asked for it.
+
+**Generalizable rule.** Ordering claims about locks need a test in which the lock is unavailable.
+
+### A stored variant's list name and its payload name can differ by whitespace (#704)
+
+**Evidence.** `stored_variants` in `src/storage/portable_archive.rs` and the padded-name case in `portable_plan_restore_export_takes_only_what_was_selected_and_only_named_pilots`.
+
+**Mechanism.** `repositories::variants::save` trims the name for the `name` column but serialises the variant with the name as typed. The archive's bounds require a trimmed name, so reading the name from the payload would have silently left out any variant saved with a trailing space. The export reads the name from the column, which is also what every list shows.
+
+**Generalizable rule.** When one value is stored twice, find out which copy the rest of the app treats as the truth before validating either.
+
+### `O_NOFOLLOW` guards the last part of a path and nothing above it (#704)
+
+**Evidence.** Security review of PR #738, first finding. `pinned::Folder` in `src/storage/portable_archive.rs`, and `portable_plan_restore_files_stay_in_the_folder_first_reached_when_its_path_is_swapped`.
+
+**Mechanism.** The first version checked every folder of the path with `symlink_metadata`, then opened the file by its full path with `O_NOFOLLOW`. The check and the open each walk the path again from the root. Between them a folder above the file can be renamed away and a link put in its place, and `O_NOFOLLOW` does not object because the link is not the last part. The fix opens each folder in turn with `openat` and `O_DIRECTORY | O_NOFOLLOW`, keeps the last descriptor, and creates or opens the file by name inside it. The test renames the folder and puts a link where it was after the descriptor is taken: the file still lands in the renamed folder.
+
+**Generalizable rule.** A path checked and then used is walked twice. Hold the folder by descriptor and name the file inside it.
+
+### Removing a file you created is only safe if it is still the file you created (#704)
+
+**Evidence.** Same review finding. `Folder::create` and `portable_plan_restore_failed_write_removes_only_the_file_it_created`.
+
+**Mechanism.** After a failed write the first version called `remove_file(path)` with the comment "the file was created by this call". That was true of the file and not of the name: by then the name could lead to a file someone else put there. The fix records the device and file number from the descriptor it created, looks the name up again without following a link, and unlinks only when they match. The created file stays open across that comparison, because a file number can be reused once nothing holds the old file.
+
+**Generalizable rule.** Clean up by identity, not by name, and keep the thing open while you compare.
+
+### A confirmation that compares outcomes confirms any input with the same outcome (#704)
+
+**Evidence.** Security review of PR #738, sixth finding. `seal` in `src/storage/portable_archive.rs`, and `portable_plan_restore_confirmation_is_bound_to_contents_and_exact_pilot_choices`.
+
+**Mechanism.** A restore compared the preview it worked out under the write lock with the one the pilot confirmed. A preview held only what happens to each item. Sending pilot 1's items to the second local pilot and pilot 2's to the first gives the same outcomes as the other way round on an empty destination, so a preview confirmed for one passed for the other. The preview now carries a hash of the archive's checksum and of every pilot choice, and equality includes it.
+
+**Generalizable rule.** What a person confirmed is the inputs and the result together. Compare both.
+
+### A reader that keeps the last of two equal JSON names hides the first from every later check (#704)
+
+**Evidence.** Security review of PR #738. `Distinct` in `src/storage/portable_archive.rs` and the repeated-field cases in `portable_plan_restore_rejects_newer_damaged_and_altered_archives`.
+
+**Mechanism.** `decode` parsed into `serde_json::Value`, which keeps the last value when an object names a field twice, and then checked the version, the unknown fields and the checksum on that. A file with `"version": 2, "version": 1` passed as version 1, and its checksum matched, because the checksum was computed from the parsed form. Another reader could take the first value. A first pass now reads the bytes only to refuse a repeated name. It tells a repeat from broken JSON by the error's category: a repeat is the only data error that pass can raise.
+
+**Generalizable rule.** Validate the bytes for anything the parser quietly resolves before validating what the parser returns.
+
+### A thread-local log capture misses lines first reached on another thread (#704)
+
+**Evidence.** `portable_plan_restore_logs_carry_no_pilot_or_game_type_number` in `src/app/shell/portable_archive.rs` passed alone and failed with "missing log line: [DB] portable archive written" when the other tests ran beside it.
+
+**Mechanism.** `tracing` decides once per log line whether anyone listens and caches the answer for the whole process. While exactly one logger exists, it asks the default logger of the thread that reaches the line first. A different test's thread has none, so the cached answer is "nobody", and the capturing thread never sees the line. With two or more loggers alive it asks every one of them instead. The test holds a second, silent `Dispatch` for its whole length. A capture test that only asserts something is absent would pass for the wrong reason without this, so the test also asserts the lines it expects are present.
+
+**Generalizable rule.** A test that proves a log line is absent must first prove the capture sees lines at all, from the same paths, with other tests running.
+
 ### A cached answer about the future needs its own expiry, not a coarse time bucket (#695 review repair)
 
 **Evidence.** `haul_feasibility_kept_plan_is_dropped_the_second_a_wormhole_on_it_would_be_missed` in `src/app/hauling.rs`: a courier plan through a wormhole that closes 20 seconds after the delivery leg arrives is kept for 19 seconds and replaced on the 20th by a blocked one. Before the repair the plan was tied to the minute it was made in, and a plan 51 seconds old still promised a minute to spare.
