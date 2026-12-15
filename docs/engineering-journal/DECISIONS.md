@@ -24,6 +24,26 @@
 
 ---
 
+## 2026-12-15
+
+### Schedule an order's jobs across pilots with a fixed rule, and say how current the evidence is (#693)
+
+**Decision.** Industry gets an order schedule that places every manufacturing and reaction job of an order on a named pilot's slot and a physical blueprint, and gives one finish time. The rule has two passes. The first works out quantities from the ordered products down: demand for an intermediate is summed across every order line before it is sized, so two lines share one batch. Each stage's runs are spread over the usable blueprints so that stage finishes soonest, with at most one job chain per slot the owner has, and each chain is cut into jobs of at most thirty days. The second pass gives times from the raw materials up: a job starts at the earliest moment its blueprint and one of its owner's slots are both free for the whole job and every input exists. Each job records the one thing that set its start, and following those back from the last order line gives the controlling delay.
+
+A stage that cannot run is reported as blocked with its reason (no recipe, no blueprint, copies short of runs, a pilot short of a skill, a paused job holding the blueprint or every slot) and the order then has no finish time. Buying an intermediate instead of building it is a second run of the same rule with that product moved to the purchases, shown as hours saved against extra ISK from the basket's asks at its station, or "Quote needed" when any line is unpriced.
+
+A pilot's jobs and blueprints are kept in memory when that pilot's Industry view loads, and are never written to disk. A pilot whose lists were not read, failed, or were cut short is left out and named. Lists older than one hour, skills past their expiry, and offline mode turn an on-time or late answer into "Unverified". Stock is opt-in, counted only at the basket's station from asset reads under 24 hours old, less protected floors and reservations; any doubt about one scheduled pilot's stock withholds all of it. A running job's output counts only when the job ends after the stock was read or the job list was read at or after the stock, so a finished job is not counted both as arriving and as already in the hangar.
+
+**Rejected alternatives.** An optimal solver (integer program or branch and bound): job-shop scheduling with shared resources is NP-hard, the issue rules out claiming optimality, and a pilot could not check its answer by hand. Persisting each pilot's blueprints to SQLite: a new private table for a list ESI already caches for an hour, with its own purge path on pilot removal. Reading other pilots' blueprints in the background: new ESI calls outside this card's files. Assuming an unread pilot is idle: that invents free slots. Scheduling a limited-run copy that is inside a running job: its remaining runs after delivery are not known from the blueprint list. Applying skill and implant time bonuses: they need attributes the schedule does not read, and leaving them out can only make the finish later than reality, never earlier.
+
+**Rationale.** The fixed rule gives the same schedule for the same inputs, every start time has one stated cause, and every failure is a named stage. The conservative choices all err toward a later finish or no finish.
+
+**Known costs.** The skills each blueprint needs are read from the `skills` rows of the bundled `assets/sde/industry.json`, which `IndustryRef` does not parse. Reading them from the app layer embeds a third copy of that 5.09 MB file in the binary (measured in the debug build: three copies, where `IndustryRef` and the SDE impact hash already account for two) and parses it once, the first time the panel opens: 12 to 26 ms in a release build and 180 to 250 ms in a debug build on the development host. Moving those rows into `IndustryRef` would remove both costs; that file belongs to another card.
+
+**Revisit when.** Pilots report schedules that a manual plan beats by a wide margin, most likely from material-efficiency differences between copies or from idle second slots. Revisit persistence if switching pilots to read their blueprints proves too much friction, and location when blueprints or materials in different stations produce schedules that cannot be run.
+
+**Refs.** `src/industry_dag/slot_scheduler.rs`, `src/app/slot_scheduler.rs`, `src/app/shell/slot_scheduler.rs`, `src/ui/industry/schedule.rs`, `order_recipes` in `src/production_chain.rs`, `swap_cost` in `src/industry_dag/make_vs_buy.rs`, the `production_deadline` tests, `tests/ui_kittest/slot_scheduler.rs`, `tests/snapshots/card_693/`, issue #693.
+
 ## 2026-12-14
 
 ### Reconcile net worth in hundredths and keep coverage apart from gains (#690)

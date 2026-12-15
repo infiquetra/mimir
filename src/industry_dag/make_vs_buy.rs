@@ -538,6 +538,30 @@ pub fn adjusted_requirements(
     Some(requirements)
 }
 
+/// Extra ISK of buying `added` in place of `removed`: what the
+/// first list costs less what the second would have. `ask_cost`
+/// prices one whole line and returns `None` when the visible
+/// asks cannot fill it; one unpriced line makes the answer
+/// `None`, never a partial sum (#693 buy-or-wait comparison).
+pub fn swap_cost(
+    ask_cost: &dyn Fn(i64, i64) -> Option<f64>,
+    added: &[(i64, i64)],
+    removed: &[(i64, i64)],
+) -> Option<f64> {
+    let total = |lines: &[(i64, i64)]| -> Option<f64> {
+        let mut sum = 0.0f64;
+        for &(type_id, units) in lines {
+            if type_id <= 0 || units < 1 {
+                return None;
+            }
+            sum += ask_cost(type_id, units).filter(|cost| cost.is_finite() && *cost >= 0.0)?;
+        }
+        Some(sum)
+    };
+    let extra = total(added)? - total(removed)?;
+    extra.is_finite().then_some(extra)
+}
+
 /// Caller-supplied market parameters for one valuation. There
 /// is deliberately no broker-fee rate: the product leg is an
 /// instant sell into buy orders, which pays sales tax only
@@ -1107,5 +1131,32 @@ mod tests {
         };
         let profile = EfficiencyProfile::from_blueprint(&wild, 0.0, 0.0);
         assert_eq!((profile.me_percent, profile.te_percent), (10, 0));
+    }
+
+    #[test]
+    fn production_deadline_swap_cost_needs_every_line_priced() {
+        let ask = |type_id: i64, units: i64| match type_id {
+            1 => Some(100.0 * units as f64),
+            2 => Some(5.0 * units as f64),
+            3 => Some(f64::NAN),
+            4 => Some(-1.0),
+            _ => None,
+        };
+        // Four of type 1 bought in place of forty of type 2.
+        assert_eq!(swap_cost(&ask, &[(1, 4)], &[(2, 40)]), Some(200.0));
+        // Buying can be cheaper than the inputs it replaces.
+        assert_eq!(swap_cost(&ask, &[(2, 1)], &[(1, 1)]), Some(-95.0));
+        assert_eq!(swap_cost(&ask, &[], &[]), Some(0.0));
+        // One unpriced, unusable or malformed line prices nothing.
+        for (added, removed) in [
+            (vec![(1, 4), (9, 1)], vec![]),
+            (vec![(1, 4)], vec![(9, 1)]),
+            (vec![(3, 1)], vec![]),
+            (vec![(4, 1)], vec![]),
+            (vec![(0, 1)], vec![]),
+            (vec![(1, 0)], vec![]),
+        ] {
+            assert_eq!(swap_cost(&ask, &added, &removed), None);
+        }
     }
 }

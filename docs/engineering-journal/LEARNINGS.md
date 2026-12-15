@@ -29,6 +29,32 @@
 
 ---
 
+## 2026-12-15
+
+### A lock that the plan's shape already satisfies is untested until a case splits the plan (#693)
+
+**Evidence.** Removing the line that marks a blueprint busy for a planned job (`insert(busy, interval)` in `src/industry_dag/slot_scheduler.rs`) left all twelve scheduler tests passing, including the 400-case property test that checks no blueprint holds two jobs at once. Removing the slot lock or the material-arrival wait failed four or five tests each. After adding an 800-run order on one original with five free slots to `production_deadline_efficiency_and_job_length_limits_apply_per_job`, removing the blueprint lock fails that test.
+
+**Mechanism.** The scheduler gives each blueprint one chain of runs per stage, so two runs on one original are already one two-run job. The interval lock only decides anything when that chain is cut into several jobs by the thirty-day job limit and the owner has a second free slot. No directed test had both, and the property test's generator never makes a chain longer than thirty days.
+
+**Generalizable rule.** After writing an invariant check, delete the code that enforces the invariant and confirm a test fails. A property test only covers the inputs its generator can reach.
+
+### A product inside its own chain must be sized once, with the fed-back units bought (#693)
+
+**Evidence.** `production_deadline_a_product_inside_its_own_chain_is_built_once` in `src/industry_dag/slot_scheduler/tests.rs`, and `production_deadline_order_recipes_share_an_intermediate_between_lines` in `src/production_chain.rs`, whose fixture has two products that are each an input of the other.
+
+**Mechanism.** Quantities are planned from the ordered products down, by the longest distance from any ordered product. A product that is also an input further down its own chain would receive more demand after its batch was already sized. The production tree stops at the repeated product and treats it as a leaf, so the plan does the same: the product is built once and the units fed back into the chain are purchases.
+
+**Generalizable rule.** When demand is summed in one pass over a graph that can contain a cycle, decide what the repeated node is on its second visit and test it; an unhandled cycle shows up as a quantity that is silently too small.
+
+### A job's material count depends on its run count, so split runs before timing them (#693)
+
+**Evidence.** `plan` in `src/industry_dag/slot_scheduler.rs` and `production_deadline_efficiency_and_job_length_limits_apply_per_job`.
+
+**Mechanism.** Material efficiency rounds up per job, not per run: ten ore a run at 10% is 18 for one two-run job and 20 for two one-run jobs. Choosing how to split runs by simulated start times would make the inputs of a stage depend on timing that depends on those inputs. Splitting from what is known before timing (which blueprints are usable and when running jobs release them) fixes each job's materials first, and times are then placed once.
+
+**Generalizable rule.** When a rounded quantity depends on batch size, fix the batches before computing anything that feeds back into them.
+
 ## 2026-12-14
 
 ### A cascade purge needs a trigger to remove the parent it empties (#690)

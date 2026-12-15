@@ -175,6 +175,7 @@ mod fit_training;
 mod profile_cloner;
 mod scout;
 mod session;
+mod slot_scheduler;
 mod variants;
 mod wealth;
 
@@ -4521,6 +4522,7 @@ impl MimirApp {
         self.drain_fit_training();
         self.drain_doctrine_check();
         self.drain_colony_forecast();
+        self.drain_slot_scheduler();
         self.drain_basket();
         self.drain_variants();
         self.drain_wealth();

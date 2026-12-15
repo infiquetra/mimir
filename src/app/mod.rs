@@ -11,6 +11,7 @@ pub mod scout;
 pub mod session;
 pub mod shell;
 pub mod shopping;
+pub mod slot_scheduler;
 pub mod state;
 pub mod station;
 pub mod tray;
