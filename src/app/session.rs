@@ -8,7 +8,7 @@ mod tests;
 
 use super::{
     basket::{Hub, HUBS},
-    deadlines::{Kind, Phase},
+    deadlines::{Cause, Kind, Phase},
     fit_training::PilotSnapshot,
     state::AppState,
     station::StationEditor,
@@ -317,6 +317,9 @@ pub struct Candidate {
     pub quote: Option<pricing::Quote>,
     pub station: Option<StationReport>,
     pub extractor: Option<i64>,
+    /// What the colony review at `extractor` is for: an extractor
+    /// expiry, or the first cause of a forecast colony visit (#694).
+    pub cause: Option<Cause>,
     pub route_source: Option<String>,
     pub appended: bool,
 }
@@ -655,7 +658,7 @@ pub fn evaluate(
         }
         if goal.extractor > 0 && !app.offline {
             let earliest = now + i64::from(goal.extractor) * 60;
-            c.extractor = app
+            let review = app
                 .deadlines
                 .pilots
                 .get(&id)
@@ -665,14 +668,20 @@ pub fn evaluate(
                 .into_iter()
                 .flat_map(|d| d.entries.values())
                 .filter(|e| {
-                    e.kind == Kind::Colony
+                    // The colony subscription carries extractor expiries and
+                    // forecast colony visits (#694); either can be urgent.
+                    e.kind.subscription() == Kind::Colony
                         && !e.cancelled
                         && !matches!(e.phase, Phase::Acknowledged | Phase::Snoozed(_))
                         && e.at > now
                         && e.at <= now + i64::from(goal.budget) * 60
                 })
-                .map(|e| e.at)
-                .min_by_key(|&at| (at < earliest, at));
+                .min_by_key(|e| (e.at < earliest, e.at));
+            c.extractor = review.map(|e| e.at);
+            c.cause = review.and_then(|e| e.colony_cause());
+            if let Some(cause) = c.cause {
+                tracing::debug!("[PI] session colony review found cause={cause:?}");
+            }
             if let Some(at) = c.extractor.filter(|&at| earliest <= at) {
                 urgent.push((at, id));
             }

@@ -167,6 +167,7 @@ impl BackendSender {
 
 mod basket;
 mod chain;
+mod colony_forecast;
 mod coverage;
 use crate::storage::coverage::Source;
 mod doctrine_check;
@@ -4519,6 +4520,7 @@ impl MimirApp {
         self.drain_session();
         self.drain_fit_training();
         self.drain_doctrine_check();
+        self.drain_colony_forecast();
         self.drain_basket();
         self.drain_variants();
         self.drain_wealth();
@@ -6477,6 +6479,7 @@ impl MimirApp {
             tracing::warn!("[PI] dropping colony detail result for a superseded selection");
             return;
         }
+        self.note_colony_observed(selection, result.is_ok());
         match &result {
             Ok(detail) => tracing::info!(
                 "[PI] colony detail applied character_id={} pins={} links={} routes={}",

@@ -9,7 +9,7 @@ use crate::{
     app::{
         basket::HUBS,
         coverage::denied,
-        deadlines::name,
+        deadlines::{name, Cause},
         session::{self, Action, Basis, Candidate, Planner, Report, Step},
         state::{AppState, StepUpRequest, View},
     },
@@ -25,6 +25,16 @@ fn item(types: &FittingTypes, kind: i64) -> String {
         .filter(|s| !s.is_empty() && !line_exposes_raw_id(s))
         .unwrap_or_else(|| "Unknown item".into())
 }
+/// What a colony review step looks at. An extractor expiry keeps
+/// its own name; a forecast visit names the stall it is for.
+fn review_subject(cause: Option<Cause>) -> &'static str {
+    match cause {
+        None | Some(Cause::Expiry) => "extractor",
+        Some(Cause::Starvation) => "colony (factory starves)",
+        Some(Cause::Overflow) => "colony (storage overflows)",
+    }
+}
+
 fn stamp(at: i64) -> String {
     chrono::DateTime::from_timestamp(at, 0)
         .map(|d| d.format("%d %b %H:%M UTC").to_string())
@@ -469,8 +479,9 @@ fn results(
             r.pilots[&id].minutes.unwrap_or_default()
         ),
         Some(Step::ReviewExtractor(id, at)) => format!(
-            "{} · Review extractor before {} · {} min",
+            "{} · Review {} before {} · {} min",
             name(app, id),
+            review_subject(r.pilots.get(&id).and_then(|c| c.cause)),
             stamp(at),
             g.extractor
         ),
@@ -538,7 +549,11 @@ fn results(
                     }
                 }
                 if let Some(at) = c.extractor {
-                    ui.label(format!("Extractor expires {}", stamp(at)));
+                    ui.label(format!(
+                        "{} {}",
+                        c.cause.unwrap_or(Cause::Expiry).label(),
+                        stamp(at)
+                    ));
                     if at - r.at < i64::from(g.extractor) * 60 {
                         ui.colored_label(TOKENS.warning, "Too late for review");
                     }
@@ -602,7 +617,8 @@ fn results(
             match s {
                 Step::ReviewExtractor(_, at) => {
                     ui.label(format!(
-                        "Review the subscribed extractor by {} · allow {} min",
+                        "Review the subscribed {} by {} · allow {} min",
+                        review_subject(c.cause),
                         stamp(at),
                         g.extractor
                     ));

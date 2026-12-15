@@ -249,10 +249,10 @@ fn planets_fixture_parses() {
     assert_eq!(bare.expiry_time, None);
     assert_eq!(bare.last_cycle_start, None);
     assert_eq!(bare.schematic_id, None);
-    // Raw link/route rows carry through untyped.
+    // Link/route rows are typed wiring (#694).
     assert_eq!(detail.links.len(), 1);
     assert_eq!(detail.routes.len(), 1);
-    assert!(detail.links[0].is_object());
+    assert!(detail.links[0].source_pin_id > 0);
 }
 
 #[test]

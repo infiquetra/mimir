@@ -97,6 +97,78 @@
 
 **Generalizable rule.** Render every new label in a headless UI test before trusting a symbol outside basic punctuation.
 
+### A deadline that depends on the clock cannot stay acknowledged (#694)
+
+**Context.** Review of the colony forecast found a full storage pin whose overflow time moved from hour 1 to 2 to 3 as the clock advanced over an unchanged colony. Each move reset the reminder to pending.
+
+**Evidence.** `Run::close_deliveries` in `src/app/colony_forecast/sim.rs`; `colony_intervention_unchanged_full_storage_keeps_its_first_overflow_time` and `colony_intervention_acknowledged_overflow_stays_acknowledged_while_unchanged`.
+
+**Mechanism.** The run only recorded a refused delivery at or after the current time, so "first overflow" meant "first after now". The reminder ledger treats a changed time as a new event (`Pilot::replace` resets the phase when `at` changes). The same trap sat one level up: a visit defined as "everything due before the next login" is anchored to the clock, so its contents change every tick.
+
+**Fix.** A storage pin's overflow is dated at the first refusal of its current unbroken run of refusals for that commodity, tracked from the snapshot time. Visits are anchored to the warnings and keyed in the ledger by their own time.
+
+**Generalizable rule.** Anything that feeds an acknowledgeable reminder must be a function of the observed snapshot alone. If recomputing it a minute later on the same data can give a different time, the acknowledgement will not survive.
+
+**Refs.** The DECISIONS entry of the same date; `src/app/deadlines/evidence.rs`.
+
+### A reminder that rides on another subscription is invisible to per-kind checks (#694)
+
+**Context.** A colony with a factory and no extractor had a valid visit reminder one hour out, yet the Reminders panel said "No known deadline" and the session planner left the pilot out.
+
+**Evidence.** `Pilot::refresh` in `src/app/deadlines/evidence.rs`; `colony_intervention_factory_only_visit_reaches_the_session_planner`, which runs the real reminder pass.
+
+**Mechanism.** `Kind::Visit` has no toggle and rides on `Kind::Colony`. The "any live entry of this kind" check compared `d.kind == k`, so a visit never counted for the colony subscription, the subscription got a problem line, and the planner skips pilots with a colony problem. The earlier test passed because it wrote ledger entries by hand and never ran that check.
+
+**Fix.** Compare `d.kind.subscription()`. Extractor expiries also had no observation time while visits did, so only visits aged out at 72 hours; both now carry the time their colony was read.
+
+**Generalizable rule.** When one kind borrows another's subscription, every per-kind rule (liveness, staleness, withdrawal, labels) has to go through the subscription. Test the seam through the real pass, not with hand-written ledger rows.
+
+**Refs.** `src/app/deadlines.rs`, `src/app/session.rs`, `src/app/session/tests.rs`.
+
+### Sampling orders of service is not a bound (#694)
+
+**Context.** Two pairs of factories each shared an input on one launchpad. The forecast reported the pad's overflow as exact from one pin numbering and as a range from another.
+
+**Evidence.** `orders` in `src/app/colony_forecast.rs`; `colony_intervention_joint_contention_bounds_do_not_depend_on_pin_numbering`. The test was written against the repaired code and was not run against the earlier sampling.
+
+**Mechanism.** The forecast tried each contended factory first and last with the rest in pin order. With two groups the outcome depends on the pair of winners, and "rest in pin order" fixed the other group's winner by pin id, so one of the four joint orders was never run from some numberings.
+
+**Fix.** Run the product of the orders inside each contention group. Interchangeable factories share one place in the enumeration and each takes the range over all of its twins' results, which keeps a farm of identical factories at one run.
+
+**Generalizable rule.** A range is only a bound if every case that can change the answer was run. When that is too many, say the result is not bounded.
+
+**Refs.** The DECISIONS entry of the same date.
+
+### A colony's wiring was parsed as untyped JSON (#694)
+
+**Context.** The colony forecast needs links and routes to decide which stock a factory can reach. The issue text assumed typed `PlanetRoute` rows already existed.
+
+**Evidence.** `PlanetColonyDetail.links` and `.routes` were `Vec<serde_json::Value>` in `src/esi/models.rs`, asserted only with `is_object()` in `tests/esi_models.rs`. Storage capacities and commodity volumes were read from the public ESI type endpoint on 2026-12-14: launchpad 10,000 m3, storage facility 12,000 m3, command center 500 m3; commodity tiers 0.005, 0.19, 0.75, 3 and 50 m3 per unit.
+
+**Mechanism.** The earlier Planets view only counted pins, so nothing read a route. ESI dates the whole colony by `last_update` on the colony list row, not on the detail, and does not simulate forward: contents are what the game last wrote, which can be days old on an untouched colony.
+
+**Fix.** Typed `PlanetLink` and `PlanetRoute` with serde defaults, pin roles and volumes as sorted tables in `src/names/planet_schematics.rs`, and a forecast that starts from `last_update` and replays cycles up to now before it reports anything.
+
+**Validation.** `planet_route_and_link_parse_the_wire_shape`, `colony_pin_roles_cover_every_bundled_factory_type_and_stay_sorted`, `commodity_volumes_cover_every_bundled_schematic_type`, and the `colony_intervention` tests.
+
+**What surprised.** A test fixture whose factory made a 50 m3 product filled its own launchpad and raised a real overflow warning the test had not expected. The fixture was wrong, not the forecast.
+
+**Generalizable rule.** Check the type of a field before planning on it, and size fixture goods with the real volumes or the model will correctly report a problem the test did not intend.
+
+**Refs.** `src/esi/models.rs`, `src/names/planet_schematics.rs`, `src/app/colony_forecast/tests.rs`.
+
+### Extractor yield follows a decaying curve with a fixed wave (#694)
+
+**Context.** Overflow from a running extractor cannot be dated from the average quantity per cycle ESI reports.
+
+**Evidence.** `Program::yield_at` in `src/app/colony_forecast/sim.rs`, checked against the open-source libdgmpp extractor model and the dogma constants 0.012 (decay) and 0.8 (noise) read from ESI on 2026-12-14. `colony_intervention_extractor_yield_follows_the_reference_curve` pins values computed independently.
+
+**Mechanism.** Each cycle yields `trunc(w * qty / (1 + 0.012 t) * (1 + 0.8 * wave))` with `w = cycle / 900 s`, `t = (k + 0.5) w` and a three-cosine wave phased by `qty^0.7`. Product lands at the end of a cycle, and no cycle starts unless it ends by the expiry time.
+
+**Generalizable rule.** Keep modeled extraction separate from observed contents and label every time that depends on it.
+
+**Refs.** `src/app/colony_forecast/sim.rs`, the DECISIONS entry of the same date.
+
 ### The bundled demo queues end before the demo clock (#696)
 
 **Context.** The doctrine self-check reuses the fit training estimate from #683 for its skill gap. In demo mode every pilot whose fit needs untrained skills showed an unknown skill result instead of a gap.

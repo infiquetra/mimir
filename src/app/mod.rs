@@ -1,5 +1,6 @@
 pub mod basket;
 pub mod chain;
+pub mod colony_forecast;
 pub mod coverage;
 pub mod deadlines;
 pub mod doctrine_check;
