@@ -92,6 +92,12 @@ fn demo_pulse_seconds(state: &AppState) -> Option<f32> {
 }
 
 pub fn show(ui: &mut egui::Ui, state: &mut AppState, data: Option<StarMapData<'_>>) {
+    // The haul plan (#695) takes the pane while it is open. The map is
+    // not drawn behind it.
+    if state.hauling.open {
+        show_haul_plan(ui, state);
+        return;
+    }
     let Some(data) = data else {
         ui.heading("Star Map");
         widgets::loading_panel(ui, "Loading universe data...");
@@ -424,6 +430,15 @@ fn toolbar(
                 }
                 ui.label("Drag to orbit · right-drag to pan");
                 ui.label("Scroll to zoom · double-click a star to center");
+                if ui
+                    .button("Plan a haul")
+                    .on_hover_text("Trips, time and fuel for cargo or a courier package")
+                    .clicked()
+                {
+                    state.hauling.open = true;
+                    tracing::debug!("[STARMAP] haul plan opened from the map");
+                    ui.close();
+                }
             },
         );
     });
@@ -1271,6 +1286,605 @@ fn route_table(
         .font(TOKENS.typography.small_font())
         .color(TOKENS.text_muted),
     );
+}
+
+// ---- Haul plan (#695) ----
+
+/// Thousands-grouped number with at most two decimals, for the haul
+/// plan's inputs. A bare eight-digit mass would read like an identifier.
+fn haul_number(value: f64) -> String {
+    let whole = widgets::format_count(value.trunc() as i64);
+    let cents = ((value - value.trunc()).abs() * 100.0).round() as i64;
+    match cents {
+        0 => whole,
+        c if c % 10 == 0 => format!("{whole}.{}", c / 10),
+        c => format!("{whole}.{c:02}"),
+    }
+}
+
+/// One labelled number input on a single row.
+fn haul_field(
+    ui: &mut egui::Ui,
+    focused: &mut bool,
+    label: &str,
+    value: &mut f64,
+    suffix: &str,
+    hint: &str,
+) {
+    ui.horizontal(|ui| {
+        let caption = ui.label(
+            egui::RichText::new(label)
+                .font(TOKENS.typography.small_font())
+                .color(TOKENS.text_muted),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let speed = (*value * 0.02).max(1.0);
+            let mut response = ui
+                .add(
+                    egui::DragValue::new(value)
+                        .range(0.0..=1.0e15)
+                        .speed(speed)
+                        .suffix(suffix)
+                        .custom_formatter(|v, _| haul_number(v))
+                        .custom_parser(|text| text.replace([',', ' '], "").parse().ok()),
+                )
+                .labelled_by(caption.id);
+            if !hint.is_empty() {
+                response = response.on_hover_text(hint);
+            }
+            *focused |= response.has_focus();
+        });
+    });
+}
+
+fn haul_caption(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(TOKENS.spacing_item_y);
+    ui.label(
+        egui::RichText::new(text)
+            .font(TOKENS.typography.body_font())
+            .strong()
+            .color(TOKENS.text_primary),
+    );
+}
+
+/// A pick list of places. Returns the place chosen this frame.
+fn haul_place(ui: &mut egui::Ui, state: &AppState, label: &str, current: i64) -> Option<i64> {
+    let caption = ui.label(
+        egui::RichText::new(label)
+            .font(TOKENS.typography.small_font())
+            .color(TOKENS.text_muted),
+    );
+    let places = &state.hauling.places;
+    let shown = places
+        .iter()
+        .find(|place| place.station == current)
+        .map_or("Choose a place", |place| place.name.as_str());
+    let mut chosen = None;
+    egui::ComboBox::from_id_salt(("haul_place", label))
+        .selected_text(shown)
+        .width(ui.available_width())
+        .truncate()
+        .show_ui(ui, |ui| {
+            for place in places {
+                let text = if place.open {
+                    place.name.clone()
+                } else {
+                    format!("{} · access not verified", place.name)
+                };
+                if ui
+                    .selectable_label(place.station == current, text)
+                    .clicked()
+                {
+                    chosen = Some(place.station);
+                }
+            }
+        })
+        .response
+        .labelled_by(caption.id);
+    chosen
+}
+
+fn haul_inputs(ui: &mut egui::Ui, state: &mut AppState, sheet: Option<&HaulSheet>) {
+    use crate::app::hauling::{Action, Source, Travel};
+    use crate::exploration::hauling::HoldKind;
+    use crate::exploration::router::RouteMode;
+
+    let mut focused = false;
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut state.hauling.source, Source::Goods, "Goods");
+        ui.selectable_value(
+            &mut state.hauling.source,
+            Source::Courier,
+            "Courier package",
+        );
+    });
+    if let Some(place) = haul_place(ui, state, "Deliver to", state.hauling.destination) {
+        state.hauling.destination = place;
+    }
+    match state.hauling.source {
+        Source::Goods => {
+            for (what, from) in sheet.map(|s| s.cargo.as_slice()).unwrap_or_default() {
+                ui.label(widgets::numeric_text(what).color(TOKENS.text_primary));
+                ui.label(
+                    egui::RichText::new(format!("at {from}"))
+                        .font(TOKENS.typography.small_font())
+                        .color(TOKENS.text_muted),
+                );
+            }
+            if state.hauling.goods.is_empty() {
+                ui.label(
+                    egui::RichText::new("Tick moves in a Pantry station plan, then Plan haul.")
+                        .font(TOKENS.typography.small_font())
+                        .color(TOKENS.text_muted),
+                );
+            }
+            ui.checkbox(&mut state.hauling.owned, "Stock I already own");
+            if !state.hauling.owned {
+                haul_field(
+                    ui,
+                    &mut focused,
+                    "Cost at the pickup",
+                    &mut state.hauling.pickup_price,
+                    " ISK",
+                    "What all of the goods cost where you collect them",
+                );
+            }
+            haul_field(
+                ui,
+                &mut focused,
+                "Local price",
+                &mut state.hauling.local_price,
+                " ISK",
+                "What all of the goods cost at the destination. Used only when no fresh market read covers them.",
+            );
+        }
+        Source::Courier => {
+            if let Some(place) = haul_place(ui, state, "Collect from", state.hauling.courier.pickup)
+            {
+                state.hauling.courier.pickup = place;
+            }
+            let terms = &mut state.hauling.courier;
+            haul_field(
+                ui,
+                &mut focused,
+                "Package volume",
+                &mut terms.volume_m3,
+                " m³",
+                "",
+            );
+            haul_field(
+                ui,
+                &mut focused,
+                "Collateral",
+                &mut terms.collateral,
+                " ISK",
+                "",
+            );
+            haul_field(ui, &mut focused, "Reward", &mut terms.reward, " ISK", "");
+            haul_field(
+                ui,
+                &mut focused,
+                "Hours to deliver",
+                &mut terms.hours,
+                " h",
+                "Time left on the contract. Zero checks no deadline.",
+            );
+        }
+    }
+
+    haul_caption(ui, "Hauler");
+    let hull = state
+        .hauling
+        .hull
+        .and_then(|kind| state.hauling.hulls.iter().find(|h| h.kind == kind))
+        .map_or("Custom hull", |h| h.name.as_str())
+        .to_string();
+    let caption = ui.label(
+        egui::RichText::new("Hull")
+            .font(TOKENS.typography.small_font())
+            .color(TOKENS.text_muted),
+    );
+    let mut picked = None;
+    egui::ComboBox::from_id_salt("haul_hull")
+        .selected_text(hull)
+        .width(ui.available_width())
+        .show_ui(ui, |ui| {
+            for hull in &state.hauling.hulls {
+                if ui
+                    .selectable_label(state.hauling.hull == Some(hull.kind), &hull.name)
+                    .clicked()
+                {
+                    picked = Some(hull.kind);
+                }
+            }
+        })
+        .response
+        .labelled_by(caption.id);
+    if let Some(kind) = picked {
+        state.hauling.action = Some(Action::Hull(kind));
+    }
+    haul_field(
+        ui,
+        &mut focused,
+        "Cargo hold",
+        &mut state.hauling.cargo_m3,
+        " m³",
+        "The hold size your fit shows in game. Skills, rigs and expanders are not applied here.",
+    );
+    ui.collapsing("Specialized holds", |ui| {
+        for (kind, value) in HoldKind::SPECIAL
+            .into_iter()
+            .zip(state.hauling.special_m3.iter_mut())
+        {
+            haul_field(ui, &mut focused, kind.label(), value, " m³", "");
+        }
+    });
+
+    haul_caption(ui, "Route");
+    ui.horizontal(|ui| {
+        for travel in Travel::ALL {
+            ui.selectable_value(&mut state.hauling.travel, travel, travel.label());
+        }
+    });
+    match state.hauling.travel {
+        Travel::Gates => {
+            ui.horizontal(|ui| {
+                for mode in [
+                    RouteMode::Shortest,
+                    RouteMode::Safest,
+                    RouteMode::LessSecure,
+                ] {
+                    ui.selectable_value(&mut state.hauling.mode, mode, mode.label());
+                }
+            });
+            let mut mass = state.hauling.mass_kg as f64;
+            haul_field(
+                ui,
+                &mut focused,
+                "Hull mass",
+                &mut mass,
+                " kg",
+                "Checked against each wormhole's jump mass limit",
+            );
+            state.hauling.mass_kg = mass as i64;
+        }
+        Travel::JumpDrive => {
+            ui.label(
+                egui::RichText::new("Uses the ship set in the Star Map jump planner.")
+                    .font(TOKENS.typography.small_font())
+                    .color(TOKENS.text_muted),
+            );
+            haul_field(
+                ui,
+                &mut focused,
+                "Fuel price",
+                &mut state.hauling.fuel_price,
+                " ISK",
+                "Price of one unit of jump fuel",
+            );
+        }
+    }
+    let mut seconds = state.hauling.jump_secs as f64;
+    haul_field(ui, &mut focused, "Seconds a jump", &mut seconds, " s", "");
+    state.hauling.jump_secs = (seconds as i64).clamp(1, 3_600);
+    let mut minutes = state.hauling.stop_mins as f64;
+    haul_field(ui, &mut focused, "Minutes a stop", &mut minutes, " min", "");
+    state.hauling.stop_mins = (minutes as i64).clamp(0, 600);
+    haul_field(
+        ui,
+        &mut focused,
+        "Value of an hour",
+        &mut state.hauling.hour_value,
+        " ISK",
+        "What an hour of your time is worth to you. Zero leaves time out of the comparison.",
+    );
+    ui.checkbox(
+        &mut state.hauling.from_destination,
+        "Start at the destination",
+    );
+    ui.horizontal(|ui| {
+        let caption = ui.label(
+            egui::RichText::new("Avoid")
+                .font(TOKENS.typography.small_font())
+                .color(TOKENS.text_muted),
+        );
+        let entry = ui
+            .add(
+                egui::TextEdit::singleline(&mut state.hauling.avoid_entry)
+                    .hint_text("System name")
+                    .desired_width(TOKENS.typography.small * 11.0),
+            )
+            .labelled_by(caption.id);
+        focused |= entry.has_focus();
+        let entered = entry.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if ui
+            .button("Add")
+            .on_hover_text("Never route through this system")
+            .clicked()
+            || entered
+        {
+            state.hauling.action = Some(Action::Avoid);
+        }
+    });
+    let mut dropped = None;
+    ui.horizontal_wrapped(|ui| {
+        for (system, name) in &state.hauling.avoided {
+            if ui
+                .small_button(format!("{name} ×"))
+                .on_hover_text(format!("Stop avoiding {name}"))
+                .clicked()
+            {
+                dropped = Some(*system);
+            }
+        }
+    });
+    if let Some(system) = dropped {
+        state.hauling.avoid.remove(&system);
+    }
+    state.text_input_focused |= focused;
+}
+
+type HaulSheet = crate::app::hauling::Sheet;
+
+fn haul_ledger(ui: &mut egui::Ui, title: &str, ledger: &crate::app::hauling::Ledger) {
+    widgets::card(ui, |ui| {
+        ui.label(
+            egui::RichText::new(title)
+                .font(TOKENS.typography.small_font())
+                .color(TOKENS.text_muted),
+        );
+        let color = match ledger.good {
+            Some(true) => TOKENS.positive,
+            Some(false) => TOKENS.warning,
+            None => TOKENS.text_primary,
+        };
+        ui.label(
+            egui::RichText::new(&ledger.headline)
+                .font(TOKENS.typography.body_font())
+                .strong()
+                .color(color),
+        );
+        egui::Grid::new(("haul_ledger", title))
+            .num_columns(2)
+            .spacing([TOKENS.typography.small * 2.0, TOKENS.spacing_item_y])
+            .show(ui, |ui| {
+                for (label, value) in &ledger.rows {
+                    ui.label(
+                        egui::RichText::new(label)
+                            .font(TOKENS.typography.small_font())
+                            .color(TOKENS.text_muted),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(widgets::numeric_text(value).color(TOKENS.text_primary));
+                    });
+                    ui.end_row();
+                }
+            });
+        for caveat in &ledger.caveats {
+            ui.label(
+                egui::RichText::new(caveat)
+                    .font(TOKENS.typography.small_font())
+                    .color(TOKENS.text_muted),
+            );
+        }
+    });
+}
+
+fn haul_trip(ui: &mut egui::Ui, trip: &crate::app::hauling::TripSheet) {
+    widgets::card(ui, |ui| {
+        ui.label(
+            widgets::numeric_text(&trip.title)
+                .strong()
+                .color(TOKENS.text_primary),
+        );
+        // How full the holds are on this trip.
+        let (bar, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), TOKENS.bar_height),
+            egui::Sense::hover(),
+        );
+        let radius = egui::CornerRadius::same(TOKENS.radius_control);
+        ui.painter().rect_filled(bar, radius, TOKENS.bg_input);
+        let mut filled = bar;
+        filled.set_width(bar.width() * trip.fill.clamp(0.0, 1.0));
+        ui.painter()
+            .rect_filled(filled, radius, TOKENS.cyan_telemetry);
+        for load in &trip.loads {
+            ui.horizontal(|ui| {
+                ui.label(widgets::numeric_text(&load.what).color(TOKENS.text_primary));
+                ui.label(widgets::numeric_text(&load.volume).color(TOKENS.brass_sight));
+                ui.label(
+                    egui::RichText::new(format!("{} · from {}", load.hold, load.from))
+                        .font(TOKENS.typography.small_font())
+                        .color(TOKENS.text_muted),
+                );
+            });
+        }
+        for (step, leg) in trip.legs.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("{}. {}", step + 1, leg.what))
+                        .font(TOKENS.typography.body_font())
+                        .color(TOKENS.text_primary),
+                );
+                if leg.shortcut {
+                    widgets::badge(ui, "Wormhole", TOKENS.warning_bg, TOKENS.warning);
+                }
+            });
+            ui.label(
+                widgets::numeric_text(format!(
+                    "{} · {} · {} · {} · {}",
+                    leg.route, leg.jumps, leg.time, leg.aboard, leg.fuel
+                ))
+                .color(TOKENS.text_muted),
+            );
+        }
+    });
+}
+
+fn haul_result(ui: &mut egui::Ui, state: &mut AppState, sheet: Option<&HaulSheet>) {
+    let Some(sheet) = sheet else {
+        widgets::empty_panel(ui, "Working out the plan...");
+        return;
+    };
+    for block in &sheet.blocks {
+        egui::Frame::new()
+            .fill(TOKENS.negative_bg)
+            .corner_radius(egui::CornerRadius::same(TOKENS.radius_control))
+            .inner_margin(egui::Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(
+                    egui::RichText::new(block)
+                        .font(TOKENS.typography.body_font())
+                        .color(TOKENS.negative),
+                );
+            });
+    }
+    for doubt in &sheet.doubts {
+        ui.label(
+            egui::RichText::new(doubt)
+                .font(TOKENS.typography.body_font())
+                .color(TOKENS.warning),
+        );
+    }
+    for (station, name, said) in &sheet.docking {
+        let mut ticked = *said;
+        if ui
+            .checkbox(&mut ticked, format!("I can dock at {name}"))
+            .on_hover_text("Your own confirmation. Vardis does not check it.")
+            .changed()
+        {
+            if ticked {
+                state.hauling.docking.insert(*station);
+            } else {
+                state.hauling.docking.remove(station);
+            }
+            tracing::debug!("[STARMAP] haul plan docking confirmation changed");
+        }
+    }
+    for note in &sheet.notes {
+        ui.label(
+            egui::RichText::new(note)
+                .font(TOKENS.typography.small_font())
+                .color(TOKENS.text_muted),
+        );
+    }
+    if !sheet.tiles.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            for (label, value) in &sheet.tiles {
+                widgets::metric_tile(ui, label, value, TOKENS.brass_sight);
+            }
+        });
+    }
+    if let Some(ledger) = &sheet.comparison {
+        haul_ledger(ui, "Haul or buy locally", ledger);
+    }
+    if let Some(ledger) = &sheet.courier {
+        haul_ledger(ui, "Courier contract", ledger);
+    }
+    for trip in &sheet.trips {
+        haul_trip(ui, trip);
+    }
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(
+                !sheet.itinerary.is_empty(),
+                egui::Button::new("Copy itinerary"),
+            )
+            .on_hover_text("Every trip, load and leg as plain text")
+            .clicked()
+        {
+            ui.ctx().copy_text(sheet.itinerary.clone());
+            tracing::debug!("[STARMAP] haul itinerary copied");
+        }
+        if !sheet.multibuy.is_empty()
+            && ui
+                .button("Copy Multibuy list")
+                .on_hover_text("The same goods as a list to buy at the destination instead")
+                .clicked()
+        {
+            ui.ctx().copy_text(sheet.multibuy.clone());
+            tracing::debug!("[STARMAP] haul fallback list copied");
+        }
+        if sheet.unlisted > 0 {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} lines without a name left out of the list",
+                    sheet.unlisted
+                ))
+                .font(TOKENS.typography.small_font())
+                .color(TOKENS.warning),
+            );
+        }
+    });
+}
+
+/// Haul plan panel (#695): how many trips a move or a courier package
+/// takes in a given hold, what each leg carries, and whether hauling
+/// beats buying at the destination. Every string comes resolved from
+/// `crate::app::hauling`: identifiers are state keys here, never text.
+/// Drawing it starts no request and touches no storage.
+pub fn show_haul_plan(ui: &mut egui::Ui, state: &mut AppState) {
+    use crate::app::hauling::Action;
+    use crate::exploration::hauling::Verdict;
+
+    let outcome = state.hauling.outcome.clone();
+    let sheet = outcome.as_deref().map(|outcome| &outcome.sheet);
+    ui.horizontal(|ui| {
+        widgets::section_title(ui, "Haul plan");
+        if let Some(sheet) = sheet {
+            let (bg, fg) = match sheet.verdict {
+                Verdict::Feasible => (TOKENS.positive_bg, TOKENS.positive),
+                Verdict::Unverified => (TOKENS.warning_bg, TOKENS.warning),
+                Verdict::Blocked => (TOKENS.negative_bg, TOKENS.negative),
+            };
+            widgets::badge(ui, &sheet.headline, bg, fg);
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button("Back to map").clicked() {
+                state.hauling.open = false;
+                tracing::debug!("[STARMAP] haul plan closed");
+            }
+            if ui.button("Clear plan").clicked() {
+                state.hauling.action = Some(Action::Clear);
+            }
+            if state.demo && ui.button("Load example").clicked() {
+                state.hauling.action = Some(Action::Example);
+            }
+            if let Some(sheet) = sheet {
+                widgets::provenance_popover(ui, "Haul plan assumptions", &sheet.assumptions);
+            }
+        });
+    });
+    if let Some(notice) = &state.hauling.notice {
+        ui.colored_label(TOKENS.warning, notice);
+    }
+    ui.separator();
+    let rail = (TOKENS.typography.small * 26.0).min(ui.available_width() * 0.4);
+    let height = ui.available_height();
+    ui.horizontal_top(|ui| {
+        ui.allocate_ui_with_layout(
+            egui::vec2(rail, height),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("haul_inputs")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| haul_inputs(ui, state, sheet));
+            },
+        );
+        ui.separator();
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), height),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("haul_result")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| haul_result(ui, state, sheet));
+            },
+        );
+    });
 }
 
 #[cfg(test)]

@@ -26,6 +26,7 @@ mod duel;
 mod exploration;
 mod fit_training;
 mod fit_variants;
+mod hauling;
 mod hud_and_multibox;
 mod intel_overlay;
 mod mining_hud;

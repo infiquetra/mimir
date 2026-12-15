@@ -24,6 +24,27 @@
 
 ---
 
+## 2026-12-15
+
+### Plan a haul from exact volumes, one sealed package and wormholes that are proven open (#695)
+
+**Decision.** `crate::exploration::hauling::plan` takes a job (goods lines, an optional sealed courier package, holds, timing and prices) and a route source, and returns a load sheet per trip, the legs flown, and a comparison against buying at the destination. `src/app/hauling.rs` builds the job from a Pantry move sheet or typed courier terms and writes the result out as text with every name resolved. The haul panel in the Star Map view draws only that text.
+
+1. *Volumes are whole numbers.* A volume is ten-thousandths of a cubic metre in an `i64`. Item sizes round up and hold sizes round down, so a load never packs on rounding.
+2. *A sealed package is one piece.* It rides in exactly one cargo hold or fleet hangar on the first trip, or the plan is blocked before any route is asked for. It is never split across trips or holds and never goes in a specialized hold.
+3. *Goods divide by whole units.* Each trip fills specialized holds before general ones and places the largest units first. Pickups are visited farthest first, and every trip ends with one delivery.
+4. *A wormhole is used only when it is proven usable.* `router::edge_carries` needs a verified report, a recorded jump mass limit the hull fits, and a recorded closing time later than the leg's estimated arrival. Each leg is checked at its own time, so a connection that closes mid-haul drops out of the later trips and the sheet says which shorter path was left out and why.
+5. *Docking is verified, stated by the pilot, or unknown.* An NPC station is verified. A player structure is unknown until the pilot ticks their own confirmation, which the headline then names as theirs. With an unknown stop the plan reads "Not confirmed", never "Feasible".
+6. *Collateral is at risk, not a cost.* The courier result is reward less fuel and the pilot's time figure. Collateral is shown on its own row and is in no sum.
+7. *No comparison without both prices.* The local price comes from the market read already on this machine only when every line has a fresh, complete book with enough depth at the destination station. Otherwise it is the pilot's typed figure, labelled as theirs, or no winner is named.
+8. *The plan is reworked when its evidence changes.* A digest covers the job, the route settings, each wormhole's limit, closing time and whether it has expired, and the state of the local price. A plan that leans on a closing time, a deadline or intel avoidance is also tied to the minute it was made in.
+
+**Rationale.** A hauler acts on the trip count and the verdict, so both have to be wrong only in the safe direction: more trips, a later arrival, or no claim at all. Integer volumes make "120 m3 in a 70 m3 hold is two trips" exact. Checking each leg at its own arrival time is what stops a deadline being met on paper through a connection that will be gone.
+
+**Rejected alternatives.** Floating-point volumes would pack differently on different sums of the same sizes. An optimal bin-packing search was left out: largest-first gives a valid sheet quickly and the panel says it is not always the fewest trips. Using public EVE-Scout connections was refused in practice because they carry no jump mass limit, and a guessed limit is the failure the issue names. Reading a structure's access list is not possible, so a pilot confirmation was chosen over treating structures as open. Fetching destination prices from the panel was left out: it would add a network call to a view, and the Shopping basket already holds a read when the pilot has made one. Specialized hold sizes are typed in because the bundled catalogue carries only the main cargo capacity.
+
+**Revisit when.** The catalogue gains specialized hold sizes or packaged hull volumes, a station to system table replaces reading the system out of the station name, or pilots ask for the Shopping list as a goods source.
+
 ## 2026-12-14
 
 ### Reconcile net worth in hundredths and keep coverage apart from gains (#690)

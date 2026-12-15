@@ -29,6 +29,32 @@
 
 ---
 
+## 2026-12-15
+
+### A leg's arrival time, not the plan's start time, decides whether a wormhole can be used (#695)
+
+**Evidence.** `haul_feasibility_wormhole_that_closes_mid_haul_is_dropped_from_later_trips` in `src/exploration/hauling.rs`: a connection that closes four minutes in carries the first delivery, then the return leg and the second delivery go by stargate and the total is 25 jumps and four stops. The same test sets a deadline only the closed connection could meet and gets a breach.
+
+**Mechanism.** The existing router asks one question per route: is this edge open now. A haul flies the same route several times over an hour or more, so "open now" is true for the first trip and false for the third. `GateLegs::leg` filters shortcuts by the leg's departure, routes, then drops any shortcut on the path that closes at or before the leg's arrival and routes again. The arrival is later than the true pass, so the error is toward leaving a closing connection out.
+
+**Generalizable rule.** When a plan reuses a time-limited resource across steps, check the limit at each step's own time, and round the estimate toward the refusal.
+
+### Reading the same derived value every frame hid a 4.6 ms scan (#695)
+
+**Evidence.** A timing probe in `src/app/hauling.rs` (removed before commit) measured 200 calls in a debug build on this Linux host: building the job took 923 ms, of which `UniverseGraph::resolve_system` alone was 226 ms per 200 single lookups. After keeping each place's solar system on the cached place list the same 200 job builds took 0.8 ms. Working a two-trip plan out took about 70 ms per change before and after.
+
+**Mechanism.** A station's solar system is read from its name, and `resolve_system` compares the name against all 8,490 systems. The panel rebuilds the job every frame to see whether the plan is still current, and a job has a stop per pickup plus the destination, with a second lookup for names that end in a Roman numeral. The answer only changes when a name does, so it now lives on `Place` and is trusted only while the name it was read from is still the cached name.
+
+**Generalizable rule.** A staleness check that runs every frame must be made of lookups, not scans. Measure the idle frame, not only the recompute.
+
+### A typed number field needs grouping or it reads as an identifier (#695)
+
+**Evidence.** `harness::contains_raw_eve_id` in `tests/ui_kittest/harness.rs` treats a whole label of seven or more bare digits as a raw identifier. A hull mass of 13,000,000 kg in a plain `egui::DragValue` would have been drawn as that.
+
+**Mechanism.** `DragValue` prints its number without separators. `haul_field` in `src/ui/starmap.rs` gives every haul input a grouped formatter, a unit suffix, and a parser that accepts the commas back.
+
+**Generalizable rule.** Give every large number input a grouped formatter and a unit, for the reader first and the raw-identifier check second.
+
 ## 2026-12-14
 
 ### A cascade purge needs a trigger to remove the parent it empties (#690)

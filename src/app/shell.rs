@@ -172,6 +172,7 @@ mod coverage;
 use crate::storage::coverage::Source;
 mod doctrine_check;
 mod fit_training;
+mod hauling;
 mod profile_cloner;
 mod scout;
 mod session;
@@ -4520,6 +4521,7 @@ impl MimirApp {
         self.drain_session();
         self.drain_fit_training();
         self.drain_doctrine_check();
+        self.drain_hauling();
         self.drain_colony_forecast();
         self.drain_basket();
         self.drain_variants();
@@ -8192,6 +8194,7 @@ impl MimirApp {
             || self.state.impact_save.is_some()
             || self.state.skill_plan_action.is_some()
             || self.state.doctrine.action.is_some()
+            || self.state.hauling.action.is_some()
             || self
                 .state
                 .fit_training
