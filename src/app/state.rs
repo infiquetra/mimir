@@ -1195,6 +1195,7 @@ pub struct AppState {
     pub session: super::session::Planner,
     /// EVE client profile cloner in Settings (#707).
     pub profile_cloner: super::profile_cloner::Cloner,
+    pub portable_archive: super::portable_archive::Porter,
     pub dashboard: LoadState<CharacterPublicInfo>,
     pub character_detail: LoadState<CharacterPublicInfo>,
     pub skills: LoadState<SkillsData>,
@@ -2077,6 +2078,7 @@ impl AppState {
     /// integrator's job via `delete_requested_id`.
     pub fn remove_character(&mut self, character_id: i64) {
         self.session = Default::default();
+        self.portable_archive.forget();
         self.deadlines.forget(character_id);
         if self.active_character_id == Some(character_id) {
             self.basket.reset_pilot();
@@ -2515,6 +2517,9 @@ impl AppState {
         let working = self.profile_cloner.pending.take();
         self.profile_cloner = Default::default();
         self.profile_cloner.pending = working;
+        // An opened archive, its pilot choices and the demo stores never
+        // cross between live and demo.
+        self.portable_archive = Default::default();
         self.deadlines = Default::default();
         self.basket = Default::default();
         self.coverage = Default::default();

@@ -32,6 +32,7 @@ mod mining_hud;
 mod packaged_demo;
 mod pantry;
 mod popouts;
+mod portable_archive;
 mod profile_cloner;
 mod radial_fit;
 mod sankey_dag;
