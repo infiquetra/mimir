@@ -26,6 +26,38 @@
 
 ## 2026-12-15
 
+### A stored loss is reached by its report, owns its hold through a link row, and stores no text it would not share (#697 review repair)
+
+**Decision.** The review of PR #741 found fourteen defects. These rules replace the matching bullets of the entry below.
+- **Reaching a loss.** A bound loss is held on the desk by its stored report, not by the fight selected in the combat report. The pilot's stored losses are listed from `aar_loss_replacements` and any of them can be opened with no fight in the log, including from the empty combat report.
+- **Requests.** Every click is queued with the pilot and the fight key or stored report that was on screen. A request that no longer matches what the desk holds is dropped and says so. A sheet worked out for another loss is not drawn.
+- **Holds.** Which Stockpile plan holds a loss's spares is one row in a new table, `aar_loss_holds`, with a foreign key to the plan and to the loss, both cascading. The plan, that row and the loss's reship plan are written in one transaction. Release reads that row inside its transaction and does nothing without it. `Plan.held`, a copy of the plan kept in the loss's JSON, is gone.
+- **Typed text.** The insurance line and the note are judged whole, before any label is put in front of them. A line that holds a log line, a link, a path, a credential, an identifier or another linked pilot's name is left out of the request entirely, is not written to storage whether ticked or not, and stays only in the editor with the reason shown next to it.
+- **Amounts.** "Loss value" and "Replacement cost" are a total and a count of unpriced items. They name no item, ship, station or trade hub. The panel still lists the unpriced items for the pilot.
+- **Names.** A pasted item or ship name that reads as an identifier is shown as "Unknown Item" with its count. A name that only carries a number is masked when the item catalogue does not know it. A variant part is named only when it is known to be an item (the rule `part_name` in `src/pantry/readiness.rs` uses).
+- **Binding.** A paste with a repeated or out-of-order header, or a second time line, is refused. The comparison fit vouches for the ship only in the fight it was attached under. The comparison is made again when Bind runs, and a confirmation is dropped when the selected fight changes.
+- **Recoveries.** A unit kept elsewhere is counted against one hangar reading, named by its revision and its time. Any other reading voids it.
+- **Variants.** A roll belongs to one slot: rolled and ordinary units of one module are separate lines. "Leave out cargo" changes what is bought and never what was lost. The desk reads the variant library again after a save or delete there and when it is reopened.
+- **Buy list.** There is no Multibuy text without a reship station, and nothing is copied from a sheet that is older than the plan.
+- **Text boxes.** Each of the panel's three text boxes has an identity that names the mode, the pilot, the fight or loss and a desk scope that is never used twice. When the scope changes, what egui remembers for the old boxes is removed. The paste box keeps no undo history at all.
+
+**Rejected alternatives.**
+- Keeping the desk keyed by the fight and widening the log ring: the ring is a session buffer, and a restart empties it whatever its size.
+- Verifying a hold by comparing the stored plan with the reservation list: two losses with the same fit produce equal plans, and plan numbers are reused after a release.
+- Redacting the private part of a typed line and keeping the rest: what survives a partial redaction is hard to predict, and the pilot would share a line they did not write.
+- Storing the raw draft and scrubbing on the way out: the review's canaries reached `draft_json` that way.
+- Naming unpriced items in the amount line: that discloses the fit under a tick that only promised a number.
+- Refusing every item name that contains a number in the parser: "1000 Aurum Token" is a real item, and the parser has no catalogue.
+
+**Rationale.** Each change removes a place where two things were assumed to be the same: a fight key and a loss, a plan number and its owner, a timestamp and a reading, a module type and one module, a ticked amount and the items behind it.
+
+**Revisit when.**
+- Stockpile gains its own notion of who owns a plan, which would replace `aar_loss_holds`.
+- The combat report keeps fights beyond the session log, which would let a stored loss show its fight again.
+- A real item name is found that the text rules refuse. `loss_replacement_checks_leave_every_catalogue_item_name_alone` lists the one known case.
+
+**Refs.** PR #741 review (11 blocking and 3 nonblocking findings); `src/app/loss_replacement.rs` (`Queued`, `Subject`, `ask_loss`, `follow`, `lines`, `hold`, `release`, `basis`), `src/storage/loss_replacement.rs` (`list`, `open`, `hold`, `release`, `demo_sync`), `src/storage/schema.sql` (`aar_loss_holds`), `src/combat_aar/loss_replacement.rs` (`vet`, `find_unsafe`, `clean_name`, `numbered`, `Seen`), `src/ui/combat_aar.rs` (`loss_text_id`, `forget_loss_text`); LEARNINGS 2026-12-15 #697 review repair entries.
+
 ### Replace a combat loss from a pasted kill report, frozen evidence and spares that are proven free (#697)
 
 **Decision.**

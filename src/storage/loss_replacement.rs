@@ -9,40 +9,68 @@
 //!
 //! Rows are fenced by pilot: every read and write names the pilot, and a
 //! write that matches no row is an error rather than a silent no-op.
+//!
+//! Spares held for a loss are a Stockpile station plan. Which plan belongs
+//! to which loss is recorded in `aar_loss_holds`, in the same transaction
+//! that writes the plan. A plan is released for a loss only through that
+//! row. The row goes when the plan is released from anywhere, so a plan
+//! number that is used again is never taken for the old hold.
 
 use crate::error::{AppError, AppResult};
+use crate::names::NameResolver;
+use crate::pantry::readiness::{Reservation, StationDraft, StationPlan};
+use crate::pantry::PantrySnapshot;
+use crate::storage::repositories;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 /// One stored loss. The four payloads are JSON owned by the app layer.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Stored {
     pub report_id: i64,
+    /// The fight this loss was bound to, by its stable key.
+    pub encounter_key: String,
     pub loss_json: String,
     pub plan_json: String,
     pub recovered_json: String,
     pub draft_json: String,
+    /// The number of the Stockpile plan that holds this loss's spares.
+    pub held: Option<i64>,
 }
 
 fn missing() -> AppError {
     AppError::Message("Loss record unavailable for this pilot".into())
 }
 
+fn changed() -> AppError {
+    AppError::Message("Stock or reservations changed. Review the plan again.".into())
+}
+
+const COLUMNS: &str = "SELECT l.report_id, r.encounter_key, l.loss_json, l.plan_json,
+     l.recovered_json, l.draft_json, h.plan_number
+     FROM aar_loss_replacements l
+     JOIN aar_reports r USING(report_id)
+     LEFT JOIN aar_loss_holds h
+       ON h.report_id = l.report_id AND h.character_id = l.character_id
+     WHERE l.character_id = ?1 AND r.character_id = ?1";
+
+fn stored(row: &rusqlite::Row<'_>) -> rusqlite::Result<Stored> {
+    Ok(Stored {
+        report_id: row.get(0)?,
+        encounter_key: row.get(1)?,
+        loss_json: row.get(2)?,
+        plan_json: row.get(3)?,
+        recovered_json: row.get(4)?,
+        draft_json: row.get(5)?,
+        held: row.get(6)?,
+    })
+}
+
 fn read(conn: &Connection, pilot: i64, encounter_key: &str) -> AppResult<Option<Stored>> {
     Ok(conn
         .query_row(
-            "SELECT l.report_id, l.loss_json, l.plan_json, l.recovered_json, l.draft_json
-             FROM aar_loss_replacements l JOIN aar_reports r USING(report_id)
-             WHERE l.character_id = ?1 AND r.character_id = ?1 AND r.encounter_key = ?2",
+            &format!("{COLUMNS} AND r.encounter_key = ?2"),
             params![pilot, encounter_key],
-            |row| {
-                Ok(Stored {
-                    report_id: row.get(0)?,
-                    loss_json: row.get(1)?,
-                    plan_json: row.get(2)?,
-                    recovered_json: row.get(3)?,
-                    draft_json: row.get(4)?,
-                })
-            },
+            stored,
         )
         .optional()?)
 }
@@ -51,6 +79,255 @@ fn read(conn: &Connection, pilot: i64, encounter_key: &str) -> AppResult<Option<
 pub fn load(conn: &Connection, pilot: i64, encounter_key: &str) -> AppResult<Option<Stored>> {
     tracing::debug!("[AAR] loading loss record");
     read(conn, pilot, encounter_key)
+}
+
+/// One pilot's stored loss by its report, whether or not the fight is
+/// still in the session's log. This is how a loss is reached after a
+/// restart.
+pub fn open(conn: &Connection, pilot: i64, report_id: i64) -> AppResult<Option<Stored>> {
+    tracing::debug!("[AAR] opening stored loss record");
+    Ok(conn
+        .query_row(
+            &format!("{COLUMNS} AND l.report_id = ?2"),
+            params![pilot, report_id],
+            stored,
+        )
+        .optional()?)
+}
+
+/// Every loss one pilot has on record, newest first: the report and the
+/// stored loss.
+pub fn list(conn: &Connection, pilot: i64) -> AppResult<Vec<(i64, String)>> {
+    let mut query = conn.prepare(
+        "SELECT report_id, loss_json FROM aar_loss_replacements
+         WHERE character_id = ?1 ORDER BY updated_at DESC, report_id DESC LIMIT 200",
+    )?;
+    let rows = query.query_map([pilot], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// The plan number that holds one loss's spares, read from the ownership
+/// row and nowhere else.
+pub fn held(conn: &Connection, pilot: i64, report_id: i64) -> AppResult<Option<i64>> {
+    Ok(conn
+        .query_row(
+            "SELECT h.plan_number FROM aar_loss_holds h
+             JOIN aar_loss_replacements l USING(report_id)
+             WHERE h.report_id = ?1 AND h.character_id = ?2 AND l.character_id = ?2",
+            params![report_id, pilot],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// The plan number a hold for this loss must use: the one it already
+/// owns, or the first number past every plan the pilot has.
+pub fn hold_number(conn: &Connection, pilot: i64, report_id: i64) -> AppResult<i64> {
+    if let Some(number) = held(conn, pilot, report_id)? {
+        return Ok(number);
+    }
+    Ok(conn.query_row(
+        "SELECT COALESCE(MAX(plan_number), 0) + 1 FROM station_plans WHERE character_id = ?1",
+        [pilot],
+        |row| row.get(0),
+    )?)
+}
+
+/// The loss's reship plan and recoveries, written with a hold.
+#[derive(Debug, Clone, Copy)]
+pub struct Saved<'a> {
+    pub plan: &'a str,
+    pub recovered: &'a str,
+    pub now: i64,
+}
+
+/// Inside a transaction: the plan number is this loss's own, or free.
+/// Then record that the loss owns it and rewrite the loss's plan.
+fn own_plan(
+    tx: &Connection,
+    pilot: i64,
+    report_id: i64,
+    number: i64,
+    write_plan: impl FnOnce() -> AppResult<()>,
+    saved: Saved<'_>,
+) -> AppResult<()> {
+    let free = match held(tx, pilot, report_id)? {
+        Some(own) => own == number,
+        None => !tx
+            .prepare("SELECT 1 FROM station_plans WHERE character_id = ?1 AND plan_number = ?2")?
+            .exists(params![pilot, number])?,
+    };
+    if !free {
+        return Err(changed());
+    }
+    // Rewriting the plan removes the old ownership row with it.
+    write_plan()?;
+    tx.execute(
+        "INSERT INTO aar_loss_holds(report_id, character_id, plan_number) VALUES (?1, ?2, ?3)",
+        params![report_id, pilot, number],
+    )?;
+    save_plan(tx, pilot, report_id, saved.plan, saved.recovered, saved.now)
+}
+
+/// Reserve the spares for one loss.
+///
+/// One transaction writes the Stockpile plan, the row that says this loss
+/// owns it, and the loss's reship plan. Either all three are written or
+/// none is. The plan number must be the one this loss already owns or a
+/// number no plan uses. Returns the reservations as stored.
+#[allow(clippy::too_many_arguments)]
+pub fn hold(
+    conn: &Connection,
+    pilot: i64,
+    report_id: i64,
+    draft: &StationDraft,
+    snapshot: &PantrySnapshot,
+    expected: &[Reservation],
+    names: &NameResolver,
+    saved: Saved<'_>,
+) -> AppResult<Vec<Reservation>> {
+    if draft.plan.pilot != pilot {
+        return Err(missing());
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    own_plan(
+        &tx,
+        pilot,
+        report_id,
+        draft.plan.number,
+        || repositories::reserve_station_plan_in(&tx, draft, snapshot, expected, names, false),
+        saved,
+    )?;
+    let ledger = repositories::station_reservations(&tx)?;
+    tx.commit()?;
+    tracing::debug!("[PANTRY] held spares for one loss in one transaction");
+    Ok(ledger)
+}
+
+/// Release the plan that holds one loss's spares.
+///
+/// Returns `None`, and changes nothing, when no ownership row says this
+/// loss owns a plan: the plan was released elsewhere, or its number now
+/// belongs to something else.
+pub fn release(
+    conn: &Connection,
+    pilot: i64,
+    report_id: i64,
+    expected: &[Reservation],
+) -> AppResult<Option<Vec<Reservation>>> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let Some(number) = held(&tx, pilot, report_id)? else {
+        return Ok(None);
+    };
+    if repositories::station_reservations(&tx)? != expected
+        || tx.execute(
+            "DELETE FROM station_plans WHERE character_id = ?1 AND plan_number = ?2",
+            params![pilot, number],
+        )? != 1
+    {
+        return Err(changed());
+    }
+    let ledger = repositories::station_reservations(&tx)?;
+    tx.commit()?;
+    tracing::debug!("[PANTRY] released the plan one loss owned");
+    Ok(Some(ledger))
+}
+
+fn recipe(plan: &StationPlan) -> AppResult<String> {
+    Ok(serde_json::to_string(plan)?)
+}
+
+/// Demo keeps reservations in memory. This mirrors them into the demo's
+/// own in-memory database, so that ownership rows follow the same rules
+/// there: a plan that left the list, or changed, takes its row with it.
+pub fn demo_sync(conn: &Connection, ledger: &[Reservation]) -> AppResult<()> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let known: Vec<(i64, i64, String)> = {
+        let mut query =
+            tx.prepare("SELECT character_id, plan_number, recipe FROM station_plans")?;
+        let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    for (pilot, number, stored) in known {
+        let mut kept = false;
+        for entry in ledger {
+            kept |= entry.plan.key() == (pilot, number) && recipe(&entry.plan)? == stored;
+        }
+        if !kept {
+            tx.execute(
+                "DELETE FROM station_plans WHERE character_id = ?1 AND plan_number = ?2",
+                params![pilot, number],
+            )?;
+        }
+    }
+    for entry in ledger {
+        let (pilot, number) = entry.plan.key();
+        tx.execute(
+            "INSERT OR IGNORE INTO characters(character_id) VALUES (?1)",
+            [pilot],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO station_plans(character_id, plan_number, recipe)
+             VALUES (?1, ?2, ?3)",
+            params![pilot, number, recipe(&entry.plan)?],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// The demo form of [`hold`]: the plan itself lives in memory, and only
+/// its mirror row, the ownership row and the loss's plan are written.
+/// Call [`demo_sync`] first.
+pub fn demo_hold(
+    conn: &Connection,
+    pilot: i64,
+    report_id: i64,
+    plan: &StationPlan,
+    saved: Saved<'_>,
+) -> AppResult<()> {
+    if plan.pilot != pilot {
+        return Err(missing());
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let text = recipe(plan)?;
+    own_plan(
+        &tx,
+        pilot,
+        report_id,
+        plan.number,
+        || {
+            tx.execute(
+                "DELETE FROM station_plans WHERE character_id = ?1 AND plan_number = ?2",
+                params![pilot, plan.number],
+            )?;
+            tx.execute(
+                "INSERT INTO station_plans(character_id, plan_number, recipe) VALUES (?1, ?2, ?3)",
+                params![pilot, plan.number, text],
+            )?;
+            Ok(())
+        },
+        saved,
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// The demo form of [`release`]: returns the number of the plan this
+/// loss owned, now forgotten here, for the caller to take out of the
+/// in-memory list. `None` when the loss owns no plan. Call
+/// [`demo_sync`] first.
+pub fn demo_release(conn: &Connection, pilot: i64, report_id: i64) -> AppResult<Option<i64>> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let Some(number) = held(&tx, pilot, report_id)? else {
+        return Ok(None);
+    };
+    tx.execute(
+        "DELETE FROM station_plans WHERE character_id = ?1 AND plan_number = ?2",
+        params![pilot, number],
+    )?;
+    tx.commit()?;
+    Ok(Some(number))
 }
 
 /// Bind a kill report to one fight.
@@ -339,12 +616,135 @@ mod tests {
     }
 
     #[test]
+    fn loss_replacement_list_and_open_reach_a_loss_without_its_fight_key() {
+        let conn = store();
+        let first = bind(&conn, ARIA, FIGHT, "e", "{\"loss\":1}", 2_000).unwrap();
+        let second = bind(&conn, ARIA, "another fight", "e", "{\"loss\":2}", 3_000).unwrap();
+        let other = bind(&conn, MARCUS, FIGHT, "e", "{\"loss\":9}", 4_000).unwrap();
+        // Newest first, and only the pilot's own.
+        assert_eq!(
+            list(&conn, ARIA).unwrap(),
+            [
+                (second.report_id, "{\"loss\":2}".to_string()),
+                (first.report_id, "{\"loss\":1}".to_string())
+            ]
+        );
+        assert_eq!(list(&conn, MARCUS).unwrap().len(), 1);
+        // Opened by report, it is the row the fight key finds.
+        let opened = open(&conn, ARIA, first.report_id).unwrap().unwrap();
+        assert_eq!(Some(&opened), load(&conn, ARIA, FIGHT).unwrap().as_ref());
+        assert_eq!(opened.encounter_key, FIGHT);
+        assert_eq!(open(&conn, MARCUS, first.report_id).unwrap(), None);
+        assert_eq!(open(&conn, ARIA, other.report_id).unwrap(), None);
+        // A loss worked on last comes first.
+        save_draft(&conn, ARIA, first.report_id, "{}", 5_000).unwrap();
+        assert_eq!(list(&conn, ARIA).unwrap()[0].0, first.report_id);
+    }
+
+    #[test]
+    fn loss_replacement_hold_ownership_is_one_row_and_goes_with_its_plan() {
+        use std::collections::BTreeMap;
+        let conn = store();
+        let a = bind(&conn, ARIA, FIGHT, "e", "{\"loss\":1}", 2_000)
+            .unwrap()
+            .report_id;
+        let b = bind(&conn, ARIA, "another fight", "e", "{\"loss\":2}", 2_000)
+            .unwrap()
+            .report_id;
+        let plan = |number: i64| StationPlan {
+            pilot: ARIA,
+            number,
+            destination: 60003760,
+            copies: 1,
+            hull: 587,
+            per_copy: BTreeMap::from([(2889, 4)]),
+            protected: BTreeMap::new(),
+        };
+        let listed = |plan: &StationPlan| Reservation {
+            plan: plan.clone(),
+            claims: Default::default(),
+        };
+        let saved = |plan: &'static str| Saved {
+            plan,
+            recovered: "{}",
+            now: 3_000,
+        };
+        let links = |conn: &Connection| -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM aar_loss_holds", [], |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!(hold_number(&conn, ARIA, a).unwrap(), 1);
+        demo_hold(&conn, ARIA, a, &plan(1), saved("{\"p\":1}")).unwrap();
+        assert_eq!(held(&conn, ARIA, a).unwrap(), Some(1));
+        let stored = load(&conn, ARIA, FIGHT).unwrap().unwrap();
+        assert_eq!(
+            (stored.held, stored.plan_json.as_str()),
+            (Some(1), "{\"p\":1}")
+        );
+        // Another loss cannot take the number A owns, and nothing of
+        // the attempt is kept: no link, and its plan as it was.
+        assert!(demo_hold(&conn, ARIA, b, &plan(1), saved("{\"p\":2}")).is_err());
+        assert_eq!(held(&conn, ARIA, b).unwrap(), None);
+        assert_ne!(
+            open(&conn, ARIA, b).unwrap().unwrap().plan_json,
+            "{\"p\":2}"
+        );
+        // Nor can another pilot hold for A's loss, or read its hold.
+        assert!(demo_hold(&conn, MARCUS, a, &plan(1), saved("{}")).is_err());
+        assert_eq!(held(&conn, MARCUS, a).unwrap(), None);
+        assert_eq!(demo_release(&conn, MARCUS, a).unwrap(), None);
+        assert_eq!(
+            (
+                hold_number(&conn, ARIA, a).unwrap(),
+                hold_number(&conn, ARIA, b).unwrap()
+            ),
+            (1, 2)
+        );
+        // A holds again for a changed plan: the same number, one link.
+        let mut wider = plan(1);
+        wider.per_copy.insert(2048, 1);
+        demo_hold(&conn, ARIA, a, &wider, saved("{\"p\":3}")).unwrap();
+        assert_eq!((links(&conn), held(&conn, ARIA, a).unwrap()), (1, Some(1)));
+        // The reservations still carry that plan: the link stays.
+        demo_sync(&conn, &[listed(&wider)]).unwrap();
+        assert_eq!(held(&conn, ARIA, a).unwrap(), Some(1));
+        // The number now names another plan: it is not A's any more, and
+        // B cannot take a number that is in use either.
+        demo_sync(&conn, &[listed(&plan(1))]).unwrap();
+        assert_eq!((links(&conn), held(&conn, ARIA, a).unwrap()), (0, None));
+        assert_eq!(demo_release(&conn, ARIA, a).unwrap(), None);
+        assert!(demo_hold(&conn, ARIA, b, &plan(1), saved("{}")).is_err());
+        assert_eq!(hold_number(&conn, ARIA, b).unwrap(), 2);
+        // Released everywhere, the number is free and B takes it.
+        demo_sync(&conn, &[]).unwrap();
+        assert_eq!(hold_number(&conn, ARIA, b).unwrap(), 1);
+        demo_hold(&conn, ARIA, b, &plan(1), saved("{}")).unwrap();
+        assert_eq!(held(&conn, ARIA, b).unwrap(), Some(1));
+        // A owns nothing and releases nothing. B releases its own.
+        assert_eq!(demo_release(&conn, ARIA, a).unwrap(), None);
+        assert_eq!(held(&conn, ARIA, b).unwrap(), Some(1));
+        assert_eq!(demo_release(&conn, ARIA, b).unwrap(), Some(1));
+        assert_eq!(links(&conn), 0);
+        assert_eq!(demo_release(&conn, ARIA, b).unwrap(), None);
+        // A link goes with its loss, and with its pilot.
+        demo_hold(&conn, ARIA, b, &plan(1), saved("{}")).unwrap();
+        forget(&conn, ARIA, b).unwrap();
+        assert_eq!(links(&conn), 0);
+        demo_sync(&conn, &[]).unwrap();
+        demo_hold(&conn, ARIA, a, &plan(1), saved("{}")).unwrap();
+        conn.execute("DELETE FROM characters WHERE character_id = ?1", [ARIA])
+            .unwrap();
+        assert_eq!(links(&conn), 0);
+    }
+
+    #[test]
     fn loss_replacement_table_is_added_to_a_database_that_predates_it() {
         let conn = store();
-        conn.execute_batch("DROP TABLE aar_loss_replacements;")
+        conn.execute_batch("DROP TABLE aar_loss_holds; DROP TABLE aar_loss_replacements;")
             .unwrap();
         conn.execute_batch(db::SCHEMA_SQL).unwrap();
-        bind(&conn, ARIA, FIGHT, "e", "{\"loss\":1}", 2_000).unwrap();
+        let bound = bind(&conn, ARIA, FIGHT, "e", "{\"loss\":1}", 2_000).unwrap();
         assert_eq!(count(&conn, ARIA).unwrap(), 1);
+        assert_eq!(held(&conn, ARIA, bound.report_id).unwrap(), None);
     }
 }

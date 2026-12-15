@@ -1,34 +1,46 @@
 //! Loss replacement desk (#697): one lost ship, from kill report to buy
 //! list and reimbursement request.
 //!
-//! The desk follows the fight selected in the combat report. The pilot
-//! pastes the kill report copied in game, the desk checks it against the
-//! fight, and once bound it keeps one record for that fight: the parsed
-//! loss, the reship plan, the drops the pilot confirmed recovered and the
-//! one request draft. Reopening the fight loads that record. Nothing is
-//! duplicated by opening, importing again or repricing.
+//! The pilot pastes the kill report copied in game. The desk checks it
+//! against the fight selected in the combat report, and once bound it
+//! keeps one record for that fight: the parsed loss, the reship plan, the
+//! drops the pilot confirmed recovered and the one request draft.
+//!
+//! A bound loss is reached by its stored report, not by the fight list.
+//! The fight list is rebuilt from the last hundred log events of the
+//! session, so a fight leaves it as play goes on and is gone after a
+//! restart. The stored losses of the pilot are listed from storage and
+//! any of them can be opened, repriced and held without its fight.
+//!
+//! Everything the pilot asks for is queued with the pilot and the fight
+//! or loss that was on screen when they asked. A request that no longer
+//! matches what the desk holds is dropped, so a click can never land on
+//! another loss.
 //!
 //! What the desk never does: write to the frozen evidence of a stored
 //! report, assume a dropped item was recovered, count hangar stock it
-//! cannot vouch for, price an item at nothing, decide whether a loss is
-//! eligible for reimbursement, or send the request anywhere. The request
-//! leaves only through the clipboard, after the pilot has read the exact
-//! text and said so.
+//! cannot vouch for, price an item at nothing, store text that holds
+//! something private, decide whether a loss is eligible for
+//! reimbursement, or send the request anywhere. The request leaves only
+//! through the clipboard, after the pilot has read the exact text and
+//! said so.
 //!
 //! In demo the record lives in a database that exists only in memory.
 
 use super::basket::{Hub, Pending, HUBS};
 use super::state::AppState;
 use crate::combat_aar::loss_replacement::{
-    compare, market_block, net, parse_kill_report, price, request, Binding, Draft, Fight, FitLine,
-    LossReport, Money, Netting, Price, Recovery, Request, Unpriced,
+    compare, market_block, net, numbered, parse_kill_report, price, request, vet, Bay, Binding,
+    Draft, Field, Fight, FitLine, LossReport, Money, Netting, Price, Recovery, Request, Seen,
+    Unpriced, Unsafe, MAX_NAME_CHARS, UNKNOWN_ITEM,
 };
 use crate::industry_dag::make_vs_buy::basket::{Destination, Snapshot};
 use crate::industry_dag::make_vs_buy::station_fill;
 use crate::names::{FittingTypes, NameResolver};
 use crate::pantry::indexer::StockKey;
 use crate::pantry::readiness::{
-    build_multibuy_block, free_spares, verified_station, MissingItem, StationDraft, StationPlan,
+    build_multibuy_block, free_spares, verified_station, MissingItem, Reservation, StationDraft,
+    StationPlan,
 };
 use crate::storage::coverage::Source;
 use crate::storage::loss_replacement as store;
@@ -37,6 +49,7 @@ use crate::ui::widgets::format_isk;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// Most item kinds priced in one refresh. Kinds past this stay unpriced
@@ -69,23 +82,26 @@ pub struct Plan {
     /// The trade hub prices are read from when the staging station is
     /// not one. Zero means the first hub.
     pub hub: i64,
+    /// Leave cargo out of what is bought. The loss itself keeps it.
     pub skip_cargo: bool,
-    /// The station plan that holds this loss's spares, exactly as it was
-    /// last reserved. Holding again replaces it and never adds a second.
-    pub held: Option<StationPlan>,
 }
 
-/// Recoveries the pilot confirmed, by item name.
+/// Recoveries the pilot confirmed, by the item's row name.
 pub type Recovered = BTreeMap<String, Recovery>;
 
 /// The record of one bound loss.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bound {
     pub report_id: i64,
+    /// The fight it was bound to, by its stable key.
+    pub fight: String,
     pub loss: LossReport,
     pub plan: Plan,
     pub recovered: Recovered,
     pub draft: Draft,
+    /// The number of the Stockpile plan that holds this loss's spares,
+    /// as storage's ownership row had it when last asked.
+    pub hold: Option<i64>,
 }
 
 /// A kill report that was read but is not bound yet.
@@ -103,6 +119,8 @@ pub enum Action {
     Check,
     /// Bind the checked kill report to the fight.
     Bind,
+    /// Open one of the pilot's stored losses, by its report.
+    Open(i64),
     SavePlan,
     SaveDraft,
     /// Read sell orders for the items of this loss.
@@ -110,10 +128,37 @@ pub enum Action {
     /// Reserve the free spares for this reship.
     Hold,
     Release,
-    /// Drop the loss bound to this fight.
+    /// Drop the loss on the desk.
     Forget,
-    /// Load the saved fit variants to choose from.
-    Variants,
+}
+
+/// What a queued request is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Subject {
+    /// The desk itself: opening one of the stored losses.
+    Desk,
+    /// The fight that was selected, by its stable key.
+    Fight(String),
+    /// The stored loss that was on screen, by its report.
+    Loss(i64),
+}
+
+/// One thing the pilot asked for, tied to who asked and about what.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Queued {
+    pub action: Action,
+    pub pilot: i64,
+    pub subject: Subject,
+}
+
+/// One part of a saved variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Part {
+    pub kind: i64,
+    /// This unit carries an abyssal roll. Another unit of the same kind
+    /// in the same fit may not.
+    pub rolled: bool,
+    pub cargo: bool,
 }
 
 /// A saved variant loaded as a reship target.
@@ -122,9 +167,7 @@ pub struct VariantFit {
     pub id: i64,
     pub name: String,
     pub hull: i64,
-    pub parts: BTreeMap<i64, i64>,
-    /// Kinds that carry an abyssal roll in the variant.
-    pub rolled: BTreeSet<i64>,
+    pub parts: BTreeMap<Part, i64>,
     /// A loaded charge is recorded without a count.
     pub charges_uncounted: bool,
 }
@@ -151,7 +194,7 @@ pub struct Row {
     pub netting: Netting,
     /// Whether hangar spares were counted for this item at all.
     pub spares_counted: bool,
-    /// Why this kind can never carry a market price.
+    /// Why this item can never carry a market price.
     pub block: Option<Unpriced>,
     pub lost_price: Price,
     pub buy_price: Price,
@@ -160,6 +203,12 @@ pub struct Row {
 /// Everything the panel shows for a bound loss.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sheet {
+    /// The stored loss this was worked out for.
+    pub report_id: i64,
+    /// What it was worked out from. See [`basis`].
+    pub basis: u64,
+    /// The hangar reading in use.
+    pub seen: Option<Seen>,
     pub rows: Vec<Row>,
     /// Why no hangar spare is counted, when none is.
     pub stock_note: Option<&'static str>,
@@ -167,7 +216,8 @@ pub struct Sheet {
     pub loss_value: Money,
     pub outlay: Money,
     pub net_units: i64,
-    /// Items with no price: name, units, reason.
+    /// Items with no price: name, units, reason. Shown on the panel
+    /// only. The request carries counts, never these names.
     pub unpriced: Vec<(String, i64, Unpriced)>,
     pub multibuy: String,
     pub multibuy_lines: usize,
@@ -178,24 +228,39 @@ pub struct Sheet {
     pub quote_note: String,
     pub held: Held,
     pub request: Request,
+    /// Typed lines that are neither stored nor shared, ticked or not,
+    /// and why.
+    pub refused: Vec<(Field, Unsafe)>,
     /// Changes whenever the request text does. Consent is given to one
     /// exact text.
     pub request_key: u64,
     pub stations: Vec<(i64, String)>,
 }
 
-#[derive(Default)]
+/// One stored loss in the picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listing {
+    pub report_id: i64,
+    pub label: String,
+}
+
 pub struct LossDesk {
     pub open: bool,
-    /// The kill report as pasted. Cleared the moment it is bound.
+    /// The kill report as pasted. Never stored. Cleared the moment it
+    /// is bound.
     pub paste: String,
     pub checked: Option<Checked>,
     /// The pilot's explicit yes to a kill report that does not match.
     pub confirm: bool,
-    /// The fight the desk is showing, by its stable key.
+    /// The fight selected in the combat report when the desk last ran,
+    /// by its stable key.
     pub fight: Option<String>,
+    /// Whether the selected fight's stored loss was looked for.
+    looked: bool,
     pub bound: Option<Bound>,
-    pub actions: Vec<Action>,
+    /// The pilot's stored losses, from storage. `None` until read.
+    pub saved: Option<Vec<Listing>>,
+    pub actions: Vec<Queued>,
     pub notice: Option<String>,
     pub quotes: Option<Arc<Snapshot>>,
     pub(crate) pending: Option<Pending>,
@@ -203,10 +268,57 @@ pub struct LossDesk {
     pub requested: bool,
     pub variants: Option<Vec<(i64, String)>>,
     pub variant: Option<VariantFit>,
+    /// The variant library may have changed since it was read.
+    pub variants_stale: bool,
     /// The request text the pilot said they read.
     pub consent: Option<u64>,
     pub sheet: Option<Arc<Sheet>>,
+    /// The fight the comparison fit was attached under. Only then does
+    /// that fit vouch for the ship flown in the fight.
+    pub baseline_fight: Option<String>,
+    baseline_seeded: bool,
+    /// Never used twice in one run of the app. The panel's text boxes
+    /// carry it in their identity, so what was typed for one pilot,
+    /// mode or loss cannot be brought back by undo under another.
+    pub scope: u64,
+    /// The reservations as they were when holds were last verified.
+    ledger_seen: Option<Vec<Reservation>>,
     pub(crate) demo_db: Option<rusqlite::Connection>,
+}
+
+fn next_scope() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+impl Default for LossDesk {
+    fn default() -> Self {
+        Self {
+            open: false,
+            paste: String::new(),
+            checked: None,
+            confirm: false,
+            fight: None,
+            looked: false,
+            bound: None,
+            saved: None,
+            actions: Vec::new(),
+            notice: None,
+            quotes: None,
+            pending: None,
+            requested: false,
+            variants: None,
+            variant: None,
+            variants_stale: false,
+            consent: None,
+            sheet: None,
+            baseline_fight: None,
+            baseline_seeded: false,
+            scope: next_scope(),
+            ledger_seen: None,
+            demo_db: None,
+        }
+    }
 }
 
 // The app state is debuggable. Pasted text, names and drafts stay out.
@@ -234,9 +346,16 @@ impl LossDesk {
     pub fn remove(&mut self, pilot: i64) {
         self.forget_pilot();
         if let Some(db) = &self.demo_db {
-            let _ = db.execute("DELETE FROM aar_reports WHERE character_id = ?1", [pilot]);
             let _ = db.execute("DELETE FROM characters WHERE character_id = ?1", [pilot]);
         }
+    }
+
+    /// Show the desk for the fight selected in the combat report.
+    pub fn open_for_selected(&mut self) {
+        self.close_loss();
+        self.looked = false;
+        self.variants_stale = true;
+        self.open = true;
     }
 
     pub fn loading(&self) -> bool {
@@ -248,7 +367,9 @@ impl LossDesk {
         !sheet.request.text.is_empty() && self.consent == Some(sheet.request_key)
     }
 
-    fn drop_fight(&mut self) {
+    /// Take the loss off the desk, with everything typed or worked out
+    /// for it.
+    fn close_loss(&mut self) {
         self.paste.clear();
         self.checked = None;
         self.confirm = false;
@@ -259,6 +380,7 @@ impl LossDesk {
         self.quotes = None;
         self.pending = None;
         self.requested = false;
+        self.scope = next_scope();
     }
 
     pub(crate) fn finish_quotes(&mut self, ticket: &Arc<()>, snapshot: Snapshot) {
@@ -273,6 +395,43 @@ impl LossDesk {
         tracing::debug!("[AAR] loss quotes landed books={}", snapshot.books.len());
         self.quotes = Some(Arc::new(snapshot));
     }
+}
+
+impl AppState {
+    /// Queue something the pilot asked of the loss desk. It is tied to
+    /// the active pilot and to the fight or the loss the desk holds
+    /// right now, which is what the panel was drawn from. Nothing is
+    /// queued when there is no such fight or loss.
+    pub fn ask_loss(&mut self, action: Action) {
+        let Some(pilot) = self.active_character_id else {
+            return;
+        };
+        let desk = &mut self.loss;
+        let subject = match action {
+            Action::Example | Action::Check | Action::Bind => match &desk.fight {
+                Some(key) => Subject::Fight(key.clone()),
+                None => return,
+            },
+            Action::Open(_) => Subject::Desk,
+            _ => match &desk.bound {
+                Some(record) => Subject::Loss(record.report_id),
+                None => return,
+            },
+        };
+        desk.actions.push(Queued {
+            action,
+            pilot,
+            subject,
+        });
+    }
+}
+
+fn fight_key(state: &AppState) -> Option<String> {
+    let report = &state.combat_aar;
+    report
+        .encounters
+        .get(report.selected_encounter)
+        .map(|encounter| encounter.stable_key())
 }
 
 /// The fight selected in the combat report: its key and what it vouches
@@ -311,13 +470,19 @@ fn selected(state: &AppState, now: i64) -> Option<Selected> {
         "origin": "loss replacement",
     })
     .to_string();
+    // The comparison fit says what was flown only in the fight it was
+    // attached under. The combat log names no ship of the pilot's own,
+    // so a fit attached under another fight, or under none, vouches for
+    // nothing here.
+    let hull = report
+        .baseline_fit
+        .as_ref()
+        .filter(|_| state.loss.baseline_fight.as_deref() == Some(key.as_str()))
+        .map(|fit| fit.hull_name.clone());
     Some(Selected {
         key,
         pilot: state.active_character().map(|pilot| pilot.name.clone()),
-        hull: report
-            .baseline_fit
-            .as_ref()
-            .map(|fit| fit.hull_name.clone()),
+        hull,
         started,
         duration,
         evidence,
@@ -340,7 +505,20 @@ fn kind_of(world: &World<'_>, name: &str) -> Option<(i64, String)> {
     world.names.inventory_type(name, world.types)
 }
 
+/// The name of an item kind, only when it is known to be an item. A
+/// number that resolves to a pilot, a station or anything else that is
+/// not an item gets no name here.
+fn item_name(world: &World<'_>, kind: i64) -> Option<String> {
+    if let Some(item) = world.types.lookup_by_id(kind) {
+        return Some(item.name.clone());
+    }
+    (world.names.category(kind) == Some("inventory_type")).then(|| world.names.name(kind))
+}
+
 fn canonical(world: &World<'_>, mut report: LossReport) -> LossReport {
+    // A name the catalogue does not know and that carries a number of
+    // its own reads as an identifier. It is shown as an unknown item.
+    report.mask(|name| numbered(name) && kind_of(world, name).is_none());
     if let Some((_, name)) = kind_of(world, &report.hull) {
         report.hull = name;
     }
@@ -363,18 +541,61 @@ fn parsed<T: serde::de::DeserializeOwned + Default>(json: &str) -> T {
 }
 
 fn bound(stored: store::Stored) -> Option<Bound> {
-    let loss = serde_json::from_str(&stored.loss_json).ok()?;
+    let loss: LossReport = serde_json::from_str(&stored.loss_json).ok()?;
+    // A stored loss is checked again on the way out, like one on the
+    // way in.
+    if !loss.storable() {
+        tracing::warn!("[AAR] stored loss refused on load");
+        return None;
+    }
     Some(Bound {
         report_id: stored.report_id,
+        fight: stored.encounter_key,
         loss,
         plan: parsed(&stored.plan_json),
         recovered: parsed(&stored.recovered_json),
         draft: parsed(&stored.draft_json),
+        hold: stored.held,
     })
 }
 
-/// The trade hub prices come from: the staging station when it is one,
-/// else the hub the pilot picked, else the first.
+/// Every linked pilot other than the one who lost the ship. None of
+/// them may be named in what is stored or shared for this loss.
+fn private_names(state: &AppState, victim: &str) -> Vec<String> {
+    state
+        .characters
+        .iter()
+        .map(|pilot| pilot.name.clone())
+        .filter(|name| !name.trim().eq_ignore_ascii_case(victim.trim()))
+        .collect()
+}
+
+/// The hangar reading in use for a pilot.
+pub fn reading(state: &AppState, pilot: i64) -> Option<Seen> {
+    let stock = state.pantry.as_ready()?;
+    Some(Seen {
+        revision: stock.revisions.get(&pilot).copied(),
+        observed: *stock.observed.get(&pilot)?,
+    })
+}
+
+/// What a sheet is worked out from: the plan, the recoveries and the
+/// hangar reading. A sheet whose basis is not the record's own is from
+/// before an edit and nothing may be copied from it.
+pub fn basis(record: &Bound, seen: Option<Seen>) -> u64 {
+    let mut hasher = std::hash::DefaultHasher::new();
+    record.report_id.hash(&mut hasher);
+    serde_json::to_string(&record.plan)
+        .unwrap_or_default()
+        .hash(&mut hasher);
+    serde_json::to_string(&record.recovered)
+        .unwrap_or_default()
+        .hash(&mut hasher);
+    seen.map(|seen| (seen.revision, seen.observed))
+        .hash(&mut hasher);
+    hasher.finish()
+}
+
 pub fn quote_hub(plan: &Plan) -> Hub {
     super::session::hub(plan.staging)
         .or_else(|| super::session::hub(plan.hub))
@@ -427,93 +648,147 @@ fn stock_gate(
     None
 }
 
-/// The plan that holds this loss's spares, when the ledger still carries
-/// it exactly as it was reserved.
-fn own_hold(state: &AppState, plan: &Plan) -> Option<(i64, i64)> {
-    let held = plan.held.as_ref()?;
+/// The plan that holds this loss's spares, when storage's ownership row
+/// named it and the reservations still carry it.
+fn own_hold(state: &AppState, record: &Bound, pilot: i64) -> Option<(i64, i64)> {
+    let number = record.hold?;
     state
         .station_ledger
         .as_ref()?
         .iter()
-        .any(|entry| entry.plan == *held)
-        .then(|| held.key())
+        .any(|entry| entry.plan.key() == (pilot, number))
+        .then_some((pilot, number))
 }
 
 #[derive(Default)]
 struct Line {
+    /// The item's own name, without the tag a rolled unit gets on
+    /// screen.
     name: String,
     kind: Option<i64>,
     hull: bool,
     copy: bool,
+    rolled: bool,
     destroyed: i64,
     dropped: i64,
     required: i64,
-    rolled: bool,
 }
 
-/// Merge the loss and the reship fit into one line per item. Items the
-/// catalogue knows are keyed by kind, the rest by the name as pasted.
+impl Line {
+    fn label(&self) -> String {
+        if self.rolled {
+            format!("{} (abyssal roll)", self.name)
+        } else {
+            self.name.clone()
+        }
+    }
+}
+
+/// What makes two units the same line. A rolled unit and an ordinary
+/// unit of one kind are different lines: one has a market price and the
+/// other has not.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum LineKey {
+    /// An item the catalogue knows, and whether this unit is rolled.
+    Kind(i64, bool),
+    /// Anything else, by the name as pasted.
+    Name(String),
+}
+
+/// Merge the loss and the reship fit into lines. What was lost always
+/// comes from the kill report, cargo included. What is needed comes from
+/// the reship target, and only there is cargo left out when asked.
 fn lines(
     world: &World<'_>,
     loss: &LossReport,
     plan: &Plan,
     variant: Option<&VariantFit>,
 ) -> Vec<Line> {
-    let mut known: BTreeMap<i64, Line> = BTreeMap::new();
-    let mut unknown: BTreeMap<String, Line> = BTreeMap::new();
-    let mut add = |name: &str, copy: bool, hull: bool, destroyed: i64, dropped: i64| {
-        let line = match kind_of(world, name) {
-            Some((kind, spelled)) => known.entry(kind).or_insert_with(|| Line {
-                name: spelled,
-                kind: Some(kind),
-                ..Default::default()
-            }),
-            None => unknown.entry(name.to_string()).or_insert_with(|| Line {
-                name: name.to_string(),
-                ..Default::default()
-            }),
+    let mut all: BTreeMap<LineKey, Line> = BTreeMap::new();
+    let mut add =
+        |name: &str, copy: bool, hull: bool, destroyed: i64, dropped: i64, reship: bool| {
+            let (key, fresh) = match kind_of(world, name) {
+                Some((kind, spelled)) => (
+                    LineKey::Kind(kind, false),
+                    Line {
+                        name: spelled,
+                        kind: Some(kind),
+                        ..Default::default()
+                    },
+                ),
+                None => (
+                    LineKey::Name(name.to_string()),
+                    Line {
+                        name: name.to_string(),
+                        ..Default::default()
+                    },
+                ),
+            };
+            let line = all.entry(key).or_insert(fresh);
+            line.hull |= hull;
+            line.copy |= copy;
+            line.destroyed = line.destroyed.saturating_add(destroyed);
+            line.dropped = line.dropped.saturating_add(dropped);
+            if reship {
+                line.required = line
+                    .required
+                    .saturating_add(destroyed.saturating_add(dropped));
+            }
         };
-        line.hull |= hull;
-        line.copy |= copy;
-        line.destroyed = line.destroyed.saturating_add(destroyed);
-        line.dropped = line.dropped.saturating_add(dropped);
-    };
-    add(&loss.hull, false, true, 1, 0);
+    add(&loss.hull, false, true, 1, 0, true);
     for item in &loss.lines {
-        if plan.skip_cargo && item.bay == crate::combat_aar::loss_replacement::Bay::Cargo {
-            continue;
-        }
-        add(&item.name, item.copy, false, item.destroyed, item.dropped);
+        let reship = !(plan.skip_cargo && item.bay == Bay::Cargo);
+        add(
+            &item.name,
+            item.copy,
+            false,
+            item.destroyed,
+            item.dropped,
+            reship,
+        );
     }
-    match variant {
-        None => {
-            for line in known.values_mut().chain(unknown.values_mut()) {
-                line.required = line.destroyed.saturating_add(line.dropped);
-            }
+    if let Some(fit) = variant {
+        // The reship fit and its hull are the variant's, whatever was
+        // lost. The loss keeps its own lines and its own value.
+        for line in all.values_mut() {
+            line.hull = false;
+            line.required = 0;
         }
-        Some(fit) => {
-            // The reship hull is the variant's, whatever hull was lost.
-            for line in known.values_mut().chain(unknown.values_mut()) {
-                line.hull = false;
+        for (part, &units) in &fit.parts {
+            if plan.skip_cargo && part.cargo {
+                continue;
             }
-            for (&kind, &units) in &fit.parts {
-                let line = known.entry(kind).or_insert_with(|| Line {
-                    name: world
-                        .types
-                        .lookup_by_id(kind)
-                        .map(|item| item.name.clone())
-                        .unwrap_or_else(|| world.names.name(kind)),
-                    kind: Some(kind),
-                    ..Default::default()
-                });
-                line.required = units;
-                line.hull |= kind == fit.hull;
-                line.rolled = fit.rolled.contains(&kind);
-            }
+            let (key, fresh) = match item_name(world, part.kind) {
+                Some(name) => (
+                    LineKey::Kind(part.kind, part.rolled),
+                    Line {
+                        name,
+                        kind: Some(part.kind),
+                        rolled: part.rolled,
+                        ..Default::default()
+                    },
+                ),
+                // Not known to be an item: no name, no price, no stock.
+                None => (
+                    LineKey::Name(UNKNOWN_ITEM.to_string()),
+                    Line {
+                        name: UNKNOWN_ITEM.to_string(),
+                        ..Default::default()
+                    },
+                ),
+            };
+            let line = all.entry(key).or_insert(fresh);
+            line.required = line.required.saturating_add(units);
+            line.hull |= part.kind == fit.hull && !part.rolled && !part.cargo;
         }
     }
-    let mut all: Vec<Line> = known.into_values().chain(unknown.into_values()).collect();
-    all.sort_by(|a, b| b.hull.cmp(&a.hull).then_with(|| a.name.cmp(&b.name)));
+    let mut all: Vec<Line> = all.into_values().collect();
+    all.sort_by(|a, b| {
+        b.hull
+            .cmp(&a.hull)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.rolled.cmp(&b.rolled))
+    });
     all
 }
 
@@ -535,17 +810,18 @@ fn fill(
     Ok((walked.filled, walked.total_cost))
 }
 
-fn money_text(total: &Money, hub: Hub) -> Option<String> {
+/// A total for the request: an amount and a count of what it leaves
+/// out. It names no item, ship or place.
+fn money_text(total: &Money) -> Option<String> {
     if total.priced <= 0.0 {
         return None;
     }
     Some(if total.complete() {
-        format!("{} at {} sell orders", format_isk(total.priced), hub.system)
+        format_isk(total.priced)
     } else {
         format!(
-            "at least {} at {} sell orders, {} not priced",
+            "at least {}, {} not priced",
             format_isk(total.priced),
-            hub.system,
             plural(total.unpriced_lines, "item")
         )
     })
@@ -582,6 +858,7 @@ fn stations(state: &AppState, names: &NameResolver, pilot: i64) -> Vec<(i64, Str
 }
 
 /// Work out everything the panel shows for a bound loss.
+/// Work out everything the panel shows for a bound loss.
 pub fn sheet(state: &AppState, world: &World<'_>, record: &Bound, now: i64) -> Sheet {
     let desk = &state.loss;
     let pilot = state.active_character_id.unwrap_or_default();
@@ -605,9 +882,9 @@ pub fn sheet(state: &AppState, world: &World<'_>, record: &Bound, now: i64) -> S
     let destination = hub.destination;
     let quotes = desk.quotes.as_deref();
     let stock_note = stock_gate(state, world.names, pilot, plan.staging, now);
-    let own = own_hold(state, plan);
+    let own = own_hold(state, record, pilot);
     let stock = state.pantry.as_ready();
-    let stock_seen = stock.and_then(|stock| stock.observed.get(&pilot).copied());
+    let seen = reading(state, pilot);
     let ledger = state.station_ledger.as_deref().unwrap_or_default();
 
     let mut rows = Vec::new();
@@ -616,6 +893,7 @@ pub fn sheet(state: &AppState, world: &World<'_>, record: &Bound, now: i64) -> S
     let mut buy = Vec::new();
     let (mut net_units, mut left_out) = (0_i64, 0_usize);
     for line in lines(world, &record.loss, plan, variant) {
+        let label = line.label();
         let block = match line.kind {
             None => Some(Unpriced::Unrecognised),
             Some(_) if line.rolled => Some(Unpriced::Abyssal),
@@ -636,12 +914,8 @@ pub fn sheet(state: &AppState, world: &World<'_>, record: &Bound, now: i64) -> S
             ),
             _ => None,
         };
-        let recovery = record
-            .recovered
-            .get(&line.name)
-            .copied()
-            .unwrap_or_default();
-        let netting = net(line.required, line.dropped, recovery, stock_seen, spares);
+        let recovery = record.recovered.get(&label).copied().unwrap_or_default();
+        let netting = net(line.required, line.dropped, recovery, seen, spares);
         let quote = |units: i64| match (block, line.kind) {
             (Some(why), _) => Price::None(why),
             (None, None) => Price::None(Unpriced::Unrecognised),
@@ -658,7 +932,7 @@ pub fn sheet(state: &AppState, world: &World<'_>, record: &Bound, now: i64) -> S
                 Price::Full(_) => continue,
             };
             if short > 0 {
-                let entry = unpriced.entry(line.name.clone()).or_insert((0, why));
+                let entry = unpriced.entry(label.clone()).or_insert((0, why));
                 entry.0 = entry.0.max(short);
             }
         }
@@ -674,7 +948,7 @@ pub fn sheet(state: &AppState, world: &World<'_>, record: &Bound, now: i64) -> S
             }
         }
         rows.push(Row {
-            name: line.name,
+            name: label,
             kind: line.kind,
             hull: line.hull,
             destroyed: line.destroyed,
@@ -687,7 +961,12 @@ pub fn sheet(state: &AppState, world: &World<'_>, record: &Bound, now: i64) -> S
             buy_price,
         });
     }
-    let multibuy = build_multibuy_block(&buy);
+    // A buy list is for one station. Without one there is none.
+    let multibuy = if plan.staging > 0 {
+        build_multibuy_block(&buy)
+    } else {
+        String::new()
+    };
     let multibuy_lines = multibuy.lines().count();
     left_out += buy.len().saturating_sub(multibuy_lines);
 
@@ -711,20 +990,16 @@ pub fn sheet(state: &AppState, world: &World<'_>, record: &Bound, now: i64) -> S
         }
     };
 
-    let held = match (&plan.held, own) {
-        (Some(held), Some(_)) => {
-            let wanted: BTreeMap<i64, i64> = rows
-                .iter()
-                .filter(|row| row.block.is_none() && row.required > 0)
-                .filter_map(|row| Some((row.kind?, row.required)))
-                .collect();
-            if held.destination == plan.staging && held.per_copy == wanted {
+    let held = match own.and_then(|key| ledger.iter().find(|entry| entry.plan.key() == key)) {
+        Some(entry) => {
+            let wanted = hold_recipe(&rows);
+            if entry.plan.destination == plan.staging && entry.plan.per_copy == wanted {
                 Held::Current
             } else {
                 Held::Outdated
             }
         }
-        _ => Held::No,
+        None => Held::No,
     };
 
     let fit: Vec<FitLine> = record
@@ -737,21 +1012,12 @@ pub fn sheet(state: &AppState, world: &World<'_>, record: &Bound, now: i64) -> S
         .into_iter()
         .map(|(name, (units, why))| (name, units, why))
         .collect();
-    let unpriced_names: Vec<String> = unpriced
-        .iter()
-        .map(|(name, units, _)| format!("{name} x{units}"))
-        .collect();
-    let private_names: Vec<String> = state
-        .characters
-        .iter()
-        .map(|pilot| pilot.name.clone())
-        .filter(|name| !name.trim().eq_ignore_ascii_case(record.loss.victim.trim()))
-        .collect();
-    let loss_text = money_text(&loss_value, hub);
+    let private = private_names(state, &record.loss.victim);
+    let loss_text = money_text(&loss_value);
     let outlay_text = if net_units == 0 {
         Some("nothing left to buy".to_string())
     } else {
-        money_text(&outlay, hub)
+        money_text(&outlay)
     };
     let time = record.loss.time_text();
     let request = request(
@@ -764,13 +1030,22 @@ pub fn sheet(state: &AppState, world: &World<'_>, record: &Bound, now: i64) -> S
             fit: &fit,
             loss_value: loss_text.as_deref(),
             outlay: outlay_text.as_deref(),
-            unpriced: &unpriced_names,
-            private_names: &private_names,
+            private_names: &private,
         },
     );
+    let refused = [
+        (Field::Insurance, &record.draft.insurance),
+        (Field::Note, &record.draft.note),
+    ]
+    .into_iter()
+    .filter_map(|(field, typed)| Some((field, vet(typed, &private).err()?)))
+    .collect();
     let mut hasher = std::hash::DefaultHasher::new();
     request.text.hash(&mut hasher);
     Sheet {
+        report_id: record.report_id,
+        basis: basis(record, seen),
+        seen,
         rows,
         stock_note,
         target_note,
@@ -791,8 +1066,24 @@ pub fn sheet(state: &AppState, world: &World<'_>, record: &Bound, now: i64) -> S
         held,
         request_key: hasher.finish(),
         request,
+        refused,
         stations: stations(state, world.names, pilot),
     }
+}
+
+/// What a hold reserves: every ordinary part the reship needs.
+fn hold_recipe(rows: &[Row]) -> BTreeMap<i64, i64> {
+    let mut recipe = BTreeMap::new();
+    for row in rows
+        .iter()
+        .filter(|row| row.block.is_none() && row.required > 0)
+    {
+        if let Some(kind) = row.kind {
+            let units: &mut i64 = recipe.entry(kind).or_default();
+            *units = units.saturating_add(row.required);
+        }
+    }
+    recipe
 }
 
 /// The item kinds a price refresh asks for: what must be bought first,
@@ -888,12 +1179,29 @@ fn load_variant(db: &rusqlite::Connection, pilot: i64, id: i64) -> Option<Varian
     if fit.ship_type_id <= 0 {
         return None;
     }
-    let mut parts = BTreeMap::from([(fit.ship_type_id, 1_i64)]);
+    let mut parts = BTreeMap::from([(
+        Part {
+            kind: fit.ship_type_id,
+            rolled: false,
+            cargo: false,
+        },
+        1_i64,
+    )]);
     for item in &fit.items {
         if item.type_id <= 0 || item.quantity <= 0 {
             continue;
         }
-        let count = parts.entry(item.type_id).or_default();
+        // A roll belongs to one slot. Another slot with the same module
+        // is an ordinary one.
+        let part = Part {
+            kind: item.type_id,
+            rolled: variant
+                .slots
+                .get(&item.flag)
+                .is_some_and(|slot| slot.roll.is_some()),
+            cargo: item.flag == "Cargo",
+        };
+        let count = parts.entry(part).or_default();
         *count = count.saturating_add(item.quantity);
     }
     Some(VariantFit {
@@ -901,18 +1209,49 @@ fn load_variant(db: &rusqlite::Connection, pilot: i64, id: i64) -> Option<Varian
         name: variant.name.clone(),
         hull: fit.ship_type_id,
         parts,
-        rolled: variant
-            .slots
-            .values()
-            .filter(|slot| slot.roll.is_some())
-            .map(|slot| slot.type_id)
-            .collect(),
         charges_uncounted: variant.slots.values().any(|slot| slot.charge.is_some()),
     })
 }
 
+const STORAGE: &str = "Could not save. Try again.";
+const CHANGED: &str = "Stock or reservations changed. Review the plan again.";
+
+/// The loss's plan and recoveries as they may be stored.
+fn plan_payload(state: &AppState, record: &Bound) -> Option<(String, String)> {
+    let private = private_names(state, &record.loss.victim);
+    // Recoveries are kept by item name. A key that could not be shown
+    // is not stored either.
+    let recovered: Recovered = record
+        .recovered
+        .iter()
+        .filter(|(name, _)| {
+            name.chars().count() <= MAX_NAME_CHARS + 20 && vet(name, &private).is_ok()
+        })
+        .map(|(name, recovery)| (name.clone(), *recovery))
+        .collect();
+    Some((
+        serde_json::to_string(&record.plan).ok()?,
+        serde_json::to_string(&recovered).ok()?,
+    ))
+}
+
+/// Ask storage again which plan, if any, holds the loss on the desk.
+fn verify_hold(state: &mut AppState, db: &rusqlite::Connection, pilot: i64) {
+    if state.demo {
+        if let Some(ledger) = state.station_ledger.as_deref() {
+            let _ = store::demo_sync(db, ledger);
+        }
+    }
+    if let Some(record) = state.loss.bound.as_mut() {
+        record.hold = store::held(db, pilot, record.report_id).ok().flatten();
+    }
+    state.loss.ledger_seen = state.station_ledger.clone();
+}
+
 /// Reserve the free spares for this reship, replacing the hold this loss
-/// already has. Returns the message to show.
+/// already has. The reservation, the row that says this loss owns it and
+/// the loss's plan are written together or not at all. Returns the
+/// message to show.
 fn hold(
     state: &mut AppState,
     world: &World<'_>,
@@ -921,6 +1260,7 @@ fn hold(
     pilot: i64,
     now: i64,
 ) -> &'static str {
+    verify_hold(state, db, pilot);
     let Some(record) = state.loss.bound.as_ref() else {
         return "Bind a kill report first.";
     };
@@ -935,25 +1275,12 @@ fn hold(
     else {
         return "The hull is not recognised, so its spares cannot be held.";
     };
-    let per_copy: BTreeMap<i64, i64> = sheet
-        .rows
-        .iter()
-        .filter(|row| row.block.is_none() && row.required > 0)
-        .filter_map(|row| Some((row.kind?, row.required)))
-        .collect();
-    let own = own_hold(state, &record.plan);
-    let Some(ledger) = state.station_ledger.as_ref() else {
+    let (Some(ledger), Some(stock)) = (state.station_ledger.as_ref(), state.pantry.as_ready())
+    else {
         return "Reservations are not loaded.";
     };
-    let number = match own {
-        Some((_, number)) => number,
-        None => ledger
-            .iter()
-            .filter(|entry| entry.plan.pilot == pilot)
-            .map(|entry| entry.plan.number)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1),
+    let Ok(number) = store::hold_number(db, pilot, record.report_id) else {
+        return STORAGE;
     };
     let draft = StationDraft {
         plan: StationPlan {
@@ -962,138 +1289,179 @@ fn hold(
             destination: record.plan.staging,
             copies: 1,
             hull,
-            per_copy,
+            per_copy: hold_recipe(&sheet.rows),
             protected: BTreeMap::new(),
         },
         owners: BTreeSet::from([pilot]),
         ..Default::default()
     };
-    let Some(stock) = state.pantry.as_ready() else {
-        return "Stockpile is not loaded.";
-    };
-    let changed = "Stock or reservations changed. Review the plan again.";
     let Some(report) = draft
         .evaluate(stock, ledger, world.names, now)
         .filter(|report| report.reservable(false))
     else {
-        return changed;
+        return CHANGED;
     };
     if report.reservation.claims.is_empty() {
         return "There are no free spares here to hold.";
     }
-    // The plan is written to the loss before the reservation is made. A
-    // plan saved with no reservation behind it is ignored, while a
-    // reservation the loss does not know would be taken for another
-    // plan's and a second one could be made beside it.
-    let before = record.plan.held.clone();
-    let reservation = report.reservation;
-    let (stock, ledger) = (stock.clone(), ledger.clone());
-    let keep = |state: &mut AppState, held: Option<StationPlan>| {
-        if let Some(record) = state.loss.bound.as_mut() {
-            record.plan.held = held;
-        }
-        state.demo || save_plan(state, db, pilot, now)
+    let Some((plan_json, recovered_json)) = plan_payload(state, record) else {
+        return STORAGE;
     };
-    if !keep(state, Some(draft.plan.clone())) {
-        keep(state, before);
-        return "Could not save. Try again.";
-    }
+    let saved = store::Saved {
+        plan: &plan_json,
+        recovered: &recovered_json,
+        now,
+    };
+    let report_id = record.report_id;
     let updated = if state.demo {
-        let mut ledger = ledger;
-        ledger.retain(|entry| entry.plan.key() != draft.plan.key());
-        ledger.push(reservation);
-        ledger
-    } else {
-        match repositories::reserve_station_plan(db, &draft, &stock, &ledger, world.names, false) {
-            Ok(ledger) => ledger,
-            Err(_) => {
-                tracing::warn!("[PANTRY] loss reship hold refused");
-                keep(state, before);
-                state.station_ledger = repositories::station_reservations(db).ok();
-                return changed;
-            }
+        if store::demo_hold(db, pilot, report_id, &draft.plan, saved).is_err() {
+            return CHANGED;
         }
+        let mut ledger = ledger.clone();
+        ledger.retain(|entry| entry.plan.key() != draft.plan.key());
+        ledger.push(report.reservation);
+        Some(ledger)
+    } else {
+        store::hold(
+            db,
+            pilot,
+            report_id,
+            &draft,
+            stock,
+            ledger,
+            world.names,
+            saved,
+        )
+        .ok()
+    };
+    let Some(updated) = updated else {
+        tracing::warn!("[PANTRY] loss reship hold refused");
+        state.station_ledger = repositories::station_reservations(db).ok();
+        verify_hold(state, db, pilot);
+        return CHANGED;
     };
     state.station_ledger = Some(updated);
+    verify_hold(state, db, pilot);
     tracing::debug!("[PANTRY] loss reship spares held in one plan");
     "Spares held in Stockpile"
 }
 
-fn release(state: &mut AppState, db: &rusqlite::Connection) -> &'static str {
-    let Some(record) = state.loss.bound.as_ref() else {
+/// Release the plan this loss owns. A loss that owns none, by storage's
+/// ownership row, releases nothing.
+fn release(state: &mut AppState, db: &rusqlite::Connection, pilot: i64) -> &'static str {
+    verify_hold(state, db, pilot);
+    let Some(report_id) = state.loss.bound.as_ref().map(|record| record.report_id) else {
         return "Bind a kill report first.";
-    };
-    let Some((pilot, number)) = own_hold(state, &record.plan) else {
-        if let Some(record) = state.loss.bound.as_mut() {
-            record.plan.held = None;
-        }
-        return "Nothing is held for this loss.";
     };
     let Some(ledger) = state.station_ledger.as_ref() else {
         return "Reservations are not loaded.";
     };
     let updated = if state.demo {
-        let mut ledger = ledger.clone();
-        ledger.retain(|entry| entry.plan.key() != (pilot, number));
-        ledger
-    } else {
-        match repositories::release_station_plan(db, pilot, number, ledger) {
-            Ok(ledger) => ledger,
-            Err(_) => {
-                state.station_ledger = repositories::station_reservations(db).ok();
-                return "Stock or reservations changed. Review the plan again.";
+        match store::demo_release(db, pilot, report_id) {
+            Ok(Some(number)) => {
+                let mut ledger = ledger.clone();
+                ledger.retain(|entry| entry.plan.key() != (pilot, number));
+                Ok(Some(ledger))
             }
+            Ok(None) => Ok(None),
+            Err(error) => Err(error),
+        }
+    } else {
+        store::release(db, pilot, report_id, ledger)
+    };
+    let message = match updated {
+        Ok(Some(ledger)) => {
+            state.station_ledger = Some(ledger);
+            tracing::debug!("[PANTRY] loss reship hold released");
+            "Hold released"
+        }
+        Ok(None) => "Nothing is held for this loss.",
+        Err(_) => {
+            if !state.demo {
+                state.station_ledger = repositories::station_reservations(db).ok();
+            }
+            CHANGED
         }
     };
-    state.station_ledger = Some(updated);
-    if let Some(record) = state.loss.bound.as_mut() {
-        record.plan.held = None;
-    }
-    tracing::debug!("[PANTRY] loss reship hold released");
-    "Hold released"
+    verify_hold(state, db, pilot);
+    message
 }
 
 fn save_plan(state: &AppState, db: &rusqlite::Connection, pilot: i64, now: i64) -> bool {
     let Some(record) = &state.loss.bound else {
         return true;
     };
-    let (Ok(plan), Ok(recovered)) = (
-        serde_json::to_string(&record.plan),
-        serde_json::to_string(&record.recovered),
-    ) else {
+    let Some((plan, recovered)) = plan_payload(state, record) else {
         return false;
     };
     store::save_plan(db, pilot, record.report_id, &plan, &recovered, now).is_ok()
 }
 
+/// Store the request draft. A typed line that holds something private
+/// is not written, ticked or not. It stays in the editor only.
 fn save_draft(state: &AppState, db: &rusqlite::Connection, pilot: i64, now: i64) -> bool {
     let Some(record) = &state.loss.bound else {
         return true;
     };
-    let Ok(draft) = serde_json::to_string(&record.draft) else {
+    let kept = record
+        .draft
+        .storable(&private_names(state, &record.loss.victim));
+    let Ok(draft) = serde_json::to_string(&kept) else {
         return false;
     };
     store::save_draft(db, pilot, record.report_id, &draft, now).is_ok()
+}
+
+fn listings(db: &rusqlite::Connection, pilot: i64) -> Vec<Listing> {
+    store::list(db, pilot)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(report_id, loss)| {
+            let loss: LossReport = serde_json::from_str(&loss).ok()?;
+            loss.storable().then(|| Listing {
+                report_id,
+                label: format!("{} · {}", loss.hull, loss.time_text()),
+            })
+        })
+        .collect()
+}
+
+/// Put a stored loss on the desk.
+fn show_stored(
+    state: &mut AppState,
+    db: &rusqlite::Connection,
+    pilot: i64,
+    stored: Option<store::Stored>,
+) -> bool {
+    let Some(record) = stored.and_then(bound) else {
+        return false;
+    };
+    state.loss.close_loss();
+    if let Target::Variant(id) = record.plan.target {
+        state.loss.variant = variant_db(state, db, |library| load_variant(library, pilot, id));
+    }
+    state.loss.bound = Some(record);
+    verify_hold(state, db, pilot);
+    true
 }
 
 fn apply(
     state: &mut AppState,
     world: &World<'_>,
     db: &rusqlite::Connection,
-    fight: &Selected,
+    fight: Option<&Selected>,
     pilot: i64,
     action: Action,
     now: i64,
 ) {
-    const STORAGE: &str = "Could not save. Try again.";
-    match action {
-        Action::Example => {
+    match (action, fight) {
+        (Action::Example, Some(fight)) => {
             if state.demo {
                 state.loss.paste = example(fight);
                 state.loss.checked = None;
             }
         }
-        Action::Check => {
+        (Action::Check, Some(fight)) => {
             state.loss.confirm = false;
             state.loss.checked = None;
             match parse_kill_report(&state.loss.paste) {
@@ -1113,7 +1481,7 @@ fn apply(
                 }
             }
         }
-        Action::Bind => {
+        (Action::Bind, Some(fight)) => {
             let Some(checked) = state.loss.checked.clone() else {
                 return;
             };
@@ -1129,23 +1497,37 @@ fn apply(
                     Some("Confirm that this kill report belongs to this fight first.".to_string());
                 return;
             }
+            // Nothing is written that could not be shown.
+            if !checked.report.storable() {
+                state.loss.notice =
+                    Some("This kill report holds text that cannot be kept.".to_string());
+                return;
+            }
             let Ok(loss) = serde_json::to_string(&checked.report) else {
                 return;
             };
             match store::bind(db, pilot, &fight.key, &fight.evidence, &loss, now) {
                 Ok(stored) => {
-                    state.loss.bound = bound(stored);
-                    state.loss.paste.clear();
-                    state.loss.checked = None;
-                    state.loss.confirm = false;
-                    state.loss.consent = None;
-                    state.loss.notice = Some("Kill report bound to this fight".to_string());
-                    tracing::info!("[AAR] loss bound to the selected fight");
+                    if show_stored(state, db, pilot, Some(stored)) {
+                        state.loss.saved = None;
+                        state.loss.notice = Some("Kill report bound to this fight".to_string());
+                        tracing::info!("[AAR] loss bound to the selected fight");
+                    }
                 }
                 Err(_) => state.loss.notice = Some(STORAGE.to_string()),
             }
         }
-        Action::SavePlan => {
+        (Action::Example | Action::Check | Action::Bind, None) => {}
+        (Action::Open(report_id), _) => {
+            let stored = store::open(db, pilot, report_id).ok().flatten();
+            if show_stored(state, db, pilot, stored) {
+                tracing::debug!("[AAR] stored loss opened from the list");
+            } else {
+                state.loss.saved = None;
+                state.loss.notice = Some("That loss is no longer on record.".to_string());
+            }
+        }
+        (Action::SavePlan, _) => {
             let target = state.loss.bound.as_ref().map(|record| record.plan.target);
             if let Some(Target::Variant(id)) = target {
                 if state.loss.variant.as_ref().is_none_or(|fit| fit.id != id) {
@@ -1166,60 +1548,77 @@ fn apply(
                 state.loss.notice = Some(STORAGE.to_string());
             }
         }
-        Action::SaveDraft => {
+        (Action::SaveDraft, _) => {
             if !save_draft(state, db, pilot, now) {
                 state.loss.notice = Some(STORAGE.to_string());
             }
         }
-        Action::Reprice => {
+        (Action::Reprice, _) => {
             if state.loss.bound.is_some() && !state.loss.loading() {
                 state.loss.requested = true;
                 tracing::debug!("[AAR] loss price refresh requested");
             }
         }
-        Action::Hold => {
+        (Action::Hold, _) => {
             let Some(record) = state.loss.bound.clone() else {
                 return;
             };
             let current = sheet(state, world, &record, now);
             let message = hold(state, world, db, &current, pilot, now);
-            if !save_plan(state, db, pilot, now) {
-                state.loss.notice = Some(STORAGE.to_string());
-                return;
-            }
             state.loss.notice = Some(message.to_string());
         }
-        Action::Release => {
-            let message = release(state, db);
-            if !save_plan(state, db, pilot, now) {
-                state.loss.notice = Some(STORAGE.to_string());
-                return;
-            }
+        (Action::Release, _) => {
+            let message = release(state, db, pilot);
             state.loss.notice = Some(message.to_string());
         }
-        Action::Forget => {
+        (Action::Forget, _) => {
+            verify_hold(state, db, pilot);
             let Some(record) = state.loss.bound.as_ref() else {
                 return;
             };
-            if own_hold(state, &record.plan).is_some() {
+            if record.hold.is_some() {
                 state.loss.notice = Some("Release the held spares first.".to_string());
                 return;
             }
             match store::forget(db, pilot, record.report_id) {
                 Ok(()) => {
-                    state.loss.drop_fight();
-                    state.loss.notice = Some("Loss removed from this fight".to_string());
+                    state.loss.close_loss();
+                    state.loss.saved = None;
+                    // The fight may still be selected. Its loss is gone,
+                    // so there is nothing to look for.
+                    state.loss.looked = true;
+                    state.loss.notice = Some("Loss removed".to_string());
                 }
                 Err(_) => state.loss.notice = Some(STORAGE.to_string()),
             }
         }
-        Action::Variants => {
-            let listed = variant_db(state, db, |library| {
-                repositories::variants::list(library, pilot).ok()
-            });
-            state.loss.variants = Some(listed.unwrap_or_default());
+    }
+}
+
+/// Read the variant library again: the list, and the variant this loss
+/// reships into. A variant that was deleted falls back to the exact
+/// lost fit, and says so.
+fn reload_variants(state: &mut AppState, db: &rusqlite::Connection, pilot: i64, now: i64) {
+    let listed = variant_db(state, db, |library| {
+        repositories::variants::list(library, pilot).ok()
+    });
+    state.loss.variants = Some(listed.unwrap_or_default());
+    state.loss.variants_stale = false;
+    let target = state.loss.bound.as_ref().map(|record| record.plan.target);
+    if let Some(Target::Variant(id)) = target {
+        state.loss.variant = variant_db(state, db, |library| load_variant(library, pilot, id));
+        if state.loss.variant.is_none() {
+            if let Some(record) = state.loss.bound.as_mut() {
+                record.plan.target = Target::Lost;
+            }
+            state.loss.notice =
+                Some("That variant is no longer saved. The exact lost fit is used.".to_string());
+            if !save_plan(state, db, pilot, now) {
+                state.loss.notice = Some(STORAGE.to_string());
+            }
         }
     }
+    tracing::debug!("[AAR] variant library read for the loss desk");
 }
 
 /// Saved variants live in the main store, or in the variant library's own
@@ -1236,22 +1635,91 @@ fn variant_db<T>(
     }
 }
 
+/// Note that the variant library is about to change. Called before the
+/// library's own upkeep carries out a save or a delete, so the desk
+/// reads it again afterwards.
+pub fn watch_library(state: &mut AppState) {
+    use super::variants::Action as Library;
+    if matches!(
+        state.variants.action,
+        Some(Library::Save | Library::Delete(_))
+    ) {
+        state.loss.variants_stale = true;
+    }
+}
+
+/// The variant list has to be read: never read for this loss, or the
+/// library changed since. Waits for the library's own upkeep to finish.
+fn variants_due(state: &AppState) -> bool {
+    let desk = &state.loss;
+    desk.bound.is_some()
+        && (desk.variants.is_none() || desk.variants_stale)
+        && state.variants.action.is_none()
+}
+
+fn ledger_moved(state: &AppState) -> bool {
+    state.loss.ledger_seen != state.station_ledger
+}
+
+/// Nothing for the desk to do this frame.
+pub fn idle(state: &AppState) -> bool {
+    !state.loss.open
+        && state.loss.actions.is_empty()
+        && !(state.demo && state.loss.demo_db.is_some() && ledger_moved(state))
+}
+
+/// Whether this frame has to read or write storage. A frame that only
+/// redraws never opens the store.
+pub fn wants_store(state: &AppState) -> bool {
+    let desk = &state.loss;
+    if !desk.actions.is_empty() {
+        return true;
+    }
+    if state.demo && desk.demo_db.is_some() && ledger_moved(state) {
+        return true;
+    }
+    desk.open
+        && ((desk.bound.is_none() && desk.fight != fight_key(state))
+            || (desk.bound.is_none() && !desk.looked && desk.fight.is_some())
+            || desk.saved.is_none()
+            || variants_due(state)
+            || (desk.bound.is_some() && ledger_moved(state)))
+}
+
 /// Run the desk for one frame: follow the selected fight, carry out what
 /// the pilot asked, and work out the sheet.
 ///
 /// `live` is the local database. In demo it is ignored, whatever was
 /// passed, and a store that exists only in memory is used instead.
 pub fn drain(state: &mut AppState, world: &World<'_>, live: Option<&rusqlite::Connection>) {
-    if !state.loss.open && state.loss.actions.is_empty() {
+    if idle(state) {
         return;
     }
     let now = state.now_utc().timestamp();
-    let (Some(pilot), Some(fight)) = (state.active_character_id, selected(state, now)) else {
+    let Some(pilot) = state.active_character_id else {
         state.loss.actions.clear();
-        state.loss.drop_fight();
-        state.loss.fight = None;
+        state.loss.close_loss();
         return;
     };
+    if state.demo && !state.loss.baseline_seeded && !state.combat_aar.encounters.is_empty() {
+        // The demo bundle ships one fight and the fit flown in it.
+        state.loss.baseline_seeded = true;
+        if state.combat_aar.encounters.len() == 1 && state.combat_aar.baseline_fit.is_some() {
+            state.loss.baseline_fight = fight_key(state);
+        }
+    }
+    let fight = selected(state, now);
+    let key = fight.as_ref().map(|fight| fight.key.clone());
+    if state.loss.fight != key {
+        // Another fight is selected, or the fight list moved under the
+        // selection. A check made against the old fight says nothing
+        // about this one, and neither does a confirmation.
+        state.loss.checked = None;
+        state.loss.confirm = false;
+        state.loss.fight = key;
+        state.loss.looked = false;
+        tracing::debug!("[AAR] loss desk sees another selected fight");
+    }
     if wants_store(state) {
         let memory = if state.demo {
             let opened = state.loss.demo_db.take().or_else(|| {
@@ -1269,12 +1737,15 @@ pub fn drain(state: &mut AppState, world: &World<'_>, live: Option<&rusqlite::Co
             None
         };
         match if state.demo { memory.as_ref() } else { live } {
-            Some(db) => follow(state, world, db, &fight, pilot, now),
+            Some(db) => follow(state, world, db, fight.as_ref(), pilot, now),
             None => state.loss.notice = Some("Storage busy. Try again.".to_string()),
         }
         if state.demo {
             state.loss.demo_db = memory;
         }
+    }
+    if !state.loss.open {
+        return;
     }
     let record = state.loss.bound.clone();
     state.loss.sheet = record
@@ -1291,56 +1762,58 @@ pub fn drain(state: &mut AppState, world: &World<'_>, live: Option<&rusqlite::Co
     }
 }
 
-/// Whether this frame has to read or write the loss record: the pilot
-/// asked for something, or the selected fight is not the one on the desk.
-/// A frame that only redraws never opens the store.
-pub fn wants_store(state: &AppState) -> bool {
-    if !state.loss.actions.is_empty() {
-        return true;
-    }
-    let report = &state.combat_aar;
-    let key = report
-        .encounters
-        .get(report.selected_encounter)
-        .map(|encounter| encounter.stable_key());
-    state.loss.open && key.is_some() && state.loss.fight != key
-}
-
 fn follow(
     state: &mut AppState,
     world: &World<'_>,
     db: &rusqlite::Connection,
-    fight: &Selected,
+    fight: Option<&Selected>,
     pilot: i64,
     now: i64,
 ) {
-    if state.loss.fight.as_deref() != Some(fight.key.as_str()) {
-        // Moving to another fight drops what was typed for the last
-        // one. Text typed before any fight was on the desk is kept.
-        let typed = std::mem::take(&mut state.loss.paste);
-        let first = state.loss.fight.is_none();
-        state.loss.drop_fight();
-        if first {
-            state.loss.paste = typed;
+    if ledger_moved(state) {
+        // A plan may have been released or reused elsewhere.
+        verify_hold(state, db, pilot);
+    }
+    if state.loss.open && state.loss.bound.is_none() && !state.loss.looked {
+        if let Some(fight) = fight {
+            let stored = store::load(db, pilot, &fight.key).ok().flatten();
+            let found = show_stored(state, db, pilot, stored);
+            tracing::debug!("[AAR] loss desk looked up the selected fight bound={found}");
         }
-        state.loss.bound = store::load(db, pilot, &fight.key)
-            .ok()
-            .flatten()
-            .and_then(bound);
-        state.loss.fight = Some(fight.key.clone());
-        if let Some(Target::Variant(id)) = state.loss.bound.as_ref().map(|r| r.plan.target) {
-            state.loss.variant = variant_db(state, db, |library| load_variant(library, pilot, id));
-        }
-        tracing::debug!(
-            "[AAR] loss desk follows the selected fight bound={}",
-            state.loss.bound.is_some()
-        );
+        state.loss.looked = true;
     }
     let actions = std::mem::take(&mut state.loss.actions);
     if !actions.is_empty() {
         state.loss.notice = None;
     }
-    for action in actions {
-        apply(state, world, db, fight, pilot, action, now);
+    for queued in actions {
+        // Judged one at a time: an earlier request in the same batch may
+        // have changed what the desk holds.
+        let current = match &queued.subject {
+            Subject::Desk => true,
+            Subject::Fight(key) => state.loss.fight.as_ref() == Some(key),
+            Subject::Loss(report) => state
+                .loss
+                .bound
+                .as_ref()
+                .is_some_and(|record| record.report_id == *report),
+        };
+        if queued.pilot != pilot || !current {
+            tracing::debug!("[AAR] loss request dropped: the desk moved on");
+            state.loss.notice =
+                Some("The fight or loss on screen changed. Nothing was done.".to_string());
+            continue;
+        }
+        apply(state, world, db, fight, pilot, queued.action, now);
+    }
+    if state.loss.open {
+        // After the requests, so a frame that binds or forgets a loss
+        // leaves nothing to read on the next one.
+        if state.loss.saved.is_none() {
+            state.loss.saved = Some(listings(db, pilot));
+        }
+        if variants_due(state) {
+            reload_variants(state, db, pilot, now);
+        }
     }
 }

@@ -31,6 +31,54 @@
 
 ## 2026-12-15
 
+### egui keeps a text box's undo history under the box's identity (#697 review repair)
+
+**Evidence.** The loss panel's three text boxes used egui's default identities, which come from their position in the layout. The review of PR #741 found that after switching pilots the new pilot's box had the same identity, and pressing undo brought the earlier pilot's text back. `loss_replacement_undo_and_copy_bring_back_nothing_once_the_desk_moves_on` in `tests/ui_kittest/loss_replacement.rs` types into the boxes, moves the desk four ways (another pilot, a forgotten loss, a removed pilot, leaving the demo) and then presses undo, redo, select all and copy.
+
+**Mechanism.** `TextEdit` stores a `TextEditState` in the egui context under the widget's identity. The state holds an undo stack of whole earlier strings. Resetting the app's own string does not touch it, and a box drawn later under the same identity loads it.
+
+**Generalizable rule.** Give a text box that can hold private text an identity that includes who and what it belongs to plus a value that is never reused, and remove the stored `TextEditState` when that changes. For text that must never be kept, clear the undo history every frame, as `src/ui/chain.rs` does.
+
+### A number that gets reused cannot say who owns a row (#697 review repair)
+
+**Evidence.** The first build remembered a loss's spares hold by keeping a copy of the Stockpile plan in the loss's JSON and treating a reservation equal to that copy as its own. The review found that two losses of the same fit produce equal plans, and that after Stockpile releases plan 1 the next hold gets number 1 again, so loss A could release loss B's hold. `loss_replacement_a_loss_never_releases_a_hold_it_does_not_own` in `src/app/shell/loss_replacement.rs` reproduces that sequence. Ownership is now the row `aar_loss_holds(report_id, character_id, plan_number)` with a cascading foreign key to `station_plans`.
+
+**Mechanism.** `reserve_station_plan_in` in `src/storage/repositories.rs` deletes and re-inserts the plan row, and a new hold takes the number after the pilot's highest plan, which is 1 again once every plan is released. Neither the number nor the plan's contents is unique over time. A row with a foreign key to the plan is deleted with it, so a reused number starts with no owner. Because the reserve step deletes the plan row first, the ownership row has to be inserted again in the same transaction.
+
+**Generalizable rule.** Record ownership as a row whose lifetime the database ties to the thing owned, and write both in one transaction. Do not infer ownership from equal contents or a reusable number.
+
+### A list rebuilt from a session buffer cannot be the key to stored work (#697 review repair)
+
+**Evidence.** The desk found a stored loss through the fight selected in the combat report. Fights are rebuilt from `state.recent_log_events`, capped at 100 events, and a fight's key is `started|events|incoming|outgoing|duration`. The review found a stored loss unreachable after a restart, and a queued Forget landing on another loss when the list shifted between drawing and upkeep. `loss_replacement_stored_loss_is_reopened_without_its_fight` and `loss_replacement_requests_for_another_loss_or_fight_do_nothing` cover both.
+
+**Mechanism.** The key changes whenever an event of that fight leaves the buffer or a new one arrives, and the buffer is empty after a restart. An index into that list, read at upkeep time, is a different fight from the one that was on screen.
+
+**Generalizable rule.** Hold stored work by its stored identifier and list it from storage. Queue each request with the identifier that was on screen and drop it when the holder has moved on.
+
+### Real item names look like file names, paths and identifiers (#697 review repair)
+
+**Evidence.** Stricter text rules for the review repair refused 30 names in the bundled item catalogue on their first run, among them "Boots.ini", "R.Db - Viziam", "Women's 'Excursion' Pants (black/blue/gold)", "[CNS] Kiirasha Final Broadcast Fragment" and "Address #298 Audio Fragment". A rule against names with a standalone number refused "1000 Aurum Token". The rules were narrowed until one name is left, "Address #298 Audio Fragment", which is shown as "Unknown Item". `loss_replacement_checks_leave_every_catalogue_item_name_alone` in `src/combat_aar/loss_replacement.rs` asserts exactly that list.
+
+**Mechanism.** The parser has no catalogue, so it can only judge shape, and item names take almost every shape. Whether "Item 2889" is a name is a question about the catalogue, not about the text.
+
+**Generalizable rule.** Keep shape rules narrow enough that the full catalogue passes, assert the exact list of exceptions, and move any rule that needs to know real names to the layer that has the catalogue. This extends the entry "A scrubbing rule has to be run against the whole item catalogue" below.
+
+### A label put in front of text hides what the text starts with (#697 review repair)
+
+**Evidence.** The first build wrote `Note: ` in front of the pilot's note and then scrubbed the line. A chat line starts with a bracketed time, and the rule for that looked at the start of a line, so `Note: [ 2026.11.28 10:00:05 ] …` passed. Collapsing whitespace after matching names let "marcus  hale" pass the same way. `loss_replacement_typed_text_is_refused_before_it_is_labelled` lists 38 such inputs.
+
+**Mechanism.** A check that depends on position or spacing gives a different answer after the text is wrapped or tidied.
+
+**Generalizable rule.** Normalise first, check the raw field second, add labels last, and check the assembled result once more.
+
+### A time in seconds does not identify a reading (#697 review repair)
+
+**Evidence.** A recovered unit "kept elsewhere" was tied to the hangar reading's `observed_at`. Two readings in one second have the same time, so a unit moved into the hangar and read again was subtracted twice. `pantry_observations.revision` is numbered anew for every reading (`src/storage/schema.sql`). `loss_replacement_same_second_hangar_revision_voids_units_kept_elsewhere` covers the case: 4 needed, 2 spares, 1 stale confirmation, 2 to buy.
+
+**Mechanism.** The clock has one-second resolution and a refresh can complete faster than that.
+
+**Generalizable rule.** Tie a confirmation to the revision of what was confirmed. Use the time only for display and age checks.
+
 ### `saturating_sub` on a signed integer does not stop at zero (#697)
 
 **Evidence.** `net_to_buy` in `src/combat_aar/loss_replacement.rs` was first written as `required.saturating_sub(spares)`. With 4 units needed and 50 spares it returned -46, and the buy list would have carried a negative quantity. `loss_replacement_recoveries_are_capped_by_what_dropped` caught it. The function now clamps with `.max(0)`.

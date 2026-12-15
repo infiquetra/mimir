@@ -54,13 +54,28 @@ pub fn show(
     gpu_formats: Option<GpuFormats>,
 ) {
     rebuild_encounters(state);
+    forget_loss_text(ui.ctx(), state);
 
     if state.combat_aar.encounters.is_empty() {
+        // Losses on record are reached from storage, with or without
+        // their fight in this session's log.
+        if state.loss.open {
+            show_loss_replacement(ui, state);
+            return;
+        }
         ui.heading("Combat AAR");
         widgets::empty_panel(
             ui,
             "No combat encounters yet. Damage lines from the EVE gamelog appear here as fights are logged.",
         );
+        if ui
+            .button("Saved losses")
+            .on_hover_text("Losses you bound a kill report to earlier")
+            .clicked()
+        {
+            state.loss.open_for_selected();
+            tracing::debug!("[AAR] loss replacement opened with no fight in the log");
+        }
         return;
     }
 
@@ -1294,7 +1309,7 @@ fn show_fit_tab(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResolver
         .on_hover_text("Buy list and reimbursement request for the selected fight")
         .clicked()
     {
-        state.loss.open = true;
+        state.loss.open_for_selected();
         tracing::debug!("[AAR] loss replacement opened from the fit tab");
     }
     widgets::card(ui, |ui| {
@@ -1326,6 +1341,13 @@ fn show_fit_tab(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResolver
                 ui.label(&fitting.name);
                 if ui.button("Use as baseline").clicked() {
                     state.combat_aar.baseline_fit = Some(saved_fit_inventory(fitting, resolver));
+                    // The loss desk trusts this fit as the ship flown
+                    // only in the fight it was picked under.
+                    state.loss.baseline_fight = state
+                        .combat_aar
+                        .encounters
+                        .get(state.combat_aar.selected_encounter)
+                        .map(|encounter| encounter.stable_key());
                     tracing::debug!("[AAR] baseline fit selected from saved fits");
                 }
                 if ui.button("Use as candidate").clicked() {
@@ -1553,20 +1575,110 @@ fn show_coaching_tab(ui: &mut egui::Ui, state: &mut AppState) {
 // Loss replacement (#697)
 // ---------------------------------------------------------------------------
 
-/// The loss replacement panel for the selected fight. Everything it
-/// shows was worked out by `app::loss_replacement::drain` this frame;
-/// clicks only queue actions for the next one.
+/// Which of the panel's text boxes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LossText {
+    Paste,
+    Insurance,
+    Note,
+}
+
+/// The identity of one of the panel's text boxes. It names the mode, the
+/// pilot, the fight or stored loss and the desk's scope, which is never
+/// used twice. egui keeps a box's undo history under its identity, so a
+/// box drawn for another pilot, mode or loss starts with none.
+pub fn loss_text_id(state: &AppState, which: LossText) -> egui::Id {
+    let desk = &state.loss;
+    egui::Id::unique((
+        "loss_replacement_text",
+        which,
+        desk.scope,
+        state.demo,
+        state.active_character_id,
+        desk.bound.as_ref().map(|record| record.report_id),
+        (which == LossText::Paste).then(|| desk.fight.clone()),
+    ))
+}
+
+/// The text boxes drawn so far and the desk scope they were drawn under.
+#[derive(Clone, Default)]
+struct LossTextSeen {
+    scope: u64,
+    ids: Vec<egui::Id>,
+}
+
+fn loss_text_seen() -> egui::Id {
+    egui::Id::unique("loss_replacement_text_seen")
+}
+
+/// Drop what egui remembers of the panel's text boxes once the desk has
+/// moved to another pilot, mode or loss: the cursor and the whole undo
+/// history, which holds earlier text in full.
+fn forget_loss_text(ctx: &egui::Context, state: &AppState) {
+    let scope = state.loss.scope;
+    ctx.data_mut(|data| {
+        let seen = data.get_temp_mut_or_default::<LossTextSeen>(loss_text_seen());
+        if seen.scope == scope {
+            return;
+        }
+        let stale = std::mem::take(&mut seen.ids);
+        seen.scope = scope;
+        for id in &stale {
+            data.remove::<egui::text_edit::TextEditState>(*id);
+        }
+        if !stale.is_empty() {
+            tracing::debug!(
+                "[UI] loss replacement text history dropped boxes={}",
+                stale.len()
+            );
+        }
+    });
+}
+
+/// Draw one of the panel's text boxes under its scoped identity.
+fn loss_text_edit(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    which: LossText,
+    edit: egui::TextEdit<'_>,
+) -> egui::Response {
+    let id = loss_text_id(state, which);
+    ui.ctx().data_mut(|data| {
+        let seen = data.get_temp_mut_or_default::<LossTextSeen>(loss_text_seen());
+        if !seen.ids.contains(&id) {
+            seen.ids.push(id);
+        }
+    });
+    let mut output = edit.id(id).show(ui);
+    if which == LossText::Paste {
+        // The pasted kill report is never kept, so its box keeps no
+        // history either.
+        output.state.clear_undoer();
+        output.state.store(ui.ctx(), output.response.id);
+    }
+    output.response.response
+}
+
+/// The loss replacement panel. Everything it shows was worked out by
+/// `app::loss_replacement::drain` this frame; clicks only queue requests
+/// for the next one, each tied to the fight or loss that is on screen.
 fn show_loss_replacement(ui: &mut egui::Ui, state: &mut AppState) {
+    use crate::app::loss_replacement::Action;
     let selected = state.combat_aar.selected_encounter;
-    let fight = state
-        .combat_aar
-        .encounters
-        .get(selected)
-        .map(|encounter| encounter_label(encounter, selected))
-        .unwrap_or_default();
+    let subject = match &state.loss.bound {
+        // A stored loss names itself. Its fight may be long gone.
+        Some(record) => format!("{} · {}", record.loss.hull, record.loss.time_text()),
+        None => state
+            .combat_aar
+            .encounters
+            .get(selected)
+            .map(|encounter| encounter_label(encounter, selected))
+            .unwrap_or_else(|| "No fight in the log".to_string()),
+    };
+    let mut open = None;
     ui.horizontal_wrapped(|ui| {
         ui.heading("Loss replacement");
-        ui.label(RichText::new(fight).color(TOKENS.text_muted));
+        ui.label(RichText::new(subject).color(TOKENS.text_muted));
         if state.loss.bound.is_some() {
             widgets::badge(ui, "Bound", TOKENS.positive_bg, TOKENS.positive);
         } else {
@@ -1580,14 +1692,53 @@ fn show_loss_replacement(ui: &mut egui::Ui, state: &mut AppState) {
             state.loss.open = false;
             tracing::debug!("[AAR] loss replacement closed");
         }
+        let saved = state.loss.saved.as_deref().unwrap_or_default();
+        if !saved.is_empty() {
+            let on_desk = state.loss.bound.as_ref().map(|record| record.report_id);
+            let title = ui.label("Saved losses");
+            egui::ComboBox::from_id_salt("loss_saved")
+                .selected_text(format!("{} on record", saved.len()))
+                .width(260.0)
+                .show_ui(ui, |ui| {
+                    for listing in saved {
+                        if ui
+                            .selectable_label(on_desk == Some(listing.report_id), &listing.label)
+                            .clicked()
+                            && on_desk != Some(listing.report_id)
+                        {
+                            open = Some(listing.report_id);
+                        }
+                    }
+                })
+                .response
+                .labelled_by(title.id);
+        }
     });
+    if let Some(report_id) = open {
+        state.ask_loss(Action::Open(report_id));
+    }
     if let Some(notice) = &state.loss.notice {
         ui.colored_label(TOKENS.text_muted, notice);
     }
     ui.separator();
-    match (state.loss.bound.is_some(), state.loss.sheet.clone()) {
-        (true, Some(sheet)) => loss_sheet(ui, state, &sheet),
-        _ => loss_import(ui, state),
+    let on_desk = state.loss.bound.as_ref().map(|record| record.report_id);
+    match (on_desk, state.loss.sheet.clone()) {
+        // A sheet worked out for another loss is never drawn under this
+        // one. The next frame brings its own.
+        (Some(report_id), Some(sheet)) if sheet.report_id == report_id => {
+            loss_sheet(ui, state, &sheet);
+        }
+        (Some(_), _) => {
+            ui.colored_label(TOKENS.text_muted, "Working out this loss…");
+            ui.ctx().request_repaint();
+        }
+        (None, _) if state.loss.fight.is_some() => loss_import(ui, state),
+        (None, _) => {
+            ui.colored_label(
+                TOKENS.text_muted,
+                "No fight is in this session's log. Pick a saved loss above, or come back after a fight to bind a new kill report.",
+            );
+        }
     }
 }
 
@@ -1616,12 +1767,16 @@ fn loss_import(ui: &mut egui::Ui, state: &mut AppState) {
         );
         // A long paste scrolls inside its box, so the checks below it
         // stay on screen.
+        let mut paste = std::mem::take(&mut state.loss.paste);
         let edit = egui::ScrollArea::vertical()
             .id_salt("loss_paste_scroll")
             .max_height(132.0)
             .show(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::multiline(&mut state.loss.paste)
+                loss_text_edit(
+                    ui,
+                    state,
+                    LossText::Paste,
+                    egui::TextEdit::multiline(&mut paste)
                         .desired_rows(6)
                         .desired_width(f32::INFINITY)
                         .hint_text("Paste the kill report text"),
@@ -1629,6 +1784,7 @@ fn loss_import(ui: &mut egui::Ui, state: &mut AppState) {
                 .labelled_by(title.id)
             })
             .inner;
+        state.loss.paste = paste;
         if edit.changed() {
             // An edited paste is a different report: it is checked again.
             state.loss.checked = None;
@@ -1640,10 +1796,10 @@ fn loss_import(ui: &mut egui::Ui, state: &mut AppState) {
                 .add_enabled(ready, egui::Button::new("Check kill report"))
                 .clicked()
             {
-                state.loss.actions.push(Action::Check);
+                state.ask_loss(Action::Check);
             }
             if state.demo && ui.button("Use the example").clicked() {
-                state.loss.actions.push(Action::Example);
+                state.ask_loss(Action::Example);
             }
         });
     });
@@ -1697,7 +1853,7 @@ fn loss_import(ui: &mut egui::Ui, state: &mut AppState) {
             )
             .clicked()
         {
-            state.loss.actions.push(Action::Bind);
+            state.ask_loss(Action::Bind);
         }
     });
 }
@@ -1743,23 +1899,31 @@ fn loss_sheet(
     state: &mut AppState,
     sheet: &crate::app::loss_replacement::Sheet,
 ) {
-    use crate::app::loss_replacement::{Action, Held, Target};
+    use crate::app::loss_replacement::{basis, reading, Action, Held, Target};
     use crate::combat_aar::loss_replacement::{Field, MAX_NOTE_CHARS};
     let loading = state.loss.loading();
     let pilot = state.active_character_id.unwrap_or_default();
-    let stock_seen = state
-        .pantry
-        .as_ready()
-        .and_then(|stock| stock.observed.get(&pilot).copied());
+    // The hangar reading in use now: its revision and its time.
+    let stock_seen = reading(state, pilot);
     let variants = state.loss.variants.clone();
-    if variants.is_none() && !state.loss.actions.contains(&Action::Variants) {
-        // A local read of the saved variant list. No network.
-        state.loss.actions.push(Action::Variants);
-    }
     let demo = state.demo;
+    let insurance_id = loss_text_id(state, LossText::Insurance);
+    let note_id = loss_text_id(state, LossText::Note);
+    for id in [insurance_id, note_id] {
+        ui.ctx().data_mut(|data| {
+            let seen = data.get_temp_mut_or_default::<LossTextSeen>(loss_text_seen());
+            if !seen.ids.contains(&id) {
+                seen.ids.push(id);
+            }
+        });
+    }
     let Some(record) = state.loss.bound.as_mut() else {
         return;
     };
+    // Whether the sheet was worked out from the plan as it stands. A
+    // sheet from before an edit has nothing that may be copied.
+    let current = sheet.basis == basis(record, stock_seen);
+    let mut asks = Vec::new();
     let mut plan_changed = false;
     let mut draft_changed = false;
 
@@ -1872,7 +2036,7 @@ fn loss_sheet(
                 })
                 .clicked()
             {
-                state.loss.actions.push(Action::Reprice);
+                asks.push(Action::Reprice);
             }
             ui.colored_label(TOKENS.text_muted, &sheet.quote_note);
         });
@@ -2006,12 +2170,19 @@ fn loss_sheet(
     widgets::card(ui, |ui| {
         widgets::section_title(ui, "Buy list");
         ui.horizontal_wrapped(|ui| {
+            // A buy list is for one station and for the plan as it
+            // stands: no station, or an edit this frame, and there is
+            // nothing to copy yet.
+            let ready =
+                !sheet.multibuy.is_empty() && record.plan.staging > 0 && current && !plan_changed;
             if ui
-                .add_enabled(
-                    !sheet.multibuy.is_empty(),
-                    egui::Button::new("Copy Multibuy"),
-                )
+                .add_enabled(ready, egui::Button::new("Copy Multibuy"))
                 .on_hover_text("Item names and quantities for the in-game Multibuy window")
+                .on_disabled_hover_text(if record.plan.staging > 0 {
+                    "Nothing to copy yet"
+                } else {
+                    "Choose where you will reship first"
+                })
                 .clicked()
             {
                 ui.ctx().copy_text(sheet.multibuy.clone());
@@ -2046,7 +2217,7 @@ fn loss_sheet(
                     )
                     .clicked()
                 {
-                    state.loss.actions.push(Action::Hold);
+                    asks.push(Action::Hold);
                 }
             }
             held => {
@@ -2060,11 +2231,11 @@ fn loss_sheet(
                         TOKENS.warning,
                     );
                     if ui.button("Hold again").clicked() {
-                        state.loss.actions.push(Action::Hold);
+                        asks.push(Action::Hold);
                     }
                 }
                 if ui.button("Release hold").clicked() {
-                    state.loss.actions.push(Action::Release);
+                    asks.push(Action::Release);
                 }
             }
         });
@@ -2094,6 +2265,7 @@ fn loss_sheet(
             draft_changed |= ui
                 .add(
                     egui::TextEdit::singleline(&mut record.draft.insurance)
+                        .id(insurance_id)
                         .char_limit(120)
                         .desired_width(360.0)
                         .hint_text("What you expect back from insurance"),
@@ -2105,6 +2277,7 @@ fn loss_sheet(
         draft_changed |= ui
             .add(
                 egui::TextEdit::multiline(&mut record.draft.note)
+                    .id(note_id)
                     .char_limit(MAX_NOTE_CHARS)
                     .desired_rows(2)
                     .desired_width(f32::INFINITY)
@@ -2112,6 +2285,19 @@ fn loss_sheet(
             )
             .labelled_by(title.id)
             .changed();
+        // A line that holds something private is in neither the request
+        // nor storage. Say so next to the box, whether it is ticked or
+        // not, and never repeat the text.
+        for (field, why) in &sheet.refused {
+            ui.colored_label(
+                TOKENS.warning,
+                format!(
+                    "{} is not saved or shared: it holds {}.",
+                    field.label(),
+                    why.label()
+                ),
+            );
+        }
 
         let text = &sheet.request.text;
         egui::Frame::new()
@@ -2162,7 +2348,7 @@ fn loss_sheet(
             }
             // An edit made this frame has not reached the preview yet,
             // so nothing is copied until the next frame shows it.
-            let ready = read && !draft_changed && !plan_changed;
+            let ready = read && current && !draft_changed && !plan_changed;
             if ui
                 .add_enabled(ready, egui::Button::new("Copy request"))
                 .clicked()
@@ -2175,19 +2361,22 @@ fn loss_sheet(
 
     if ui
         .button("Remove this loss")
-        .on_hover_text("Forgets the kill report bound to this fight. The combat report stays.")
+        .on_hover_text("Forgets this kill report and its plan. The combat report stays.")
         .clicked()
     {
-        state.loss.actions.push(Action::Forget);
+        asks.push(Action::Forget);
     }
 
     if plan_changed {
         state.loss.consent = None;
-        state.loss.actions.push(Action::SavePlan);
+        asks.push(Action::SavePlan);
     }
     if draft_changed {
         state.loss.consent = None;
-        state.loss.actions.push(Action::SaveDraft);
+        asks.push(Action::SaveDraft);
+    }
+    for action in asks {
+        state.ask_loss(action);
     }
 }
 

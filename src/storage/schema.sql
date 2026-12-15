@@ -521,3 +521,16 @@ CREATE TABLE IF NOT EXISTS aar_loss_replacements (
 );
 CREATE INDEX IF NOT EXISTS idx_aar_loss_replacements_character
     ON aar_loss_replacements (character_id);
+
+-- Which Stockpile plan holds the spares of which loss (#697). One loss
+-- has at most one plan and a plan belongs to at most one loss. The row is
+-- written in the same transaction as the plan, and it goes when the plan
+-- is released from anywhere, so a plan number that is used again is never
+-- taken for the old hold.
+CREATE TABLE IF NOT EXISTS aar_loss_holds (
+    report_id INTEGER PRIMARY KEY REFERENCES aar_loss_replacements(report_id) ON DELETE CASCADE,
+    character_id INTEGER NOT NULL,
+    plan_number INTEGER NOT NULL,
+    UNIQUE (character_id, plan_number),
+    FOREIGN KEY (character_id, plan_number) REFERENCES station_plans(character_id, plan_number) ON DELETE CASCADE
+);
