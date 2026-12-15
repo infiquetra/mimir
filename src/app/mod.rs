@@ -15,3 +15,4 @@ pub mod tray;
 pub mod triage;
 pub mod variants;
 pub mod viewports;
+pub mod wealth;

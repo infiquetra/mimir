@@ -711,6 +711,40 @@ impl PantryCache {
     }
 }
 
+/// Pantry holdings collapsed for wealth reconciliation (#690): units per
+/// `(owner, type, root place)`. Split stacks and repacked containers merge
+/// into one line, so neither can move net worth. Blueprints have no fair
+/// market mark; they are counted per owner as excluded instead of valued.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WealthHoldings {
+    pub units: BTreeMap<(i64, i64, i64), i64>,
+    pub excluded: BTreeMap<i64, i64>,
+}
+
+pub fn wealth_holdings(items: &[PantryItem]) -> WealthHoldings {
+    let by_item: HashMap<i64, &PantryItem> = items.iter().map(|i| (i.item_id, i)).collect();
+    let mut out = WealthHoldings::default();
+    for item in items {
+        if item.is_blueprint || item.is_blueprint_copy || item.type_id <= 0 || item.quantity <= 0 {
+            let excluded = out.excluded.entry(item.character_id).or_default();
+            *excluded = excluded.saturating_add(item.quantity.max(1));
+            continue;
+        }
+        let place = root_location_id(item, &by_item);
+        let units = out
+            .units
+            .entry((item.character_id, item.type_id, place))
+            .or_default();
+        *units = units.saturating_add(item.quantity);
+    }
+    tracing::debug!(
+        "[PANTRY] collapsed wealth holdings lines={} excluded_owners={}",
+        out.units.len(),
+        out.excluded.len()
+    );
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -736,6 +770,32 @@ mod tests {
             is_blueprint_copy: false,
             is_blueprint: false,
         }
+    }
+
+    #[test]
+    fn wealth_reconciliation_split_stacks_and_containers_collapse_to_one_line() {
+        let mut copy = item(1, 900, 681, 60003760, "Hangar", "station", -2);
+        copy.is_blueprint_copy = true;
+        copy.is_blueprint = true;
+        let items = vec![
+            item(1, 100, 34, 60003760, "Hangar", "station", 60),
+            item(1, 101, 34, 60003760, "Hangar", "station", 40),
+            // A container at the same station holding more of the same type.
+            item(1, 300, 3465, 60003760, "Hangar", "station", 1),
+            item(1, 301, 34, 300, "Unlocked", "item", 5),
+            // Same type held by another pilot stays a separate line.
+            item(2, 400, 34, 60003760, "Hangar", "station", 7),
+            // A parent the index never saw: the place stays unidentified.
+            item(2, 401, 35, 1_234_567_890_123, "Hangar", "item", 3),
+            copy,
+        ];
+        let holdings = wealth_holdings(&items);
+        assert_eq!(holdings.units[&(1, 34, 60003760)], 105);
+        assert_eq!(holdings.units[&(1, 3465, 60003760)], 1);
+        assert_eq!(holdings.units[&(2, 34, 60003760)], 7);
+        assert_eq!(holdings.units[&(2, 35, 1_234_567_890_123)], 3);
+        assert_eq!(holdings.units.len(), 4);
+        assert_eq!(holdings.excluded, BTreeMap::from([(1, 1)]));
     }
 
     #[test]

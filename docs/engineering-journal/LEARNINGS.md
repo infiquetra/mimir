@@ -31,6 +31,30 @@
 
 ## 2026-12-14
 
+### A cascade purge needs a trigger to remove the parent it empties (#690)
+
+**Evidence.** `wealth_reconciliation_character_delete_cascades_private_history` in `src/storage/wealth.rs` deletes a pilot straight from `characters`, without the explicit list in `delete_character`. The snapshot that held only that pilot disappears, and no line row for the pilot remains.
+
+**Mechanism.** `wealth_owners` cascades from both `characters` and `wealth_snapshots`, and `wealth_lines` cascades from `wealth_owners`. Foreign keys can only delete children, so a snapshot whose last pilot was removed would survive as an empty header with a timestamp. SQLite fires `AFTER DELETE` triggers for rows removed by a foreign-key cascade, so the `wealth_owner_removed` trigger deletes a header once its last owner row is gone.
+
+**Generalizable rule.** When private child rows cascade from a person, check what each parent row still says once its children are gone, and remove it in the same statement.
+
+### Held and listed units only add up when the two views agree in time (#690)
+
+**Evidence.** `wealth_reconciliation_incompatible_held_and_listed_times_are_never_summed` in `src/app/wealth.rs` lists 10 Tritanium after the asset view that still shows them in the hangar. The snapshot counts 10 units, not 20, and the order list lands in coverage as "Overlaps holdings".
+
+**Mechanism.** ESI reports an item either in the hangar or in a sell order, but the two routes are fetched at different times. Units listed after the asset read are still held in the cached assets, and units returned to the hangar after the order read are still listed in the cached orders. Summing them is safe only when the order list is current, is no older than the asset view, and every listing of a held type was issued before the asset view. A saved coverage status is trusted only through `source_current`, so an expired or pending asset read is out of date instead of included.
+
+**Generalizable rule.** Before adding two observations of the same inventory, compare their times, and set aside the one you cannot place rather than counting it twice.
+
+### A purge that can fail must stay pending on every reload (#690)
+
+**Evidence.** `wealth_reconciliation_failed_purge_stays_hidden_across_reloads` in `src/app/shell/wealth.rs` blocks the delete with a temporary trigger, removes the pilot, then reloads history twice. The pilot never reappears, and the retried purge commits once the trigger is dropped.
+
+**Mechanism.** Removing a pilot cleared it from memory, but any later read of storage (a reload, or the list that follows every write) brought the uncommitted rows back. The pilot now stays in a pending set until a committed write leaves no row behind, every load filters that set, and the purge is retried on a paced schedule. Dropping the pending market request at the same time means no late answer can capture into the changed history.
+
+**Generalizable rule.** When a privacy delete can fail, keep a pending purge list that every read path honors until the delete has committed and been verified.
+
 ### The bundled demo queues end before the demo clock (#696)
 
 **Context.** The doctrine self-check reuses the fit training estimate from #683 for its skill gap. In demo mode every pilot whose fit needs untrained skills showed an unknown skill result instead of a gap.

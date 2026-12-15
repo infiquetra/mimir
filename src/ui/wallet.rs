@@ -6,8 +6,11 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Utc};
 
 use super::theme;
+use super::tokens::TOKENS;
 use super::widgets;
+use crate::app::basket::HUBS;
 use crate::app::state::{AppState, LoadState, View, WalletPeriod};
+use crate::app::wealth::{self, Action, Basis, Part, Reconciliation, Snapshot};
 use crate::esi::models::WalletJournalItem;
 use crate::names::resolver::NameResolver;
 
@@ -111,6 +114,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResolver) {
         widgets::no_character_panel(ui);
         return;
     }
+    ledger(ui, state, resolver);
+    show_wealth(ui, state, resolver);
+}
+
+fn ledger(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResolver) {
     // Clone the snapshot so filter/search edits below can borrow `state`.
     let snapshot = state.wallet.clone();
     match snapshot {
@@ -447,6 +455,490 @@ fn show_loyalty_card(
             ));
         }
     });
+}
+
+fn isk(cents: i64) -> f64 {
+    cents as f64 / 100.0
+}
+
+fn moment(at: i64) -> String {
+    DateTime::<Utc>::from_timestamp(at, 0).map_or_else(
+        || "Unknown time".to_owned(),
+        |t| t.format("%Y-%m-%d %H:%M UTC").to_string(),
+    )
+}
+
+fn pilot_name(state: &AppState, id: i64) -> String {
+    state
+        .characters
+        .iter()
+        .find(|c| c.character_id == id)
+        .map_or_else(|| "Unknown pilot".to_owned(), |c| c.name.clone())
+}
+
+fn hub_name(system: &str) -> &'static str {
+    HUBS.iter()
+        .find(|h| h.system == system)
+        .map_or("Unknown hub", |h| h.name)
+}
+
+fn snapshot_label(history: &[Snapshot], id: i64) -> String {
+    history
+        .iter()
+        .position(|s| s.id == id)
+        .map_or_else(String::new, |at| {
+            format!("{} · snapshot {}", moment(history[at].taken_at), at + 1)
+        })
+}
+
+fn basis_label(basis: Option<Basis>) -> &'static str {
+    basis.map_or("Not in this view", Basis::label)
+}
+
+fn muted(ui: &mut egui::Ui, text: &str) {
+    ui.label(
+        egui::RichText::new(text)
+            .font(TOKENS.typography.small_font())
+            .color(TOKENS.text_muted),
+    );
+}
+
+/// Net-worth trace across two dated local snapshots (#690). Renders only
+/// history already in state; buttons queue an explicit action for the shell.
+pub fn show_wealth(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResolver) {
+    let trace = state
+        .wealth
+        .pair()
+        .map(|(a, b)| (a.id, b.id, wealth::reconcile(a, b)));
+    let details_id = ui.make_persistent_id("wealth_trace_details");
+    let mut expanded = ui.data(|d| d.get_temp::<bool>(details_id).unwrap_or(false));
+    widgets::card(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            widgets::section_title(ui, "Net worth trace");
+            match &trace {
+                Some((_, _, r)) => {
+                    let (bg, ink) = if r.degraded() {
+                        (TOKENS.warning_bg, TOKENS.warning)
+                    } else {
+                        (TOKENS.positive_bg, TOKENS.positive)
+                    };
+                    widgets::badge(
+                        ui,
+                        &format!("Net worth {}", widgets::format_isk_signed(isk(r.total()))),
+                        bg,
+                        ink,
+                    );
+                }
+                None => muted(ui, "Capture two snapshots to trace a change"),
+            }
+            if ui.toggle_value(&mut expanded, "Trace details").changed() {
+                ui.data_mut(|d| d.insert_temp(details_id, expanded));
+            }
+        });
+        if state.wealth.purge_pending() {
+            ui.colored_label(
+                TOKENS.warning,
+                "Removing a pilot's stored wealth history · retrying",
+            );
+        }
+        if !expanded {
+            return;
+        }
+        controls(ui, state);
+        if let Some(notice) = state.wealth.notice {
+            muted(ui, notice);
+        }
+        if let Some((before, after, r)) = &trace {
+            pickers(ui, state, *before, *after);
+            breakdown(ui, state, resolver, r, *after);
+        }
+        pilots(ui, state);
+    });
+}
+
+fn controls(ui: &mut egui::Ui, state: &mut AppState) {
+    let w = &mut state.wealth;
+    ui.horizontal_wrapped(|ui| {
+        let busy = w.quoting();
+        let reason = if state.offline {
+            Some("Reconnect to capture a current view")
+        } else if busy {
+            Some("Checking market marks")
+        } else {
+            None
+        };
+        let capture = ui
+            .add_enabled(reason.is_none(), egui::Button::new("Capture snapshot"))
+            .on_disabled_hover_text(reason.unwrap_or_default());
+        if capture.clicked() {
+            tracing::debug!("[UI] wealth snapshot requested");
+            w.action = Some(Action::Capture);
+        }
+        if busy {
+            muted(ui, "Checking market marks…");
+        }
+        let mut hub = w.hub;
+        muted(ui, "Value at");
+        let picker = egui::ComboBox::from_id_salt("wealth_hub")
+            .selected_text(hub.system)
+            .show_ui(ui, |ui| {
+                for h in HUBS {
+                    ui.selectable_value(&mut hub, h, h.system);
+                }
+            });
+        picker.response.widget_info(|| {
+            let mut info = egui::WidgetInfo::labeled(egui::Role::ComboBox, !busy, "Value at hub");
+            info.current_text_value = Some(hub.system.to_owned());
+            info
+        });
+        if hub != w.hub && !busy {
+            w.hub = hub;
+        }
+        let mut keep = w.retained;
+        let picker = egui::ComboBox::from_id_salt("wealth_retention")
+            .selected_text(format!("Keep {keep}"))
+            .show_ui(ui, |ui| {
+                for choice in wealth::RETENTION_CHOICES {
+                    ui.selectable_value(&mut keep, choice, format!("Keep {choice}"));
+                }
+            });
+        picker.response.widget_info(|| {
+            let mut info = egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Snapshots kept");
+            info.current_text_value = Some(format!("Keep {keep}"));
+            info
+        });
+        if keep != w.retained {
+            w.action = Some(Action::Retain(keep));
+        }
+    });
+}
+
+/// Only valid pairs are offered: the end is never the oldest view, and the
+/// start is always earlier than the end.
+fn pickers(ui: &mut egui::Ui, state: &mut AppState, before: i64, after: i64) {
+    let w = &mut state.wealth;
+    let (mut from, mut to) = (before, after);
+    ui.horizontal_wrapped(|ui| {
+        for (salt, name, value) in [
+            ("wealth_from", "Compare from", &mut from),
+            ("wealth_to", "Compare to", &mut to),
+        ] {
+            let choices = if salt == "wealth_from" {
+                w.start_choices(after)
+            } else {
+                w.end_choices()
+            };
+            let current = snapshot_label(&w.history, *value);
+            let picker = egui::ComboBox::from_id_salt(salt)
+                .selected_text(current.clone())
+                .show_ui(ui, |ui| {
+                    for s in choices.iter().rev() {
+                        ui.selectable_value(value, s.id, snapshot_label(&w.history, s.id));
+                    }
+                });
+            picker.response.widget_info(|| {
+                let mut info = egui::WidgetInfo::labeled(egui::Role::ComboBox, true, name);
+                info.current_text_value = Some(current.clone());
+                info
+            });
+        }
+    });
+    if (from, to) != (before, after) {
+        w.before = Some(from);
+        w.after = Some(to);
+    }
+}
+
+fn breakdown(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    resolver: &NameResolver,
+    r: &Reconciliation,
+    after: i64,
+) {
+    ui.horizontal_wrapped(|ui| {
+        widgets::metric_tile(
+            ui,
+            "Before",
+            &widgets::format_isk(isk(r.before_total)),
+            TOKENS.text_primary,
+        );
+        widgets::metric_tile(
+            ui,
+            "After",
+            &widgets::format_isk(isk(r.after_total)),
+            TOKENS.text_primary,
+        );
+        widgets::metric_tile(
+            ui,
+            "Change",
+            &widgets::format_isk_signed(isk(r.total())),
+            TOKENS.brass_sight,
+        );
+    });
+    let (bg, ink, status) = if r.degraded() {
+        (
+            TOKENS.warning_bg,
+            TOKENS.warning,
+            format!("Coverage changed · {} sources", r.changes.len()),
+        )
+    } else {
+        (
+            TOKENS.positive_bg,
+            TOKENS.positive,
+            "Complete comparison".to_owned(),
+        )
+    };
+    widgets::badge(ui, &status, bg, ink);
+    waterfall(ui, r);
+    let priced = r.moved_units.saturating_sub(r.moved_unquoted);
+    if priced > 0 {
+        muted(
+            ui,
+            &format!(
+                "Moved between your pilots · {} units · {} at mark · net-neutral",
+                widgets::format_count(priced),
+                widgets::format_isk(isk(r.moved_value))
+            ),
+        );
+    }
+    if r.moved_unquoted > 0 {
+        // No mark in either view: never shown as a value of zero.
+        muted(
+            ui,
+            &format!(
+                "Moved between your pilots · {} units · Not quoted · net-neutral",
+                widgets::format_count(r.moved_unquoted)
+            ),
+        );
+    }
+    for change in &r.changes {
+        let line = format!(
+            "{} · {} · {} before · {} now",
+            pilot_name(state, change.owner),
+            change.bucket.label(),
+            basis_label(change.before),
+            basis_label(change.after)
+        );
+        ui.colored_label(TOKENS.warning, line);
+    }
+    let untracked: Vec<String> = r
+        .untracked
+        .iter()
+        .map(|(id, bucket)| {
+            format!(
+                "{} {}",
+                pilot_name(state, *id),
+                bucket.label().to_lowercase()
+            )
+        })
+        .collect();
+    if !untracked.is_empty() {
+        muted(
+            ui,
+            &format!("Not observed in either view · {}", untracked.join(", ")),
+        );
+    }
+    if r.unquoted_types > 0 {
+        ui.colored_label(
+            TOKENS.warning,
+            format!(
+                "Not quoted · {} types · {} units · left out, never valued at zero",
+                r.unquoted_types,
+                widgets::format_count(r.unquoted_units)
+            ),
+        );
+    }
+    if r.excluded_units > 0 {
+        muted(
+            ui,
+            &format!(
+                "Blueprints left out · {}",
+                widgets::format_count(r.excluded_units)
+            ),
+        );
+    }
+    if let Some(s) = state.wealth.history.iter().find(|s| s.id == after) {
+        let priced = s.priced_at.map_or_else(|| "no marks".to_owned(), moment);
+        muted(
+            ui,
+            &format!("Marks · lowest sell at {} · {}", hub_name(&s.hub), priced),
+        );
+    }
+    movers(ui, resolver, r);
+}
+
+fn part_color(part: Part, amount: i64) -> egui::Color32 {
+    match part {
+        Part::Coverage | Part::Unquoted if amount != 0 => TOKENS.warning,
+        Part::Transfers => TOKENS.cyan_telemetry,
+        _ if amount > 0 => TOKENS.positive,
+        _ if amount < 0 => TOKENS.negative,
+        _ => TOKENS.text_disabled,
+    }
+}
+
+/// One signed bar per component around a shared zero line, with the total
+/// last. Values are always written beside the bars.
+fn waterfall(ui: &mut egui::Ui, r: &Reconciliation) {
+    let scale = Part::ALL
+        .iter()
+        .map(|p| r.part(*p))
+        .chain([r.total()])
+        .map(i64::saturating_abs)
+        .max()
+        .unwrap_or(0)
+        .max(1) as f32;
+    let rows = Part::ALL
+        .iter()
+        .map(|p| (p.label(), r.part(*p), part_color(*p, r.part(*p))))
+        .chain([("Total change", r.total(), TOKENS.brass_sight)]);
+    // A grid cell reports little free width, so size bars from the panel.
+    let width = (ui.available_width() - 300.0).clamp(96.0, 320.0);
+    egui::Grid::new("wealth_waterfall")
+        .num_columns(3)
+        .spacing([TOKENS.spacing_item_x, 4.0])
+        .show(ui, |ui| {
+            for (label, amount, color) in rows {
+                ui.label(
+                    egui::RichText::new(label)
+                        .font(TOKENS.typography.body_font())
+                        .color(TOKENS.text_primary),
+                );
+                let (rect, _) = ui.allocate_exact_size(
+                    egui::vec2(width, TOKENS.typography.body),
+                    egui::Sense::hover(),
+                );
+                let painter = ui.painter_at(rect);
+                let mid = rect.center().x;
+                painter.line_segment(
+                    [egui::pos2(mid, rect.top()), egui::pos2(mid, rect.bottom())],
+                    egui::Stroke::new(1.0, TOKENS.stroke_strong),
+                );
+                let reach = (amount.saturating_abs() as f32 / scale) * (rect.width() * 0.5 - 2.0);
+                if amount != 0 {
+                    let x = if amount > 0 { mid + reach } else { mid - reach };
+                    let bar = egui::Rect::from_x_y_ranges(
+                        mid.min(x)..=mid.max(x),
+                        rect.top() + 3.0..=rect.bottom() - 3.0,
+                    );
+                    painter.rect_filled(bar, 2.0, color);
+                }
+                ui.label(
+                    widgets::numeric_text(widgets::format_isk_signed(isk(amount))).color(
+                        if amount == 0 {
+                            TOKENS.text_muted
+                        } else {
+                            color
+                        },
+                    ),
+                );
+                ui.end_row();
+            }
+        });
+}
+
+fn movers(ui: &mut egui::Ui, resolver: &NameResolver, r: &Reconciliation) {
+    if r.types.is_empty() {
+        return;
+    }
+    ui.add_space(4.0);
+    egui::Grid::new("wealth_movers")
+        .striped(true)
+        .num_columns(5)
+        .spacing([TOKENS.spacing_item_x * 2.0, 4.0])
+        .show(ui, |ui| {
+            for header in ["Item", "Units", "Quantity", "Price", "Coverage and quotes"] {
+                ui.label(
+                    egui::RichText::new(header)
+                        .font(TOKENS.typography.small_font())
+                        .color(TOKENS.text_muted),
+                );
+            }
+            ui.end_row();
+            for t in r.types.iter().take(8) {
+                ui.label(resolver.name(t.type_id));
+                ui.label(widgets::numeric_text(format!(
+                    "{} → {}",
+                    widgets::format_count(t.before_units),
+                    widgets::format_count(t.after_units)
+                )));
+                if t.before_price.is_none() && t.after_price.is_none() {
+                    // A type never quoted has no value here, not zero.
+                    for _ in 0..3 {
+                        ui.label(
+                            egui::RichText::new("Not quoted")
+                                .font(TOKENS.typography.small_font())
+                                .color(TOKENS.warning),
+                        );
+                    }
+                    ui.end_row();
+                    continue;
+                }
+                let other = t.coverage.saturating_add(t.unquoted);
+                for (amount, neutral) in [(t.quantity, false), (t.price, false), (other, true)] {
+                    // Coverage and quote changes are never gains or losses.
+                    let ink = match amount {
+                        0 => TOKENS.text_muted,
+                        _ if neutral => TOKENS.warning,
+                        _ => widgets::isk_color(isk(amount)),
+                    };
+                    ui.label(
+                        widgets::numeric_text(widgets::format_isk_signed(isk(amount))).color(ink),
+                    );
+                }
+                ui.end_row();
+            }
+        });
+}
+
+/// Choose which linked pilots new snapshots include, and let the pilot purge
+/// one pilot's contributions or the whole history. Purges need two clicks.
+fn pilots(ui: &mut egui::Ui, state: &mut AppState) {
+    ui.add_space(4.0);
+    let w = &mut state.wealth;
+    for pilot in &state.characters {
+        let id = pilot.character_id;
+        ui.horizontal_wrapped(|ui| {
+            let mut include = !w.excluded.contains(&id);
+            if ui
+                .checkbox(&mut include, format!("Include {}", pilot.name))
+                .changed()
+            {
+                w.set_included(id, include);
+            }
+            let stored = w
+                .history
+                .iter()
+                .any(|s| s.owners.iter().any(|o| o.character_id == id));
+            if !stored {
+                return;
+            }
+            if w.confirm == Some(Action::Forget(id)) {
+                if ui
+                    .button(format!("Confirm forget for {}", pilot.name))
+                    .clicked()
+                {
+                    w.action = Some(Action::Forget(id));
+                }
+            } else if ui
+                .button(format!("Forget wealth history for {}", pilot.name))
+                .clicked()
+            {
+                w.confirm = Some(Action::Forget(id));
+            }
+        });
+    }
+    if w.history.is_empty() {
+        return;
+    }
+    if w.confirm == Some(Action::Clear) {
+        if ui.button("Confirm clear wealth history").clicked() {
+            w.action = Some(Action::Clear);
+        }
+    } else if ui.button("Clear wealth history").clicked() {
+        w.confirm = Some(Action::Clear);
+    }
 }
 
 #[cfg(test)]

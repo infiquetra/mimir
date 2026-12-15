@@ -1356,6 +1356,7 @@ pub struct AppState {
     // realistic in-memory value. Nothing is stored.
     pub industry_sci_percent: String,
     pub basket: super::basket::BasketState,
+    pub wealth: super::wealth::WealthState,
     pub market_book_quantity: String,
     // View-local planetary UI state. The selected planet lives
     // outside `LoadState<PlanetaryData>` so a failed detail fetch
@@ -1817,6 +1818,7 @@ impl AppState {
             self.session = Default::default();
             self.basket.reset_pilot();
             self.coverage.cancel();
+            self.wealth.cancel_quotes();
             self.clear_private_drafts();
             self.audio.clear_pilot();
             self.hud.clear_pilot_payload(self.hud_log_event_count());
@@ -2076,6 +2078,7 @@ impl AppState {
             self.basket.reset_pilot();
         }
         self.coverage.forget(character_id);
+        self.wealth.remove(character_id);
         self.clear_private_drafts();
         if let Some(ledger) = &mut self.station_ledger {
             ledger.retain(|r| r.plan.pilot != character_id);
@@ -2504,6 +2507,7 @@ impl AppState {
         self.deadlines = Default::default();
         self.basket = Default::default();
         self.coverage = Default::default();
+        self.wealth.reset();
         self.clear_private_drafts();
         self.demo_variants = Default::default();
         tracing::debug!("[DEMO] reset_for_mode_switch");
