@@ -4,6 +4,7 @@
 pub mod activity_returns;
 pub mod coverage;
 pub mod db;
+pub mod loss_replacement;
 pub mod portable_archive;
 pub mod repositories;
 pub mod session;

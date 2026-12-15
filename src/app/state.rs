@@ -1494,6 +1494,7 @@ pub struct AppState {
     pub fit_training: Option<super::fit_training::FitTraining>,
     pub doctrine: super::doctrine_check::DoctrineCheck,
     pub hauling: super::hauling::HaulState,
+    pub loss: super::loss_replacement::LossDesk,
     pub duel: Option<super::duel::Duel>,
     pub duel_replay: Option<super::duel::Duel>,
     pub variants: super::variants::Workspace,
@@ -1830,6 +1831,7 @@ impl AppState {
             self.wealth.cancel_quotes();
             self.clear_private_drafts();
             self.hauling = Default::default();
+            self.loss.forget_pilot();
             self.audio.clear_pilot();
             self.hud.clear_pilot_payload(self.hud_log_event_count());
             self.multibox.clear_alerts();
@@ -2105,6 +2107,7 @@ impl AppState {
         self.fit_training = None;
         self.doctrine.forget_pilots();
         self.hauling = Default::default();
+        self.loss.remove(character_id);
         self.duel = None;
         self.duel_replay = None;
         self.training_import = None;
@@ -2542,6 +2545,7 @@ impl AppState {
         self.fit_training = None;
         self.doctrine = Default::default();
         self.hauling = Default::default();
+        self.loss = Default::default();
         self.duel = None;
         self.duel_replay = None;
         self.training_import = None;

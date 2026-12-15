@@ -174,6 +174,7 @@ use crate::storage::coverage::Source;
 mod doctrine_check;
 mod fit_training;
 mod hauling;
+mod loss_replacement;
 mod portable_archive;
 mod profile_cloner;
 mod scout;
@@ -192,6 +193,10 @@ enum BackendMsg {
         grant: i64,
     },
     BasketFetched {
+        ticket: Arc<()>,
+        snapshot: crate::industry_dag::make_vs_buy::basket::Snapshot,
+    },
+    LossQuotes {
         ticket: Arc<()>,
         snapshot: crate::industry_dag::make_vs_buy::basket::Snapshot,
     },
@@ -3854,6 +3859,11 @@ impl MimirApp {
                         self.state.basket.finish(&ticket, snapshot);
                     }
                 }
+                BackendMsg::LossQuotes { ticket, snapshot } => {
+                    if !self.state.demo {
+                        self.state.loss.finish_quotes(&ticket, snapshot);
+                    }
+                }
                 BackendMsg::DecisionRead(outcome) => self.land_read(*outcome),
                 BackendMsg::RollLoaded { ticket, item } => {
                     if !self.state.demo {
@@ -4531,6 +4541,7 @@ impl MimirApp {
         self.drain_fit_training();
         self.drain_doctrine_check();
         self.drain_hauling();
+        self.drain_loss_replacement();
         self.drain_colony_forecast();
         self.drain_slot_scheduler();
         self.drain_basket();
@@ -8199,6 +8210,8 @@ impl MimirApp {
             || self.state.impact_save.is_some()
             || self.state.skill_plan_action.is_some()
             || self.state.doctrine.action.is_some()
+            || !self.state.loss.actions.is_empty()
+            || self.state.loss.requested
             || (self.state.hauling.ticking()
                 && (self.state.view == View::StarMap || self.state.hauling.action.is_some()))
             || self

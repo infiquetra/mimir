@@ -8,6 +8,7 @@ pub mod doctrine_check;
 pub mod duel;
 pub mod fit_training;
 pub mod hauling;
+pub mod loss_replacement;
 pub mod portable_archive;
 pub mod profile_cloner;
 pub mod scout;
