@@ -1195,6 +1195,7 @@ pub struct AppState {
     pub session: super::session::Planner,
     /// EVE client profile cloner in Settings (#707).
     pub profile_cloner: super::profile_cloner::Cloner,
+    pub portable_archive: super::portable_archive::Porter,
     pub dashboard: LoadState<CharacterPublicInfo>,
     pub character_detail: LoadState<CharacterPublicInfo>,
     pub skills: LoadState<SkillsData>,
@@ -2515,6 +2516,9 @@ impl AppState {
         let working = self.profile_cloner.pending.take();
         self.profile_cloner = Default::default();
         self.profile_cloner.pending = working;
+        // An opened archive, its pilot choices and the demo stores never
+        // cross between live and demo.
+        self.portable_archive = Default::default();
         self.deadlines = Default::default();
         self.basket = Default::default();
         self.coverage = Default::default();

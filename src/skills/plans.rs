@@ -167,6 +167,73 @@ pub struct SkillPlan {
     pub entries: Vec<SkillPlanEntry>,
 }
 
+/// The fields of a plan that may leave this machine in a portable archive
+/// (#704): its text and its ordered skill targets. The owner, the storage
+/// number and the timestamps stay behind.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortablePlan {
+    pub name: String,
+    pub description: String,
+    pub entries: Vec<PortableEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortableEntry {
+    pub skill: i64,
+    pub level: i32,
+}
+
+/// More entries than any real plan holds. Bounds the work an archive can ask for.
+pub const PORTABLE_ENTRY_LIMIT: usize = 2_000;
+
+impl PortablePlan {
+    pub fn entries(&self) -> Vec<SkillPlanEntry> {
+        self.entries
+            .iter()
+            .map(|entry| SkillPlanEntry {
+                skill_id: entry.skill,
+                target_level: entry.level,
+            })
+            .collect()
+    }
+
+    /// The stored form of the text is already trimmed, so a portable plan
+    /// must be too. Entry order is the plan order and is kept as written.
+    pub fn valid(&self) -> bool {
+        let plan = SkillPlan {
+            name: self.name.clone(),
+            description: self.description.clone(),
+            entries: self.entries(),
+            ..Default::default()
+        };
+        self.entries.len() <= PORTABLE_ENTRY_LIMIT
+            && self.entries.iter().all(|entry| entry.skill > 0)
+            && self.name.trim() == self.name
+            && self.description.trim() == self.description
+            && !self.name.chars().any(char::is_control)
+            && validate_plan(&plan).is_ok()
+    }
+}
+
+impl SkillPlan {
+    pub fn portable(&self) -> PortablePlan {
+        PortablePlan {
+            name: self.name.clone(),
+            description: self.description.clone(),
+            entries: self
+                .entries
+                .iter()
+                .map(|entry| PortableEntry {
+                    skill: entry.skill_id,
+                    level: entry.target_level,
+                })
+                .collect(),
+        }
+    }
+}
+
 /// Validation failure for one plan, without any user text in the kind
 /// (design section 10 logging rule: only the `reason=` token is logged
 /// for a rejection, never the offending name or description).

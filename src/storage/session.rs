@@ -35,7 +35,7 @@ fn unavailable() -> AppError {
     AppError::Message("Session unavailable. Check the selected pilots and permissions.".into())
 }
 
-fn allowed(conn: &Connection, pilot: i64) -> AppResult<bool> {
+pub(super) fn allowed(conn: &Connection, pilot: i64) -> AppResult<bool> {
     let Some(meta) = repositories::get_token_meta(conn, pilot)? else {
         return Ok(false);
     };
@@ -106,6 +106,38 @@ pub fn save(
     }
     tx.commit()?;
     tracing::debug!(reserved = claim.is_some(), "[DB] saved session goal");
+    Ok(id)
+}
+
+/// Insert one goal with no station claim, inside the caller's write
+/// transaction. The portable archive restore (#704) uses this so a restored
+/// goal passes the same pilot permission check as a saved one.
+pub(super) fn insert_in(
+    tx: &Transaction<'_>,
+    owner: i64,
+    pilots: &BTreeSet<i64>,
+    payload: &str,
+) -> AppResult<i64> {
+    if owner <= 0 || pilots.is_empty() || payload.len() > 256 * 1024 || payload.trim().is_empty() {
+        return Err(unavailable());
+    }
+    for &pilot in pilots {
+        if pilot <= 0 || !allowed(tx, pilot)? {
+            return Err(unavailable());
+        }
+    }
+    tx.execute(
+        "INSERT INTO session_goals(owner_id,payload) VALUES (?1,?2)",
+        params![owner, payload],
+    )?;
+    let id = tx.last_insert_rowid();
+    for &pilot in pilots {
+        tx.execute(
+            "INSERT INTO session_pilots(goal_id,character_id) VALUES (?1,?2)",
+            [id, pilot],
+        )?;
+    }
+    tracing::debug!("[DB] restored session goal");
     Ok(id)
 }
 

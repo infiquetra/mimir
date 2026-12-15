@@ -370,6 +370,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
     show_popouts(ui, state);
     show_multibox(ui, state);
     show_profile_cloner(ui, state);
+    show_portable_archive(ui, state);
     show_static_data(ui, state);
     show_telemetry_and_logs(ui, state);
 }
@@ -941,6 +942,323 @@ pub fn show_profile_cloner(ui: &mut egui::Ui, state: &mut AppState) {
             );
         }
     });
+    if next.is_some() {
+        *action = next;
+    }
+}
+
+/// Portable archive (#704). This view records choices and queues actions.
+/// The shell runs them, against stores held in memory in demo mode.
+pub fn show_portable_archive(ui: &mut egui::Ui, state: &mut AppState) {
+    use super::theme::{NEGATIVE, POSITIVE, TEXT_SECONDARY, WARNING, WARNING_BG};
+    use crate::app::portable_archive::{
+        counted, fate_text, summary, Action, Notice, Porter, Row, Tab,
+    };
+    use crate::storage::portable_archive::{alias, Fate, Target};
+
+    let demo = state.demo;
+    let pilots = &state.characters;
+    let Porter {
+        action,
+        tab,
+        listing,
+        export_path,
+        export_notice,
+        restore_path,
+        opened,
+        restore_notice,
+        ..
+    } = &mut state.portable_archive;
+    let mut next = None;
+    let mut typing = false;
+    let quiet = |text: String| egui::RichText::new(text).color(TEXT_SECONDARY);
+    let say = |ui: &mut egui::Ui, notice: &Option<Notice>| {
+        if let Some(notice) = notice {
+            let color = if notice.good { POSITIVE } else { NEGATIVE };
+            ui.colored_label(color, &notice.text);
+        }
+    };
+    let cells = |ui: &mut egui::Ui, row: &Row| {
+        ui.label(quiet(row.detail.clone()));
+        ui.label(quiet(row.pilots.clone()));
+    };
+
+    super::widgets::card(ui, |ui| {
+        ui.horizontal(|ui| {
+            super::widgets::section_title(ui, "Portable archive");
+            if demo {
+                super::widgets::badge(ui, "Demo · kept in memory", WARNING_BG, WARNING);
+            }
+            for (value, text) in [(Tab::Export, "Export"), (Tab::Restore, "Restore from file")] {
+                if ui.selectable_label(*tab == value, text).clicked() {
+                    *tab = value;
+                }
+            }
+        });
+
+        if *tab == Tab::Export {
+            let Some(listing) = listing else {
+                ui.label(quiet(
+                    "Take your skill plans, fit variants and session goals to another Mac. \
+                     The file holds no sign-in data and no pilot names."
+                        .to_string(),
+                ));
+                if ui.button("Choose items to export").clicked() {
+                    tracing::info!("[UI] portable archive item list requested");
+                    next = Some(Action::List);
+                }
+                say(ui, export_notice);
+                return;
+            };
+            ui.horizontal(|ui| {
+                if ui.button("Select all").clicked() {
+                    listing.select_all();
+                }
+                if ui.button("Clear").clicked() {
+                    listing.selection = Default::default();
+                }
+                if ui
+                    .button("Check again")
+                    .on_hover_text("Reads your saved items again")
+                    .clicked()
+                {
+                    next = Some(Action::List);
+                }
+            });
+            if listing.total() == 0 {
+                ui.label("Nothing saved yet. Plans, variants and goals you save appear here.");
+            }
+            let selection = &mut listing.selection;
+            // One grid, so the columns line up across the three kinds.
+            egui::Grid::new("portable_export")
+                .num_columns(3)
+                .spacing([18.0, 4.0])
+                .show(ui, |ui| {
+                    for (title, rows, ticked) in [
+                        ("Skill plans", &listing.rows.plans, &mut selection.plans),
+                        (
+                            "Fit variants",
+                            &listing.rows.variants,
+                            &mut selection.variants,
+                        ),
+                        ("Session goals", &listing.rows.goals, &mut selection.goals),
+                    ] {
+                        if rows.is_empty() {
+                            continue;
+                        }
+                        ui.label(egui::RichText::new(title).strong());
+                        ui.end_row();
+                        for (index, row) in rows.iter().enumerate() {
+                            let mut on = ticked.contains(&index);
+                            if ui.checkbox(&mut on, &row.title).changed() {
+                                if on {
+                                    ticked.insert(index);
+                                } else {
+                                    ticked.remove(&index);
+                                }
+                            }
+                            cells(ui, row);
+                            ui.end_row();
+                        }
+                    }
+                });
+            let chosen = listing.selection.len();
+            let replaced: Vec<String> = listing
+                .replaced(pilots)
+                .into_iter()
+                .map(|(name, position)| format!("{name} is written as {position}"))
+                .collect();
+            if !replaced.is_empty() {
+                ui.label(quiet(replaced.join(" · ")));
+            }
+            ui.label(quiet(
+                "Never in the file: sign-in tokens, pilot names and numbers, wallet, assets, \
+                 trained skills, maps and settings."
+                    .to_string(),
+            ));
+            ui.horizontal(|ui| {
+                if !demo {
+                    let caption = ui.label("Save as");
+                    let field = ui
+                        .add(
+                            egui::TextEdit::singleline(export_path)
+                                .hint_text("~/Documents/vardis-plans.json")
+                                .desired_width(320.0),
+                        )
+                        .labelled_by(caption.id);
+                    typing |= field.has_focus();
+                }
+                let ready = chosen > 0 && (demo || !export_path.trim().is_empty());
+                let text = match chosen {
+                    0 => "Nothing ticked".to_string(),
+                    count => format!("Write archive · {}", counted(count, "item")),
+                };
+                if ui
+                    .add_enabled(ready, egui::Button::new(text))
+                    .on_hover_text("Creates a new file only you can read. Never replaces a file.")
+                    .clicked()
+                {
+                    tracing::info!(items = chosen, "[UI] portable archive write requested");
+                    next = Some(Action::Write);
+                }
+            });
+            say(ui, export_notice);
+            return;
+        }
+
+        ui.horizontal(|ui| {
+            if demo {
+                if ui.button("Open demo archive").clicked() {
+                    next = Some(Action::Open);
+                }
+                return;
+            }
+            let caption = ui.label("Archive file");
+            let field = ui
+                .add(
+                    egui::TextEdit::singleline(restore_path)
+                        .hint_text("~/Downloads/vardis-plans.json")
+                        .desired_width(320.0),
+                )
+                .labelled_by(caption.id);
+            typing |= field.has_focus();
+            if ui
+                .add_enabled(
+                    !restore_path.trim().is_empty(),
+                    egui::Button::new("Open archive"),
+                )
+                .on_hover_text("Reads and checks the file. Nothing is restored yet.")
+                .clicked()
+            {
+                tracing::info!("[UI] portable archive open requested");
+                next = Some(Action::Open);
+            }
+        });
+        say(ui, restore_notice);
+        let Some(opened) = opened else {
+            return;
+        };
+        ui.label(quiet(format!(
+            "{} from {} · checked, unchanged since it was written",
+            counted(opened.content.len(), "item"),
+            counted(opened.content.pilots.len(), "pilot")
+        )));
+
+        // Every archive pilot starts with no destination. Nothing is guessed.
+        let mut changed = false;
+        ui.label(egui::RichText::new("Who receives each pilot's items").strong());
+        egui::Grid::new("portable_mapping")
+            .num_columns(3)
+            .spacing([18.0, 4.0])
+            .show(ui, |ui| {
+                for position in 0..opened.mapping.len() {
+                    let caption = ui.label(alias(position));
+                    let current = match opened.mapping[position] {
+                        Target::Unset => "Choose a pilot".to_string(),
+                        Target::Skip => "Skip this pilot".to_string(),
+                        Target::Pilot(id) => pilots
+                            .iter()
+                            .find(|pilot| pilot.character_id == id)
+                            .map(|pilot| pilot.name.clone())
+                            .unwrap_or_else(|| "Unnamed pilot".to_string()),
+                    };
+                    egui::ComboBox::from_id_salt(("portable_pilot", position))
+                        .selected_text(current)
+                        .show_ui(ui, |ui| {
+                            let options = pilots
+                                .iter()
+                                .map(|pilot| {
+                                    (Target::Pilot(pilot.character_id), pilot.name.as_str())
+                                })
+                                .chain([(Target::Skip, "Skip this pilot")]);
+                            for (target, name) in options {
+                                let picked = opened.mapping[position] == target;
+                                if ui.selectable_label(picked, name).clicked() && !picked {
+                                    opened.mapping[position] = target;
+                                    changed = true;
+                                }
+                            }
+                        })
+                        .response
+                        .labelled_by(caption.id);
+                    ui.label(quiet(opened.brings(position)));
+                    ui.end_row();
+                }
+            });
+        if changed {
+            // A preview belongs to the choices it was made for.
+            opened.preview = None;
+            opened.problem = None;
+            if opened.ready() {
+                next = Some(Action::Preview);
+            }
+        }
+
+        let fates = opened.preview.as_ref();
+        egui::Grid::new("portable_restore")
+            .num_columns(4)
+            .spacing([18.0, 4.0])
+            .show(ui, |ui| {
+                for (title, rows, fates) in [
+                    ("Skill plans", &opened.rows.plans, fates.map(|p| &p.plans)),
+                    (
+                        "Fit variants",
+                        &opened.rows.variants,
+                        fates.map(|p| &p.variants),
+                    ),
+                    ("Session goals", &opened.rows.goals, fates.map(|p| &p.goals)),
+                ] {
+                    if rows.is_empty() {
+                        continue;
+                    }
+                    ui.label(egui::RichText::new(title).strong());
+                    ui.end_row();
+                    for (index, row) in rows.iter().enumerate() {
+                        ui.label(&row.title);
+                        cells(ui, row);
+                        if let Some(fate) = fates.and_then(|fates| fates.get(index)) {
+                            let color = match fate {
+                                Fate::Add => POSITIVE,
+                                Fate::Rename(_) | Fate::HeldBack => WARNING,
+                                Fate::Duplicate | Fate::Skipped => TEXT_SECONDARY,
+                            };
+                            ui.colored_label(color, fate_text(fate));
+                        }
+                        ui.end_row();
+                    }
+                }
+            });
+        if let Some(problem) = &opened.problem {
+            ui.colored_label(NEGATIVE, problem);
+        }
+        ui.horizontal_wrapped(|ui| {
+            let adding = fates.map(|preview| preview.adding());
+            let text = match adding {
+                None => "Choose every pilot to preview".to_string(),
+                Some(0) => "Nothing to restore".to_string(),
+                Some(count) => format!("Restore {}", counted(count, "item")),
+            };
+            if ui
+                .add_enabled(adding.is_some_and(|n| n > 0), egui::Button::new(text))
+                .on_hover_text("Adds these items in one step. Nothing you have is replaced.")
+                .clicked()
+            {
+                tracing::info!("[UI] portable archive restore confirmed");
+                next = Some(Action::Restore);
+            }
+            if ui
+                .button("Close archive")
+                .on_hover_text("Puts the archive away. Nothing is restored.")
+                .clicked()
+            {
+                next = Some(Action::Close);
+            }
+            if let Some(preview) = fates {
+                ui.label(quiet(summary(preview)));
+            }
+        });
+    });
+    state.text_input_focused |= typing;
     if next.is_some() {
         *action = next;
     }

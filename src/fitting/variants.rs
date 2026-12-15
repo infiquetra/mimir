@@ -101,3 +101,242 @@ impl Variant {
         super::eft::VARIANT_EXPORT_NOTICE
     }
 }
+
+/// The fields of a variant that may leave this machine in a portable archive
+/// (#704). Everything else stays behind: the game's fitting number, the fit
+/// description, and both pilot skill snapshots.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Portable {
+    pub name: String,
+    pub revision: String,
+    pub fit_name: String,
+    pub ship: i64,
+    pub items: Vec<PortableItem>,
+    pub baseline_charges: BTreeMap<String, i64>,
+    pub slots: BTreeMap<String, PortableSlot>,
+    pub implant: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortableItem {
+    pub flag: String,
+    pub type_id: i64,
+    pub quantity: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortableSlot {
+    pub type_id: i64,
+    pub state: ModuleState,
+    pub charge: Option<i64>,
+    pub roll: Option<PortableRoll>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortableRoll {
+    pub attributes: BTreeMap<i64, f64>,
+    pub public_item: bool,
+}
+
+pub const NAME_LIMIT: usize = 90;
+const ITEM_LIMIT: usize = 512;
+
+fn plain(text: &str, limit: usize) -> bool {
+    text.chars().count() <= limit && !text.chars().any(char::is_control)
+}
+
+/// The same bounds `Roll::from_attributes` applies when a roll is entered.
+fn roll_value_ok(attribute: i64, value: f64) -> bool {
+    let in_range = match attribute {
+        20 => (-100.0..=100.0).contains(&value),
+        51 | 73 | 64 | 204 => value > 0.0,
+        _ => value >= 0.0,
+    };
+    in_range && value.is_finite() && value <= 1e9
+}
+
+impl Portable {
+    /// Structural checks that need no game data. A portable variant that
+    /// passes can always be rebuilt and saved.
+    pub fn valid(&self) -> bool {
+        let slot_flags: std::collections::BTreeSet<&str> = self
+            .items
+            .iter()
+            .map(|item| item.flag.as_str())
+            .filter(|flag| is_slot_flag(flag))
+            .collect();
+        let name = self.name.trim();
+        name == self.name
+            && !name.is_empty()
+            && plain(name, NAME_LIMIT)
+            && plain(&self.fit_name, 200)
+            && plain(&self.revision, 80)
+            && self.ship > 0
+            && self.items.len() <= ITEM_LIMIT
+            && self.items.iter().all(|item| {
+                item.type_id > 0
+                    && (0..=i64::from(i32::MAX)).contains(&item.quantity)
+                    && !item.flag.is_empty()
+                    && item.flag.len() <= 32
+                    && item.flag.chars().all(|c| c.is_ascii_alphanumeric())
+            })
+            && self.slots.len() == slot_flags.len()
+            && self.slots.iter().all(|(flag, slot)| {
+                slot_flags.contains(flag.as_str())
+                    && slot.type_id > 0
+                    && slot.charge.is_none_or(|id| id > 0)
+                    && slot.roll.as_ref().is_none_or(|roll| {
+                        !roll.attributes.is_empty()
+                            && roll.attributes.iter().all(|(&id, &value)| {
+                                FIELDS.iter().any(|&(field, _, _)| field == id)
+                                    && roll_value_ok(id, value)
+                            })
+                    })
+            })
+            && self
+                .baseline_charges
+                .iter()
+                .all(|(flag, &id)| self.slots.contains_key(flag) && id > 0)
+            && self.implant.is_none_or(|id| id > 0)
+    }
+
+    /// Every game type this variant names, for checking against local data.
+    pub fn types(&self) -> impl Iterator<Item = i64> + '_ {
+        std::iter::once(self.ship)
+            .chain(self.items.iter().map(|item| item.type_id))
+            .chain(
+                self.slots
+                    .values()
+                    .flat_map(|slot| std::iter::once(slot.type_id).chain(slot.charge)),
+            )
+            .chain(self.baseline_charges.values().copied())
+            .chain(self.implant)
+    }
+}
+
+impl Variant {
+    /// Naming every field makes a field added later a compile error here,
+    /// so it cannot reach an archive without a decision.
+    pub fn portable(&self) -> Portable {
+        let Self {
+            source,
+            revision,
+            baseline_skills: _,
+            baseline_charges,
+            name,
+            slots,
+            skills: _,
+            implant,
+        } = self;
+        let CharacterFitting {
+            fitting_id: _,
+            name: fit_name,
+            description: _,
+            ship_type_id,
+            items,
+        } = source;
+        let items = items.iter().map(|item| {
+            let crate::esi::models::FittingItem {
+                flag,
+                quantity,
+                type_id,
+            } = item;
+            PortableItem {
+                flag: flag.clone(),
+                type_id: *type_id,
+                quantity: *quantity,
+            }
+        });
+        let slots = slots.iter().map(|(flag, slot)| {
+            let Slot {
+                type_id,
+                state,
+                charge,
+                roll,
+            } = slot;
+            let roll = roll.as_ref().map(|roll| {
+                let Roll {
+                    attributes,
+                    public_item,
+                } = roll;
+                PortableRoll {
+                    attributes: attributes.clone(),
+                    public_item: *public_item,
+                }
+            });
+            let slot = PortableSlot {
+                type_id: *type_id,
+                state: *state,
+                charge: *charge,
+                roll,
+            };
+            (flag.clone(), slot)
+        });
+        Portable {
+            name: name.clone(),
+            revision: revision.clone(),
+            fit_name: fit_name.clone(),
+            ship: *ship_type_id,
+            items: items.collect(),
+            baseline_charges: baseline_charges.clone(),
+            slots: slots.collect(),
+            implant: *implant,
+        }
+    }
+
+    /// Rebuild a variant with no pilot snapshot. The destination pilot's own
+    /// skills are applied from the editor, never carried in the archive.
+    pub fn from_portable(portable: &Portable) -> Option<Self> {
+        if !portable.valid() {
+            tracing::debug!("[FITTING] portable variant rejected");
+            return None;
+        }
+        let items = portable
+            .items
+            .iter()
+            .map(|item| crate::esi::models::FittingItem {
+                flag: item.flag.clone(),
+                quantity: item.quantity,
+                type_id: item.type_id,
+            })
+            .collect();
+        let slots = portable
+            .slots
+            .iter()
+            .map(|(flag, slot)| {
+                let roll = slot.roll.as_ref().map(|roll| Roll {
+                    attributes: roll.attributes.clone(),
+                    public_item: roll.public_item,
+                });
+                (
+                    flag.clone(),
+                    Slot {
+                        type_id: slot.type_id,
+                        state: slot.state,
+                        charge: slot.charge,
+                        roll,
+                    },
+                )
+            })
+            .collect();
+        Some(Self {
+            source: CharacterFitting {
+                name: portable.fit_name.clone(),
+                ship_type_id: portable.ship,
+                items,
+                ..Default::default()
+            },
+            revision: portable.revision.clone(),
+            baseline_skills: None,
+            baseline_charges: portable.baseline_charges.clone(),
+            name: portable.name.clone(),
+            slots,
+            skills: None,
+            implant: portable.implant,
+        })
+    }
+}

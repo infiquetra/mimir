@@ -79,6 +79,38 @@
 
 **Generalizable rule.** Allocate money by taking each part's rounded share of the current remainder and subtracting it, so the parts sum to the whole by construction rather than by luck.
 
+### A `let ... else` over two `take()` calls drops the value that was there (#704)
+
+**Evidence.** `portable_plan_restore_state_never_crosses_between_demo_and_live` in `src/app/shell/portable_archive.rs` failed with the demo stores missing after a frame that had no queued action.
+
+**Mechanism.** `drain_demo` in `src/app/portable_archive.rs` read `let (Some(action), Some(demo)) = (self.action.take(), self.demo.take()) else { return; }`. Both `take()` calls run before the pattern is tested. On an idle frame the action was `None`, the pattern failed, and the demo stores that had just been taken out were dropped. The next action rebuilt them empty of the pilot's demo archive. The drain now takes the action first and takes the stores only once there is work.
+
+**Generalizable rule.** Never pair two `take()` calls in one refutable pattern. Take the cheaper condition first and return before touching the second.
+
+### In WAL mode, an unchanged database file proves nothing about a rollback (#704)
+
+**Evidence.** `dump` in `tests/storage_roundtrip.rs`, used by `portable_plan_restore_leaves_every_row_unchanged_on_cancel_failure_and_stale_preview`.
+
+**Mechanism.** `storage::db::configure` puts every connection in WAL mode. In that mode the main database file changes only at a checkpoint, so comparing its bytes before and after a failed restore passes even if the restore had committed. The test compares every row of every table instead, including `sqlite_sequence`, where SQLite keeps the `AUTOINCREMENT` counters. A rolled-back insert that leaked a counter would show there and nowhere else.
+
+**Generalizable rule.** To show storage is unchanged, compare what the tables hold, and include the bookkeeping tables. Do not compare the file.
+
+### To prove a check runs before a write lock, hold the lock from a second connection (#704)
+
+**Evidence.** `portable_plan_restore_refuses_bad_pilot_mappings_before_taking_the_write_lock` in `tests/storage_roundtrip.rs`.
+
+**Mechanism.** The stop condition says a bad pilot mapping is rejected before a write transaction opens. A test that only checks the returned error cannot tell "rejected first" from "opened the transaction, then rejected". The test opens a second connection to the same file, runs `BEGIN IMMEDIATE` on it, and sets the first connection's busy timeout to zero. Each bad mapping still returns its own refusal. A permitted mapping returns a storage error, which shows the lock was really held and that only the permitted path asked for it.
+
+**Generalizable rule.** Ordering claims about locks need a test in which the lock is unavailable.
+
+### A stored variant's list name and its payload name can differ by whitespace (#704)
+
+**Evidence.** `stored_variants` in `src/storage/portable_archive.rs` and the padded-name case in `portable_plan_restore_export_takes_only_what_was_selected_and_only_named_pilots`.
+
+**Mechanism.** `repositories::variants::save` trims the name for the `name` column but serialises the variant with the name as typed. The archive's bounds require a trimmed name, so reading the name from the payload would have silently left out any variant saved with a trailing space. The export reads the name from the column, which is also what every list shows.
+
+**Generalizable rule.** When one value is stored twice, find out which copy the rest of the app treats as the truth before validating either.
+
 ## 2026-12-14
 
 ### A cascade purge needs a trigger to remove the parent it empties (#690)

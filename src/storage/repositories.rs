@@ -817,6 +817,34 @@ pub fn save_fit_plan(
     Ok(id)
 }
 
+/// Insert one complete plan inside the caller's write transaction. The
+/// portable archive restore (#704) uses this so a restored plan passes the
+/// same validation as an edited one and lands with its entries or not at all.
+pub(super) fn insert_skill_plan_in(
+    tx: &rusqlite::Transaction<'_>,
+    character_id: i64,
+    name: &str,
+    description: &str,
+    entries: &[SkillPlanEntry],
+    now: &str,
+) -> AppResult<i64> {
+    let plan = SkillPlan {
+        character_id,
+        name: name.to_owned(),
+        description: description.to_owned(),
+        entries: entries.to_vec(),
+        ..Default::default()
+    };
+    validate_plan(&plan).map_err(|err| AppError::Message(err.to_string()))?;
+    let id = create_skill_plan(tx, character_id, name, description, now)?;
+    insert_plan_entries(tx, character_id, id, entries)?;
+    tracing::debug!(
+        "[PLANS] restored local skill plan entries={}",
+        entries.len()
+    );
+    Ok(id)
+}
+
 /// Rename one plan, stamping `updated_at`. Both keys must match
 /// (rank 4: a plan id alone never authorizes a cross-character write).
 /// Returns `false` when no row matched.

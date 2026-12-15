@@ -172,6 +172,7 @@ mod coverage;
 use crate::storage::coverage::Source;
 mod doctrine_check;
 mod fit_training;
+mod portable_archive;
 mod profile_cloner;
 mod scout;
 mod session;
@@ -4532,6 +4533,7 @@ impl MimirApp {
         self.drain_wealth();
         self.drain_trade();
         self.drain_profile_cloner();
+        self.drain_portable_archive();
         if !self.state.portrait_requests.is_empty() {
             self.start_portrait_fetches();
         }
