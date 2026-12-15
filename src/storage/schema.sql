@@ -409,3 +409,45 @@ CREATE TABLE IF NOT EXISTS ai_pantry_reports (
     created_at INTEGER,
     payload_json TEXT
 );
+-- Bounded local wealth history (#690). Every private figure sits on an
+-- owner row that cascades from characters, and each line carries its own
+-- mark, so removing a pilot leaves no record of what that pilot held.
+-- Balances and escrow are stored in hundredths of ISK; a NULL price means
+-- the type was not quoted and is never treated as worthless.
+CREATE TABLE IF NOT EXISTS wealth_snapshots (
+    snapshot_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    taken_at INTEGER NOT NULL,
+    hub TEXT NOT NULL,
+    priced_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS wealth_owners (
+    snapshot_id INTEGER NOT NULL REFERENCES wealth_snapshots(snapshot_id) ON DELETE CASCADE,
+    character_id INTEGER NOT NULL REFERENCES characters(character_id) ON DELETE CASCADE,
+    cash TEXT NOT NULL,
+    holdings TEXT NOT NULL,
+    orders TEXT NOT NULL,
+    balance INTEGER NOT NULL DEFAULT 0,
+    escrow INTEGER NOT NULL DEFAULT 0,
+    observed_at INTEGER,
+    excluded_units INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (snapshot_id, character_id)
+);
+CREATE INDEX IF NOT EXISTS idx_wealth_owners_character ON wealth_owners (character_id);
+CREATE TABLE IF NOT EXISTS wealth_lines (
+    snapshot_id INTEGER NOT NULL,
+    character_id INTEGER NOT NULL,
+    type_id INTEGER NOT NULL,
+    place_id INTEGER NOT NULL,
+    held INTEGER NOT NULL CHECK (held >= 0),
+    listed INTEGER NOT NULL CHECK (listed >= 0),
+    price REAL CHECK (price IS NULL OR price > 0),
+    PRIMARY KEY (snapshot_id, character_id, type_id, place_id),
+    FOREIGN KEY (snapshot_id, character_id)
+        REFERENCES wealth_owners(snapshot_id, character_id) ON DELETE CASCADE
+);
+-- A snapshot with no remaining pilots is not history anyone owns.
+CREATE TRIGGER IF NOT EXISTS wealth_owner_removed AFTER DELETE ON wealth_owners
+BEGIN
+    DELETE FROM wealth_snapshots WHERE snapshot_id = OLD.snapshot_id
+    AND NOT EXISTS (SELECT 1 FROM wealth_owners WHERE snapshot_id = OLD.snapshot_id);
+END;

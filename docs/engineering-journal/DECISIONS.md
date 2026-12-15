@@ -24,6 +24,20 @@
 
 ---
 
+## 2026-12-14
+
+### Reconcile net worth in hundredths and keep coverage apart from gains (#690)
+
+**Decision.** The Wallet view's net worth trace compares two saved local snapshots of the selected pilots. Each snapshot records wallet cash, buy-order escrow, Pantry holdings collapsed per pilot, type and root place, listed sell-order units, and one mark per type: the lowest sell at the chosen hub station from a current, complete #684 book. All ISK is held in hundredths. The change splits into wallet cash, escrow, quantity changes valued at the earlier mark, price movement, units moved between pilots (always zero ISK), coverage changes and an unquoted remainder. A pilot source counts toward gains or losses only when it is included in both snapshots; otherwise its value lands in coverage changes. A type without a mark is left out of the total rather than valued at zero. History is bounded by a pilot-chosen limit of 7 to 90 snapshots, every private row cascades from `characters`, and demo mode keeps history in memory only.
+
+**Rejected alternatives.** Floating-point sums cannot promise that the components add up to the displayed change. Valuing unquoted items at zero would turn a missing quote into an apparent loss. Folding a revoked or newly linked pilot into quantity changes would report access changes as trading results. A separate price table per snapshot would keep a record of what a removed pilot held, so each line carries its own mark. Fetching a book for every held type would exceed the request budget #684 established, so one capture quotes at most 32 types, the most valuable in the newest snapshot first.
+
+**Rationale.** Defining price movement (or the unquoted remainder) as the residual of each type's comparable value change makes the identity exact by construction, and a generated-input test checks it over 2,000 random snapshot pairs. Collapsing stacks by root place makes split stacks, repacked containers and unidentified places net-neutral.
+
+**Revisit when.** Orders for pilots other than the active one become observable, or a bulk price source can mark every held type in one request.
+
+**Refs.** `src/app/wealth.rs`, `src/storage/wealth.rs`, `src/app/shell/wealth.rs`, `src/ui/wallet.rs`, `src/pantry/indexer.rs` (`wealth_holdings`), `tests/ui_kittest/wealth.rs`.
+
 ## 2026-12-13
 
 ### Compare session goals against current evidence (#688)

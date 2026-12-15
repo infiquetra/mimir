@@ -272,6 +272,8 @@ pub fn delete_character(conn: &rusqlite::Connection, character_id: i64) -> AppRe
     tracing::info!("[CHAR] deleting character and cached data");
     let tx = conn.unchecked_transaction()?;
     for table in [
+        "wealth_lines",
+        "wealth_owners",
         "character_assets",
         "decision_coverage",
         "skill_plan_entries",

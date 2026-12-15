@@ -173,6 +173,7 @@ mod fit_training;
 mod scout;
 mod session;
 mod variants;
+mod wealth;
 
 enum BackendMsg {
     SessionChecked(Arc<()>, session::Evidence),
@@ -3619,6 +3620,8 @@ impl MimirApp {
                         } else {
                             self.state.shopping.record_book(&data, self.state.now_utc());
                         }
+                        let now = self.state.now_utc().timestamp();
+                        self.state.wealth.saw_orders(&data, now);
                         self.state.market = LoadState::Ready(*data);
                         self.schedule_name_resolution();
                     } else {
@@ -4511,6 +4514,7 @@ impl MimirApp {
         self.drain_fit_training();
         self.drain_basket();
         self.drain_variants();
+        self.drain_wealth();
         if !self.state.portrait_requests.is_empty() {
             self.start_portrait_fetches();
         }
@@ -7925,6 +7929,7 @@ impl MimirApp {
         tracing::info!("[AUTH] signing out");
         self.refresh_generation.remove(&character_id);
         self.state.coverage.forget(character_id);
+        self.purge_wealth_owner(character_id);
         if let Some(backends) = self.backends.as_ref() {
             backends.esi.clear_etag_cache();
         }
@@ -7940,7 +7945,9 @@ impl MimirApp {
                 }
                 let _ = backends.token_store.delete(character_id);
                 if let Ok(conn) = backends.db.lock() {
-                    let _ = repositories::delete_character(&conn, character_id);
+                    if repositories::delete_character(&conn, character_id).is_err() {
+                        tracing::warn!("[DB] pilot removal did not commit");
+                    }
                 }
             }
         }
@@ -7953,6 +7960,7 @@ impl MimirApp {
         tracing::info!("[CHAR] removing pilot");
         self.refresh_generation.remove(&character_id);
         self.state.coverage.forget(character_id);
+        self.purge_wealth_owner(character_id);
         if let Some(backends) = self.backends.as_ref() {
             backends.esi.clear_etag_cache();
         }
@@ -7960,7 +7968,9 @@ impl MimirApp {
             if let Some(backends) = self.backends.as_ref() {
                 let _ = backends.token_store.delete(character_id);
                 if let Ok(conn) = backends.db.lock() {
-                    let _ = repositories::delete_character(&conn, character_id);
+                    if repositories::delete_character(&conn, character_id).is_err() {
+                        tracing::warn!("[DB] pilot removal did not commit");
+                    }
                 }
             }
         }
