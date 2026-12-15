@@ -69,6 +69,10 @@ pub fn show(
         .selected_encounter
         .min(state.combat_aar.encounters.len() - 1);
     let selected = state.combat_aar.selected_encounter;
+    if state.loss.open {
+        show_loss_replacement(ui, state);
+        return;
+    }
     let mut encounter = state.combat_aar.encounters[selected].clone();
     let mut analysis = analyze(state, &encounter, fitting_types);
     ui.horizontal_wrapped(|ui| {
@@ -1285,6 +1289,14 @@ fn show_fit_tab(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResolver
         },
         _ => Vec::new(),
     };
+    if ui
+        .button("Replace this loss")
+        .on_hover_text("Buy list and reimbursement request for the selected fight")
+        .clicked()
+    {
+        state.loss.open = true;
+        tracing::debug!("[AAR] loss replacement opened from the fit tab");
+    }
     widgets::card(ui, |ui| {
         widgets::section_title(ui, "Comparison sources");
         match &state.combat_aar.baseline_fit {
@@ -1534,6 +1546,648 @@ fn show_coaching_tab(ui: &mut egui::Ui, state: &mut AppState) {
                 ui.label(RichText::new(reason.clone()).color(TOKENS.negative));
             }
         });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Loss replacement (#697)
+// ---------------------------------------------------------------------------
+
+/// The loss replacement panel for the selected fight. Everything it
+/// shows was worked out by `app::loss_replacement::drain` this frame;
+/// clicks only queue actions for the next one.
+fn show_loss_replacement(ui: &mut egui::Ui, state: &mut AppState) {
+    let selected = state.combat_aar.selected_encounter;
+    let fight = state
+        .combat_aar
+        .encounters
+        .get(selected)
+        .map(|encounter| encounter_label(encounter, selected))
+        .unwrap_or_default();
+    ui.horizontal_wrapped(|ui| {
+        ui.heading("Loss replacement");
+        ui.label(RichText::new(fight).color(TOKENS.text_muted));
+        if state.loss.bound.is_some() {
+            widgets::badge(ui, "Bound", TOKENS.positive_bg, TOKENS.positive);
+        } else {
+            widgets::badge(ui, "No kill report", TOKENS.warning_bg, TOKENS.warning);
+        }
+        if ui
+            .button("Back to report")
+            .on_hover_text("Return to the combat report")
+            .clicked()
+        {
+            state.loss.open = false;
+            tracing::debug!("[AAR] loss replacement closed");
+        }
+    });
+    if let Some(notice) = &state.loss.notice {
+        ui.colored_label(TOKENS.text_muted, notice);
+    }
+    ui.separator();
+    match (state.loss.bound.is_some(), state.loss.sheet.clone()) {
+        (true, Some(sheet)) => loss_sheet(ui, state, &sheet),
+        _ => loss_import(ui, state),
+    }
+}
+
+fn loss_check_badge(ui: &mut egui::Ui, check: crate::combat_aar::loss_replacement::Check) {
+    use crate::combat_aar::loss_replacement::Check;
+    let (bg, fg) = match check {
+        Check::Match => (TOKENS.positive_bg, TOKENS.positive),
+        Check::Differs => (TOKENS.negative_bg, TOKENS.negative),
+        Check::Unknown => (TOKENS.warning_bg, TOKENS.warning),
+    };
+    widgets::badge(ui, check.label(), bg, fg);
+}
+
+fn loss_import(ui: &mut egui::Ui, state: &mut AppState) {
+    use crate::app::loss_replacement::Action;
+    widgets::card(ui, |ui| {
+        let title = ui.label(
+            RichText::new("Kill report")
+                .size(TOKENS.typography.heading)
+                .strong()
+                .color(TOKENS.brass_sight),
+        );
+        ui.colored_label(
+            TOKENS.text_muted,
+            "Copy the kill information in game and paste it here. Only the victim, ship, system, time and items are kept.",
+        );
+        // A long paste scrolls inside its box, so the checks below it
+        // stay on screen.
+        let edit = egui::ScrollArea::vertical()
+            .id_salt("loss_paste_scroll")
+            .max_height(132.0)
+            .show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut state.loss.paste)
+                        .desired_rows(6)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Paste the kill report text"),
+                )
+                .labelled_by(title.id)
+            })
+            .inner;
+        if edit.changed() {
+            // An edited paste is a different report: it is checked again.
+            state.loss.checked = None;
+            state.loss.confirm = false;
+        }
+        ui.horizontal(|ui| {
+            let ready = !state.loss.paste.trim().is_empty();
+            if ui
+                .add_enabled(ready, egui::Button::new("Check kill report"))
+                .clicked()
+            {
+                state.loss.actions.push(Action::Check);
+            }
+            if state.demo && ui.button("Use the example").clicked() {
+                state.loss.actions.push(Action::Example);
+            }
+        });
+    });
+    let Some(checked) = state.loss.checked.clone() else {
+        return;
+    };
+    widgets::card(ui, |ui| {
+        widgets::section_title(ui, "Does it match this fight?");
+        let report = &checked.report;
+        egui::Grid::new("loss_binding_grid")
+            .num_columns(3)
+            .show(ui, |ui| {
+                for (label, value, check) in [
+                    ("Pilot", report.victim.clone(), checked.binding.pilot),
+                    ("Ship", report.hull.clone(), checked.binding.hull),
+                    ("Time", report.time_text(), checked.binding.time),
+                ] {
+                    ui.label(RichText::new(label).color(TOKENS.text_muted));
+                    ui.label(value);
+                    loss_check_badge(ui, check);
+                    ui.end_row();
+                }
+            });
+        let (destroyed, dropped) = report.lines.iter().fold((0_i64, 0_i64), |sum, line| {
+            (
+                sum.0.saturating_add(line.destroyed),
+                sum.1.saturating_add(line.dropped),
+            )
+        });
+        ui.label(widgets::numeric_text(format!(
+            "{} item lines · {} destroyed · {} dropped",
+            report.lines.len(),
+            widgets::format_count(destroyed),
+            widgets::format_count(dropped)
+        )));
+        let clear = checked.binding.unambiguous();
+        if !clear {
+            ui.colored_label(
+                TOKENS.warning,
+                "This kill report does not clearly belong to this fight. Bind it only if you are sure.",
+            );
+            ui.checkbox(
+                &mut state.loss.confirm,
+                "I confirm this kill report is for this fight",
+            );
+        }
+        if ui
+            .add_enabled(
+                clear || state.loss.confirm,
+                egui::Button::new("Bind to this fight"),
+            )
+            .clicked()
+        {
+            state.loss.actions.push(Action::Bind);
+        }
+    });
+}
+
+fn loss_price_text(
+    units: i64,
+    price: crate::combat_aar::loss_replacement::Price,
+) -> (String, bool) {
+    use crate::combat_aar::loss_replacement::Price;
+    if units <= 0 {
+        return ("—".to_string(), false);
+    }
+    match price {
+        Price::Full(cost) => (widgets::format_isk(cost), false),
+        Price::Part {
+            units: covered,
+            cost,
+        } => (
+            format!(
+                "{} for {} of {}",
+                widgets::format_isk(cost),
+                widgets::format_count(covered),
+                widgets::format_count(units)
+            ),
+            true,
+        ),
+        Price::None(why) => (why.label().to_string(), true),
+    }
+}
+
+fn loss_money(total: &crate::combat_aar::loss_replacement::Money) -> String {
+    if total.priced <= 0.0 {
+        "Not priced".to_string()
+    } else if total.complete() {
+        widgets::format_isk(total.priced)
+    } else {
+        format!("At least {}", widgets::format_isk(total.priced))
+    }
+}
+
+fn loss_sheet(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    sheet: &crate::app::loss_replacement::Sheet,
+) {
+    use crate::app::loss_replacement::{Action, Held, Target};
+    use crate::combat_aar::loss_replacement::{Field, MAX_NOTE_CHARS};
+    let loading = state.loss.loading();
+    let pilot = state.active_character_id.unwrap_or_default();
+    let stock_seen = state
+        .pantry
+        .as_ready()
+        .and_then(|stock| stock.observed.get(&pilot).copied());
+    let variants = state.loss.variants.clone();
+    if variants.is_none() && !state.loss.actions.contains(&Action::Variants) {
+        // A local read of the saved variant list. No network.
+        state.loss.actions.push(Action::Variants);
+    }
+    let demo = state.demo;
+    let Some(record) = state.loss.bound.as_mut() else {
+        return;
+    };
+    let mut plan_changed = false;
+    let mut draft_changed = false;
+
+    ui.horizontal_wrapped(|ui| {
+        widgets::metric_tile(
+            ui,
+            "Loss value",
+            &loss_money(&sheet.loss_value),
+            TOKENS.brass_sight,
+        );
+        let due = if sheet.net_units == 0 {
+            "Nothing to buy".to_string()
+        } else {
+            loss_money(&sheet.outlay)
+        };
+        widgets::metric_tile(ui, "Due now", &due, TOKENS.brass_sight);
+        widgets::metric_tile(
+            ui,
+            "Units to buy",
+            &widgets::format_count(sheet.net_units),
+            TOKENS.text_primary,
+        );
+        let unpriced = sheet.unpriced.len();
+        widgets::metric_tile(
+            ui,
+            "Not priced",
+            &format!("{unpriced} item{}", if unpriced == 1 { "" } else { "s" }),
+            if unpriced == 0 {
+                TOKENS.positive
+            } else {
+                TOKENS.warning
+            },
+        );
+    });
+
+    widgets::card(ui, |ui| {
+        widgets::section_title(ui, "Reship");
+        ui.horizontal_wrapped(|ui| {
+            let title = ui.label("Reship as");
+            let current = match record.plan.target {
+                Target::Lost => "Exact lost fit".to_string(),
+                Target::Variant(id) => variants
+                    .iter()
+                    .flatten()
+                    .find(|(known, _)| *known == id)
+                    .map(|(_, name)| name.clone())
+                    .unwrap_or_else(|| "Saved variant".to_string()),
+            };
+            let before = record.plan.target;
+            egui::ComboBox::from_id_salt("loss_target")
+                .selected_text(current)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut record.plan.target, Target::Lost, "Exact lost fit");
+                    for (id, name) in variants.iter().flatten() {
+                        ui.selectable_value(&mut record.plan.target, Target::Variant(*id), name);
+                    }
+                })
+                .response
+                .labelled_by(title.id);
+            plan_changed |= record.plan.target != before;
+
+            let title = ui.label("Reship at");
+            let before = record.plan.staging;
+            egui::ComboBox::from_id_salt("loss_staging")
+                .selected_text(sheet.staging_name.clone())
+                .width(300.0)
+                .show_ui(ui, |ui| {
+                    for (id, name) in &sheet.stations {
+                        ui.selectable_value(&mut record.plan.staging, *id, name);
+                    }
+                })
+                .response
+                .labelled_by(title.id);
+            plan_changed |= record.plan.staging != before;
+
+            if crate::app::session::hub(record.plan.staging).is_none() {
+                let title = ui.label("Prices from");
+                let before = record.plan.hub;
+                egui::ComboBox::from_id_salt("loss_hub")
+                    .selected_text(sheet.hub.system)
+                    .show_ui(ui, |ui| {
+                        for hub in crate::app::basket::HUBS {
+                            ui.selectable_value(
+                                &mut record.plan.hub,
+                                hub.destination.station,
+                                hub.system,
+                            );
+                        }
+                    })
+                    .response
+                    .labelled_by(title.id);
+                plan_changed |= record.plan.hub != before;
+            }
+            plan_changed |= ui
+                .checkbox(&mut record.plan.skip_cargo, "Leave out cargo")
+                .changed();
+        });
+        ui.horizontal_wrapped(|ui| {
+            let label = if loading {
+                "Reading prices…"
+            } else {
+                "Refresh prices"
+            };
+            if ui
+                .add_enabled(!loading, egui::Button::new(label))
+                .on_hover_text(if demo {
+                    "Uses the bundled demo sell orders"
+                } else {
+                    "Reads public sell orders for these items. Nothing about you is sent."
+                })
+                .clicked()
+            {
+                state.loss.actions.push(Action::Reprice);
+            }
+            ui.colored_label(TOKENS.text_muted, &sheet.quote_note);
+        });
+        if let Some(note) = &sheet.target_note {
+            ui.colored_label(TOKENS.text_muted, note);
+        }
+        if let Some(note) = sheet.stock_note {
+            ui.colored_label(TOKENS.warning, note);
+        }
+    });
+
+    widgets::card(ui, |ui| {
+        widgets::section_title(ui, "Items");
+        egui::Grid::new("loss_items_grid")
+            .striped(true)
+            .num_columns(9)
+            .show(ui, |ui| {
+                for head in [
+                    "Item",
+                    "Destroyed",
+                    "Dropped",
+                    "Back in hangar",
+                    "Kept elsewhere",
+                    "Free spares",
+                    "Needed",
+                    "To buy",
+                    "Cost now",
+                ] {
+                    ui.label(RichText::new(head).strong());
+                }
+                ui.end_row();
+                for row in &sheet.rows {
+                    ui.label(&row.name);
+                    ui.label(widgets::numeric_text(widgets::format_count(row.destroyed)));
+                    ui.label(widgets::numeric_text(widgets::format_count(row.dropped)));
+                    if row.dropped > 0 {
+                        let entry = record.recovered.entry(row.name.clone()).or_default();
+                        let stock = ui.add(
+                            egui::DragValue::new(&mut entry.in_stock)
+                                .range(0..=(row.dropped - entry.apart.clamp(0, row.dropped))),
+                        );
+                        stock.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::Role::SpinButton,
+                                true,
+                                format!("{} recovered and back in the hangar", row.name),
+                            )
+                        });
+                        plan_changed |= stock.changed();
+                        ui.horizontal(|ui| {
+                            let apart = ui.add(
+                                egui::DragValue::new(&mut entry.apart).range(0..=row.dropped),
+                            );
+                            apart.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::Role::SpinButton,
+                                    true,
+                                    format!("{} recovered and kept elsewhere", row.name),
+                                )
+                            });
+                            if apart.changed() {
+                                // Counted against the hangar reading in
+                                // use now. A later reading voids it.
+                                entry.apart_seen = stock_seen;
+                                entry.in_stock =
+                                    entry.in_stock.clamp(0, row.dropped - entry.apart);
+                                plan_changed = true;
+                            }
+                            if row.netting.apart_lapsed
+                                && ui
+                                    .button("Count again")
+                                    .on_hover_text(
+                                        "Your hangar was read again after you counted these, so they stopped counting. Confirm they are still kept elsewhere.",
+                                    )
+                                    .clicked()
+                            {
+                                entry.apart_seen = stock_seen;
+                                plan_changed = true;
+                            }
+                        });
+                    } else {
+                        ui.colored_label(TOKENS.text_muted, "—");
+                        ui.colored_label(TOKENS.text_muted, "—");
+                    }
+                    if row.spares_counted {
+                        ui.label(widgets::numeric_text(widgets::format_count(
+                            row.netting.spares,
+                        )));
+                    } else {
+                        ui.colored_label(TOKENS.text_muted, "Not counted");
+                    }
+                    ui.label(widgets::numeric_text(widgets::format_count(row.required)));
+                    let to_buy =
+                        widgets::numeric_text(widgets::format_count(row.netting.net_to_buy));
+                    if row.netting.net_to_buy > 0 {
+                        ui.label(to_buy.strong().color(TOKENS.brass_sight));
+                    } else {
+                        ui.label(to_buy.color(TOKENS.text_muted));
+                    }
+                    let (cost, flagged) = loss_price_text(row.netting.net_to_buy, row.buy_price);
+                    if flagged {
+                        ui.colored_label(TOKENS.warning, cost);
+                    } else {
+                        ui.label(widgets::numeric_text(cost));
+                    }
+                    ui.end_row();
+                }
+            });
+    });
+
+    if !sheet.unpriced.is_empty() {
+        widgets::card(ui, |ui| {
+            widgets::section_title(ui, "Not priced");
+            for (name, units, why) in &sheet.unpriced {
+                ui.colored_label(
+                    TOKENS.warning,
+                    format!(
+                        "{name} x{} · {}",
+                        widgets::format_count(*units),
+                        why.label()
+                    ),
+                );
+            }
+            ui.colored_label(
+                TOKENS.text_muted,
+                "Left out of both totals. None of these is counted as costing nothing.",
+            );
+        });
+    }
+
+    widgets::card(ui, |ui| {
+        widgets::section_title(ui, "Buy list");
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    !sheet.multibuy.is_empty(),
+                    egui::Button::new("Copy Multibuy"),
+                )
+                .on_hover_text("Item names and quantities for the in-game Multibuy window")
+                .clicked()
+            {
+                ui.ctx().copy_text(sheet.multibuy.clone());
+                tracing::debug!(
+                    "[UI] copied loss replacement Multibuy lines={}",
+                    sheet.multibuy_lines
+                );
+            }
+            ui.label(widgets::numeric_text(format!(
+                "{} line{} for {}",
+                sheet.multibuy_lines,
+                if sheet.multibuy_lines == 1 { "" } else { "s" },
+                sheet.staging_name
+            )));
+            if sheet.left_out > 0 {
+                ui.colored_label(
+                    TOKENS.warning,
+                    format!(
+                        "{} item{} to buy cannot go in a Multibuy list",
+                        sheet.left_out,
+                        if sheet.left_out == 1 { "" } else { "s" }
+                    ),
+                );
+            }
+        });
+        ui.horizontal_wrapped(|ui| match sheet.held {
+            Held::No => {
+                if ui
+                    .button("Hold these spares")
+                    .on_hover_text(
+                        "Reserves the free spares in Stockpile so no other plan takes them",
+                    )
+                    .clicked()
+                {
+                    state.loss.actions.push(Action::Hold);
+                }
+            }
+            held => {
+                if held == Held::Current {
+                    widgets::badge(ui, "Spares held", TOKENS.positive_bg, TOKENS.positive);
+                } else {
+                    widgets::badge(
+                        ui,
+                        "Held for an earlier plan",
+                        TOKENS.warning_bg,
+                        TOKENS.warning,
+                    );
+                    if ui.button("Hold again").clicked() {
+                        state.loss.actions.push(Action::Hold);
+                    }
+                }
+                if ui.button("Release hold").clicked() {
+                    state.loss.actions.push(Action::Release);
+                }
+            }
+        });
+    });
+
+    widgets::card(ui, |ui| {
+        widgets::section_title(ui, "Reimbursement request");
+        ui.colored_label(
+            TOKENS.text_muted,
+            "Tick what the request may say. Nothing else is included, and nothing is sent: you paste it yourself.",
+        );
+        ui.horizontal_wrapped(|ui| {
+            for field in Field::ALL {
+                let mut ticked = record.draft.checked.contains(&field);
+                if ui.checkbox(&mut ticked, field.label()).changed() {
+                    if ticked {
+                        record.draft.checked.insert(field);
+                    } else {
+                        record.draft.checked.remove(&field);
+                    }
+                    draft_changed = true;
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            let title = ui.label("Insurance line");
+            draft_changed |= ui
+                .add(
+                    egui::TextEdit::singleline(&mut record.draft.insurance)
+                        .char_limit(120)
+                        .desired_width(360.0)
+                        .hint_text("What you expect back from insurance"),
+                )
+                .labelled_by(title.id)
+                .changed();
+        });
+        let title = ui.label("Note text");
+        draft_changed |= ui
+            .add(
+                egui::TextEdit::multiline(&mut record.draft.note)
+                    .char_limit(MAX_NOTE_CHARS)
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Anything the reimbursement team should know"),
+            )
+            .labelled_by(title.id)
+            .changed();
+
+        let text = &sheet.request.text;
+        egui::Frame::new()
+            .fill(TOKENS.bg_input)
+            .stroke(egui::Stroke::new(1.0_f32, TOKENS.stroke_hairline))
+            .corner_radius(egui::CornerRadius::same(TOKENS.radius_control))
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                if text.is_empty() {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("Nothing is ticked, so the request is empty.")
+                                .color(TOKENS.text_muted),
+                        )
+                        .selectable(false),
+                    );
+                } else {
+                    // Not selectable: the only way out is the button
+                    // below, after the pilot says they read it.
+                    ui.add(
+                        egui::Label::new(widgets::numeric_text(text.as_str()))
+                            .wrap()
+                            .selectable(false),
+                    );
+                }
+            });
+        if sheet.request.removed > 0 {
+            ui.colored_label(
+                TOKENS.warning,
+                format!(
+                    "{} private-looking fragment{} left out: links, file paths, tokens, game identifiers, log lines and other linked pilots never leave.",
+                    sheet.request.removed,
+                    if sheet.request.removed == 1 { " was" } else { "s were" }
+                ),
+            );
+        }
+        ui.horizontal_wrapped(|ui| {
+            let mut read = state.loss.consent == Some(sheet.request_key) && !text.is_empty();
+            if ui
+                .add_enabled(
+                    !text.is_empty(),
+                    egui::Checkbox::new(&mut read, "I read this text and choose to share it"),
+                )
+                .changed()
+            {
+                state.loss.consent = read.then_some(sheet.request_key);
+            }
+            // An edit made this frame has not reached the preview yet,
+            // so nothing is copied until the next frame shows it.
+            let ready = read && !draft_changed && !plan_changed;
+            if ui
+                .add_enabled(ready, egui::Button::new("Copy request"))
+                .clicked()
+            {
+                ui.ctx().copy_text(text.clone());
+                tracing::debug!("[UI] copied loss reimbursement request");
+            }
+        });
+    });
+
+    if ui
+        .button("Remove this loss")
+        .on_hover_text("Forgets the kill report bound to this fight. The combat report stays.")
+        .clicked()
+    {
+        state.loss.actions.push(Action::Forget);
+    }
+
+    if plan_changed {
+        state.loss.consent = None;
+        state.loss.actions.push(Action::SavePlan);
+    }
+    if draft_changed {
+        state.loss.consent = None;
+        state.loss.actions.push(Action::SaveDraft);
     }
 }
 

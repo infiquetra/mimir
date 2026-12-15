@@ -502,3 +502,22 @@ CREATE TABLE IF NOT EXISTS trade_gaps (
     before_id INTEGER NOT NULL,
     PRIMARY KEY (character_id, after_at, after_id)
 );
+-- Loss replacement (#697). At most one row per stored combat report:
+-- the parsed kill report bound to it, the reship plan (target fit,
+-- staging station, the station plan that holds its spares), the drops
+-- the pilot confirmed recovered, and the one reimbursement draft. Opening or repricing a
+-- loss rewrites this row in place. Nothing here writes to
+-- `aar_reports.evidence_at_generation`. The row goes when its report
+-- or its pilot goes. The pasted kill report text is never stored, and
+-- no price is stored: quotes are read fresh each time.
+CREATE TABLE IF NOT EXISTS aar_loss_replacements (
+    report_id INTEGER PRIMARY KEY REFERENCES aar_reports(report_id) ON DELETE CASCADE,
+    character_id INTEGER NOT NULL REFERENCES characters(character_id) ON DELETE CASCADE,
+    loss_json TEXT NOT NULL,
+    plan_json TEXT NOT NULL DEFAULT '',
+    recovered_json TEXT NOT NULL DEFAULT '',
+    draft_json TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_aar_loss_replacements_character
+    ON aar_loss_replacements (character_id);

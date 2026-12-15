@@ -26,6 +26,39 @@
 
 ## 2026-12-15
 
+### Replace a combat loss from a pasted kill report, frozen evidence and spares that are proven free (#697)
+
+**Decision.**
+- The loss comes from the text the game copies with "Copy Kill Information", pasted by the pilot. Only the victim, ship, system, time and item lines are kept. The involved parties and the pasted text itself are never stored.
+- A loss is bound to one fight of the combat report through a new table, `aar_loss_replacements`, keyed by the stored report. If the fight has no stored report yet, one is inserted once and never rewritten. The loss, the reship plan, the confirmed recoveries and the request draft are separate columns updated in place, so importing the same kill report twice or repricing changes nothing in `aar_reports`.
+- Binding needs the pilot, the ship and the time to match the selected fight. A difference, or a fight with no fit attached to vouch for the ship, needs the pilot's explicit confirmation. Editing the pasted text withdraws that confirmation.
+- The pilot reships into the exact lost fit or into a saved fit variant (#689).
+- Units to buy are `needed − (free station spares + confirmed recoveries kept elsewhere)`, never below zero. Free spares come from the Stockpile arithmetic (#682): hangar units at the reship station, less the protected floor and other plans' reservations. A dropped item counts for nothing until the pilot confirms it recovered. A recovered unit already back in the hangar is shown but not subtracted, because the hangar count already holds it. A unit kept elsewhere stops counting when the hangar is read again.
+- No spare is counted when hangar coverage is stale or revoked (#681), the reading is over a day old, reservations are not loaded, the place is not a verified station, or the count for that part is uncertain. The reason is shown.
+- Abyssal modules, mutaplasmids, blueprint copies and unrecognised names are never priced, never put in the Multibuy list and listed apart. A part with no quote, an expired quote or too few units on sale is listed the same way. Totals over a gap read "At least".
+- Prices are read only when the pilot clicks, from executable sell orders (#684) at the reship station when it is a trade hub, otherwise at a hub the pilot picks.
+- The reimbursement request is built from ticked fields and two typed lines, passed through a scrubber, previewed in a label that cannot be selected, and copied only after the pilot ticks consent for that exact text. Nothing is sent anywhere, and the app makes no eligibility or payout ruling.
+- Holding spares writes one Stockpile plan and reuses its number, so repeating it never adds a second reservation. A loss whose spares are held cannot be removed until they are released.
+- Demo keeps all of this in its own in-memory database.
+
+**Rejected alternatives.**
+- Fetching the killmail from ESI or zKillboard: a network call from a list view, and a second private scope, for data the pilot can paste.
+- Storing the loss inside `aar_reports.report_json`: that row is the frozen evidence, and coaching rewrites it.
+- Subtracting every recovered unit: a unit back in the hangar would be counted twice.
+- Assuming drops were scooped: the pilot would under-buy.
+- Pricing an unquoted part at zero or at an estimate: the totals would look complete.
+- A free-text request with a scrub pass only: a ticked-field allowlist is the control, and the scrubber is the backstop for the two typed lines.
+- A new tab on the combat report: the tab row is in the existing card #641 snapshots, so the panel opens from the fit tab.
+
+**Rationale.** Each figure fails toward buying more and claiming less: unproven spares count as zero, unpriced parts stay out of totals, and the request holds only what the pilot ticked and read.
+
+**Revisit when.**
+- The kill report text format is checked against a live client. The parser was written from memory of that format, not from a capture.
+- A reimbursement programme publishes a form the request could match.
+- Stockpile learns to track units outside station hangars, which would retire the "kept elsewhere" count.
+
+**Refs.** `src/combat_aar/loss_replacement.rs` (`parse_kill_report`, `compare`, `net`, `price`, `scrub`, `request`), `src/storage/loss_replacement.rs` (`bind`, `save_plan`, `save_draft`), `src/pantry/readiness.rs` (`free_spares`), `src/app/loss_replacement.rs` (`drain`, `sheet`, `stock_gate`, `hold`), `src/app/shell/loss_replacement.rs`, `src/ui/combat_aar.rs` (`show_loss_replacement`), `tests/ui_kittest/loss_replacement.rs`; LEARNINGS 2026-12-15 #697 entries.
+
 ### Repricing needs executable depth, and moves, gaps and fees stay explicit (#691 repair)
 
 **Decision.** These follow the PR #737 security review.

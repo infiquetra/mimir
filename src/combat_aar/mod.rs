@@ -15,6 +15,7 @@
 //! Logs with the `[AAR]` tag; never logs raw numeric EVE ids
 //! (attacker identity is carried as resolved display names).
 
+pub mod loss_replacement;
 pub mod matchup_and_bom;
 pub mod parser_and_correlation;
 

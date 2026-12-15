@@ -31,6 +31,30 @@
 
 ## 2026-12-15
 
+### `saturating_sub` on a signed integer does not stop at zero (#697)
+
+**Evidence.** `net_to_buy` in `src/combat_aar/loss_replacement.rs` was first written as `required.saturating_sub(spares)`. With 4 units needed and 50 spares it returned -46, and the buy list would have carried a negative quantity. `loss_replacement_recoveries_are_capped_by_what_dropped` caught it. The function now clamps with `.max(0)`.
+
+**Mechanism.** For `i64`, `saturating_sub` saturates at `i64::MIN`, not at zero. Only unsigned types saturate at zero. Quantities in this codebase are `i64` because ESI and SQLite carry them that way.
+
+**Generalizable rule.** When a signed quantity must not go negative, clamp it explicitly. `saturating_sub` only guards overflow.
+
+### A scoped `tracing` subscriber misses lines that another thread reached first (#697)
+
+**Evidence.** `loss_replacement_request_and_logs_carry_no_private_canary` in `src/app/shell/loss_replacement.rs` captures logs with `tracing::subscriber::with_default`. Run alone it captured every line. Run with the other 39 loss replacement tests it captured 1,381 bytes and none of the `[AAR]` lines, so its check that nothing private was logged passed over an empty capture. With `tracing-core` 0.1.36, when exactly one subscriber exists, a log line's on or off state is decided by the thread that reaches it first. A test thread with no subscriber switches it off for every thread. Creating a second live `tracing::Dispatch` makes the library ask every subscriber instead. The test does that and now also requires five named lines to be present, three runs in a row.
+
+**Mechanism.** The on or off state of each log line is cached process-wide, but a scoped subscriber is per thread. A test that only asserts absence cannot tell "nothing private was logged" from "nothing was captured".
+
+**Generalizable rule.** A log canary test must first prove that the lines it inspects were captured, and it must hold a second subscriber alive while other tests run in the same process.
+
+### A scrubbing rule has to be run against the whole item catalogue (#697)
+
+**Evidence.** The request scrubber in `src/combat_aar/loss_replacement.rs` first removed any run of seven or more digits as a game identifier. `loss_replacement_scrub_leaves_every_catalogue_item_name_alone` walks the bundled catalogue and failed on "Templis Dragonaurs Log 1220107-VC47", a real item. The threshold is now eight digits, which still covers character, station and structure identifiers.
+
+**Mechanism.** Item names are data the pilot ticked to share, and some contain long digit runs. A pattern tuned on a few examples removes them silently.
+
+**Generalizable rule.** Test a redaction pattern against every legitimate value it will meet, not only against the secrets it should remove.
+
 ### Raising an order's price pays the full broker fee on the increase (#691 repair)
 
 **Evidence.** PR #737 review P1-1: a buy order for 100 units raised from 50 to 100 ISK against a 99.99 bid, resold at 115, showed +142.50 ISK. EVE's rule adds the full 3% broker fee on the 5,000 ISK increase, giving -7.50. The EVE University Trading page (read 2026-12-15) gives the relist fee as (50% − 6% × Advanced Broker Relations) × broker rate × new order value, plus the full broker rate × any increase in order value, with a 100 ISK minimum on the whole fee. `SaleFees::modify_fee_cents` in `src/trade_calculator.rs` now follows that rule in integer parts per million. `realized_trade_return_raising_a_bid_pays_broker_fee_on_the_increase` and `realized_trade_return_modify_fee_uses_exact_integer_eve_rule` pin the example, plus the 150 × 66.70 ISK boundary: 1.5% is 150.075 ISK, which half-to-even rounds to 150.08, while the float path gave 150.07.
