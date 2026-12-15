@@ -22,9 +22,22 @@ const WATER: i64 = 3645;
 const PLASMOIDS: i64 = 2389;
 const SUPERCONDUCTORS: i64 = 9838;
 
+const OIL: i64 = 3691;
+const UKOMI: i64 = 17136;
+const BROADCAST_NODE: i64 = 2867;
+
 /// Fixture-only schematic: ten Superconductors in, one small unit
 /// out, so its output never fills the pad it draws from.
 const ASSEMBLY: i64 = 9001;
+/// Fixture-only schematics for contention cases. `BULK` turns the
+/// same ten Superconductors into one 50 cubic metre unit; the
+/// `_B` pair does the same from Plasmoids.
+const BULK: i64 = 9002;
+const ASSEMBLY_B: i64 = 9003;
+const BULK_B: i64 = 9004;
+/// The bundled Ukomi Superconductor schematic: ten Synthetic Oil
+/// and ten Superconductors in, three units out, every hour.
+const UKOMI_SCHEMATIC: i64 = 89;
 const HOUR: i64 = 3600;
 const DAY: i64 = 86_400;
 
@@ -41,20 +54,27 @@ fn stamp(at: i64) -> String {
 
 fn catalogue() -> PlanetSchematicsRef {
     let mut data = PlanetSchematicsRef::load_bundled().expect("bundled loads");
-    data.schematics.push(PlanetSchematic {
-        schematic_id: ASSEMBLY,
-        name: "Fixture Assembly".into(),
-        cycle_time: HOUR,
-        pins: vec![ADVANCED],
-        inputs: vec![SchematicTypeQty {
-            type_id: SUPERCONDUCTORS,
-            quantity: 10,
-        }],
-        output: SchematicTypeQty {
-            type_id: WATER,
-            quantity: 1,
-        },
-    });
+    for (schematic_id, name, input, output) in [
+        (ASSEMBLY, "Fixture Assembly", SUPERCONDUCTORS, WATER),
+        (BULK, "Fixture Bulk", SUPERCONDUCTORS, BROADCAST_NODE),
+        (ASSEMBLY_B, "Fixture Assembly B", PLASMOIDS, WATER),
+        (BULK_B, "Fixture Bulk B", PLASMOIDS, BROADCAST_NODE),
+    ] {
+        data.schematics.push(PlanetSchematic {
+            schematic_id,
+            name: name.into(),
+            cycle_time: HOUR,
+            pins: vec![ADVANCED],
+            inputs: vec![SchematicTypeQty {
+                type_id: input,
+                quantity: 10,
+            }],
+            output: SchematicTypeQty {
+                type_id: output,
+                quantity: 1,
+            },
+        });
+    }
     data
 }
 
@@ -113,6 +133,13 @@ fn route(from: i64, to: i64, commodity: i64) -> PlanetRoute {
     }
 }
 
+fn routed(from: i64, to: i64, commodity: i64, quantity: f64) -> PlanetRoute {
+    PlanetRoute {
+        quantity,
+        ..route(from, to, commodity)
+    }
+}
+
 fn run(detail: &PlanetColonyDetail, state_at: i64, now: i64, days: i64) -> Forecast {
     forecast(
         &Inputs {
@@ -121,6 +148,7 @@ fn run(detail: &PlanetColonyDetail, state_at: i64, now: i64, days: i64) -> Forec
             state_at,
             now,
             horizon_end: now + days * DAY,
+            expected_pins: detail.pins.len() as i64,
         },
         &[],
     )
@@ -280,6 +308,7 @@ fn colony_intervention_thirty_routed_units_run_exactly_three_cycles() {
         state_at: t0(),
         now: t0(),
         horizon_end: t0() + 14 * DAY,
+        expected_pins: detail.pins.len() as i64,
     };
     assert_eq!(units_to_sustain(&inputs, 10, SUPERCONDUCTORS, 3), Some(0));
     assert_eq!(units_to_sustain(&inputs, 10, SUPERCONDUCTORS, 5), Some(20));
@@ -331,6 +360,7 @@ fn colony_intervention_unrouted_or_disconnected_pin_is_indeterminate() {
         state_at: t0(),
         now: t0(),
         horizon_end: t0() + 14 * DAY,
+        expected_pins: bare.pins.len() as i64,
     };
     assert_eq!(units_to_sustain(&inputs, 10, SUPERCONDUCTORS, 1), None);
 
@@ -392,9 +422,9 @@ fn colony_intervention_two_factories_sharing_a_launchpad_get_bounds() {
     assert!(forecast.issues.is_empty(), "{:?}", forecast.issues);
     assert_eq!(forecast.route_status, RouteStatus::Contended);
     assert!(forecast.assumptions.contains(&Assumption::PriorityBounds));
-    // Baseline plus one served-first and one served-last order
-    // per contending factory.
-    assert_eq!(forecast.runs, 5);
+    // The two factories are interchangeable, so one run gives both
+    // places in the order of service.
+    assert_eq!(forecast.runs, 1);
     let starved = of(&forecast, StallKind::InputStarvation);
     assert_eq!(starved.len(), 2);
     // 50 units feed five cycles in total. Whichever factory is
@@ -438,6 +468,7 @@ fn colony_intervention_two_factories_sharing_a_launchpad_get_bounds() {
             state_at: t0(),
             now: t0(),
             horizon_end: t0() + 2 * HOUR,
+            expected_pins: detail.pins.len() as i64,
         },
         &[],
     );
@@ -523,6 +554,7 @@ fn colony_intervention_launchpad_overflows_before_extractor_expiry() {
         state_at: t0(),
         now: t0(),
         horizon_end: t0() + 14 * DAY,
+        expected_pins: detail.pins.len() as i64,
     };
     let emptied = forecast_with(&inputs, 1, AQUEOUS, i64::MIN);
     assert_eq!(emptied.moved, vec![-1_600_000]);
@@ -572,12 +604,22 @@ fn colony_intervention_already_expired_extractor() {
     assert_eq!(starved[0].window, Window::Exact(t0() + 3 * HOUR / 2));
     assert_eq!(starved[0].cycles, Some((3, 3)));
     assert_eq!(starved[0].basis, Basis::Observed);
-    // One visit covers the dead program and the coming starvation.
-    let visit = forecast.visit(t0(), t0() + DAY).expect("visit");
-    assert_eq!(visit.due, 2);
-    assert_eq!(visit.later, 0);
-    assert!(visit.overdue);
-    assert_eq!(visit.window, Window::Exact(expired));
+    // With two days per visit, one overdue visit covers the dead
+    // program and the coming starvation.
+    let visits = forecast.visits(t0(), 2 * DAY);
+    assert_eq!(visits.len(), 1);
+    assert_eq!(visits[0].due, 2);
+    assert!(visits[0].overdue);
+    assert_eq!(visits[0].window, Window::Exact(expired));
+    assert_eq!(visits[0].cause, StallKind::ExtractorExpiry);
+    // With one day per visit the starvation is 25.5 hours after the
+    // expiry, so it is a visit of its own and still ahead.
+    let visits = forecast.visits(t0(), DAY);
+    assert_eq!(visits.len(), 2);
+    assert_eq!((visits[0].due, visits[0].overdue), (1, true));
+    assert_eq!(visits[1].cause, StallKind::InputStarvation);
+    assert_eq!(visits[1].at(), t0() + 3 * HOUR / 2);
+    assert!(!visits[1].overdue);
 
     // A factory already idle when the snapshot is read reports the
     // time it went idle, not the time Vardis looked.
@@ -609,6 +651,7 @@ fn planetary(detail: PlanetColonyDetail, last_update: i64) -> LoadState<Planetar
         colonies: Ok(vec![PlanetColony {
             planet_id: 40,
             last_update: stamp(last_update),
+            num_pins: detail.pins.len() as i64,
             ..Default::default()
         }]),
         detail: Some(SelectedColonyDetail {
@@ -637,8 +680,15 @@ fn colony_intervention_customs_import_between_snapshots_clears_the_alert() {
         forecasts.visit_summary(7, 40, t0()),
         Some(VisitSummary {
             planet_id: 40,
-            window: Window::Exact(t0() + 3 * HOUR),
-            observed_at: t0()
+            visits: vec![Visit {
+                window: Window::Exact(t0() + 3 * HOUR),
+                cause: StallKind::InputStarvation,
+                cutoff: t0() + 3 * HOUR + DAY,
+                due: 1,
+                overdue: false,
+            }],
+            observed_at: t0(),
+            horizon_end: t0() + 14 * DAY,
         })
     );
     // Another pilot or planet never sees this colony's forecast.
@@ -668,7 +718,14 @@ fn colony_intervention_customs_import_between_snapshots_clears_the_alert() {
         "{:?}",
         entry.forecast.warnings
     );
-    assert_eq!(forecasts.visit_summary(7, 40, seen), None);
+    // The summary is still dated and now lists no visit, which is
+    // what withdraws the reminder.
+    assert_eq!(
+        forecasts
+            .visit_summary(7, 40, seen)
+            .map(|summary| summary.visits),
+        Some(Vec::new())
+    );
 
     // Losing the detail (pilot switch, failed read) drops the forecast.
     assert!(!forecasts.sync(&after, Some(8), Some(40), Some(&schematics), seen));
@@ -706,7 +763,9 @@ fn colony_intervention_refill_preview_extends_the_operating_window() {
     );
     // A preview never feeds the reminder summary.
     assert_eq!(
-        forecasts.visit_summary(7, 40, t0()).map(|v| v.window),
+        forecasts
+            .visit_summary(7, 40, t0())
+            .map(|summary| summary.visits[0].window),
         Some(Window::Exact(t0() + 3 * HOUR))
     );
     // An import larger than the launchpad's free space is clamped:
@@ -785,7 +844,7 @@ fn colony_intervention_stale_or_indeterminate_observation_gives_no_reminder_time
 }
 
 #[test]
-fn colony_intervention_visit_coalesces_warnings_due_before_next_login() {
+fn colony_intervention_visit_coalesces_warnings_within_one_interval() {
     let (mut detail, program) = overflowing();
     // Add a factory line on the same planet that starves in 3 hours.
     detail
@@ -798,18 +857,448 @@ fn colony_intervention_visit_coalesces_warnings_due_before_next_login() {
     let forecast = run(&detail, t0(), t0(), 14);
     assert_eq!(forecast.warnings.len(), 3);
     let overflow = overflow_time(&program, 400_000, 0);
-    // Next login in two days: the starvation and the overflow both
-    // fall before it and share one visit; the expiry can wait.
-    let visit = forecast.visit(t0(), t0() + 2 * DAY).expect("visit");
-    assert!(overflow < t0() + 2 * DAY);
-    assert_eq!((visit.due, visit.later), (2, 1));
-    assert_eq!(visit.window, Window::Exact(t0() + 3 * HOUR));
-    assert!(!visit.overdue);
-    // Next login in an hour: nothing is due, so no visit.
-    assert_eq!(forecast.visit(t0(), t0() + HOUR), None);
-    // Next login after the program ends: one visit covers all three.
-    let visit = forecast.visit(t0(), t0() + 15 * DAY).expect("visit");
-    assert_eq!((visit.due, visit.later), (3, 0));
+    assert!(overflow > t0() + 4 * HOUR && overflow < t0() + 2 * DAY);
+    // Two days per visit: the starvation and the overflow share the
+    // first visit; the expiry two weeks out is a visit of its own.
+    let visits = forecast.visits(t0(), 2 * DAY);
+    assert_eq!(visits.len(), 2);
+    assert_eq!(visits[0].window, Window::Exact(t0() + 3 * HOUR));
+    assert_eq!(visits[0].cause, StallKind::InputStarvation);
+    assert_eq!((visits[0].due, visits[0].overdue), (2, false));
+    assert!(visits[0].covers(overflow) && !visits[0].covers(program.expiry));
+    assert_eq!(visits[1].cause, StallKind::ExtractorExpiry);
+    assert_eq!((visits[1].at(), visits[1].due), (program.expiry, 1));
+    // One hour per visit: every warning is its own visit.
+    assert_eq!(forecast.visits(t0(), HOUR).len(), 3);
+    // Fifteen days per visit: one visit covers all three.
+    let visits = forecast.visits(t0(), 15 * DAY);
+    assert_eq!((visits.len(), visits[0].due), (1, 3));
+    // Visits depend on the colony, not the clock: five hours on,
+    // the same colony has the same visits, the first now overdue.
+    let later = run(&detail, t0(), t0() + 5 * HOUR, 14).visits(t0() + 5 * HOUR, 2 * DAY);
+    assert_eq!(later.len(), 2);
+    assert_eq!(later[0].window, Window::Exact(t0() + 3 * HOUR));
+    assert_eq!((later[0].due, later[0].overdue), (2, true));
+    assert_eq!(later[1].at(), program.expiry);
+}
+
+/// Two pairs of unlike factories on one launchpad: each pair
+/// shares ten units of its input, enough for one of the two. The
+/// winner of a pair either makes one 50 cubic metre unit or one
+/// small one, and the pad has room only for small ones. `ids` are
+/// the pin ids of the bulk and small factory of each pair.
+fn two_contended_pairs(ids: [i64; 4]) -> PlanetColonyDetail {
+    let [bulk_a, small_a, bulk_b, small_b] = ids;
+    let mut detail = PlanetColonyDetail {
+        pins: vec![store(
+            1,
+            LAUNCHPAD,
+            &[(SUPERCONDUCTORS, 10), (PLASMOIDS, 10), (WATER, 52_529)],
+        )],
+        ..Default::default()
+    };
+    for (pin, schematic, input, output) in [
+        (bulk_a, BULK, SUPERCONDUCTORS, BROADCAST_NODE),
+        (small_a, ASSEMBLY, SUPERCONDUCTORS, WATER),
+        (bulk_b, BULK_B, PLASMOIDS, BROADCAST_NODE),
+        (small_b, ASSEMBLY_B, PLASMOIDS, WATER),
+    ] {
+        detail.pins.push(factory(pin, ADVANCED, schematic));
+        detail.links.push(link(1, pin));
+        detail.routes.push(route(1, pin, input));
+        detail.routes.push(route(pin, 1, output));
+    }
+    detail
+}
+
+/// One warning without its pin identity.
+type Shape = (StallKind, i64, Option<String>, Window, Option<(u32, u32)>);
+
+/// Warnings without pin identity, for comparing two numberings.
+fn shape(forecast: &Forecast) -> Vec<Shape> {
+    let mut rows: Vec<_> = forecast
+        .warnings
+        .iter()
+        .map(|w| (w.kind, w.commodity, w.schematic.clone(), w.window, w.cycles))
+        .collect();
+    rows.sort();
+    rows
+}
+
+#[test]
+fn colony_intervention_joint_contention_bounds_do_not_depend_on_pin_numbering() {
+    // The pad overflows after one hour unless both pairs happen to
+    // serve their small factory first. Trying each factory only
+    // first and last never reaches that joint order from one
+    // numbering and starts on it from another.
+    let bulk_first = run(&two_contended_pairs([10, 11, 12, 13]), t0(), t0(), 14);
+    let small_first = run(&two_contended_pairs([11, 10, 13, 12]), t0(), t0(), 14);
+    let mixed = run(&two_contended_pairs([13, 10, 11, 12]), t0(), t0(), 14);
+    for forecast in [&bulk_first, &small_first, &mixed] {
+        assert!(forecast.issues.is_empty(), "{:?}", forecast.issues);
+        assert_eq!(forecast.route_status, RouteStatus::Contended);
+        // Two pairs, two orders each: four joint orders, all run.
+        assert_eq!(forecast.runs, 4);
+        let overflow = of(forecast, StallKind::OutputOverflow);
+        assert_eq!(overflow.len(), 1);
+        assert_eq!(
+            overflow[0].window,
+            Window::Between {
+                earliest: t0() + HOUR,
+                latest: None
+            }
+        );
+        assert_eq!(overflow[0].commodity, BROADCAST_NODE);
+        // Each factory either loses its pair and is idle from the
+        // start, or wins and runs dry after its one cycle.
+        let starved = of(forecast, StallKind::InputStarvation);
+        assert_eq!(starved.len(), 4);
+        for warning in starved {
+            assert_eq!(
+                warning.window,
+                Window::Between {
+                    earliest: t0(),
+                    latest: Some(t0() + HOUR)
+                }
+            );
+            assert_eq!(warning.cycles, Some((0, 1)));
+        }
+        assert!(forecast.assumptions.contains(&Assumption::PriorityBounds));
+    }
+    assert_eq!(shape(&bulk_first), shape(&small_first));
+    assert_eq!(shape(&bulk_first), shape(&mixed));
+}
+
+#[test]
+fn colony_intervention_shared_buffer_orders_are_all_run_or_reported_unbounded() {
+    // Eight identical factories on one buffer are interchangeable:
+    // one run gives every place in the order, and each factory's
+    // range covers all of them. 85 units feed eight cycles at once
+    // and no ninth.
+    let twins = run(&shared_buffer(8, 85, 0), t0(), t0(), 14);
+    assert!(twins.issues.is_empty(), "{:?}", twins.issues);
+    assert_eq!(twins.runs, 1);
+    assert_eq!(twins.route_status, RouteStatus::Verified);
+    let starved = of(&twins, StallKind::InputStarvation);
+    assert_eq!(starved.len(), 8);
+    assert!(starved
+        .iter()
+        .all(|w| w.window == Window::Exact(t0() + HOUR)));
+    // 75 units leave one of the eight idle from the start, and ESI
+    // does not say which: every factory gets the same range.
+    let short = run(&shared_buffer(8, 75, 0), t0(), t0(), 14);
+    assert_eq!(short.runs, 1);
+    assert_eq!(short.route_status, RouteStatus::Contended);
+    assert!(of(&short, StallKind::InputStarvation).iter().all(|w| {
+        w.window
+            == Window::Between {
+                earliest: t0(),
+                latest: Some(t0() + HOUR),
+            }
+    }));
+
+    // Five factories that each start with a different part-filled
+    // buffer are five classes: 120 orders, more than one forecast
+    // runs. That is reported, not sampled.
+    let mut unlike = shared_buffer(5, 30, 0);
+    for (held, pin) in unlike.pins.iter_mut().skip(2).enumerate() {
+        pin.contents = vec![PinContent {
+            type_id: SUPERCONDUCTORS,
+            amount: held as i64 + 1,
+        }];
+    }
+    let forecast = run(&unlike, t0(), t0(), 14);
+    assert_eq!(
+        forecast.issues,
+        vec![Issue::new(IssueKind::SharedBufferUnbounded, 0, 0)]
+    );
+    assert_eq!(forecast.route_status, RouteStatus::Indeterminate);
+    assert_eq!(forecast.runs, 1);
+}
+
+/// One Ukomi factory fed from a launchpad, its three units per
+/// cycle split between an empty storage pin and one with room for
+/// exactly one more unit.
+fn split_output(to_empty: f64, to_tight: f64) -> PlanetColonyDetail {
+    PlanetColonyDetail {
+        pins: vec![
+            store(1, LAUNCHPAD, &[(OIL, 100), (SUPERCONDUCTORS, 100)]),
+            factory(2, ADVANCED, UKOMI_SCHEMATIC),
+            store(3, STORAGE, &[]),
+            // 12,000 cubic metres less 4.16: one 3 cubic metre unit fits.
+            store(4, STORAGE, &[(WATER, 63_136)]),
+        ],
+        links: vec![link(1, 2), link(2, 3), link(2, 4)],
+        routes: vec![
+            route(1, 2, OIL),
+            route(1, 2, SUPERCONDUCTORS),
+            routed(2, 3, UKOMI, to_empty),
+            routed(2, 4, UKOMI, to_tight),
+        ],
+    }
+}
+
+#[test]
+fn colony_intervention_split_output_follows_route_quantities() {
+    // Two units to the empty pin and one to the tight pin: the
+    // first cycle's one unit fits there, the second cycle's does
+    // not. Nothing is diverted to the empty pin.
+    let forecast = run(&split_output(2.0, 1.0), t0(), t0(), 14);
+    assert!(forecast.issues.is_empty(), "{:?}", forecast.issues);
+    let overflow = of(&forecast, StallKind::OutputOverflow);
+    assert_eq!(overflow.len(), 1);
+    assert_eq!(overflow[0].pin_id, 4);
+    assert_eq!(overflow[0].commodity, UKOMI);
+    assert_eq!(overflow[0].window, Window::Exact(t0() + 2 * HOUR));
+    // The same routes with the amounts swapped send two units a
+    // cycle to the tight pin, which refuses one after the first.
+    let swapped = run(&split_output(1.0, 2.0), t0(), t0(), 14);
+    let overflow = of(&swapped, StallKind::OutputOverflow);
+    assert_eq!(overflow.len(), 1);
+    assert_eq!(overflow[0].pin_id, 4);
+    assert_eq!(overflow[0].window, Window::Exact(t0() + HOUR));
+    // A full destination overflows at once.
+    let mut full = split_output(2.0, 1.0);
+    full.pins[3] = store(4, STORAGE, &[(WATER, 63_157)]);
+    assert_eq!(
+        of(&run(&full, t0(), t0(), 14), StallKind::OutputOverflow)[0].window,
+        Window::Exact(t0() + HOUR)
+    );
+    // Amounts that do not add up to the three units made, or that
+    // ESI did not report, are not guessed at.
+    for (to_empty, to_tight) in [(1.0, 1.0), (0.0, 0.0), (3.0, 3.0)] {
+        let forecast = run(&split_output(to_empty, to_tight), t0(), t0(), 14);
+        assert_eq!(
+            forecast.issues,
+            vec![Issue::new(IssueKind::SplitNotModeled, ADVANCED, UKOMI)]
+        );
+        assert_eq!(forecast.route_status, RouteStatus::Indeterminate);
+    }
+    // A change in a route's quantity alone is a new colony state.
+    assert_ne!(
+        digest(&split_output(2.0, 1.0)),
+        digest(&split_output(1.0, 2.0))
+    );
+}
+
+#[test]
+fn colony_intervention_split_input_follows_route_quantities() {
+    // Ten Superconductors a cycle: six from the launchpad, four
+    // from storage. Storage holds eight, so the third cycle cannot
+    // be filled even though the launchpad still holds plenty.
+    let split = |from_pad: f64, from_storage: f64| PlanetColonyDetail {
+        pins: vec![
+            store(1, LAUNCHPAD, &[(SUPERCONDUCTORS, 100)]),
+            store(2, STORAGE, &[(SUPERCONDUCTORS, 8)]),
+            factory(3, ADVANCED, ASSEMBLY),
+        ],
+        links: vec![link(1, 3), link(2, 3)],
+        routes: vec![
+            routed(1, 3, SUPERCONDUCTORS, from_pad),
+            routed(2, 3, SUPERCONDUCTORS, from_storage),
+            route(3, 1, WATER),
+        ],
+    };
+    let forecast = run(&split(6.0, 4.0), t0(), t0(), 14);
+    assert!(forecast.issues.is_empty(), "{:?}", forecast.issues);
+    let starved = of(&forecast, StallKind::InputStarvation);
+    assert_eq!(starved.len(), 1);
+    assert_eq!(starved[0].window, Window::Exact(t0() + 2 * HOUR));
+    assert_eq!(starved[0].cycles, Some((2, 2)));
+    // Swapped, storage owes six a cycle and covers only one cycle.
+    let swapped = run(&split(4.0, 6.0), t0(), t0(), 14);
+    assert_eq!(
+        of(&swapped, StallKind::InputStarvation)[0].window,
+        Window::Exact(t0() + HOUR)
+    );
+    // Without amounts the split is reported, not guessed.
+    let unknown = run(&split(0.0, 0.0), t0(), t0(), 14);
+    assert_eq!(
+        unknown.issues,
+        vec![Issue::new(
+            IssueKind::SplitNotModeled,
+            ADVANCED,
+            SUPERCONDUCTORS
+        )]
+    );
+}
+
+#[test]
+fn colony_intervention_incomplete_detail_is_never_reported_as_verified() {
+    let schematics = catalogue();
+    let listed = |detail: PlanetColonyDetail, num_pins: i64| {
+        let mut colony = planetary(detail, t0());
+        if let LoadState::Ready(bundle) = &mut colony {
+            if let Ok(colonies) = &mut bundle.colonies {
+                colonies[0].num_pins = num_pins;
+            }
+        }
+        colony
+    };
+    // The summary lists six pins and the detail returned none.
+    let mut forecasts = ColonyForecasts::default();
+    let empty = listed(PlanetColonyDetail::default(), 6);
+    assert!(forecasts.sync(&empty, Some(7), Some(40), Some(&schematics), t0()));
+    let entry = forecasts.current(Some(7), Some(40)).expect("entry");
+    assert_eq!(entry.forecast.route_status, RouteStatus::Incomplete);
+    assert_eq!(
+        entry.forecast.issues,
+        vec![Issue::new(IssueKind::IncompleteDetail, 0, 0)]
+    );
+    assert_eq!(
+        (entry.forecast.pins_returned, entry.forecast.pins_expected),
+        (0, 6)
+    );
+    assert_eq!(entry.visits(t0(), 24), Err(Undated::Incomplete));
+    assert_eq!(forecasts.visit_summary(7, 40, t0()), None);
+
+    // Three of six: the starvation the partial detail shows is
+    // listed, but it dates no visit and no reminder.
+    let mut forecasts = ColonyForecasts::default();
+    let partial = listed(shared_buffer(1, 30, 0), 6);
+    forecasts.sync(&partial, Some(7), Some(40), Some(&schematics), t0());
+    let entry = forecasts.current(Some(7), Some(40)).expect("entry");
+    assert_eq!(entry.forecast.route_status, RouteStatus::Incomplete);
+    assert_eq!(
+        (entry.forecast.pins_returned, entry.forecast.pins_expected),
+        (3, 6)
+    );
+    assert_eq!(entry.forecast.warnings.len(), 1);
+    assert_eq!(entry.visits(t0(), 24), Err(Undated::Incomplete));
+    assert_eq!(forecasts.visit_summary(7, 40, t0()), None);
+
+    // More pins than listed is the wrong colony state as well, and
+    // so is a summary that lists none.
+    for num_pins in [2, 0] {
+        let mut forecasts = ColonyForecasts::default();
+        let colony = listed(shared_buffer(1, 30, 0), num_pins);
+        forecasts.sync(&colony, Some(7), Some(40), Some(&schematics), t0());
+        assert_eq!(forecasts.visit_summary(7, 40, t0()), None);
+    }
+    // The matching count is trusted, and a changed count alone
+    // recomputes the forecast.
+    let mut forecasts = ColonyForecasts::default();
+    forecasts.sync(&partial, Some(7), Some(40), Some(&schematics), t0());
+    let whole = listed(shared_buffer(1, 30, 0), 3);
+    assert!(forecasts.sync(&whole, Some(7), Some(40), Some(&schematics), t0()));
+    assert!(forecasts.visit_summary(7, 40, t0()).is_some());
+}
+
+#[test]
+fn colony_intervention_unchanged_full_storage_keeps_its_first_overflow_time() {
+    // A launchpad with room for less than one cycle, and an
+    // extractor delivering into it every hour.
+    let program = Program {
+        qty: 6000,
+        cycle: HOUR,
+        install: t0(),
+        expiry: t0() + 14 * DAY,
+    };
+    let detail = PlanetColonyDetail {
+        pins: vec![
+            store(1, LAUNCHPAD, &[(AQUEOUS, 1_999_000)]),
+            extractor(2, AQUEOUS, program.qty, program.install, program.expiry),
+        ],
+        links: vec![link(1, 2)],
+        routes: vec![route(2, 1, AQUEOUS)],
+    };
+    assert!(program.yield_at(0) > 1_000);
+    let first = t0() + HOUR;
+    // Every later cycle is refused as well. The reported time stays
+    // the first refusal as the clock moves on, so a reminder for it
+    // is not re-armed each hour.
+    for hours in [0, 1, 2, 3, 30] {
+        let now = t0() + hours * HOUR + 60;
+        let forecast = run(&detail, t0(), now, 14);
+        let overflow = of(&forecast, StallKind::OutputOverflow);
+        assert_eq!(overflow.len(), 1, "after {hours} h");
+        assert_eq!(overflow[0].window, Window::Exact(first), "after {hours} h");
+        assert_eq!(forecast.visits(now, DAY)[0].at(), first);
+    }
+    // A pickup large enough for the next delivery to fit ends that
+    // run. The pad then overflows again later, which is a new event
+    // with its own time.
+    let schematics = catalogue();
+    let now = t0() + 3 * HOUR + 60;
+    let emptied = forecast_with(
+        &Inputs {
+            detail: &detail,
+            schematics: &schematics,
+            state_at: t0(),
+            now,
+            horizon_end: now + 14 * DAY,
+            expected_pins: 2,
+        },
+        1,
+        AQUEOUS,
+        -100_000,
+    );
+    assert_eq!(emptied.moved, vec![-100_000]);
+    let again = of(&emptied, StallKind::OutputOverflow)[0].window;
+    assert!(
+        matches!(again, Window::Exact(at) if at > now + HOUR),
+        "{again:?}"
+    );
+}
+
+#[test]
+fn colony_intervention_future_snapshot_is_flagged_and_never_panics() {
+    let detail = shared_buffer(1, 30, 0);
+    // The colony's update is stamped fifteen days ahead of the
+    // clock, past a fourteen-day horizon.
+    let forecast = run(&detail, t0() + 15 * DAY, t0(), 14);
+    assert_eq!(forecast.route_status, RouteStatus::Incomplete);
+    assert!(forecast
+        .issues
+        .contains(&Issue::new(IssueKind::FutureSnapshot, 0, 0)));
+    // The run starts from the clock and its span is never negative.
+    assert_eq!(forecast.state_at, t0());
+    assert_eq!(forecast.watch_from, t0());
+    assert!(forecast.horizon_end >= forecast.watch_from);
+    // A horizon that ends before the clock is clamped the same way.
+    let schematics = catalogue();
+    let backwards = super::forecast(
+        &Inputs {
+            detail: &detail,
+            schematics: &schematics,
+            state_at: t0(),
+            now: t0(),
+            horizon_end: t0() - DAY,
+            expected_pins: 3,
+        },
+        &[],
+    );
+    assert_eq!(backwards.horizon_end, t0());
+    // A few minutes of clock skew is not a future snapshot.
+    let skew = run(&detail, t0() + 120, t0(), 14);
+    assert!(skew.issues.is_empty(), "{:?}", skew.issues);
+    assert_eq!(skew.route_status, RouteStatus::Verified);
+
+    // Through the cache: no visit and no reminder time.
+    let mut forecasts = ColonyForecasts::default();
+    let colony = planetary(detail, t0() + 15 * DAY);
+    forecasts.sync(&colony, Some(7), Some(40), Some(&schematics), t0());
+    let entry = forecasts.current(Some(7), Some(40)).expect("entry");
+    assert_eq!(entry.state_at, t0());
+    assert_eq!(entry.visits(t0(), 24), Err(Undated::Incomplete));
+    assert_eq!(forecasts.visit_summary(7, 40, t0()), None);
+    // A read stamped after the clock is not trusted either.
+    forecasts.observed(entry_selection(), true, t0() + DAY);
+    forecasts.sync(&colony, Some(7), Some(40), Some(&schematics), t0());
+    assert_eq!(
+        forecasts
+            .current(Some(7), Some(40))
+            .expect("entry")
+            .visits(t0(), 24),
+        Err(Undated::Stale)
+    );
+}
+
+fn entry_selection() -> PlanetSelection {
+    PlanetSelection {
+        character_id: 7,
+        planet_id: 40,
+    }
 }
 
 #[test]

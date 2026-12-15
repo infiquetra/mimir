@@ -548,19 +548,17 @@ fn deadline_digest_atomic_claim_rolls_back_all_members_on_write_failure() {
     assert_eq!(d.inbox(), due);
 }
 
-/// One launchpad feeding one advanced factory running the bundled
-/// Ukomi Superconductor schematic (ten of each input per hour).
-fn visit_colony(app: &mut AppState, stock: i64, updated: i64, now: i64) {
+/// Load one colony for pilot 7 on planet 80 the way the shell does:
+/// the detail, its summary row, the time it was read and the
+/// forecast built from it.
+fn load_colony(
+    app: &mut AppState,
+    detail: crate::esi::models::PlanetColonyDetail,
+    updated: i64,
+    now: i64,
+) {
     use crate::app::state::{LoadState, PlanetSelection, PlanetaryData, SelectedColonyDetail};
-    use crate::esi::models::{
-        PinContent, PlanetColony, PlanetColonyDetail, PlanetLink, PlanetPin, PlanetRoute,
-    };
-    let route = |from: i64, to: i64, commodity: i64| PlanetRoute {
-        source_pin_id: from,
-        destination_pin_id: to,
-        content_type_id: commodity,
-        ..Default::default()
-    };
+    use crate::esi::models::PlanetColony;
     let selection = PlanetSelection {
         character_id: 7,
         planet_id: 80,
@@ -569,80 +567,167 @@ fn visit_colony(app: &mut AppState, stock: i64, updated: i64, now: i64) {
         colonies: Ok(vec![PlanetColony {
             planet_id: 80,
             last_update: DateTime::from_timestamp(updated, 0).unwrap().to_rfc3339(),
+            num_pins: detail.pins.len() as i64,
             ..Default::default()
         }]),
         detail: Some(SelectedColonyDetail {
             selection,
-            result: Ok(PlanetColonyDetail {
-                pins: vec![
-                    PlanetPin {
-                        pin_id: 1,
-                        type_id: 2256,
-                        contents: [3691, 9838]
-                            .map(|type_id| PinContent {
-                                type_id,
-                                amount: stock,
-                            })
-                            .to_vec(),
-                        ..Default::default()
-                    },
-                    PlanetPin {
-                        pin_id: 2,
-                        type_id: 2480,
-                        schematic_id: Some(89),
-                        ..Default::default()
-                    },
-                ],
-                links: vec![PlanetLink {
-                    source_pin_id: 1,
-                    destination_pin_id: 2,
-                    link_level: 0,
-                }],
-                routes: vec![route(1, 2, 3691), route(1, 2, 9838), route(2, 1, 17136)],
-            }),
+            result: Ok(detail),
         }),
     });
-    let schematics = crate::names::planet_schematics::PlanetSchematicsRef::load_bundled().unwrap();
     app.colony_forecast.observed(selection, true, now);
+    recompute(app, now);
+}
+
+/// The shell's forecast pass for the colony already loaded.
+fn recompute(app: &mut AppState, now: i64) {
+    let schematics = crate::names::planet_schematics::PlanetSchematicsRef::load_bundled().unwrap();
     app.colony_forecast
         .sync(&app.planetary, Some(7), Some(80), Some(&schematics), now);
 }
 
-fn visit_fixture(stock: i64) -> (Connection, AppState, Digest, i64) {
+fn colony_route(from: i64, to: i64, commodity: i64) -> crate::esi::models::PlanetRoute {
+    crate::esi::models::PlanetRoute {
+        source_pin_id: from,
+        destination_pin_id: to,
+        content_type_id: commodity,
+        ..Default::default()
+    }
+}
+
+fn colony_link(a: i64, b: i64) -> crate::esi::models::PlanetLink {
+    crate::esi::models::PlanetLink {
+        source_pin_id: a,
+        destination_pin_id: b,
+        link_level: 0,
+    }
+}
+
+fn extractor_pin(pin_id: i64, install: i64, expiry: i64) -> crate::esi::models::PlanetPin {
+    let stamp = |at: i64| DateTime::from_timestamp(at, 0).unwrap().to_rfc3339();
+    crate::esi::models::PlanetPin {
+        pin_id,
+        type_id: 3068,
+        install_time: stamp(install),
+        expiry_time: Some(stamp(expiry)),
+        extractor_details: Some(crate::esi::models::ExtractorDetails {
+            product_type_id: Some(2268),
+            qty_per_cycle: Some(1000),
+            cycle_time: Some(3600),
+        }),
+        ..Default::default()
+    }
+}
+
+/// One launchpad feeding one advanced factory running the bundled
+/// Ukomi Superconductor schematic (ten of each input per hour).
+fn factory_line(stock: i64) -> crate::esi::models::PlanetColonyDetail {
+    use crate::esi::models::{PinContent, PlanetColonyDetail, PlanetPin};
+    PlanetColonyDetail {
+        pins: vec![
+            PlanetPin {
+                pin_id: 1,
+                type_id: 2256,
+                contents: [3691, 9838]
+                    .map(|type_id| PinContent {
+                        type_id,
+                        amount: stock,
+                    })
+                    .to_vec(),
+                ..Default::default()
+            },
+            PlanetPin {
+                pin_id: 2,
+                type_id: 2480,
+                schematic_id: Some(89),
+                ..Default::default()
+            },
+        ],
+        links: vec![colony_link(1, 2)],
+        routes: vec![
+            colony_route(1, 2, 3691),
+            colony_route(1, 2, 9838),
+            colony_route(2, 1, 17136),
+        ],
+    }
+}
+
+fn visit_colony(app: &mut AppState, stock: i64, updated: i64, now: i64) {
+    load_colony(app, factory_line(stock), updated, now);
+}
+
+fn visit_key(at: i64) -> String {
+    format!("visit:80:{at}")
+}
+
+/// Live colony reminders of pilot 7: key, kind and time.
+fn colony_entries(d: &Digest) -> Vec<(String, Kind, i64)> {
+    d.pilots[&7]
+        .entries
+        .iter()
+        .filter(|(_, e)| e.kind.subscription() == Kind::Colony && !e.cancelled)
+        .map(|(key, e)| (key.clone(), e.kind, e.at))
+        .collect()
+}
+
+fn visit_fixture_with(
+    detail: crate::esi::models::PlanetColonyDetail,
+    options: Options,
+) -> (Connection, AppState, Digest, i64) {
     let mut db = db::open_in_memory().unwrap();
     let mut app = AppState::new(false);
     let now = time("2026-12-01T12:00:00Z");
     link(&db, &mut app, 7, "Aster Vale");
     app.active_character_id = Some(7);
     let mut d = Digest {
-        action: Some(Action::Options(Options {
-            local: false,
-            ..Default::default()
-        })),
+        action: Some(Action::Options(options)),
         ..Default::default()
     };
     d.sync(&app, Some(&mut db), now).unwrap();
-    visit_colony(&mut app, stock, now, now);
+    load_colony(&mut app, detail, now, now);
     assert!(subscribe(&mut d, &mut db, &app, 7, Kind::Colony, now).is_empty());
     (db, app, d, now)
+}
+
+fn visit_fixture(stock: i64) -> (Connection, AppState, Digest, i64) {
+    visit_fixture_with(
+        factory_line(stock),
+        Options {
+            local: false,
+            ..Default::default()
+        },
+    )
 }
 
 #[test]
 fn colony_intervention_visit_reminder_fires_once_and_clears_on_the_next_snapshot() {
     // 30 of each input at 10 per hour: the factory stalls in three hours.
     let (mut db, mut app, mut d, now) = visit_fixture(30);
-    let visit = &d.pilots[&7].entries["visit:80:stall"];
+    let first = visit_key(now + 3 * 3600);
+    let visit = &d.pilots[&7].entries[&first];
     assert_eq!(visit.kind, Kind::Visit);
     assert_eq!(visit.at, now + 3 * 3600);
     assert_eq!(visit.observed, Some(now));
+    assert_eq!(visit.cause, Some(Cause::Starvation));
     assert!(!visit.cancelled);
-    // The colony subscription carries it; there is no separate toggle.
+    // The colony subscription carries it; there is no separate toggle,
+    // and the toggle names both things it switches.
     assert!(!Kind::ALL.contains(&Kind::Visit));
     assert_eq!(d.pilots[&7].enabled, [Kind::Colony].into());
+    assert_eq!(
+        Kind::Colony.toggle_label(),
+        "Extractor expiry \u{00b7} colony visits"
+    );
+    assert!(Kind::ALL
+        .iter()
+        .filter(|k| **k != Kind::Colony)
+        .all(|k| k.toggle_label() == k.label()));
     let calendar = d.calendar(&app, now).unwrap();
     assert_eq!(calendar.matches("Colony visit").count(), 1);
-    assert!(calendar.contains("Forecast first factory stall or storage overflow"));
+    assert!(calendar.contains("Forecast first extractor expiry"));
     assert!(!calendar.contains("Extractor expiry"));
+    // A visit is a known deadline for the subscription it rides on.
+    assert!(!d.pilots[&7].problems.contains_key(&Kind::Colony));
 
     // Fifteen minutes ahead of the stall the grouped reminder is due.
     assert!(d
@@ -660,17 +745,24 @@ fn colony_intervention_visit_reminder_fires_once_and_clears_on_the_next_snapshot
     let later = now + 3 * 3600;
     visit_colony(&mut app, 4_000, later, later);
     d.sync(&app, Some(&mut db), later).unwrap();
-    assert!(d.pilots[&7].entries["visit:80:stall"].cancelled);
+    assert!(d.pilots[&7].entries[&first].cancelled);
     assert_eq!(d.inbox_count(), 0);
+    assert!(colony_entries(&d).is_empty());
 
-    // A later snapshot that stalls again re-arms the same reminder.
+    // A later snapshot that stalls again is a new visit with its
+    // own time; the resolved one stays withdrawn.
     let again = later + 3600;
     visit_colony(&mut app, 20, again, again);
     d.sync(&app, Some(&mut db), again).unwrap();
-    let visit = &d.pilots[&7].entries["visit:80:stall"];
-    assert!(!visit.cancelled);
-    assert_eq!(visit.at, again + 2 * 3600);
-    assert_eq!(visit.phase, Phase::Pending);
+    assert_eq!(
+        colony_entries(&d),
+        vec![(visit_key(again + 2 * 3600), Kind::Visit, again + 2 * 3600)]
+    );
+    assert_eq!(
+        d.pilots[&7].entries[&visit_key(again + 2 * 3600)].phase,
+        Phase::Pending
+    );
+    assert!(d.pilots[&7].entries[&first].cancelled);
 }
 
 #[test]
@@ -680,15 +772,16 @@ fn colony_intervention_visit_reminder_never_fires_from_a_stale_or_revoked_observ
     // 1,000 of each input: the stall is 100 hours out, past the
     // 72 hours an observation is trusted for.
     let (mut db, mut app, mut d, now) = visit_fixture(1_000);
-    assert_eq!(d.pilots[&7].entries["visit:80:stall"].at, now + 100 * 3600);
+    let first = visit_key(now + 100 * 3600);
+    assert_eq!(d.pilots[&7].entries[&first].at, now + 100 * 3600);
     // Another pilot is active, so the colony is not loaded to
     // recompute. The saved reminder still ages out on its own.
     app.active_character_id = None;
     let edge = now + TRUSTED_OBSERVATION_SECS;
     assert!(d.sync(&app, Some(&mut db), edge).unwrap().is_empty());
-    assert!(!d.pilots[&7].entries["visit:80:stall"].cancelled);
+    assert!(!d.pilots[&7].entries[&first].cancelled);
     assert!(d.sync(&app, Some(&mut db), edge + 1).unwrap().is_empty());
-    assert!(d.pilots[&7].entries["visit:80:stall"].cancelled);
+    assert!(d.pilots[&7].entries[&first].cancelled);
     // It stays silent when its forecast time arrives.
     assert!(d
         .sync(&app, Some(&mut db), now + 100 * 3600)
@@ -696,13 +789,13 @@ fn colony_intervention_visit_reminder_never_fires_from_a_stale_or_revoked_observ
         .is_empty());
     assert_eq!(d.inbox_count(), 0);
 
-    // A fresh read re-arms it; losing the planets scope removes it
-    // together with the colony subscription it rides on.
+    // A fresh read dates a new visit; losing the planets scope
+    // removes it together with the colony subscription it rides on.
     let fresh = now + 80 * 3600;
     app.active_character_id = Some(7);
     visit_colony(&mut app, 1_000, fresh, fresh);
     d.sync(&app, Some(&mut db), fresh).unwrap();
-    assert!(!d.pilots[&7].entries["visit:80:stall"].cancelled);
+    assert!(!d.pilots[&7].entries[&visit_key(fresh + 100 * 3600)].cancelled);
     app.planetary = LoadState::Ready(PlanetaryData {
         colonies: Err(SectionError {
             message: "Denied".into(),
@@ -717,5 +810,218 @@ fn colony_intervention_visit_reminder_never_fires_from_a_stale_or_revoked_observ
     let (mut db, app, mut d, now) = visit_fixture(30);
     d.action = Some(Action::Toggle(7, Kind::Colony, false));
     d.sync(&app, Some(&mut db), now).unwrap();
-    assert!(d.pilots[&7].entries["visit:80:stall"].cancelled);
+    assert!(d.pilots[&7].entries[&visit_key(now + 3 * 3600)].cancelled);
+}
+
+#[test]
+fn colony_intervention_expired_observation_pauses_extractor_expiries_too() {
+    use crate::app::colony_forecast::TRUSTED_OBSERVATION_SECS;
+    use crate::app::state::{LoadState, PlanetSelection, PlanetaryData, SelectedColonyDetail};
+    use crate::esi::models::{PlanetColony, PlanetColonyDetail};
+    // Two extractors that expire ten and eleven minutes after the
+    // read turns 72 hours and one second old. The colony's summary
+    // carries no update time, so there is no forecast and each
+    // expiry is its own reminder, as before #694.
+    let mut db = db::open_in_memory().unwrap();
+    let mut app = AppState::new(false);
+    let read = time("2026-12-01T12:00:00Z");
+    let lapsed = read + TRUSTED_OBSERVATION_SECS + 1;
+    link(&db, &mut app, 7, "Aster Vale");
+    app.active_character_id = Some(7);
+    let mut d = Digest {
+        action: Some(Action::Options(Options {
+            local: false,
+            lead_minutes: 5,
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    d.sync(&app, Some(&mut db), read).unwrap();
+    let selection = PlanetSelection {
+        character_id: 7,
+        planet_id: 80,
+    };
+    app.planetary = LoadState::Ready(PlanetaryData {
+        colonies: Ok(vec![PlanetColony {
+            planet_id: 80,
+            ..Default::default()
+        }]),
+        detail: Some(SelectedColonyDetail {
+            selection,
+            result: Ok(PlanetColonyDetail {
+                pins: vec![
+                    extractor_pin(3, read - 3600, lapsed + 600),
+                    extractor_pin(4, read - 3600, lapsed + 660),
+                ],
+                ..Default::default()
+            }),
+        }),
+    });
+    app.colony_forecast.observed(selection, true, read);
+    assert!(subscribe(&mut d, &mut db, &app, 7, Kind::Colony, read).is_empty());
+    assert!(app.colony_forecast.current(Some(7), Some(80)).is_none());
+    // Every colony reminder carries the time its colony was read.
+    assert_eq!(
+        colony_entries(&d),
+        vec![
+            ("pin:80:3".into(), Kind::Colony, lapsed + 600),
+            ("pin:80:4".into(), Kind::Colony, lapsed + 660),
+        ]
+    );
+    assert!(d.pilots[&7]
+        .entries
+        .values()
+        .all(|e| e.observed == Some(read)));
+
+    // At 72 hours exactly the read is still trusted. One second
+    // later both reminders are withdrawn, with the colony still
+    // loaded from that same old read.
+    assert!(d.sync(&app, Some(&mut db), lapsed - 1).unwrap().is_empty());
+    assert_eq!(colony_entries(&d).len(), 2);
+    assert!(d.sync(&app, Some(&mut db), lapsed).unwrap().is_empty());
+    assert!(colony_entries(&d).is_empty());
+    assert_eq!(
+        d.pilots[&7].problems.get(&Kind::Colony).copied(),
+        Some("No colony read in 72 h · reminders paused · open Planets")
+    );
+    // Neither enters the inbox when its lead time arrives, nor at
+    // the expiries themselves.
+    for at in [lapsed + 300, lapsed + 360, lapsed + 600, lapsed + 660] {
+        assert!(d.sync(&app, Some(&mut db), at).unwrap().is_empty());
+    }
+    assert_eq!(d.inbox_count(), 0);
+    // The saved ledger alone, with the colony not loaded, stays
+    // paused the same way.
+    app.active_character_id = None;
+    assert!(d
+        .sync(&app, Some(&mut db), lapsed + 661)
+        .unwrap()
+        .is_empty());
+    assert!(colony_entries(&d).is_empty());
+
+    // A reminder saved before observation times existed has none,
+    // and is paused until the colony is read again.
+    let mut legacy = db::open_in_memory().unwrap();
+    let mut app = AppState::new(false);
+    link(&legacy, &mut app, 7, "Aster Vale");
+    repo::save_deadline_ledger(
+        &legacy,
+        7,
+        &serde_json::json!({
+            "enabled": ["Colony"], "namespace": "fictional",
+            "grant": repo::corp_grant_generation(&legacy, 7).unwrap(),
+            "entries": {"pin:80:3": {"kind": "Colony", "at": read + 600, "observed": null,
+                "phase": "Pending", "cancelled": false, "sequence": 0, "attempt": 0}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut d = Digest {
+        action: Some(Action::Options(Options {
+            local: false,
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    assert!(d.sync(&app, Some(&mut legacy), read).unwrap().is_empty());
+    assert!(d.pilots[&7].entries["pin:80:3"].cancelled);
+
+    // A new read of the same colony brings a paused reminder back.
+    let (mut db, mut app, mut d, now) = visit_fixture_with(
+        PlanetColonyDetail {
+            pins: vec![extractor_pin(
+                3,
+                time("2026-12-01T11:00:00Z"),
+                time("2026-12-05T12:00:00Z"),
+            )],
+            ..Default::default()
+        },
+        Options {
+            local: false,
+            ..Default::default()
+        },
+    );
+    let expiry = now + 96 * 3600;
+    let later = now + TRUSTED_OBSERVATION_SECS + 1;
+    d.sync(&app, Some(&mut db), later).unwrap();
+    assert!(colony_entries(&d).is_empty());
+    app.colony_forecast.observed(
+        PlanetSelection {
+            character_id: 7,
+            planet_id: 80,
+        },
+        true,
+        later,
+    );
+    recompute(&mut app, later);
+    d.sync(&app, Some(&mut db), later).unwrap();
+    assert_eq!(colony_entries(&d).len(), 1);
+    assert_eq!(colony_entries(&d)[0].2, expiry);
+    assert_eq!(
+        d.sync(&app, Some(&mut db), expiry - 15 * 60).unwrap().len(),
+        1
+    );
+}
+
+#[test]
+fn colony_intervention_acknowledged_overflow_stays_acknowledged_while_unchanged() {
+    use crate::esi::models::{PinContent, PlanetColonyDetail, PlanetPin};
+    // A launchpad with room for less than one cycle and an
+    // extractor that delivers into it every hour for four days.
+    let now = time("2026-12-01T12:00:00Z");
+    let detail = PlanetColonyDetail {
+        pins: vec![
+            PlanetPin {
+                pin_id: 1,
+                type_id: 2256,
+                contents: vec![PinContent {
+                    type_id: 2268,
+                    amount: 1_999_990,
+                }],
+                ..Default::default()
+            },
+            extractor_pin(2, now, now + 96 * 3600),
+        ],
+        links: vec![colony_link(1, 2)],
+        routes: vec![colony_route(2, 1, 2268)],
+    };
+    let (mut db, mut app, mut d, now) = visit_fixture_with(
+        detail,
+        Options {
+            local: false,
+            ..Default::default()
+        },
+    );
+    // The first delivery, an hour in, is refused. The expiry four
+    // days out is a second visit.
+    let overflow = visit_key(now + 3600);
+    let expiry = visit_key(now + 96 * 3600);
+    let both = vec![
+        (overflow.clone(), Kind::Visit, now + 3600),
+        (expiry.clone(), Kind::Visit, now + 96 * 3600),
+    ];
+    assert_eq!(colony_entries(&d), both);
+    assert_eq!(d.pilots[&7].entries[&overflow].cause, Some(Cause::Overflow));
+    assert_eq!(d.pilots[&7].entries[&expiry].cause, Some(Cause::Expiry));
+
+    let due = d.sync(&app, Some(&mut db), now + 3600 - 15 * 60).unwrap();
+    assert_eq!(due.len(), 1);
+    d.action = Some(Action::Acknowledge(due));
+    d.sync(&app, Some(&mut db), now + 3600 - 15 * 60).unwrap();
+    assert_eq!(d.pilots[&7].entries[&overflow].phase, Phase::Acknowledged);
+
+    // Every hour another delivery is refused. The forecast is
+    // recomputed each time, the colony is unchanged, and the
+    // acknowledged visit keeps its time and stays acknowledged.
+    for hours in 1..=6 {
+        let tick = now + hours * 3600 + 120;
+        recompute(&mut app, tick);
+        assert!(
+            d.sync(&app, Some(&mut db), tick).unwrap().is_empty(),
+            "re-alerted after {hours} h"
+        );
+        assert_eq!(colony_entries(&d), both, "after {hours} h");
+        assert_eq!(d.pilots[&7].entries[&overflow].phase, Phase::Acknowledged);
+    }
+    assert_eq!(d.inbox_count(), 0);
 }

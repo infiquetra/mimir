@@ -11,8 +11,12 @@
 //! installed schematic alone never counts as wiring and an unrouted
 //! storage pin is never drawn from. When two factories draw one
 //! commodity from the same source, the order the game serves them
-//! in cannot be read from ESI, so their times come back as an
-//! earliest and latest bound instead of one timestamp.
+//! in cannot be read from ESI, so every order that can change the
+//! result is run and their times come back as an earliest and
+//! latest bound instead of one timestamp.
+//!
+//! Warnings are grouped into visits. Planets, reminders and the
+//! session planner all read the same visits from [`Entry::visits`].
 
 mod sim;
 #[cfg(test)]
@@ -23,11 +27,14 @@ use crate::corporation::parse_esi_instant;
 use crate::esi::models::PlanetColonyDetail;
 use crate::names::planet_schematics::PlanetSchematicsRef;
 use sim::{Body, Model, Outcome, Plan};
-use std::collections::BTreeSet;
+use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 
 pub const HORIZON_DAYS: [u16; 3] = [3, 7, 14];
-pub const NEXT_LOGIN_HOURS: [u16; 4] = [12, 24, 48, 72];
+/// How long one visit keeps a colony running: stalls closer
+/// together than this are fixed in the same visit.
+pub const VISIT_INTERVAL_HOURS: [u16; 4] = [12, 24, 48, 72];
 /// A forecast older than this since Vardis last read the colony
 /// from ESI no longer drives a reminder: the pilot may have hauled
 /// or restarted a program in game since.
@@ -36,6 +43,12 @@ pub const TRUSTED_OBSERVATION_SECS: i64 = 72 * 3600;
 /// this cadence so the split stays current without per-frame work.
 const RECOMPUTE_SECS: i64 = 300;
 const SUSTAIN_SEARCH_CAP: i64 = 1 << 40;
+/// Most distinct orders of service one forecast runs. Past this the
+/// shared buffers are reported as not bounded instead of sampled.
+const MAX_ORDERS: usize = 64;
+/// A colony update stamped this far past the local clock is clock
+/// skew; anything later is not a snapshot the forecast can use.
+const FUTURE_TOLERANCE_SECS: i64 = 300;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum StallKind {
@@ -173,6 +186,16 @@ pub enum IssueKind {
     UnknownSchematic,
     ExtractorProgramUnknown,
     UnknownVolume,
+    /// A product or input is split over several routes whose
+    /// reported quantities do not add up to the per-cycle amount.
+    SplitNotModeled,
+    /// Too many distinct orders of service to run them all.
+    SharedBufferUnbounded,
+    /// The detail returned a different number of pins than the
+    /// colony's summary row lists.
+    IncompleteDetail,
+    /// The colony's update time is ahead of the local clock.
+    FutureSnapshot,
 }
 
 impl IssueKind {
@@ -185,6 +208,10 @@ impl IssueKind {
             Self::UnknownSchematic => "Schematic not in bundled data",
             Self::ExtractorProgramUnknown => "Extractor program incomplete",
             Self::UnknownVolume => "Commodity volume unknown",
+            Self::SplitNotModeled => "Split route quantities do not add up",
+            Self::SharedBufferUnbounded => "Shared buffer has too many orders to bound",
+            Self::IncompleteDetail => "Colony detail incomplete",
+            Self::FutureSnapshot => "Colony update time is in the future",
         }
     }
 }
@@ -217,6 +244,9 @@ pub enum RouteStatus {
     /// Some pin or route could not be verified. Times cover the
     /// verified routes only and never drive a reminder.
     Indeterminate,
+    /// The detail is not the whole colony its summary describes, or
+    /// is dated in the future. Nothing built from it is trusted.
+    Incomplete,
 }
 
 impl RouteStatus {
@@ -225,7 +255,13 @@ impl RouteStatus {
             Self::Verified => "Routes verified",
             Self::Contended => "Shared buffer \u{00b7} times are ranges",
             Self::Indeterminate => "Routes indeterminate",
+            Self::Incomplete => "Colony detail incomplete",
         }
+    }
+
+    /// Whether times under this status may date a visit.
+    pub fn dated(self) -> bool {
+        matches!(self, Self::Verified | Self::Contended)
     }
 }
 
@@ -282,11 +318,24 @@ pub struct Inputs<'a> {
     /// reported with the time it went idle.
     pub now: i64,
     pub horizon_end: i64,
+    /// Pin count on the colony's summary row.
+    pub expected_pins: i64,
 }
 
 impl Inputs<'_> {
-    fn watch_from(&self) -> i64 {
-        self.now.max(self.state_at)
+    /// The time the run starts from. A snapshot dated after the
+    /// local clock is run from the clock and flagged, never trusted.
+    fn start(&self) -> i64 {
+        self.state_at.min(self.now)
+    }
+
+    fn model(&self) -> Model<'_> {
+        Model::build(
+            self.detail,
+            self.schematics,
+            self.start(),
+            self.expected_pins,
+        )
     }
 }
 
@@ -307,16 +356,36 @@ pub struct Forecast {
     pub moved: Vec<i64>,
     pub wired_factories: usize,
     pub runs: usize,
+    /// Pins the detail returned against pins the summary lists.
+    pub pins_returned: usize,
+    pub pins_expected: i64,
 }
 
-/// One coalesced visit: everything that stalls before the pilot's
-/// next planned login, with the time the first of them needs.
+/// One coalesced visit: the first stall that needs it and every
+/// later stall close enough to fix on the same trip. Its time
+/// depends only on the colony snapshot, never on the clock, so an
+/// unchanged colony keeps the same visits as time passes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Visit {
+    /// When the first stall this visit fixes happens.
     pub window: Window,
+    /// What stalls first.
+    pub cause: StallKind,
+    /// Stalls before this time belong to this visit.
+    pub cutoff: i64,
+    /// Warnings this visit fixes.
     pub due: usize,
-    pub later: usize,
     pub overdue: bool,
+}
+
+impl Visit {
+    pub fn at(&self) -> i64 {
+        self.window.earliest()
+    }
+
+    pub fn covers(&self, at: i64) -> bool {
+        (self.at()..self.cutoff).contains(&at)
+    }
 }
 
 impl Forecast {
@@ -339,60 +408,141 @@ impl Forecast {
         groups
     }
 
-    /// The single visit that covers every warning due before
-    /// `next_login`, or `None` when nothing stalls before then.
-    pub fn visit(&self, now: i64, next_login: i64) -> Option<Visit> {
-        let due: Vec<&Warning> = self
-            .warnings
-            .iter()
-            .filter(|w| w.window.earliest() < next_login)
-            .collect();
-        let first = due.iter().min_by_key(|w| w.window.earliest())?;
-        // The colony's first stall is exact even when the factory
-        // that stalls first is not: some factory goes hungry then.
-        let window = match self.first_stall {
-            Some(stall)
-                if first.kind != StallKind::ExtractorExpiry
-                    && stall.earliest() <= first.window.earliest() =>
-            {
-                stall
+    /// Every visit this forecast calls for, earliest first. A new
+    /// visit starts at the first warning the previous one does not
+    /// reach, so each warning belongs to exactly one visit.
+    pub fn visits(&self, now: i64, interval_secs: i64) -> Vec<Visit> {
+        let mut visits: Vec<Visit> = Vec::new();
+        for warning in &self.warnings {
+            let at = warning.window.earliest();
+            match visits.last_mut() {
+                Some(open) if at < open.cutoff => open.due += 1,
+                _ => visits.push(Visit {
+                    window: warning.window,
+                    cause: warning.kind,
+                    cutoff: at.saturating_add(interval_secs.max(1)),
+                    due: 1,
+                    overdue: at <= now,
+                }),
             }
-            _ => first.window,
-        };
-        Some(Visit {
-            window,
-            due: due.len(),
-            later: self.warnings.len() - due.len(),
-            overdue: window.earliest() <= now,
-        })
+        }
+        visits
     }
 }
 
-fn ranks(model: &Model<'_>) -> Vec<Vec<usize>> {
-    let base = model.factories();
-    let mut ranks = vec![base.clone()];
-    for factory in model.contended() {
-        let upstream = model.ancestors(factory);
-        let rest: Vec<usize> = base
-            .iter()
-            .copied()
-            .filter(|at| *at != factory && !upstream.contains(at))
-            .collect();
-        ranks.push(
-            std::iter::once(factory)
-                .chain(upstream.iter().copied())
-                .chain(rest.iter().copied())
-                .collect(),
-        );
-        ranks.push(
-            rest.iter()
-                .copied()
-                .chain(upstream.iter().rev().copied())
-                .chain(std::iter::once(factory))
-                .collect(),
-        );
+/// The orders of service to run, and which factories are twins.
+struct Orders {
+    ranks: Vec<Vec<usize>>,
+    /// Each contended factory with every factory interchangeable
+    /// with it, itself included.
+    twins: BTreeMap<usize, Vec<usize>>,
+    contended: bool,
+    bounded: bool,
+}
+
+/// Every order of the classes in one contention group, written as
+/// factories: twins fill their class's places in ascending order.
+fn arrangements(classes: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    fn walk(
+        classes: &[Vec<usize>],
+        used: &mut [usize],
+        order: &mut Vec<usize>,
+        out: &mut Vec<Vec<usize>>,
+    ) {
+        let mut placed = false;
+        for (label, class) in classes.iter().enumerate() {
+            if used[label] < class.len() {
+                placed = true;
+                order.push(class[used[label]]);
+                used[label] += 1;
+                walk(classes, used, order, out);
+                used[label] -= 1;
+                order.pop();
+            }
+        }
+        if !placed {
+            out.push(order.clone());
+        }
     }
-    ranks
+    let mut out = Vec::new();
+    walk(
+        classes,
+        &mut vec![0; classes.len()],
+        &mut Vec::new(),
+        &mut out,
+    );
+    out
+}
+
+/// Distinct orders of a group whose classes have these sizes.
+fn arrangement_count(classes: &[Vec<usize>]) -> usize {
+    let mut count = 1_u128;
+    let mut placed = 0_u128;
+    for class in classes {
+        for pick in 1..=class.len() as u128 {
+            placed += 1;
+            count = (count.saturating_mul(placed) / pick).min(u128::from(u32::MAX));
+        }
+    }
+    usize::try_from(count).unwrap_or(usize::MAX)
+}
+
+/// Factories in different contention groups never compete, so only
+/// the order inside each group matters, and swapping twins inside a
+/// group only swaps their results. Every remaining order is run.
+fn orders(model: &Model<'_>) -> Orders {
+    let groups = model.contention_groups();
+    let mut twins = BTreeMap::new();
+    let mut choices = Vec::new();
+    let mut total = 1_usize;
+    for group in &groups {
+        let mut classes: BTreeMap<_, Vec<usize>> = BTreeMap::new();
+        for &factory in group {
+            classes
+                .entry(model.class_key(factory))
+                .or_default()
+                .push(factory);
+        }
+        let classes: Vec<Vec<usize>> = classes.into_values().collect();
+        for class in &classes {
+            for &factory in class {
+                twins.insert(factory, class.clone());
+            }
+        }
+        total = total.saturating_mul(arrangement_count(&classes));
+        choices.push(classes);
+    }
+    let rest: Vec<usize> = model
+        .factories()
+        .into_iter()
+        .filter(|factory| !twins.contains_key(factory))
+        .collect();
+    let bounded = total <= MAX_ORDERS;
+    let mut ranks = vec![Vec::new()];
+    if bounded {
+        for classes in &choices {
+            let options = arrangements(classes);
+            ranks = ranks
+                .iter()
+                .flat_map(|head| {
+                    options
+                        .iter()
+                        .map(move |tail| head.iter().chain(tail).copied().collect::<Vec<_>>())
+                })
+                .collect();
+        }
+        for rank in &mut ranks {
+            rank.extend(&rest);
+        }
+    } else {
+        ranks = vec![model.factories()];
+    }
+    Orders {
+        ranks,
+        twins,
+        contended: !groups.is_empty(),
+        bounded,
+    }
 }
 
 fn starved_last(model: &Model<'_>, factory: usize) -> Vec<usize> {
@@ -406,12 +556,42 @@ fn starved_last(model: &Model<'_>, factory: usize) -> Vec<usize> {
         .collect()
 }
 
+type Events = BTreeMap<usize, (i64, i64)>;
+
+/// The window and first commodity of one pin's event over every
+/// run. `members` are the pin and its twins: any of them can hold
+/// any twin's place in the order, so all their results apply.
+fn bound(
+    outcomes: &[Outcome],
+    pick: fn(&Outcome) -> &Events,
+    members: &[usize],
+) -> Option<(Window, i64)> {
+    let events: Vec<Option<(i64, i64)>> = outcomes
+        .iter()
+        .flat_map(|outcome| members.iter().map(|at| pick(outcome).get(at).copied()))
+        .collect();
+    let times: Vec<Option<i64>> = events.iter().map(|e| e.map(|(time, _)| time)).collect();
+    let commodity = events.iter().flatten().min().map_or(0, |(_, c)| *c);
+    Window::from_times(&times).map(|window| (window, commodity))
+}
+
 /// Forecast one colony. `interventions` are hypothetical transfers
 /// for a preview; pass none for the plain forecast.
 pub fn forecast(inputs: &Inputs<'_>, interventions: &[Intervention]) -> Forecast {
-    let model = Model::build(inputs.detail, inputs.schematics, inputs.state_at);
-    let watch_from = inputs.watch_from();
-    let ranks = ranks(&model);
+    let model = inputs.model();
+    let watch_from = inputs.now;
+    let horizon_end = inputs.horizon_end.max(watch_from);
+    let orders = orders(&model);
+    let mut issues = model.issues.clone();
+    if !orders.bounded {
+        issues.push(Issue::new(IssueKind::SharedBufferUnbounded, 0, 0));
+    }
+    if inputs.state_at - inputs.now > FUTURE_TOLERANCE_SECS {
+        issues.push(Issue::new(IssueKind::FutureSnapshot, 0, 0));
+    }
+    issues.sort();
+    issues.dedup();
+    let ranks = &orders.ranks;
     let plan = |rank: &[usize], extraction: bool| -> Outcome {
         sim::run(
             &model,
@@ -419,21 +599,23 @@ pub fn forecast(inputs: &Inputs<'_>, interventions: &[Intervention]) -> Forecast
                 rank,
                 extraction,
                 watch_from,
-                horizon_end: inputs.horizon_end,
+                horizon_end,
                 interventions,
             },
         )
     };
     let outcomes: Vec<Outcome> = ranks.iter().map(|rank| plan(rank, true)).collect();
     let stock_only = model.has_extraction().then(|| plan(&ranks[0], false));
-    let basis = |pick: fn(&Outcome) -> &std::collections::BTreeMap<usize, (i64, i64)>,
-                 at: usize| {
-        match &stock_only {
-            Some(observed) if pick(observed).get(&at) != pick(&outcomes[0]).get(&at) => {
-                Basis::Modeled
-            }
-            _ => Basis::Observed,
+    let members = |at: usize| orders.twins.get(&at).cloned().unwrap_or_else(|| vec![at]);
+    let basis = |pick: fn(&Outcome) -> &Events, members: &[usize]| match &stock_only {
+        Some(observed)
+            if members
+                .iter()
+                .any(|at| pick(observed).get(at) != pick(&outcomes[0]).get(at)) =>
+        {
+            Basis::Modeled
         }
+        _ => Basis::Observed,
     };
     let mut warnings = Vec::new();
     for pin in &model.pins {
@@ -442,7 +624,7 @@ pub fn forecast(inputs: &Inputs<'_>, interventions: &[Intervention]) -> Forecast
             program: Some(program),
         } = &pin.body
         {
-            if program.expiry <= inputs.horizon_end {
+            if program.expiry <= horizon_end {
                 warnings.push(Warning {
                     kind: StallKind::ExtractorExpiry,
                     pin_id: pin.id,
@@ -458,33 +640,15 @@ pub fn forecast(inputs: &Inputs<'_>, interventions: &[Intervention]) -> Forecast
             }
         }
     }
-    let pins_of = |pick: fn(&Outcome) -> &std::collections::BTreeMap<usize, (i64, i64)>| {
-        outcomes
-            .iter()
-            .flat_map(|o| pick(o).keys().copied())
-            .collect::<BTreeSet<usize>>()
-    };
-    let event = |pick: fn(&Outcome) -> &std::collections::BTreeMap<usize, (i64, i64)>,
-                 at: usize| {
-        let times: Vec<Option<i64>> = outcomes
-            .iter()
-            .map(|o| pick(o).get(&at).map(|(time, _)| *time))
-            .collect();
-        let commodity = outcomes
-            .iter()
-            .filter_map(|o| pick(o).get(&at).copied())
-            .min()
-            .map_or(0, |(_, commodity)| commodity);
-        Window::from_times(&times).map(|window| (window, commodity))
-    };
-    for at in pins_of(|o| &o.starved) {
-        let Some((window, commodity)) = event(|o| &o.starved, at) else {
+    for at in model.factories() {
+        let members = members(at);
+        let Some((window, commodity)) = bound(&outcomes, |o| &o.starved, &members) else {
             continue;
         };
         let pin = &model.pins[at];
         let cycles = outcomes
             .iter()
-            .filter_map(|o| o.cycles.get(&at).copied())
+            .flat_map(|o| members.iter().filter_map(|m| o.cycles.get(m).copied()))
             .fold(None, |range: Option<(u32, u32)>, n| {
                 Some(range.map_or((n, n), |(low, high)| (low.min(n), high.max(n))))
             });
@@ -495,7 +659,7 @@ pub fn forecast(inputs: &Inputs<'_>, interventions: &[Intervention]) -> Forecast
             commodity,
             schematic: model.wired_factory(at).map(|s| s.name.clone()),
             window,
-            basis: basis(|o| &o.starved, at),
+            basis: basis(|o| &o.starved, &members),
             cycles,
             demand: model.wired_factory(at).and_then(|s| {
                 s.inputs
@@ -510,11 +674,10 @@ pub fn forecast(inputs: &Inputs<'_>, interventions: &[Intervention]) -> Forecast
             }),
         });
     }
-    for at in pins_of(|o| &o.overflow) {
-        let Some((window, commodity)) = event(|o| &o.overflow, at) else {
+    for (at, pin) in model.pins.iter().enumerate() {
+        let Some((window, commodity)) = bound(&outcomes, |o| &o.overflow, &[at]) else {
             continue;
         };
-        let pin = &model.pins[at];
         warnings.push(Warning {
             kind: StallKind::OutputOverflow,
             pin_id: pin.id,
@@ -522,7 +685,7 @@ pub fn forecast(inputs: &Inputs<'_>, interventions: &[Intervention]) -> Forecast
             commodity,
             schematic: None,
             window,
-            basis: basis(|o| &o.overflow, at),
+            basis: basis(|o| &o.overflow, &[at]),
             cycles: None,
             demand: None,
             target: Some(Target {
@@ -556,7 +719,14 @@ pub fn forecast(inputs: &Inputs<'_>, interventions: &[Intervention]) -> Forecast
     let ranged = warnings
         .iter()
         .any(|w| matches!(w.window, Window::Between { .. }));
-    let route_status = if !model.issues.is_empty() {
+    let route_status = if issues.iter().any(|i| {
+        matches!(
+            i.kind,
+            IssueKind::IncompleteDetail | IssueKind::FutureSnapshot
+        )
+    }) {
+        RouteStatus::Incomplete
+    } else if !issues.is_empty() {
         RouteStatus::Indeterminate
     } else if ranged {
         RouteStatus::Contended
@@ -567,38 +737,43 @@ pub fn forecast(inputs: &Inputs<'_>, interventions: &[Intervention]) -> Forecast
     if model.has_extraction() {
         assumptions.push(Assumption::ModeledYield);
     }
-    if ranks.len() > 1 {
+    if orders.contended {
         assumptions.push(Assumption::PriorityBounds);
     }
-    if !model.issues.is_empty() {
+    if !issues.is_empty() {
         assumptions.push(Assumption::VerifiedRoutesOnly);
     }
     if !interventions.is_empty() {
         assumptions.push(Assumption::Preview);
     }
+    let runs = outcomes.len() + usize::from(stock_only.is_some());
     tracing::debug!(
-        "[PI] colony forecast pins={} routes={} wired_factories={} runs={} warnings={} issues={} status={:?} preview={}",
+        "[PI] colony forecast pins={} listed_pins={} routes={} wired_factories={} orders_bounded={} runs={} warnings={} issues={} status={:?} preview={}",
         model.pins.len(),
+        inputs.expected_pins,
         model.edges.len(),
         ranks[0].len(),
-        outcomes.len() + usize::from(stock_only.is_some()),
+        orders.bounded,
+        runs,
         warnings.len(),
-        model.issues.len(),
+        issues.len(),
         route_status,
         !interventions.is_empty()
     );
     Forecast {
-        state_at: inputs.state_at,
+        state_at: inputs.start(),
         watch_from,
-        horizon_end: inputs.horizon_end,
+        horizon_end,
         warnings,
-        issues: model.issues.clone(),
+        issues,
         route_status,
         assumptions,
         first_stall,
         moved: outcomes[0].moved.clone(),
         wired_factories: ranks[0].len(),
-        runs: outcomes.len() + usize::from(stock_only.is_some()),
+        runs,
+        pins_returned: model.pins.len(),
+        pins_expected: inputs.expected_pins,
     }
 }
 
@@ -614,12 +789,12 @@ pub fn units_to_sustain(
     commodity: i64,
     cycles: u32,
 ) -> Option<i64> {
-    let model = Model::build(inputs.detail, inputs.schematics, inputs.state_at);
+    let model = inputs.model();
     let factory = model.index(factory_pin_id)?;
     model.wired_factory(factory)?;
     let store = model.pins[model.store_feeding(factory, commodity)?].id;
     let rank = starved_last(&model, factory);
-    let watch_from = inputs.watch_from();
+    let watch_from = inputs.now;
     let reach = |units: i64| {
         let change = [Intervention {
             at: watch_from,
@@ -669,13 +844,35 @@ pub fn units_to_sustain(
     Some(high)
 }
 
-/// The typed summary reminders and the session planner read: one
-/// colony's next visit, with the time Vardis last read the colony.
+/// Why a colony's visits cannot be dated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Undated {
+    /// Vardis last read the colony too long ago, or the read is
+    /// stamped in the future.
+    Stale,
+    Incomplete,
+    Indeterminate,
+}
+
+impl Undated {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Stale => "No visit time \u{00b7} observation older than 72 h",
+            Self::Incomplete => "No visit time \u{00b7} colony detail incomplete",
+            Self::Indeterminate => "No visit time \u{00b7} routes indeterminate",
+        }
+    }
+}
+
+/// The typed summary reminders and the session planner read: one
+/// colony's visits, with the time Vardis last read the colony.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VisitSummary {
     pub planet_id: i64,
-    pub window: Window,
+    pub visits: Vec<Visit>,
     pub observed_at: i64,
+    /// Extractor programs ending after this are not in `visits`.
+    pub horizon_end: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -700,6 +897,7 @@ struct Key {
     digest: u64,
     observed_at: i64,
     state_at: i64,
+    expected_pins: i64,
     horizon_days: u16,
     preview: Option<Preview>,
 }
@@ -716,9 +914,30 @@ pub struct Entry {
     key: Key,
 }
 
+/// Whether a colony read at `observed_at` may still date a reminder.
+/// A read stamped after `now` is not trusted either.
+pub fn trusted_observation(observed_at: i64, now: i64) -> bool {
+    (0..=TRUSTED_OBSERVATION_SECS).contains(&now.saturating_sub(observed_at))
+}
+
 impl Entry {
     pub fn trusted(&self, now: i64) -> bool {
-        (0..=TRUSTED_OBSERVATION_SECS).contains(&now.saturating_sub(self.observed_at))
+        trusted_observation(self.observed_at, now)
+    }
+
+    /// The one list of visits Planets, reminders and the session
+    /// planner all use, or why this colony's visits have no date.
+    pub fn visits(&self, now: i64, interval_hours: u16) -> Result<Vec<Visit>, Undated> {
+        if !self.trusted(now) {
+            return Err(Undated::Stale);
+        }
+        match self.forecast.route_status {
+            RouteStatus::Incomplete => Err(Undated::Incomplete),
+            RouteStatus::Indeterminate => Err(Undated::Indeterminate),
+            RouteStatus::Verified | RouteStatus::Contended => {
+                Ok(self.forecast.visits(now, i64::from(interval_hours) * 3600))
+            }
+        }
     }
 }
 
@@ -729,9 +948,12 @@ impl Entry {
 #[derive(Debug)]
 pub struct ColonyForecasts {
     pub horizon_days: u16,
-    pub next_login_hours: u16,
+    pub visit_interval_hours: u16,
     pub preview: Option<Preview>,
-    seen: Option<(PlanetSelection, i64)>,
+    /// The colony detail held now and when it was first seen. A
+    /// reader that finds no record starts one, so reminders and the
+    /// forecast always date the same read the same way.
+    seen: Cell<Option<(PlanetSelection, i64)>>,
     entry: Option<Entry>,
 }
 
@@ -739,9 +961,9 @@ impl Default for ColonyForecasts {
     fn default() -> Self {
         Self {
             horizon_days: 14,
-            next_login_hours: 24,
+            visit_interval_hours: 24,
             preview: None,
-            seen: None,
+            seen: Cell::new(None),
             entry: None,
         }
     }
@@ -772,6 +994,7 @@ fn digest(detail: &PlanetColonyDetail) -> u64 {
             route.source_pin_id,
             route.destination_pin_id,
             route.content_type_id,
+            route.quantity.to_bits(),
             &route.waypoints,
         )
             .hash(&mut hasher);
@@ -783,7 +1006,19 @@ impl ColonyForecasts {
     /// Record that a colony detail just arrived from its source.
     /// A failed read forgets the sighting.
     pub fn observed(&mut self, selection: PlanetSelection, ok: bool, now: i64) {
-        self.seen = ok.then_some((selection, now));
+        self.seen.set(ok.then_some((selection, now)));
+    }
+
+    /// When the colony detail held for `selection` was read. With
+    /// no record yet, this sighting becomes the record.
+    pub fn first_seen(&self, selection: PlanetSelection, now: i64) -> i64 {
+        match self.seen.get() {
+            Some((seen, at)) if seen == selection => at,
+            _ => {
+                self.seen.set(Some((selection, now)));
+                now
+            }
+        }
     }
 
     /// The forecast for this pilot and planet, if it is current.
@@ -794,8 +1029,8 @@ impl ColonyForecasts {
         })
     }
 
-    /// The next visit for one pilot's colony, only while the
-    /// observation is still trusted and every route was verified.
+    /// One pilot's colony visits, only while the observation is
+    /// still trusted and the forecast can date them.
     pub fn visit_summary(
         &self,
         character_id: i64,
@@ -803,13 +1038,11 @@ impl ColonyForecasts {
         now: i64,
     ) -> Option<VisitSummary> {
         let entry = self.current(Some(character_id), Some(planet_id))?;
-        if !entry.trusted(now) || entry.forecast.route_status == RouteStatus::Indeterminate {
-            return None;
-        }
         Some(VisitSummary {
             planet_id,
-            window: entry.forecast.first_stall?,
+            visits: entry.visits(now, self.visit_interval_hours).ok()?,
             observed_at: entry.observed_at,
+            horizon_end: entry.forecast.horizon_end,
         })
     }
 
@@ -831,29 +1064,29 @@ impl ColonyForecasts {
                 return None;
             }
             let colony = detail.result.as_ref().ok()?;
-            let state_at = bundle
+            let summary = bundle
                 .colonies
                 .as_ref()
                 .ok()?
                 .iter()
-                .find(|c| c.planet_id == detail.selection.planet_id)
-                .and_then(|c| parse_esi_instant(&c.last_update))?;
-            Some((detail.selection, colony, state_at, schematics?))
+                .find(|c| c.planet_id == detail.selection.planet_id)?;
+            let state_at = parse_esi_instant(&summary.last_update)?;
+            Some((
+                detail.selection,
+                colony,
+                state_at,
+                summary.num_pins,
+                schematics?,
+            ))
         });
-        let Some((selection, colony, state_at, schematics)) = found else {
+        let Some((selection, colony, state_at, expected_pins, schematics)) = found else {
             if self.entry.take().is_some() {
                 tracing::debug!("[PI] colony forecast cleared: no matching colony detail");
             }
             self.preview = None;
             return false;
         };
-        let observed_at = match self.seen {
-            Some((seen, at)) if seen == selection => at,
-            _ => {
-                self.seen = Some((selection, now));
-                now
-            }
-        };
+        let observed_at = self.first_seen(selection, now);
         if self
             .entry
             .as_ref()
@@ -866,6 +1099,7 @@ impl ColonyForecasts {
             digest: digest(colony),
             observed_at,
             state_at,
+            expected_pins,
             horizon_days: self.horizon_days,
             preview: self.preview,
         };
@@ -880,13 +1114,14 @@ impl ColonyForecasts {
             state_at,
             now,
             horizon_end: now.saturating_add(i64::from(self.horizon_days) * 86_400),
+            expected_pins,
         };
         let plain = forecast(&inputs, &[]);
         let preview = self.preview.map(|request| {
             let result = forecast(
                 &inputs,
                 &[Intervention {
-                    at: inputs.watch_from(),
+                    at: now,
                     pin_id: request.target.pin_id,
                     commodity: request.target.commodity,
                     units: request.units,
@@ -900,7 +1135,7 @@ impl ColonyForecasts {
         });
         self.entry = Some(Entry {
             selection,
-            state_at,
+            state_at: plain.state_at,
             observed_at,
             computed_at: now,
             forecast: plain,

@@ -97,6 +97,48 @@
 
 **Generalizable rule.** Render every new label in a headless UI test before trusting a symbol outside basic punctuation.
 
+### A deadline that depends on the clock cannot stay acknowledged (#694)
+
+**Context.** Review of the colony forecast found a full storage pin whose overflow time moved from hour 1 to 2 to 3 as the clock advanced over an unchanged colony. Each move reset the reminder to pending.
+
+**Evidence.** `Run::close_deliveries` in `src/app/colony_forecast/sim.rs`; `colony_intervention_unchanged_full_storage_keeps_its_first_overflow_time` and `colony_intervention_acknowledged_overflow_stays_acknowledged_while_unchanged`.
+
+**Mechanism.** The run only recorded a refused delivery at or after the current time, so "first overflow" meant "first after now". The reminder ledger treats a changed time as a new event (`Pilot::replace` resets the phase when `at` changes). The same trap sat one level up: a visit defined as "everything due before the next login" is anchored to the clock, so its contents change every tick.
+
+**Fix.** A storage pin's overflow is dated at the first refusal of its current unbroken run of refusals for that commodity, tracked from the snapshot time. Visits are anchored to the warnings and keyed in the ledger by their own time.
+
+**Generalizable rule.** Anything that feeds an acknowledgeable reminder must be a function of the observed snapshot alone. If recomputing it a minute later on the same data can give a different time, the acknowledgement will not survive.
+
+**Refs.** The DECISIONS entry of the same date; `src/app/deadlines/evidence.rs`.
+
+### A reminder that rides on another subscription is invisible to per-kind checks (#694)
+
+**Context.** A colony with a factory and no extractor had a valid visit reminder one hour out, yet the Reminders panel said "No known deadline" and the session planner left the pilot out.
+
+**Evidence.** `Pilot::refresh` in `src/app/deadlines/evidence.rs`; `colony_intervention_factory_only_visit_reaches_the_session_planner`, which runs the real reminder pass.
+
+**Mechanism.** `Kind::Visit` has no toggle and rides on `Kind::Colony`. The "any live entry of this kind" check compared `d.kind == k`, so a visit never counted for the colony subscription, the subscription got a problem line, and the planner skips pilots with a colony problem. The earlier test passed because it wrote ledger entries by hand and never ran that check.
+
+**Fix.** Compare `d.kind.subscription()`. Extractor expiries also had no observation time while visits did, so only visits aged out at 72 hours; both now carry the time their colony was read.
+
+**Generalizable rule.** When one kind borrows another's subscription, every per-kind rule (liveness, staleness, withdrawal, labels) has to go through the subscription. Test the seam through the real pass, not with hand-written ledger rows.
+
+**Refs.** `src/app/deadlines.rs`, `src/app/session.rs`, `src/app/session/tests.rs`.
+
+### Sampling orders of service is not a bound (#694)
+
+**Context.** Two pairs of factories each shared an input on one launchpad. The forecast reported the pad's overflow as exact from one pin numbering and as a range from another.
+
+**Evidence.** `orders` in `src/app/colony_forecast.rs`; `colony_intervention_joint_contention_bounds_do_not_depend_on_pin_numbering`. The test was written against the repaired code and was not run against the earlier sampling.
+
+**Mechanism.** The forecast tried each contended factory first and last with the rest in pin order. With two groups the outcome depends on the pair of winners, and "rest in pin order" fixed the other group's winner by pin id, so one of the four joint orders was never run from some numberings.
+
+**Fix.** Run the product of the orders inside each contention group. Interchangeable factories share one place in the enumeration and each takes the range over all of its twins' results, which keeps a farm of identical factories at one run.
+
+**Generalizable rule.** A range is only a bound if every case that can change the answer was run. When that is too many, say the result is not bounded.
+
+**Refs.** The DECISIONS entry of the same date.
+
 ### A colony's wiring was parsed as untyped JSON (#694)
 
 **Context.** The colony forecast needs links and routes to decide which stock a factory can reach. The issue text assumed typed `PlanetRoute` rows already existed.

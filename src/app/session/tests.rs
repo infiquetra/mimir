@@ -100,21 +100,27 @@ fn colony_intervention_session_planner_treats_a_colony_visit_as_urgent() {
     // A forecast colony visit in 5 minutes and an extractor expiry
     // in 20: both ride on the colony subscription, and the planner
     // picks the earlier one that still leaves the review time.
+    let mut visit = entry("Visit", now + 5 * 60);
+    visit["cause"] = "Overflow".into();
     let pilot = serde_json::from_value(serde_json::json!({
         "enabled":["Colony"],"namespace":"fictional","grant":1,
         "entries":{
-            "visit:80:stall": entry("Visit", now + 5 * 60),
+            "visit:80:stall": visit,
             "pin:80:3": entry("Colony", now + 20 * 60)
         }
     }))
     .unwrap();
     app.deadlines.pilots.insert(VALE, pilot);
     let choose = |app: &AppState| assess(app, &app.session, &types, &sde, &dogma).next;
+    let cause =
+        |app: &AppState| assess(app, &app.session, &types, &sde, &dogma).pilots[&VALE].cause;
     app.session.goal.extractor = 4;
     assert_eq!(
         choose(&app),
         Some(Step::ReviewExtractor(VALE, now + 5 * 60))
     );
+    // The planner keeps what the visit is for.
+    assert_eq!(cause(&app), Some(Cause::Overflow));
     // With 6 minutes of review the visit is no longer reachable,
     // so the extractor expiry behind it is the next urgent step.
     app.session.goal.extractor = 6;
@@ -122,6 +128,7 @@ fn colony_intervention_session_planner_treats_a_colony_visit_as_urgent() {
         choose(&app),
         Some(Step::ReviewExtractor(VALE, now + 20 * 60))
     );
+    assert_eq!(cause(&app), Some(Cause::Expiry));
     // A withdrawn visit is ignored.
     app.session.goal.extractor = 4;
     app.deadlines
@@ -135,6 +142,230 @@ fn colony_intervention_session_planner_treats_a_colony_visit_as_urgent() {
     assert_eq!(
         choose(&app),
         Some(Step::ReviewExtractor(VALE, now + 20 * 60))
+    );
+}
+
+/// Load one colony for Vale the way the shell does and run the
+/// real reminder pass over it. `extractors` are expiry offsets in
+/// seconds from now; the factory line stalls after `cycles` hours.
+fn vale_colony(app: &mut AppState, cycles: i64, extractors: &[i64]) -> i64 {
+    use crate::app::deadlines::Action;
+    use crate::app::state::{LoadState, PlanetSelection, PlanetaryData, SelectedColonyDetail};
+    use crate::esi::models::{
+        ExtractorDetails, PinContent, PlanetColony, PlanetColonyDetail, PlanetLink, PlanetPin,
+        PlanetRoute,
+    };
+    let now = app.now_utc().timestamp();
+    let stamp = |at: i64| {
+        chrono::DateTime::from_timestamp(at, 0)
+            .unwrap()
+            .to_rfc3339()
+    };
+    let route = |from: i64, to: i64, commodity: i64| PlanetRoute {
+        source_pin_id: from,
+        destination_pin_id: to,
+        content_type_id: commodity,
+        ..Default::default()
+    };
+    let link = |a: i64, b: i64| PlanetLink {
+        source_pin_id: a,
+        destination_pin_id: b,
+        link_level: 0,
+    };
+    // A launchpad feeding the bundled Ukomi Superconductor
+    // schematic: ten of each input per hourly cycle.
+    let mut detail = PlanetColonyDetail {
+        pins: vec![
+            PlanetPin {
+                pin_id: 1,
+                type_id: 2256,
+                contents: [3691, 9838]
+                    .map(|type_id| PinContent {
+                        type_id,
+                        amount: cycles * 10,
+                    })
+                    .to_vec(),
+                ..Default::default()
+            },
+            PlanetPin {
+                pin_id: 2,
+                type_id: 2480,
+                schematic_id: Some(89),
+                ..Default::default()
+            },
+        ],
+        links: vec![link(1, 2)],
+        routes: vec![route(1, 2, 3691), route(1, 2, 9838), route(2, 1, 17136)],
+    };
+    for (pin_id, expiry) in (3..).zip(extractors) {
+        detail.pins.push(PlanetPin {
+            pin_id,
+            type_id: 3068,
+            install_time: stamp(now - 3600),
+            expiry_time: Some(stamp(now + expiry)),
+            extractor_details: Some(ExtractorDetails {
+                product_type_id: Some(2268),
+                qty_per_cycle: Some(100),
+                cycle_time: Some(3600),
+            }),
+            ..Default::default()
+        });
+        detail.links.push(link(1, pin_id));
+        detail.routes.push(route(pin_id, 1, 2268));
+    }
+    let selection = PlanetSelection {
+        character_id: VALE,
+        planet_id: 80,
+    };
+    app.active_character_id = Some(VALE);
+    app.planetary_selected_planet_id = Some(80);
+    app.planetary = LoadState::Ready(PlanetaryData {
+        colonies: Ok(vec![PlanetColony {
+            planet_id: 80,
+            last_update: stamp(now),
+            num_pins: detail.pins.len() as i64,
+            ..Default::default()
+        }]),
+        detail: Some(SelectedColonyDetail {
+            selection,
+            result: Ok(detail),
+        }),
+    });
+    let schematics = crate::names::planet_schematics::PlanetSchematicsRef::load_bundled().unwrap();
+    app.colony_forecast.observed(selection, true, now);
+    app.colony_forecast
+        .sync(&app.planetary, Some(VALE), Some(80), Some(&schematics), now);
+    app.deadlines.pilots.remove(&VALE);
+    app.deadlines.action = Some(Action::Toggle(VALE, Kind::Colony, true));
+    app.update_deadlines(None, true, &egui::Context::default());
+    now
+}
+
+#[test]
+fn colony_intervention_factory_only_visit_reaches_the_session_planner() {
+    let (mut app, sde, dogma, types) = fixture();
+    // No extractor on the colony: its only reminder is the visit
+    // for the factory that runs dry in one hour.
+    let now = vale_colony(&mut app, 1, &[]);
+    let pilot = &app.deadlines.pilots[&VALE];
+    let live: Vec<_> = pilot.entries.values().filter(|e| !e.cancelled).collect();
+    assert_eq!(live.len(), 1);
+    assert_eq!((live[0].kind, live[0].at), (Kind::Visit, now + 3600));
+    assert_eq!(live[0].cause, Some(Cause::Starvation));
+    // A visit is a known deadline for the colony subscription, so
+    // the pilot is not set aside as having none.
+    assert!(pilot.problems.is_empty(), "{:?}", pilot.problems);
+
+    app.session.goal.budget = 120;
+    app.session.goal.extractor = 4;
+    let report = assess(&app, &app.session, &types, &sde, &dogma);
+    assert_eq!(report.pilots[&VALE].extractor, Some(now + 3600));
+    assert_eq!(report.pilots[&VALE].cause, Some(Cause::Starvation));
+    assert_eq!(report.next, Some(Step::ReviewExtractor(VALE, now + 3600)));
+}
+
+#[test]
+fn colony_intervention_planets_reminders_and_session_share_one_coalesced_visit() {
+    use crate::app::colony_forecast::StallKind;
+    let (mut app, sde, dogma, types) = fixture();
+    // The factory runs dry in three hours and two extractors expire
+    // in five and six: three warnings, one trip.
+    let now = vale_colony(&mut app, 3, &[5 * 3600, 6 * 3600]);
+    let entry = app
+        .colony_forecast
+        .current(Some(VALE), Some(80))
+        .expect("forecast");
+    assert!(
+        entry.forecast.issues.is_empty(),
+        "{:?}",
+        entry.forecast.issues
+    );
+    assert_eq!(entry.forecast.warnings.len(), 3);
+
+    // Planets: one visit, three due.
+    let visits = entry.visits(now, 24).expect("dated");
+    assert_eq!(visits.len(), 1);
+    assert_eq!(
+        (visits[0].at(), visits[0].due, visits[0].cause),
+        (now + 3 * 3600, 3, StallKind::InputStarvation)
+    );
+    let headline = crate::ui::planets::forecast::visit_line(entry, now, 24, 14);
+    assert_eq!(
+        headline,
+        format!(
+            "Visit by {} \u{00b7} 3 due within 24 h \u{00b7} 0 later",
+            crate::ui::planets::forecast::clock(now + 3 * 3600)
+        )
+    );
+
+    // Reminders: that same visit and nothing else. The two expiries
+    // it covers are not reminders of their own.
+    let pilot = &app.deadlines.pilots[&VALE];
+    let live: Vec<_> = pilot
+        .entries
+        .iter()
+        .filter(|(_, e)| !e.cancelled)
+        .map(|(key, e)| (key.as_str(), e.kind, e.at, e.cause))
+        .collect();
+    let key = format!("visit:80:{}", now + 3 * 3600);
+    assert_eq!(
+        live,
+        vec![(
+            key.as_str(),
+            Kind::Visit,
+            now + 3 * 3600,
+            Some(Cause::Starvation)
+        )]
+    );
+
+    // Session: the same time and the same cause.
+    app.session.goal.budget = 480;
+    app.session.goal.extractor = 4;
+    let report = assess(&app, &app.session, &types, &sde, &dogma);
+    assert_eq!(report.pilots[&VALE].extractor, Some(now + 3 * 3600));
+    assert_eq!(report.pilots[&VALE].cause, Some(Cause::Starvation));
+    assert_eq!(
+        report.next,
+        Some(Step::ReviewExtractor(VALE, now + 3 * 3600))
+    );
+
+    // A shorter interval splits the trip the same way everywhere:
+    // the starvation, then the two expiries together.
+    app.colony_forecast.visit_interval_hours = 1;
+    app.update_deadlines(None, true, &egui::Context::default());
+    // (the reminder pass is throttled; an action forces it)
+    app.deadlines.action = Some(crate::app::deadlines::Action::Toggle(
+        VALE,
+        Kind::Colony,
+        true,
+    ));
+    app.update_deadlines(None, true, &egui::Context::default());
+    let entry = app
+        .colony_forecast
+        .current(Some(VALE), Some(80))
+        .expect("forecast");
+    let visits = entry.visits(now, 1).expect("dated");
+    assert_eq!(
+        visits.iter().map(|v| (v.at(), v.due)).collect::<Vec<_>>(),
+        vec![
+            (now + 3 * 3600, 1),
+            (now + 5 * 3600, 1),
+            (now + 6 * 3600, 1)
+        ]
+    );
+    let live: Vec<_> = app.deadlines.pilots[&VALE]
+        .entries
+        .values()
+        .filter(|e| !e.cancelled)
+        .map(|e| (e.kind, e.at, e.cause))
+        .collect();
+    assert_eq!(
+        live,
+        vec![
+            (Kind::Visit, now + 3 * 3600, Some(Cause::Starvation)),
+            (Kind::Visit, now + 5 * 3600, Some(Cause::Expiry)),
+            (Kind::Visit, now + 6 * 3600, Some(Cause::Expiry)),
+        ]
     );
 }
 

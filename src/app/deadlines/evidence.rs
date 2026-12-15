@@ -1,7 +1,7 @@
 //! Read existing authorized observations. Subscribing never initiates an ESI read.
 use super::*;
 use crate::{
-    app::colony_forecast::TRUSTED_OBSERVATION_SECS,
+    app::colony_forecast::trusted_observation,
     app::coverage::denied,
     config::EveConfig,
     corporation::{
@@ -15,6 +15,7 @@ use crate::{
 
 const LOST: &str = "Access missing or revoked · reminders removed";
 const UNKNOWN: &str = "No known deadline · check the source";
+const UNREAD: &str = "No colony read in 72 h · reminders paused · open Planets";
 
 impl Pilot {
     fn withdraw(&mut self, kind: Kind, why: &'static str) {
@@ -55,6 +56,7 @@ impl Pilot {
                 cancelled: false,
                 sequence: 0,
                 attempt: 0,
+                cause: None,
             });
             if d.at != at || d.cancelled {
                 d.sequence = d.sequence.saturating_add(1);
@@ -101,15 +103,16 @@ impl Pilot {
         let active = app.active_character_id == Some(id);
         self.problems.clear();
         let mut withdrawn = 0usize;
+        let mut unread = false;
         for d in self.entries.values_mut() {
-            // A colony visit is a forecast. Once the observation behind an
-            // undelivered one is older than the trusted span, it is withdrawn
-            // even when that colony is not loaded to recompute it.
-            let stale = d.kind == Kind::Visit
+            // Every colony reminder, extractor expiry or visit, rests on one
+            // read of the colony. Once that read is older than the trusted
+            // span, or was never dated, an undelivered reminder is withdrawn
+            // even when the colony is not loaded to recompute it.
+            let stale = d.kind.subscription() == Kind::Colony
                 && matches!(d.phase, Phase::Pending | Phase::Snoozed(_))
-                && !d.observed.is_some_and(|at| {
-                    (0..=TRUSTED_OBSERVATION_SECS).contains(&now.saturating_sub(at))
-                });
+                && !d.observed.is_some_and(|at| trusted_observation(at, now));
+            unread |= stale && d.at > now;
             if (stale || !self.enabled.contains(&d.kind.subscription())) && !d.cancelled {
                 d.cancelled = true;
                 d.sequence = d.sequence.saturating_add(1);
@@ -117,9 +120,7 @@ impl Pilot {
             }
         }
         if withdrawn > 0 {
-            tracing::debug!(
-                "[PI] colony visit reminders withdrawn: stale observation count={withdrawn}"
-            );
+            tracing::debug!("[PI] colony reminders withdrawn: stale observation count={withdrawn}");
         }
         let meta = db
             .map(|db| repo::get_token_meta(db, id))
@@ -275,46 +276,64 @@ impl Pilot {
                                 .iter()
                                 .any(|c| c.planet_id == d.selection.planet_id)
                     }) {
-                        if let Ok(colony) = &detail.result {
-                            let prefix = format!("pin:{}:", detail.selection.planet_id);
-                            self.replace(
-                                Kind::Colony,
-                                now,
-                                colony
-                                    .pins
-                                    .iter()
-                                    .filter(|pin| pin.extractor_details.is_some())
-                                    .map(|pin| {
-                                        (
-                                            format!("{prefix}{}", pin.pin_id),
-                                            pin.expiry_time.as_deref().and_then(parse_esi_instant),
-                                        )
-                                    })
-                                    .collect(),
-                                None,
-                                Some(&prefix),
-                            );
-                            // One visit per colony, at the earliest bound of its
-                            // first stall. The summary is absent for a stale
-                            // observation, unverified routes or a healthy colony,
-                            // and an absent summary withdraws the reminder: the
-                            // next snapshot clears a resolved warning by itself.
-                            let prefix = format!("visit:{}:", detail.selection.planet_id);
-                            let visit = app.colony_forecast.visit_summary(
-                                id,
-                                detail.selection.planet_id,
-                                now,
-                            );
+                        // A read older than the trusted span refreshes nothing:
+                        // the reminders it once dated stay withdrawn.
+                        let observed = app.colony_forecast.first_seen(detail.selection, now);
+                        if let Some(colony) = detail
+                            .result
+                            .as_ref()
+                            .ok()
+                            .filter(|_| trusted_observation(observed, now))
+                        {
+                            let planet = detail.selection.planet_id;
+                            // Planets, reminders and the session planner read the
+                            // same visits. The summary is absent for unverified
+                            // routes or an incomplete detail, and a healthy colony
+                            // has none: either way the entries below are withdrawn,
+                            // so the next snapshot clears a resolved warning itself.
+                            let summary = app.colony_forecast.visit_summary(id, planet, now);
+                            let visits = summary.as_ref().map_or(&[][..], |s| &s.visits);
+                            let prefix = format!("visit:{planet}:");
+                            // Keyed by its own time, a visit keeps its place in
+                            // the inbox while the colony is unchanged.
+                            let key = |at: i64| format!("{prefix}{at}");
                             self.replace(
                                 Kind::Visit,
                                 now,
-                                visit
-                                    .iter()
-                                    .map(|v| (format!("{prefix}stall"), Some(v.window.earliest())))
-                                    .collect(),
-                                visit.map(|v| v.observed_at),
+                                visits.iter().map(|v| (key(v.at()), Some(v.at()))).collect(),
+                                Some(observed),
                                 Some(&prefix),
                             );
+                            for visit in visits {
+                                if let Some(d) = self.entries.get_mut(&key(visit.at())) {
+                                    d.cause = Some(visit.cause.into());
+                                }
+                            }
+                            // An extractor expiry a live visit already fixes is
+                            // not a second reminder.
+                            let covered = |expiry: i64| {
+                                visits.iter().any(|v| {
+                                    v.covers(expiry)
+                                        && self
+                                            .entries
+                                            .get(&key(v.at()))
+                                            .is_some_and(|d| !d.cancelled)
+                                })
+                            };
+                            let prefix = format!("pin:{planet}:");
+                            let pins: Vec<(String, Option<i64>)> = colony
+                                .pins
+                                .iter()
+                                .filter(|pin| pin.extractor_details.is_some())
+                                .map(|pin| {
+                                    (
+                                        format!("{prefix}{}", pin.pin_id),
+                                        pin.expiry_time.as_deref().and_then(parse_esi_instant),
+                                    )
+                                })
+                                .filter(|(_, expiry)| !expiry.is_some_and(covered))
+                                .collect();
+                            self.replace(Kind::Colony, now, pins, Some(observed), Some(&prefix));
                         }
                     }
                 }
@@ -396,8 +415,20 @@ impl Pilot {
             }
         }
         for &k in &self.enabled {
-            if !self.entries.values().any(|d| d.kind == k && !d.cancelled) {
-                self.problems.entry(k).or_insert(UNKNOWN);
+            // A visit rides on the colony subscription, so a colony with
+            // only a visit still has a known deadline.
+            if !self
+                .entries
+                .values()
+                .any(|d| d.kind.subscription() == k && !d.cancelled)
+            {
+                self.problems
+                    .entry(k)
+                    .or_insert(if k == Kind::Colony && unread {
+                        UNREAD
+                    } else {
+                        UNKNOWN
+                    });
             }
         }
         self.problems.retain(|k, _| self.enabled.contains(k));

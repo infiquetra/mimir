@@ -155,6 +155,19 @@ fn detail(scene: Scene) -> PlanetColonyDetail {
 }
 
 fn panel(scene: Scene, size: (f32, f32)) -> Harness<'static, Panel> {
+    let detail = detail(scene);
+    let pins = detail.pins.len() as i64;
+    panel_with(detail, "2026-11-28T12:00:00Z", pins, size)
+}
+
+/// The Planets view over one colony: its detail, the update time
+/// on its summary row and the pin count that row lists.
+fn panel_with(
+    detail: PlanetColonyDetail,
+    last_update: &str,
+    num_pins: i64,
+    size: (f32, f32),
+) -> Harness<'static, Panel> {
     let mut state = AppState::new(true);
     state.characters = vec![CharacterRow {
         character_id: PILOT,
@@ -168,16 +181,16 @@ fn panel(scene: Scene, size: (f32, f32)) -> Harness<'static, Panel> {
             planet_id: PLANET,
             planet_type: "temperate".into(),
             solar_system_id: SYSTEM,
-            last_update: "2026-11-28T12:00:00Z".into(),
+            last_update: last_update.into(),
             upgrade_level: 4,
-            num_pins: 6,
+            num_pins,
         }]),
         detail: Some(SelectedColonyDetail {
             selection: PlanetSelection {
                 character_id: PILOT,
                 planet_id: PLANET,
             },
-            result: Ok(detail(scene)),
+            result: Ok(detail),
         }),
     });
     let mut resolver = NameResolver::new();
@@ -293,9 +306,7 @@ fn colony_forecast_starvation_and_overflow_warning_labels_and_preview() {
         h.get_by_label("Routes verified");
         // One visit covers the overflow and the starvation; the
         // extractor expiry five days out can wait for a later one.
-        h.get_by_label(
-            "Visit by 28 Nov 13:00 UTC \u{00b7} 2 due before next login \u{00b7} 1 later",
-        );
+        h.get_by_label("Visit by 28 Nov 13:00 UTC \u{00b7} 2 due within 24 h \u{00b7} 1 later");
         h.get_by_label("Stall timeline \u{00b7} 3 marks from now to +14 d");
         // Three kinds, each named, each with its transfer direction
         // and commodity.
@@ -347,14 +358,34 @@ fn colony_forecast_starvation_and_overflow_warning_labels_and_preview() {
         h.get_by_label("Clear preview").click();
         h.run_steps(3);
 
-        // Horizon and next-login choices are the pilot's.
+        // Horizon and visit interval are the pilot's choices.
         h.get_by_label("3 d").click();
         h.run_steps(3);
         assert_eq!(h.state().state.colony_forecast.horizon_days, 3);
         h.get_by_label("Stall timeline \u{00b7} 2 marks from now to +3 d");
+        h.get_by_label("One visit covers");
         h.get_by_label("12 h").click();
         h.run_steps(3);
-        assert_eq!(h.state().state.colony_forecast.next_login_hours, 12);
+        assert_eq!(h.state().state.colony_forecast.visit_interval_hours, 12);
+        // With the full horizon back and three days per visit, the
+        // expiry five days out is still a later visit. The reminder
+        // summary reads the same visits.
+        h.get_by_label("14 d").click();
+        h.run_steps(3);
+        h.get_by_label("72 h").click();
+        h.run_steps(3);
+        h.get_by_label("Visit by 28 Nov 13:00 UTC \u{00b7} 2 due within 72 h \u{00b7} 1 later");
+        let now = h.state().state.now_utc().timestamp();
+        let summary = h
+            .state()
+            .state
+            .colony_forecast
+            .visit_summary(PILOT, PLANET, now)
+            .expect("dated visits");
+        assert_eq!(
+            summary.visits.iter().map(|v| v.due).collect::<Vec<_>>(),
+            vec![2, 1]
+        );
         assert_clean(&h, size);
     }
 }
@@ -372,9 +403,7 @@ fn colony_forecast_ambiguous_route_labels() {
         h.get_by_label("2 to 3 cycles left");
         h.get_by_label("in 2h 0m to 3h 0m");
         // The colony's first stall is certain even though its victim is not.
-        h.get_by_label(
-            "Visit by 28 Nov 14:00 UTC \u{00b7} 2 due before next login \u{00b7} 0 later",
-        );
+        h.get_by_label("Visit by 28 Nov 14:00 UTC \u{00b7} 2 due within 24 h \u{00b7} 0 later");
         h.get_by_label("3 assumptions");
         assert_clean(&h, size);
 
@@ -382,6 +411,8 @@ fn colony_forecast_ambiguous_route_labels() {
         // status is explicit and each gap is named.
         let h = panel(Scene::Indeterminate, size);
         h.get_by_label("Routes indeterminate");
+        // Its times are shown, but they date no visit.
+        h.get_by_label("No visit time \u{00b7} routes indeterminate");
         h.get_by_label(
             "No route in \u{00b7} Temperate Advanced Industry Facility \u{00b7} Synthetic Oil",
         );
@@ -421,6 +452,7 @@ fn colony_forecast_stale_observation_is_labelled() {
     );
     h.run_steps(3);
     h.get_by_label(mimir::ui::planets::forecast::STALE_OBSERVATION);
+    h.get_by_label("No visit time \u{00b7} observation older than 72 h");
     h.get_by_label("Colony state 28 Nov 12:00 UTC \u{00b7} read 25 Nov 11:00 UTC");
     assert_eq!(
         h.state()
@@ -429,6 +461,68 @@ fn colony_forecast_stale_observation_is_labelled() {
             .visit_summary(PILOT, PLANET, now),
         None
     );
+}
+
+#[test]
+fn colony_forecast_incomplete_detail_is_labelled_not_verified() {
+    let size = harness::VIEWPORTS[0];
+    // The summary lists six pins and the detail returned none.
+    let h = panel_with(
+        PlanetColonyDetail::default(),
+        "2026-11-28T12:00:00Z",
+        6,
+        size,
+    );
+    h.get_by_label("Colony detail incomplete");
+    h.get_by_label("Colony detail incomplete \u{00b7} 0 of 6 pins returned");
+    h.get_by_label("No visit time \u{00b7} colony detail incomplete");
+    assert!(h.query_by_label("No stall inside 14 days").is_none());
+    assert!(h.query_by_label("Routes verified").is_none());
+    assert_clean(&h, size);
+
+    // Three of six: what the partial detail shows is listed, but
+    // it is not called verified and dates no visit.
+    let h = panel_with(detail(Scene::Healthy), "2026-11-28T12:00:00Z", 6, size);
+    h.get_by_label("Colony detail incomplete");
+    h.get_by_label("Colony detail incomplete \u{00b7} 2 of 6 pins returned");
+    h.get_by_label("No visit time \u{00b7} colony detail incomplete");
+    assert!(h.query_by_label("No stall inside 14 days").is_none());
+    let h = panel_with(detail(Scene::Warning), "2026-11-28T12:00:00Z", 9, size);
+    h.get_by_label("Colony detail incomplete \u{00b7} 4 of 9 pins returned");
+    h.get_by_label("No visit time \u{00b7} colony detail incomplete");
+    h.get_by_label("Input starvation");
+    assert!(h.query_by_label("Routes verified").is_none());
+    let now = h.state().state.now_utc().timestamp();
+    assert_eq!(
+        h.state()
+            .state
+            .colony_forecast
+            .visit_summary(PILOT, PLANET, now),
+        None
+    );
+    assert_clean(&h, size);
+}
+
+#[test]
+fn colony_forecast_future_snapshot_renders_without_a_visit() {
+    for size in harness::VIEWPORTS {
+        // The colony's update is stamped fifteen days after the
+        // demo clock, past the fourteen-day horizon. The timeline
+        // span must stay positive.
+        let detail = detail(Scene::Warning);
+        let pins = detail.pins.len() as i64;
+        let mut h = panel_with(detail, "2026-12-13T12:00:00Z", pins, size);
+        h.get_by_label("Colony forecast");
+        h.get_by_label("Colony detail incomplete");
+        h.get_by_label("Colony update time is in the future");
+        h.get_by_label("No visit time \u{00b7} colony detail incomplete");
+        // The shortest horizon and every interval still render.
+        h.get_by_label("3 d").click();
+        h.get_by_label("12 h").click();
+        h.run_steps(3);
+        h.get_by_label("Colony update time is in the future");
+        assert_clean(&h, size);
+    }
 }
 
 #[cfg(target_os = "linux")]

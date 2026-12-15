@@ -131,7 +131,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut AppState) {
                     ui.strong(name);
                     for k in Kind::ALL {
                         let mut on = p.is_some_and(|p| p.enabled.contains(&k));
-                        if ui.checkbox(&mut on, k.label()).changed() {
+                        if ui.checkbox(&mut on, k.toggle_label()).changed() {
                             d.action = Some(Action::Toggle(*id, k, on));
                         }
                     }
@@ -139,7 +139,10 @@ pub fn show(ui: &mut egui::Ui, app: &mut AppState) {
                 if let Some(p) = p {
                     for (k, why) in &p.problems {
                         ui.horizontal_wrapped(|ui| {
-                            ui.colored_label(TOKENS.warning, format!("{} · {why}", k.label()));
+                            ui.colored_label(
+                                TOKENS.warning,
+                                format!("{} · {why}", k.toggle_label()),
+                            );
                             if ui.link(format!("Open {}", k.view().label())).clicked() {
                                 evidence = Some((*id, k.view()));
                             }

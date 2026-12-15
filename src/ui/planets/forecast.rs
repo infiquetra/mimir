@@ -5,8 +5,8 @@
 //! Every rendered name is resolved; pin and planet ids stay hidden.
 
 use crate::app::colony_forecast::{
-    Basis, Entry, Forecast, Group, Preview, RouteStatus, StallKind, Window, HORIZON_DAYS,
-    NEXT_LOGIN_HOURS, TRUSTED_OBSERVATION_SECS,
+    Basis, Entry, Forecast, Group, IssueKind, Preview, RouteStatus, StallKind, Window,
+    HORIZON_DAYS, TRUSTED_OBSERVATION_SECS, VISIT_INTERVAL_HOURS,
 };
 use crate::app::state::AppState;
 use crate::names::resolver::NameResolver;
@@ -159,6 +159,13 @@ pub fn issue_lines(forecast: &Forecast, resolver: &NameResolver) -> Vec<String> 
         .iter()
         .map(|issue| {
             let mut line = issue.kind.label().to_owned();
+            if issue.kind == IssueKind::IncompleteDetail {
+                line.push_str(&format!(
+                    " \u{00b7} {} of {} pins returned",
+                    forecast.pins_returned,
+                    forecast.pins_expected.max(0)
+                ));
+            }
             if issue.pin_type_id > 0 {
                 line.push_str(&format!(" \u{00b7} {}", resolver.name(issue.pin_type_id)));
             }
@@ -170,32 +177,27 @@ pub fn issue_lines(forecast: &Forecast, resolver: &NameResolver) -> Vec<String> 
         .collect()
 }
 
-/// The single visit line above the rows.
-pub fn visit_line(entry: &Entry, now: i64, next_login_hours: u16, days: u16) -> String {
-    let next_login = now + i64::from(next_login_hours) * 3600;
-    let forecast = &entry.forecast;
-    match forecast.visit(now, next_login) {
-        Some(visit) if visit.overdue => format!(
-            "Visit now \u{00b7} {} due before next login \u{00b7} {} later",
-            visit.due, visit.later
-        ),
-        Some(visit) => format!(
-            "Visit by {} \u{00b7} {} due before next login \u{00b7} {} later",
-            clock(visit.window.earliest()),
-            visit.due,
-            visit.later
-        ),
-        None => match forecast.warnings.first() {
-            Some(first) => format!(
-                "No visit needed before next login \u{00b7} first stall {}",
-                clock(first.window.earliest())
-            ),
-            None if forecast.route_status == RouteStatus::Indeterminate => {
-                "No dated stall on the verified routes".to_owned()
-            }
-            None => format!("No stall inside {days} days"),
-        },
-    }
+/// The single visit line above the rows. It reads the same visits
+/// reminders and the session planner use, so the three never
+/// disagree; a colony whose visits cannot be dated says why.
+pub fn visit_line(entry: &Entry, now: i64, interval_hours: u16, days: u16) -> String {
+    let visits = match entry.visits(now, interval_hours) {
+        Ok(visits) => visits,
+        Err(why) => return why.label().to_owned(),
+    };
+    let Some(visit) = visits.first() else {
+        return format!("No stall inside {days} days");
+    };
+    let when = if visit.overdue {
+        "Visit now".to_owned()
+    } else {
+        format!("Visit by {}", clock(visit.at()))
+    };
+    format!(
+        "{when} \u{00b7} {} due within {interval_hours} h \u{00b7} {} later",
+        visit.due,
+        entry.forecast.warnings.len().saturating_sub(visit.due)
+    )
 }
 
 /// How a preview moves the previewed warning.
@@ -226,11 +228,11 @@ pub fn preview_line(entry: &Entry, resolver: &NameResolver, now: i64) -> Option<
     Some(format!("{transfer} \u{00b7} {effect}"))
 }
 
-fn default_units(group: &Group, next_login_hours: u16) -> i64 {
+fn default_units(group: &Group, interval_hours: u16) -> i64 {
     match (group.warning.kind, group.warning.demand) {
-        // Enough of the missing input to run until the next login.
+        // Enough of the missing input to run one visit interval.
         (StallKind::InputStarvation, Some((per_cycle, cycle))) if cycle > 0 => {
-            let cycles = (i64::from(next_login_hours) * 3600 + cycle - 1) / cycle;
+            let cycles = (i64::from(interval_hours) * 3600 + cycle - 1) / cycle;
             per_cycle
                 .saturating_mul(cycles)
                 .saturating_mul(group.count as i64)
@@ -242,8 +244,15 @@ fn default_units(group: &Group, next_login_hours: u16) -> i64 {
 }
 
 /// Horizontal strip from now to the horizon with one mark per row:
-/// a tick for a single time, a band for a range.
-fn timeline(ui: &mut egui::Ui, forecast: &Forecast, groups: &[Group], next_login: i64, days: u16) {
+/// a tick for a single time, a band for a range. `reach` is where
+/// the first visit's cover ends.
+fn timeline(
+    ui: &mut egui::Ui,
+    forecast: &Forecast,
+    groups: &[Group],
+    reach: Option<i64>,
+    days: u16,
+) {
     let width = ui.available_width().max(120.0);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 34.0), egui::Sense::hover());
     let marks = groups.len();
@@ -269,11 +278,15 @@ fn timeline(ui: &mut egui::Ui, forecast: &Forecast, groups: &[Group], next_login
         egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
         egui::StrokeKind::Inside,
     );
-    let span = (forecast.horizon_end - forecast.watch_from).max(1) as f32;
+    // A horizon at or before the watch time must still give a
+    // positive span: `clamp` panics on an inverted range.
+    let span = forecast
+        .horizon_end
+        .saturating_sub(forecast.watch_from)
+        .max(1);
     let x = |at: i64| {
-        let offset =
-            (at - forecast.watch_from).clamp(0, forecast.horizon_end - forecast.watch_from);
-        track.left() + track.width() * offset as f32 / span
+        let offset = at.saturating_sub(forecast.watch_from).clamp(0, span);
+        track.left() + track.width() * offset as f32 / span as f32
     };
     for group in groups {
         let (_, color) = kind_colors(group.warning.kind);
@@ -298,14 +311,15 @@ fn timeline(ui: &mut egui::Ui, forecast: &Forecast, groups: &[Group], next_login
             color,
         );
     }
-    let login = x(next_login);
-    painter.line_segment(
-        [
-            egui::pos2(login, track.top() - 3.0),
-            egui::pos2(login, track.bottom() + 3.0),
-        ],
-        egui::Stroke::new(1.0_f32, theme::ACCENT_BRASS),
-    );
+    if let Some(reach) = reach.map(x) {
+        painter.line_segment(
+            [
+                egui::pos2(reach, track.top() - 3.0),
+                egui::pos2(reach, track.bottom() + 3.0),
+            ],
+            egui::Stroke::new(1.0_f32, theme::ACCENT_BRASS),
+        );
+    }
     let font = egui::FontId::proportional(TOKENS.typography.small);
     painter.text(
         egui::pos2(track.left(), rect.bottom()),
@@ -325,7 +339,7 @@ fn timeline(ui: &mut egui::Ui, forecast: &Forecast, groups: &[Group], next_login
 
 enum Act {
     Horizon(u16),
-    NextLogin(u16),
+    Interval(u16),
     Preview(Preview),
     Units(i64),
     Clear,
@@ -343,7 +357,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResolver, co
     let now = state.now_utc().timestamp();
     let forecasts = &state.colony_forecast;
     let days = forecasts.horizon_days;
-    let next_login_hours = forecasts.next_login_hours;
+    let interval_hours = forecasts.visit_interval_hours;
     let mut act = None;
     ui.horizontal_wrapped(|ui| {
         widgets::section_title(ui, HEADING);
@@ -362,7 +376,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResolver, co
         let (bg, fg) = match forecast.route_status {
             RouteStatus::Verified => (theme::POSITIVE_BG, theme::POSITIVE),
             RouteStatus::Contended => (theme::WARNING_BG, theme::WARNING),
-            RouteStatus::Indeterminate => (theme::NEGATIVE_BG, theme::NEGATIVE),
+            RouteStatus::Indeterminate | RouteStatus::Incomplete => {
+                (theme::NEGATIVE_BG, theme::NEGATIVE)
+            }
         };
         widgets::badge(ui, forecast.route_status.label(), bg, fg);
         if !entry.trusted(now) {
@@ -377,10 +393,12 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResolver, co
             .join("\n");
         widgets::provenance_popover(ui, ASSUMPTIONS_TITLE, &body);
     });
-    let headline = visit_line(entry, now, next_login_hours, days);
-    let overdue = forecast
-        .visit(now, now + i64::from(next_login_hours) * 3600)
-        .is_some_and(|visit| visit.overdue);
+    let headline = visit_line(entry, now, interval_hours, days);
+    let first_visit = entry
+        .visits(now, interval_hours)
+        .ok()
+        .and_then(|visits| visits.first().copied());
+    let overdue = first_visit.is_some_and(|visit| visit.overdue);
     ui.label(
         egui::RichText::new(headline)
             .size(TOKENS.typography.body)
@@ -397,7 +415,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResolver, co
         ui,
         forecast,
         &groups,
-        now + i64::from(next_login_hours) * 3600,
+        first_visit.map(|visit| visit.cutoff),
         days,
     );
     if groups.len() > ROW_RENDER_MAX {
@@ -430,7 +448,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResolver, co
                     act = Some(Act::Preview(Preview {
                         subject: (group.warning.kind, group.warning.pin_id),
                         target,
-                        units: default_units(group, next_login_hours),
+                        units: default_units(group, interval_hours),
                     }));
                 }
             }
@@ -487,13 +505,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResolver, co
                 act = Some(Act::Horizon(choice));
             }
         }
-        ui.label(small("Next login in"));
-        for choice in NEXT_LOGIN_HOURS {
+        ui.label(small("One visit covers"));
+        for choice in VISIT_INTERVAL_HOURS {
             if ui
-                .selectable_label(next_login_hours == choice, format!("{choice} h"))
+                .selectable_label(interval_hours == choice, format!("{choice} h"))
                 .clicked()
             {
-                act = Some(Act::NextLogin(choice));
+                act = Some(Act::Interval(choice));
             }
         }
     });
@@ -504,9 +522,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResolver, co
             tracing::debug!("[UI] colony forecast horizon_days={choice}");
             forecasts.horizon_days = choice;
         }
-        Some(Act::NextLogin(choice)) => {
-            tracing::debug!("[UI] colony forecast next_login_hours={choice}");
-            forecasts.next_login_hours = choice;
+        Some(Act::Interval(choice)) => {
+            tracing::debug!("[UI] colony forecast visit_interval_hours={choice}");
+            forecasts.visit_interval_hours = choice;
         }
         Some(Act::Preview(preview)) => {
             tracing::debug!(

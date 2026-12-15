@@ -45,10 +45,41 @@ pub enum Kind {
     Colony,
     Reported,
     Modeled,
-    /// One coalesced colony visit before its first forecast stall
+    /// One coalesced colony visit at the first stall it fixes
     /// (#694). It rides on the `Colony` subscription and has no
     /// toggle of its own, so it is not in [`Kind::ALL`].
     Visit,
+}
+
+/// What a colony visit is first needed for. Kept on the reminder
+/// so every reader names the real cause.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub enum Cause {
+    Expiry,
+    Starvation,
+    Overflow,
+}
+
+impl Cause {
+    /// Sentence start for "… {time}".
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Expiry => "Extractor expires",
+            Self::Starvation => "Factory starves",
+            Self::Overflow => "Storage overflows",
+        }
+    }
+}
+
+impl From<super::colony_forecast::StallKind> for Cause {
+    fn from(kind: super::colony_forecast::StallKind) -> Self {
+        use super::colony_forecast::StallKind;
+        match kind {
+            StallKind::ExtractorExpiry => Self::Expiry,
+            StallKind::InputStarvation => Self::Starvation,
+            StallKind::OutputOverflow => Self::Overflow,
+        }
+    }
 }
 
 impl Kind {
@@ -70,6 +101,14 @@ impl Kind {
             Self::Reported => "Reported fuel expiry",
             Self::Modeled => "Modeled fuel estimate",
             Self::Visit => "Colony visit",
+        }
+    }
+    /// The name on the subscription toggle. The colony toggle
+    /// switches extractor expiries and forecast visits together.
+    pub fn toggle_label(self) -> &'static str {
+        match self {
+            Self::Colony => "Extractor expiry \u{00b7} colony visits",
+            kind => kind.label(),
         }
     }
     /// The subscription that switches this kind on.
@@ -98,7 +137,7 @@ impl Kind {
                 "Projection from observed Metenox stock and assumed burn rates. Verify in game."
             }
             Self::Visit => {
-                "Forecast first factory stall or storage overflow on this colony. Verify in game."
+                "Forecast first extractor expiry, factory stall or storage overflow this colony visit fixes. Verify in game."
             }
         }
     }
@@ -181,8 +220,21 @@ pub struct Deadline {
     pub cancelled: bool,
     sequence: u32,
     attempt: u64,
+    /// A colony visit's first cause. Absent on every other kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<Cause>,
 }
 impl Deadline {
+    /// What a colony reminder is for: a visit's recorded cause, or
+    /// the expiry an extractor reminder always is.
+    pub fn colony_cause(&self) -> Option<Cause> {
+        match self.kind {
+            Kind::Colony => Some(Cause::Expiry),
+            Kind::Visit => self.cause,
+            _ => None,
+        }
+    }
+
     pub fn due(&self, opts: &Options) -> Option<i64> {
         if self.cancelled {
             return None;

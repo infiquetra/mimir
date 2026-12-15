@@ -99,6 +99,9 @@ pub(super) struct Edge {
     pub from: usize,
     pub to: usize,
     pub commodity: i64,
+    /// Units per source cycle ESI reports for the route, summed
+    /// over routes with the same ends. Zero when not reported.
+    pub quantity: i64,
 }
 
 #[derive(Debug)]
@@ -107,7 +110,16 @@ pub(super) struct Model<'a> {
     pub edges: Vec<Edge>,
     pub issues: Vec<Issue>,
     pub state_at: i64,
+    /// Producer outputs split over several routes by the reported
+    /// route quantities: `(producer, commodity)`.
+    shares_out: BTreeSet<(usize, i64)>,
+    /// Factory inputs drawn from several storage pins by the
+    /// reported route quantities: `(factory, commodity)`.
+    shares_in: BTreeSet<(usize, i64)>,
 }
+
+/// What makes two factories interchangeable in an order of service.
+type ClassKey = (i64, Vec<Edge>, Vec<Edge>, Vec<(i64, i64)>, Option<i64>);
 
 fn instant(value: Option<&str>) -> Option<i64> {
     crate::corporation::parse_esi_instant(value?)
@@ -162,15 +174,23 @@ fn body<'a>(
 }
 
 impl<'a> Model<'a> {
+    /// `expected_pins` is the pin count on the colony's summary
+    /// row. A detail that returns a different number of pins is not
+    /// the colony the summary describes, so nothing built from it
+    /// counts as verified.
     pub(super) fn build(
         detail: &PlanetColonyDetail,
         schematics: &'a PlanetSchematicsRef,
         state_at: i64,
+        expected_pins: i64,
     ) -> Self {
         let mut issues = Vec::new();
         let mut source: Vec<&PlanetPin> = detail.pins.iter().filter(|p| p.pin_id > 0).collect();
         source.sort_by_key(|p| p.pin_id);
         source.dedup_by_key(|p| p.pin_id);
+        if source.is_empty() || i64::try_from(source.len()).ok() != Some(expected_pins) {
+            issues.push(Issue::new(IssueKind::IncompleteDetail, 0, 0));
+        }
         let mut pins: Vec<Pin<'a>> = source
             .iter()
             .map(|pin| {
@@ -216,7 +236,7 @@ impl<'a> Model<'a> {
                 )
             })
             .collect();
-        let mut edges = BTreeSet::new();
+        let mut edges: BTreeMap<(usize, usize, i64), i64> = BTreeMap::new();
         for route in &detail.routes {
             let ends = index(route.source_pin_id).zip(index(route.destination_pin_id));
             let commodity = route.content_type_id;
@@ -250,11 +270,13 @@ impl<'a> Model<'a> {
                 Body::Extractor { .. } | Body::Inert => false,
             };
             if carries && accepts {
-                edges.insert(Edge {
-                    from,
-                    to,
-                    commodity,
-                });
+                let units = if route.quantity.is_finite() && route.quantity >= 1.0 {
+                    route.quantity.round().min(1e15) as i64
+                } else {
+                    0
+                };
+                let total = edges.entry((from, to, commodity)).or_default();
+                *total = total.saturating_add(units);
             } else {
                 issues.push(Issue::new(
                     IssueKind::UnsupportedRoute,
@@ -263,7 +285,15 @@ impl<'a> Model<'a> {
                 ));
             }
         }
-        let edges: Vec<Edge> = edges.into_iter().collect();
+        let edges: Vec<Edge> = edges
+            .into_iter()
+            .map(|((from, to, commodity), quantity)| Edge {
+                from,
+                to,
+                commodity,
+                quantity,
+            })
+            .collect();
         for (at, pin) in pins.iter_mut().enumerate() {
             let type_id = pin.type_id;
             let routed_out = edges.iter().any(|e| e.from == at);
@@ -328,6 +358,88 @@ impl<'a> Model<'a> {
                 ));
             }
         }
+        // Route quantities decide how a split is shared. One route
+        // carries whatever is produced or needed, so its quantity is
+        // not consulted; several routes are followed only when their
+        // quantities add up to the per-cycle amount.
+        let adds_up = |routes: &[&Edge], amount: i64| {
+            routes.iter().all(|e| e.quantity > 0)
+                && routes
+                    .iter()
+                    .fold(0_i64, |sum, e| sum.saturating_add(e.quantity))
+                    == amount
+        };
+        let mut shares_out = BTreeSet::new();
+        let mut shares_in = BTreeSet::new();
+        for (at, pin) in pins.iter().enumerate() {
+            match &pin.body {
+                Body::Factory {
+                    schematic,
+                    wired: true,
+                    ..
+                } => {
+                    let out: Vec<&Edge> = edges
+                        .iter()
+                        .filter(|e| e.from == at && e.commodity == schematic.output.type_id)
+                        .collect();
+                    if out.len() > 1 {
+                        if adds_up(&out, schematic.output.quantity) {
+                            shares_out.insert((at, schematic.output.type_id));
+                        } else {
+                            issues.push(Issue::new(
+                                IssueKind::SplitNotModeled,
+                                pin.type_id,
+                                schematic.output.type_id,
+                            ));
+                        }
+                    }
+                    for input in &schematic.inputs {
+                        let stores: Vec<&Edge> = edges
+                            .iter()
+                            .filter(|e| {
+                                e.to == at
+                                    && e.commodity == input.type_id
+                                    && matches!(pins[e.from].body, Body::Store { .. })
+                            })
+                            .collect();
+                        if stores.len() > 1 {
+                            if adds_up(&stores, input.quantity) {
+                                shares_in.insert((at, input.type_id));
+                            } else {
+                                issues.push(Issue::new(
+                                    IssueKind::SplitNotModeled,
+                                    pin.type_id,
+                                    input.type_id,
+                                ));
+                            }
+                        }
+                    }
+                }
+                // An extractor's yield changes every cycle while its
+                // route quantities are fixed, so a split between
+                // storage pins cannot be followed.
+                Body::Extractor {
+                    product,
+                    program: Some(_),
+                } if edges
+                    .iter()
+                    .filter(|e| {
+                        e.from == at
+                            && e.commodity == *product
+                            && matches!(pins[e.to].body, Body::Store { .. })
+                    })
+                    .count()
+                    > 1 =>
+                {
+                    issues.push(Issue::new(
+                        IssueKind::SplitNotModeled,
+                        pin.type_id,
+                        *product,
+                    ));
+                }
+                _ => {}
+            }
+        }
         issues.sort();
         issues.dedup();
         Self {
@@ -335,6 +447,8 @@ impl<'a> Model<'a> {
             edges,
             issues,
             state_at,
+            shares_out,
+            shares_in,
         }
     }
 
@@ -372,25 +486,72 @@ impl<'a> Model<'a> {
         })
     }
 
-    /// Factories that draw one commodity from the same source as
-    /// another factory. The game's order of service between them
-    /// cannot be read from ESI.
-    pub(super) fn contended(&self) -> Vec<usize> {
+    /// Sets of wired factories that draw one commodity from the
+    /// same source, directly or through a chain of such sharing.
+    /// The game's order of service inside a set cannot be read
+    /// from ESI; factories in different sets never compete.
+    pub(super) fn contention_groups(&self) -> Vec<Vec<usize>> {
+        let factories = self.factories();
+        let mut group: BTreeMap<usize, usize> = factories.iter().map(|&f| (f, f)).collect();
         let mut shared = BTreeSet::new();
         for a in &self.edges {
-            if self.wired_factory(a.to).is_none() {
-                continue;
-            }
-            if self.edges.iter().any(|b| {
-                b.from == a.from
-                    && b.commodity == a.commodity
-                    && b.to != a.to
+            for b in &self.edges {
+                if a.to < b.to
+                    && a.from == b.from
+                    && a.commodity == b.commodity
+                    && self.wired_factory(a.to).is_some()
                     && self.wired_factory(b.to).is_some()
-            }) {
-                shared.insert(a.to);
+                {
+                    shared.insert(a.to);
+                    shared.insert(b.to);
+                    let (keep, drop) = (
+                        group[&a.to].min(group[&b.to]),
+                        group[&a.to].max(group[&b.to]),
+                    );
+                    for label in group.values_mut() {
+                        if *label == drop {
+                            *label = keep;
+                        }
+                    }
+                }
             }
         }
-        shared.into_iter().collect()
+        let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for factory in shared {
+            groups.entry(group[&factory]).or_default().push(factory);
+        }
+        groups.into_values().collect()
+    }
+
+    /// Factories with the same schematic, routes and starting state
+    /// are interchangeable: swapping two of them in an order of
+    /// service gives the same run with their results swapped.
+    pub(super) fn class_key(&self, factory: usize) -> ClassKey {
+        let schematic = self
+            .wired_factory(factory)
+            .map_or(0, |schematic| schematic.schematic_id);
+        let busy = match &self.pins[factory].body {
+            Body::Factory { busy_until, .. } => *busy_until,
+            _ => None,
+        };
+        let inward = self
+            .edges
+            .iter()
+            .filter(|e| e.to == factory)
+            .map(|e| Edge { to: 0, ..*e })
+            .collect();
+        let outward = self
+            .edges
+            .iter()
+            .filter(|e| e.from == factory)
+            .map(|e| Edge { from: 0, ..*e })
+            .collect();
+        let stock = self.pins[factory]
+            .stock
+            .iter()
+            .map(|(commodity, units)| (*commodity, *units))
+            .collect();
+        (schematic, inward, outward, stock, busy)
     }
 
     /// Wired factories upstream of `factory`, nearest first.
@@ -453,6 +614,16 @@ struct Run<'m, 'a, 'p> {
     idle_since: Vec<Option<i64>>,
     next_cycle: Vec<Option<(i64, i64)>>,
     times: BTreeSet<i64>,
+    /// When a storage pin's current unbroken run of refusing one
+    /// commodity began, by `(pin, commodity)`. The run ends at the
+    /// first later delivery of that commodity that fits.
+    full_since: BTreeMap<(usize, i64), i64>,
+    /// Deliveries to storage at the current time, by `(pin,
+    /// commodity)`: true when some part did not fit.
+    delivered: BTreeMap<(usize, i64), bool>,
+    /// Units each shared input route has supplied to its factory's
+    /// current cycle, by edge index.
+    fed: BTreeMap<usize, i64>,
     out: Outcome,
 }
 
@@ -507,38 +678,73 @@ impl Run<'_, '_, '_> {
         }
     }
 
-    /// Send a finished cycle's product along the producer's routes:
-    /// factories first in order of service, then storage. Whatever
-    /// fits nowhere is lost.
-    fn deliver(&mut self, from: usize, commodity: i64, units: i64, now: i64) {
-        let mut left = units;
+    /// Put up to `units` into a storage pin and note whether its
+    /// routed amount fit.
+    fn store(&mut self, store: usize, commodity: i64, units: i64) -> i64 {
+        let moved = units.min(self.room(store, commodity));
+        self.add(store, commodity, moved);
+        *self.delivered.entry((store, commodity)).or_default() |= moved < units;
+        moved
+    }
+
+    /// Send a finished cycle's product along the producer's routes.
+    /// A split with reported quantities gives each route its own
+    /// amount, and what a destination cannot take is lost there.
+    /// Otherwise factories are filled in order of service and the
+    /// rest goes to storage.
+    fn deliver(&mut self, from: usize, commodity: i64, units: i64) {
         let model = self.model;
-        let routed = |to: usize| {
-            model
-                .edges
-                .iter()
-                .any(|e| e.from == from && e.to == to && e.commodity == commodity)
-        };
+        let routes: Vec<Edge> = model
+            .edges
+            .iter()
+            .filter(|e| e.from == from && e.commodity == commodity)
+            .copied()
+            .collect();
+        if model.shares_out.contains(&(from, commodity)) {
+            for edge in routes {
+                if matches!(model.pins[edge.to].body, Body::Store { .. }) {
+                    self.store(edge.to, commodity, edge.quantity);
+                } else {
+                    let moved = edge.quantity.min(self.room(edge.to, commodity));
+                    self.add(edge.to, commodity, moved);
+                }
+            }
+            return;
+        }
+        let mut left = units;
         for &factory in self.plan.rank {
-            if left > 0 && routed(factory) {
+            if left > 0 && routes.iter().any(|e| e.to == factory) {
                 let moved = left.min(self.room(factory, commodity));
                 self.add(factory, commodity, moved);
                 left -= moved;
             }
         }
-        let mut full = None;
-        for store in 0..model.pins.len() {
-            if matches!(model.pins[store].body, Body::Store { .. }) && routed(store) {
-                let moved = left.min(self.room(store, commodity));
-                self.add(store, commodity, moved);
-                left -= moved;
-                if left > 0 {
-                    full.get_or_insert(store);
-                }
+        for edge in routes {
+            if left > 0 && matches!(model.pins[edge.to].body, Body::Store { .. }) {
+                left -= self.store(edge.to, commodity, left);
             }
         }
-        if let Some(store) = full.filter(|_| left > 0 && now >= self.plan.watch_from) {
-            self.out.overflow.entry(store).or_insert((now, commodity));
+    }
+
+    /// Close the deliveries of one time. A storage pin that refused
+    /// part of a delivery is overflowing since its first refusal in
+    /// the current unbroken run, so the reported time does not move
+    /// as the clock advances over an unchanged colony.
+    fn close_deliveries(&mut self, now: i64) {
+        let mut first: BTreeMap<usize, (i64, i64)> = BTreeMap::new();
+        for ((store, commodity), refused) in std::mem::take(&mut self.delivered) {
+            if !refused {
+                self.full_since.remove(&(store, commodity));
+                continue;
+            }
+            let since = *self.full_since.entry((store, commodity)).or_insert(now);
+            let event = first.entry(store).or_insert((since, commodity));
+            *event = (*event).min((since, commodity));
+        }
+        if now >= self.plan.watch_from {
+            for (store, event) in first {
+                self.out.overflow.entry(store).or_insert(event);
+            }
         }
     }
 
@@ -553,17 +759,26 @@ impl Run<'_, '_, '_> {
                     continue;
                 };
                 for input in &schematic.inputs {
-                    for edge in model.edges.iter().filter(|e| {
+                    let shared = model.shares_in.contains(&(factory, input.type_id));
+                    for (index, edge) in model.edges.iter().enumerate().filter(|(_, e)| {
                         e.to == factory
                             && e.commodity == input.type_id
                             && matches!(model.pins[e.from].body, Body::Store { .. })
                     }) {
-                        let moved = self
+                        let mut moved = self
                             .room(factory, input.type_id)
                             .min(self.held(edge.from, input.type_id));
+                        if shared {
+                            // Each route supplies its own share of a cycle.
+                            let fed = self.fed.get(&index).copied().unwrap_or(0);
+                            moved = moved.min((edge.quantity - fed).max(0));
+                        }
                         if moved > 0 {
                             self.take(edge.from, input.type_id, moved);
                             self.add(factory, input.type_id, moved);
+                            if shared {
+                                *self.fed.entry(index).or_default() += moved;
+                            }
                             changed = true;
                         }
                     }
@@ -582,6 +797,8 @@ impl Run<'_, '_, '_> {
                     continue;
                 }
                 self.stock[factory].clear();
+                self.fed
+                    .retain(|index, _| model.edges[*index].to != factory);
                 let end = now.saturating_add(schematic.cycle_time);
                 self.busy[factory] = Some(end);
                 self.idle_since[factory] = None;
@@ -636,7 +853,7 @@ impl Run<'_, '_, '_> {
             };
             debug_assert_eq!(end, now);
             if self.plan.extraction {
-                self.deliver(at, *product, program.yield_at(index), now);
+                self.deliver(at, *product, program.yield_at(index));
             }
             self.next_cycle[at] = program.end_of(index + 1);
             if let Some((next, _)) = self.next_cycle[at] {
@@ -649,9 +866,10 @@ impl Run<'_, '_, '_> {
             }
             self.busy[at] = None;
             if let Some(schematic) = model.wired_factory(at) {
-                self.deliver(at, schematic.output.type_id, schematic.output.quantity, now);
+                self.deliver(at, schematic.output.type_id, schematic.output.quantity);
             }
         }
+        self.close_deliveries(now);
         self.settle(now);
         for &factory in self.plan.rank {
             let Some(schematic) = model.wired_factory(factory) else {
@@ -683,6 +901,9 @@ pub(super) fn run(model: &Model<'_>, plan: &Plan<'_>) -> Outcome {
         idle_since: vec![None; pins],
         next_cycle: vec![None; pins],
         times: BTreeSet::from([model.state_at]),
+        full_since: BTreeMap::new(),
+        delivered: BTreeMap::new(),
+        fed: BTreeMap::new(),
         out: Outcome {
             moved: vec![0; plan.interventions.len()],
             ..Default::default()
