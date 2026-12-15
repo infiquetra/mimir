@@ -322,6 +322,102 @@ impl PlanetSchematicsRef {
     }
 }
 
+/// What a colony pin type does in the route graph (#694). The
+/// membership tables below list the published types of the five
+/// colony structure groups, read from ESI `universe/groups` and
+/// `universe/types` on 2026-12-14. A type outside them has no
+/// role, so the forecast reports it instead of guessing one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ColonyPinRole {
+    CommandCenter,
+    Extractor,
+    Factory,
+    Launchpad,
+    Storage,
+}
+
+/// Storage volumes in thousandths of a cubic metre, so every
+/// colony volume sum stays in exact integers.
+pub const COMMAND_CENTER_CAPACITY_MILLI_M3: i64 = 500_000;
+pub const LAUNCHPAD_CAPACITY_MILLI_M3: i64 = 10_000_000;
+pub const STORAGE_CAPACITY_MILLI_M3: i64 = 12_000_000;
+
+const COMMAND_CENTER_TYPES: [i64; 8] = [2254, 2524, 2525, 2533, 2534, 2549, 2550, 2551];
+const EXTRACTOR_TYPES: [i64; 8] = [2848, 3060, 3061, 3062, 3063, 3064, 3067, 3068];
+const FACTORY_TYPES: [i64; 18] = [
+    2469, 2470, 2471, 2472, 2473, 2474, 2475, 2480, 2481, 2482, 2483, 2484, 2485, 2490, 2491, 2492,
+    2493, 2494,
+];
+const LAUNCHPAD_TYPES: [i64; 8] = [2256, 2542, 2543, 2544, 2552, 2555, 2556, 2557];
+const STORAGE_TYPES: [i64; 8] = [2257, 2535, 2536, 2541, 2558, 2560, 2561, 2562];
+
+impl ColonyPinRole {
+    /// Volume this pin can hold, or `None` for a pin that stores
+    /// nothing of its own (extractors route out at once; factories
+    /// hold one cycle of inputs, counted in units, not volume).
+    pub fn storage_capacity_milli_m3(self) -> Option<i64> {
+        match self {
+            Self::CommandCenter => Some(COMMAND_CENTER_CAPACITY_MILLI_M3),
+            Self::Launchpad => Some(LAUNCHPAD_CAPACITY_MILLI_M3),
+            Self::Storage => Some(STORAGE_CAPACITY_MILLI_M3),
+            Self::Extractor | Self::Factory => None,
+        }
+    }
+}
+
+pub fn colony_pin_role(pin_type_id: i64) -> Option<ColonyPinRole> {
+    let tables: [(&[i64], ColonyPinRole); 5] = [
+        (&COMMAND_CENTER_TYPES, ColonyPinRole::CommandCenter),
+        (&EXTRACTOR_TYPES, ColonyPinRole::Extractor),
+        (&FACTORY_TYPES, ColonyPinRole::Factory),
+        (&LAUNCHPAD_TYPES, ColonyPinRole::Launchpad),
+        (&STORAGE_TYPES, ColonyPinRole::Storage),
+    ];
+    tables
+        .into_iter()
+        .find(|(types, _)| types.binary_search(&pin_type_id).is_ok())
+        .map(|(_, role)| role)
+}
+
+/// Unit volumes of the planetary commodity tiers, raw resource to
+/// advanced commodity, in thousandths of a cubic metre.
+const TIER_VOLUME_MILLI_M3: [i64; 5] = [5, 190, 750, 3_000, 50_000];
+
+const RAW_RESOURCE_TYPES: [i64; 15] = [
+    2073, 2267, 2268, 2270, 2272, 2286, 2287, 2288, 2305, 2306, 2307, 2308, 2309, 2310, 2311,
+];
+const BASIC_COMMODITY_TYPES: [i64; 15] = [
+    2389, 2390, 2392, 2393, 2395, 2396, 2397, 2398, 2399, 2400, 2401, 3645, 3683, 3779, 9828,
+];
+const REFINED_COMMODITY_TYPES: [i64; 24] = [
+    44, 2312, 2317, 2319, 2321, 2327, 2328, 2329, 2463, 3689, 3691, 3693, 3695, 3697, 3725, 3775,
+    3828, 9830, 9832, 9836, 9838, 9840, 9842, 15317,
+];
+const SPECIALIZED_COMMODITY_TYPES: [i64; 21] = [
+    2344, 2345, 2346, 2348, 2349, 2351, 2352, 2354, 2358, 2360, 2361, 2366, 2367, 9834, 9846, 9848,
+    12836, 17136, 17392, 17898, 28974,
+];
+const ADVANCED_COMMODITY_TYPES: [i64; 8] = [2867, 2868, 2869, 2870, 2871, 2872, 2875, 2876];
+
+/// Volume of one unit of a planetary commodity in thousandths of a
+/// cubic metre, or `None` for a type that is not one of the 83
+/// commodities of the bundled schematics (read from ESI
+/// `universe/types` on 2026-12-14).
+pub fn commodity_volume_milli_m3(type_id: i64) -> Option<i64> {
+    let tiers: [&[i64]; 5] = [
+        &RAW_RESOURCE_TYPES,
+        &BASIC_COMMODITY_TYPES,
+        &REFINED_COMMODITY_TYPES,
+        &SPECIALIZED_COMMODITY_TYPES,
+        &ADVANCED_COMMODITY_TYPES,
+    ];
+    tiers
+        .into_iter()
+        .zip(TIER_VOLUME_MILLI_M3)
+        .find(|(types, _)| types.binary_search(&type_id).is_ok())
+        .map(|(_, volume)| volume)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -667,5 +763,74 @@ mod tests {
         let mut output_repeats_input = valid_value();
         output_repeats_input["schematics"][0]["output"]["typeId"] = json!(2389);
         assert!(PlanetSchematicsRef::from_json(&to_json(&output_repeats_input)).is_err());
+    }
+
+    #[test]
+    fn colony_pin_roles_cover_every_bundled_factory_type_and_stay_sorted() {
+        for table in [
+            &COMMAND_CENTER_TYPES[..],
+            &EXTRACTOR_TYPES,
+            &FACTORY_TYPES,
+            &LAUNCHPAD_TYPES,
+            &STORAGE_TYPES,
+            &RAW_RESOURCE_TYPES,
+            &BASIC_COMMODITY_TYPES,
+            &REFINED_COMMODITY_TYPES,
+            &SPECIALIZED_COMMODITY_TYPES,
+            &ADVANCED_COMMODITY_TYPES,
+        ] {
+            assert!(table.windows(2).all(|w| w[0] < w[1]), "table not ascending");
+        }
+        let data = PlanetSchematicsRef::load_bundled().expect("bundled loads");
+        for s in &data.schematics {
+            for pin in &s.pins {
+                assert_eq!(colony_pin_role(*pin), Some(ColonyPinRole::Factory));
+            }
+        }
+        assert_eq!(colony_pin_role(2256), Some(ColonyPinRole::Launchpad));
+        assert_eq!(colony_pin_role(2562), Some(ColonyPinRole::Storage));
+        assert_eq!(colony_pin_role(2254), Some(ColonyPinRole::CommandCenter));
+        assert_eq!(colony_pin_role(3068), Some(ColonyPinRole::Extractor));
+        assert_eq!(colony_pin_role(20001), None);
+        assert_eq!(colony_pin_role(0), None);
+        assert_eq!(
+            ColonyPinRole::Launchpad.storage_capacity_milli_m3(),
+            Some(10_000_000)
+        );
+        assert_eq!(
+            ColonyPinRole::Storage.storage_capacity_milli_m3(),
+            Some(12_000_000)
+        );
+        assert_eq!(
+            ColonyPinRole::CommandCenter.storage_capacity_milli_m3(),
+            Some(500_000)
+        );
+        assert_eq!(ColonyPinRole::Factory.storage_capacity_milli_m3(), None);
+        assert_eq!(ColonyPinRole::Extractor.storage_capacity_milli_m3(), None);
+    }
+
+    #[test]
+    fn commodity_volumes_cover_every_bundled_schematic_type() {
+        let data = PlanetSchematicsRef::load_bundled().expect("bundled loads");
+        let mut seen = std::collections::BTreeSet::new();
+        for s in &data.schematics {
+            let out = commodity_volume_milli_m3(s.output.type_id).expect("output volume");
+            seen.insert(s.output.type_id);
+            for input in &s.inputs {
+                let vol = commodity_volume_milli_m3(input.type_id).expect("input volume");
+                seen.insert(input.type_id);
+                // Every schematic refines upward: a unit of output is
+                // bulkier than a unit of any input.
+                assert!(vol < out, "schematic {} volume order", s.name);
+            }
+        }
+        assert_eq!(seen.len(), 83);
+        assert_eq!(commodity_volume_milli_m3(2268), Some(5));
+        assert_eq!(commodity_volume_milli_m3(3645), Some(190));
+        assert_eq!(commodity_volume_milli_m3(9838), Some(750));
+        assert_eq!(commodity_volume_milli_m3(17136), Some(3_000));
+        assert_eq!(commodity_volume_milli_m3(2867), Some(50_000));
+        assert_eq!(commodity_volume_milli_m3(34), None);
+        assert_eq!(commodity_volume_milli_m3(0), None);
     }
 }
