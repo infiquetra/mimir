@@ -4,6 +4,7 @@
 //! become route edges. Logs use `[EXPLORE]` (in LOG_TAGS).
 
 pub mod evescout;
+pub mod hauling;
 pub mod notebook;
 pub mod rolling;
 pub mod router;

@@ -234,6 +234,53 @@ pub struct JumpRoute {
     pub final_fatigue_min: f64,
 }
 
+/// The two jump timers a pilot carries from one planned route into the
+/// next (#695). A haul flies several routes back to back, and each one
+/// starts with whatever the last one left.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Timers {
+    pub fatigue_min: f64,
+    /// Jump activation cooldown still to wait before the next jump.
+    pub blue_min: f64,
+}
+
+impl Timers {
+    /// Both timers run down in real time.
+    pub fn after(self, minutes: f64) -> Self {
+        let spent = if minutes.is_finite() {
+            minutes.max(0.0)
+        } else {
+            0.0
+        };
+        Self {
+            fatigue_min: (self.fatigue_min - spent).max(0.0),
+            blue_min: (self.blue_min - spent).max(0.0),
+        }
+    }
+}
+
+/// Fly `route` starting with `carried` timers. Returns the minutes spent
+/// waiting on cooldowns, the wait before the first jump included, and the
+/// timers left on arrival. With nothing carried the wait equals the
+/// route's own `total_wait_min`.
+pub fn chained_wait_min(route: &JumpRoute, ship: &JumpShip, carried: Timers) -> (f64, Timers) {
+    let mut timers = Timers {
+        fatigue_min: carried.fatigue_min.max(0.0),
+        blue_min: carried.blue_min.max(0.0),
+    };
+    let mut waited = 0.0;
+    for leg in &route.legs {
+        waited += timers.blue_min;
+        let fatigue = (timers.fatigue_min - timers.blue_min).max(0.0);
+        let effective = ship.effective_fatigue_ly(leg.distance_ly);
+        timers = Timers {
+            fatigue_min: fatigue_after_min(fatigue, effective),
+            blue_min: blue_timer_min(fatigue, effective),
+        };
+    }
+    (waited, timers)
+}
+
 /// Why a plan cannot be produced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlanError {
@@ -733,6 +780,64 @@ mod tests {
             jdc_level: 5, // 7 ly range
             jfc_level: 5,
         }
+    }
+
+    #[test]
+    fn haul_feasibility_carried_jump_timers_lengthen_the_next_route() {
+        let graph = line_universe();
+        let picker = StarPicker::from_graph(&graph);
+        let ship = carrier();
+        let route = plan_route(&graph, &picker, 0, 3, &ship).expect("route exists");
+        // Nothing carried: the same wait the planner itself reports.
+        let (fresh, left) = chained_wait_min(&route, &ship, Timers::default());
+        approx(fresh, route.total_wait_min, 1e-9, "fresh wait");
+        let last = route.legs.last().expect("legs");
+        approx(
+            left.fatigue_min,
+            last.fatigue_after_min,
+            1e-9,
+            "fatigue left",
+        );
+        approx(left.blue_min, last.blue_min, 1e-9, "cooldown left");
+        assert!(left.blue_min > 0.0 && left.fatigue_min > left.blue_min);
+
+        // Flying straight back starts on those timers: the cooldown is
+        // waited out first, and fatigue makes every later wait longer.
+        let back = plan_route(&graph, &picker, 3, 0, &ship).expect("route back");
+        let (carried, _) = chained_wait_min(&back, &ship, left);
+        assert!(
+            carried > fresh + left.blue_min - 1e-9,
+            "{carried} vs {fresh}"
+        );
+
+        // Time docked runs both timers down, never below zero.
+        let rested = left.after(left.blue_min / 2.0);
+        approx(rested.blue_min, left.blue_min / 2.0, 1e-9, "half waited");
+        approx(
+            rested.fatigue_min,
+            left.fatigue_min - left.blue_min / 2.0,
+            1e-9,
+            "fatigue decays",
+        );
+        assert_eq!(left.after(1.0e9), Timers::default());
+        // A nonsense duration changes nothing.
+        for bad in [f64::NAN, f64::INFINITY, -5.0] {
+            assert_eq!(left.after(bad), left);
+        }
+        // Fully rested, the way back costs what the way out did.
+        let (again, _) = chained_wait_min(&back, &ship, left.after(1.0e9));
+        approx(again, back.total_wait_min, 1e-9, "rested wait");
+        // Negative carried timers are treated as none.
+        let odd = Timers {
+            fatigue_min: -3.0,
+            blue_min: -1.0,
+        };
+        approx(
+            chained_wait_min(&route, &ship, odd).0,
+            fresh,
+            1e-9,
+            "clamped",
+        );
     }
 
     #[test]

@@ -1196,6 +1196,7 @@ pub struct AppState {
     pub session: super::session::Planner,
     /// EVE client profile cloner in Settings (#707).
     pub profile_cloner: super::profile_cloner::Cloner,
+    pub portable_archive: super::portable_archive::Porter,
     pub dashboard: LoadState<CharacterPublicInfo>,
     pub character_detail: LoadState<CharacterPublicInfo>,
     pub skills: LoadState<SkillsData>,
@@ -1361,6 +1362,7 @@ pub struct AppState {
     pub industry_sci_percent: String,
     pub basket: super::basket::BasketState,
     pub wealth: super::wealth::WealthState,
+    pub trade: super::trade_reconciliation::TradeState,
     pub market_book_quantity: String,
     // View-local planetary UI state. The selected planet lives
     // outside `LoadState<PlanetaryData>` so a failed detail fetch
@@ -1490,6 +1492,7 @@ pub struct AppState {
     pub skill_plan_action: Option<SkillPlanAction>,
     pub fit_training: Option<super::fit_training::FitTraining>,
     pub doctrine: super::doctrine_check::DoctrineCheck,
+    pub hauling: super::hauling::HaulState,
     pub duel: Option<super::duel::Duel>,
     pub duel_replay: Option<super::duel::Duel>,
     pub variants: super::variants::Workspace,
@@ -1824,6 +1827,7 @@ impl AppState {
             self.coverage.cancel();
             self.wealth.cancel_quotes();
             self.clear_private_drafts();
+            self.hauling = Default::default();
             self.audio.clear_pilot();
             self.hud.clear_pilot_payload(self.hud_log_event_count());
             self.multibox.clear_alerts();
@@ -2077,6 +2081,7 @@ impl AppState {
     /// integrator's job via `delete_requested_id`.
     pub fn remove_character(&mut self, character_id: i64) {
         self.session = Default::default();
+        self.portable_archive.forget();
         self.deadlines.forget(character_id);
         self.slot_scheduler.forget(character_id);
         if self.active_character_id == Some(character_id) {
@@ -2084,6 +2089,7 @@ impl AppState {
         }
         self.coverage.forget(character_id);
         self.wealth.remove(character_id);
+        self.trade.remove(character_id);
         self.clear_private_drafts();
         if let Some(ledger) = &mut self.station_ledger {
             ledger.retain(|r| r.plan.pilot != character_id);
@@ -2095,6 +2101,7 @@ impl AppState {
         self.characters.retain(|c| c.character_id != character_id);
         self.fit_training = None;
         self.doctrine.forget_pilots();
+        self.hauling = Default::default();
         self.duel = None;
         self.duel_replay = None;
         self.training_import = None;
@@ -2517,15 +2524,20 @@ impl AppState {
         let working = self.profile_cloner.pending.take();
         self.profile_cloner = Default::default();
         self.profile_cloner.pending = working;
+        // An opened archive, its pilot choices and the demo stores never
+        // cross between live and demo.
+        self.portable_archive = Default::default();
         self.deadlines = Default::default();
         self.basket = Default::default();
         self.coverage = Default::default();
         self.wealth.reset();
+        self.trade.reset();
         self.clear_private_drafts();
         self.demo_variants = Default::default();
         tracing::debug!("[DEMO] reset_for_mode_switch");
         self.fit_training = None;
         self.doctrine = Default::default();
+        self.hauling = Default::default();
         self.duel = None;
         self.duel_replay = None;
         self.training_import = None;

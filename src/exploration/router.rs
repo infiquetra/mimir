@@ -252,6 +252,79 @@ pub fn edge_traversable(edge: &RouterEdge, ship: Option<ShipClass>, now: i64) ->
     true
 }
 
+/// Why a hauler cannot plan on an edge (#695).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CarryRefusal {
+    Unverified,
+    Expired,
+    /// No per-jump mass limit is on record. It is never guessed.
+    MassUnknown,
+    TooHeavy,
+    /// No closing time is on record, so arrival cannot be checked.
+    LifetimeUnknown,
+    /// The connection closes at or before the estimated pass.
+    ClosesFirst,
+    /// The hauler's own mass is not known, so no limit can be checked.
+    HullMassUnknown,
+    /// The report stops being usable at or before the estimated pass.
+    ReportLapsesFirst,
+    /// No total mass is on record for the connection, so repeated
+    /// passes cannot be counted against it.
+    TotalMassUnknown,
+    /// Earlier passes of the same plan use up the mass the connection
+    /// can be relied on to carry.
+    MassSpent,
+}
+
+/// Whether a ship of `mass_kg` may plan to pass `edge` at `pass_at` (#695).
+/// Stricter than [`edge_traversable`], which answers for this instant: a
+/// haul is flown later, and often more than once. A wormhole therefore
+/// needs a known per-jump mass limit and a known closing time after the
+/// pass. The report itself must still be usable at `now` and at the
+/// pass: a public report with thirty seconds left cannot carry a leg
+/// that arrives in three minutes. A hull whose mass is not known (zero
+/// or less) fits no limit. The total-mass refusals are decided by the
+/// caller, which knows how many passes it has already planned.
+pub fn edge_carries(
+    edge: &RouterEdge,
+    mass_kg: i64,
+    now: i64,
+    pass_at: i64,
+) -> Result<(), CarryRefusal> {
+    if !edge.verified {
+        return Err(CarryRefusal::Unverified);
+    }
+    if edge.is_expired(now) {
+        return Err(CarryRefusal::Expired);
+    }
+    if edge.kind == EdgeKind::Stargate {
+        return Ok(());
+    }
+    if mass_kg <= 0 {
+        return Err(CarryRefusal::HullMassUnknown);
+    }
+    if edge
+        .shared_limit
+        .is_some_and(|band| mass_kg > band.mass_kg())
+    {
+        return Err(CarryRefusal::TooHeavy);
+    }
+    match edge.effective_max_jump_mass_kg() {
+        None => return Err(CarryRefusal::MassUnknown),
+        Some(limit) if mass_kg > limit => return Err(CarryRefusal::TooHeavy),
+        Some(_) => {}
+    }
+    match edge.expires_at {
+        None => return Err(CarryRefusal::LifetimeUnknown),
+        Some(closes) if pass_at >= closes => return Err(CarryRefusal::ClosesFirst),
+        Some(_) => {}
+    }
+    if edge.eligible_until.is_some_and(|until| pass_at >= until) {
+        return Err(CarryRefusal::ReportLapsesFirst);
+    }
+    Ok(())
+}
+
 /// Jump-equivalent penalty for *entering* a threatened system under
 /// Avoid Threatened Systems (#647 repair): scores below the Intel
 /// Watch floor are ignored, and each band costs a bounded number of
@@ -605,6 +678,91 @@ mod tests {
     }
     // Diamond: 1 -high(2)-> 4 direct low(3): 1->3->4 (2 jumps via low),
     // 1->2->4 (2 jumps via high). Plus 1->4 direct (1 jump, null dest is 4? dest sec fixed)
+    #[test]
+    fn haul_feasibility_edge_carries_only_on_a_known_limit_and_closing_time() {
+        const NOW: i64 = 1_800_000_000;
+        let hole = |mass, closes| RouterEdge::wormhole(1, 2, "B274", mass, closes);
+        let open = hole(Some(300_000_000), Some(NOW + 3_600));
+        // A gate has no mass limit and never closes.
+        assert_eq!(
+            edge_carries(&RouterEdge::stargate(1, 2), i64::MAX, NOW, NOW + 86_400),
+            Ok(())
+        );
+        assert_eq!(edge_carries(&open, 300_000_000, NOW, NOW + 3_599), Ok(()));
+        // One kilogram over, or one second late, is a refusal.
+        assert_eq!(
+            edge_carries(&open, 300_000_001, NOW, NOW),
+            Err(CarryRefusal::TooHeavy)
+        );
+        assert_eq!(
+            edge_carries(&open, 1, NOW, NOW + 3_600),
+            Err(CarryRefusal::ClosesFirst)
+        );
+        // Unknown is never read as unlimited or as open for ever.
+        assert_eq!(
+            edge_carries(&hole(None, Some(NOW + 3_600)), 1, NOW, NOW),
+            Err(CarryRefusal::MassUnknown)
+        );
+        assert_eq!(
+            edge_carries(&hole(Some(300_000_000), None), 1, NOW, NOW),
+            Err(CarryRefusal::LifetimeUnknown)
+        );
+        let mut unverified = open.clone();
+        unverified.verified = false;
+        assert_eq!(
+            edge_carries(&unverified, 1, NOW, NOW),
+            Err(CarryRefusal::Unverified)
+        );
+        // Already closed, or a public report past its use-by time.
+        assert_eq!(
+            edge_carries(&hole(Some(300_000_000), Some(NOW)), 1, NOW, NOW),
+            Err(CarryRefusal::Expired)
+        );
+        let mut stale = open.clone();
+        stale.eligible_until = Some(NOW);
+        assert_eq!(
+            edge_carries(&stale, 1, NOW, NOW),
+            Err(CarryRefusal::Expired)
+        );
+        // A report with thirty seconds left is usable now and cannot
+        // carry a pass three minutes away. The cutoff is checked at the
+        // pass, to the second.
+        let mut lapsing = open.clone();
+        lapsing.eligible_until = Some(NOW + 30);
+        assert_eq!(edge_carries(&lapsing, 1, NOW, NOW + 29), Ok(()));
+        assert_eq!(
+            edge_carries(&lapsing, 1, NOW, NOW + 30),
+            Err(CarryRefusal::ReportLapsesFirst)
+        );
+        assert_eq!(
+            edge_carries(&lapsing, 1, NOW, NOW + 180),
+            Err(CarryRefusal::ReportLapsesFirst)
+        );
+        // A hull whose mass is not set fits no limit. Zero kilograms is
+        // not a ship that passes everything.
+        for unknown in [0, -1] {
+            assert_eq!(
+                edge_carries(&open, unknown, NOW, NOW),
+                Err(CarryRefusal::HullMassUnknown)
+            );
+        }
+        assert_eq!(
+            edge_carries(&RouterEdge::stargate(1, 2), 0, NOW, NOW),
+            Ok(())
+        );
+        // A shared report's size band is a limit of its own.
+        let mut banded = open.clone();
+        banded.shared_limit = Some(ShipClass::Frigate);
+        assert_eq!(
+            edge_carries(&banded, ShipClass::Frigate.mass_kg(), NOW, NOW),
+            Ok(())
+        );
+        assert_eq!(
+            edge_carries(&banded, ShipClass::Frigate.mass_kg() + 1, NOW, NOW),
+            Err(CarryRefusal::TooHeavy)
+        );
+    }
+
     #[test]
     fn tuple_ordering_safest_prefers_highsec_shortest_prefers_fewer_jumps() {
         // 1 origin(null origin irrelevant), 2 high, 3 low, 4 high dest

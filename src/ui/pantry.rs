@@ -487,6 +487,7 @@ fn readiness_panel(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResol
     };
     let now = state.now_utc().timestamp();
     let mut review = None;
+    let mut haul = None;
     let mut expanded = false;
     widgets::card(ui, |ui| {
         plan_controls(ui, state, resolver, pilot);
@@ -710,6 +711,33 @@ fn readiness_panel(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResol
                         .color(TOKENS.text_muted),
                     );
                 }
+                // Shown only once a move is ticked (#695): the haul
+                // plan works out trips for exactly those moves.
+                let ticked: Vec<crate::app::hauling::GoodsRow> = report
+                    .moves
+                    .iter()
+                    .filter(|(key, _)| request.moves.contains(key))
+                    .map(|(key, &units)| crate::app::hauling::GoodsRow {
+                        kind: key.kind,
+                        units,
+                        station: key.station,
+                        // Which units of a pool get moved is not known,
+                        // so the assembled ones are taken to be among
+                        // them: the larger size is the safe one.
+                        assembled: crate::pantry::readiness::assembled_units(snapshot, *key)
+                            .clamp(0, units.max(0)),
+                    })
+                    .collect();
+                if !ticked.is_empty()
+                    && ui
+                        .button("Plan haul")
+                        .on_hover_text(
+                            "Work out trips and time for the ticked moves. No changes in EVE.",
+                        )
+                        .clicked()
+                {
+                    haul = Some((request.plan.destination, ticked));
+                }
             });
         if report.unresolved > 0 {
             ui.colored_label(
@@ -753,6 +781,10 @@ fn readiness_panel(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResol
             });
         }
     });
+    if let Some((destination, moves)) = haul {
+        state.hauling.open_moves(destination, moves);
+        state.switch_view(View::StarMap);
+    }
     if let Some(block) = review {
         state.shopping.clear_draft();
         state.shopping.format = crate::daemon::shopping::TableFormat::Multibuy;

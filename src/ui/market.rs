@@ -13,11 +13,14 @@ pub use shopping::show_shopping;
 use super::portraits::{
     ensure_type_icon_requested, show_type_icon, PortraitImageCache, MARKET_TYPE_ICON_PX,
 };
+use super::tokens::TOKENS;
+use super::wallet::cents_isk;
 use super::widgets;
 use crate::app::state::{
     market_region_name, AppState, LoadState, MarketData, SectionError, StepUpRequest, View,
     MARKET_REGIONS,
 };
+use crate::app::trade_reconciliation::{repricing, BookView, Candidate, Verdict};
 use crate::config::EveConfig;
 use crate::esi::models::{CharacterOrder, MarketHistoryEntry, RegionalOrder, UniverseName};
 use crate::names::resolver::NameResolver;
@@ -697,6 +700,233 @@ fn show_character_orders(
     }
 }
 
+fn span(seconds: i64) -> String {
+    let days = seconds / 86_400;
+    if days > 0 {
+        format!("{days}d {}h", (seconds % 86_400) / 3_600)
+    } else {
+        widgets::format_countdown(seconds)
+    }
+}
+
+fn small(ui: &mut egui::Ui, text: impl Into<String>, ink: egui::Color32) -> egui::Response {
+    ui.label(
+        egui::RichText::new(text)
+            .font(TOKENS.typography.small_font())
+            .color(ink),
+    )
+}
+
+/// Why an order is not ranked, and whether that needs the pilot's attention.
+fn unranked_reason(c: &Candidate) -> (String, bool) {
+    match &c.verdict {
+        Verdict::Worth(_) => (String::new(), false),
+        Verdict::Loses(r) => (
+            format!(
+                "Suppressed · {} after the {} relist fee · break-even {}",
+                cents_isk(r.impact.unwrap_or(0), true),
+                cents_isk(r.relist_fee, false),
+                r.break_even.map_or("none".into(), |p| cents_isk(p, false))
+            ),
+            true,
+        ),
+        Verdict::Thin(r) => (
+            format!(
+                "Thin book · {} of {} units could trade here now",
+                widgets::format_count(r.depth),
+                widgets::format_count(c.remaining)
+            ),
+            true,
+        ),
+        Verdict::NoCostBasis(_) => (
+            "Not ranked · purchase history covers fewer units than this order".into(),
+            true,
+        ),
+        Verdict::NoExit(_) => (
+            "Not ranked · no competing ask here to resell into".into(),
+            true,
+        ),
+        Verdict::AlreadyBest { competing } => (
+            format!(
+                "Already the best price · {} competing units",
+                widgets::format_count(*competing)
+            ),
+            false,
+        ),
+        Verdict::NoCompetition => ("No competing orders at this station".into(), false),
+        Verdict::NoBook => ("No order book loaded for this item".into(), false),
+        Verdict::StaleBook => (
+            "Order book out of date · refresh before repricing".into(),
+            true,
+        ),
+        Verdict::Expired => ("Expired".into(), false),
+        Verdict::Corporation => ("Corporation order · not ranked".into(), false),
+    }
+}
+
+/// Fee-aware repricing for the selected pilot's open orders (#691). Only
+/// a move one price tick past the best competing order at the same
+/// station that still makes money after its relist fee is ranked.
+pub fn show_repricing(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    bundle: &MarketData,
+    resolver: &NameResolver,
+) {
+    let Some(owner) = bundle.selection.character_id else {
+        return;
+    };
+    let Ok(mine) = &bundle.character_orders else {
+        return;
+    };
+    if mine.orders.is_empty() {
+        return;
+    }
+    let selection = &bundle.selection;
+    let book = bundle.public_orders.as_ref().ok().map(|p| BookView {
+        type_id: selection.type_id,
+        orders: &p.orders,
+        current: !p.truncated && state.book_current(selection.region_id, selection.type_id),
+    });
+    let fees = state.basket_fees();
+    let report = state.trade.report();
+    let now = state.now_utc().timestamp();
+    let candidates = repricing(owner, &mine.orders, book, &report, fees, now);
+    tracing::debug!(
+        ranked = candidates.iter().filter(|c| c.ranked()).count(),
+        orders = candidates.len(),
+        "[MARKET] repricing candidates"
+    );
+    widgets::card(ui, |ui| {
+        widgets::section_title(ui, "Repricing after fees");
+        small(
+            ui,
+            "One price tick past the best competing order at this station · sales tax and relist fee included",
+            TOKENS.text_muted,
+        )
+        .on_hover_text(
+            "A sell order is checked against the FIFO cost of its units; a buy order against \
+             reselling at this station's lowest competing ask. The relist fee is EVE's fee to \
+             modify the order, including the full broker fee on any price increase. A move \
+             that loses money after that fee, a stale book, a book whose unexpired orders could \
+             not take the order's remaining units, or an item with no competition is never \
+             ranked. Break-even prices are rounded to prices EVE accepts.",
+        );
+        small(
+            ui,
+            format!(
+                "Broker {:.2}% · Accounting {} · Advanced Broker Relations {}",
+                fees.broker_percent + fees.scc_percent,
+                fees.accounting_level,
+                fees.advanced_broker_relations
+            ),
+            TOKENS.text_muted,
+        );
+        if book.is_some_and(|b| !b.current) {
+            ui.colored_label(
+                TOKENS.warning,
+                "Order book out of date · refresh before repricing",
+            );
+        }
+        let ranked: Vec<&Candidate> = candidates.iter().filter(|c| c.ranked()).collect();
+        if ranked.is_empty() {
+            small(
+                ui,
+                "No order is worth repricing after fees",
+                TOKENS.text_muted,
+            );
+        }
+        for (rank, c) in ranked.iter().enumerate() {
+            let Verdict::Worth(r) = c.verdict else {
+                continue;
+            };
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} · {} · {} · {} at {} · {}",
+                    rank + 1,
+                    resolver.name(c.type_id),
+                    if c.buy { "Buy" } else { "Sell" },
+                    widgets::format_count(c.remaining),
+                    cents_isk(c.price, false),
+                    resolver.location_name(c.location)
+                ))
+                .font(TOKENS.typography.body_font())
+                .color(TOKENS.text_primary),
+            );
+            ui.label(widgets::numeric_text(format!(
+                "Move to {} · best rival {} × {} · {} units ahead",
+                cents_isk(r.price, false),
+                cents_isk(r.best, false),
+                widgets::format_count(r.best_units),
+                widgets::format_count(r.ahead)
+            )));
+            ui.label(
+                widgets::numeric_text(format!(
+                    "Relist fee {} · break-even {} · net after fees {}",
+                    cents_isk(r.relist_fee, false),
+                    r.break_even.map_or("none".into(), |p| cents_isk(p, false)),
+                    cents_isk(r.impact.unwrap_or(0), true)
+                ))
+                .color(TOKENS.positive),
+            );
+            small(
+                ui,
+                format!(
+                    "Idle {} · expires in {}",
+                    c.idle.map_or("unknown".into(), span),
+                    c.expires_in.map_or("unknown".into(), span)
+                ),
+                TOKENS.text_muted,
+            );
+        }
+        let others: Vec<&Candidate> = candidates
+            .iter()
+            .filter(|c| !c.ranked() && c.verdict != Verdict::NoBook)
+            .collect();
+        let unbooked = candidates
+            .iter()
+            .filter(|c| c.verdict == Verdict::NoBook)
+            .count();
+        if !others.is_empty() || unbooked > 0 {
+            ui.add_space(4.0);
+            small(ui, "Not ranked", TOKENS.text_muted);
+        }
+        for c in others.iter().take(8) {
+            let (reason, attention) = unranked_reason(c);
+            small(
+                ui,
+                format!(
+                    "{} · {} · {} · {}",
+                    resolver.name(c.type_id),
+                    if c.buy { "Buy" } else { "Sell" },
+                    resolver.location_name(c.location),
+                    reason
+                ),
+                if attention {
+                    TOKENS.warning
+                } else {
+                    TOKENS.text_muted
+                },
+            );
+        }
+        if others.len() > 8 {
+            small(
+                ui,
+                format!("{} more orders not ranked", others.len() - 8),
+                TOKENS.text_muted,
+            );
+        }
+        if unbooked > 0 {
+            small(
+                ui,
+                format!("Orders on other items · {unbooked} · choose an item to check its book"),
+                TOKENS.text_muted,
+            );
+        }
+    });
+}
+
 pub fn show(
     ui: &mut egui::Ui,
     state: &mut AppState,
@@ -822,6 +1052,7 @@ pub fn show(
                 widgets::card(ui, |ui| {
                     show_character_orders(ui, state, &bundle, resolver);
                 });
+                show_repricing(ui, state, &bundle, resolver);
             }
         }
     } else {
