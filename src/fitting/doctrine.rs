@@ -24,7 +24,9 @@
 //! revision label plus a digest of the roles, seats and fit lines. Editing a
 //! fit therefore changes the revision and invalidates earlier replies.
 
-use super::eft::{split_fit_blocks, EftImportOutcome, ImportFatal, ImportedFitting};
+use super::eft::{
+    split_fit_blocks, EftImportOutcome, ImportFatal, ImportIssueKind, ImportedFitting,
+};
 use crate::names::FittingTypes;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -100,6 +102,44 @@ pub struct DoctrineFit {
     pub source: String,
 }
 
+/// One pasted line that names nothing in the bundled item catalogue. Each
+/// stays its own entry: it is never merged with another line, counted as a
+/// resolved item or treated as a structural error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownItem {
+    /// Line inside the fit's own text, counting its header as line 1.
+    pub line: usize,
+    /// The pasted name, reduced to letters, digits and plain punctuation.
+    pub text: String,
+}
+
+/// The only import problems a loaded pack may carry: the line is well
+/// formed, but the bundled catalogue cannot name its item.
+fn catalogue_gap(kind: ImportIssueKind) -> bool {
+    matches!(
+        kind,
+        ImportIssueKind::UnknownName
+            | ImportIssueKind::AmbiguousName
+            | ImportIssueKind::UnknownCharge
+            | ImportIssueKind::AmbiguousCharge
+            | ImportIssueKind::UnknownTypeId
+    )
+}
+
+impl DoctrineFit {
+    pub fn unknown_items(&self) -> Vec<UnknownItem> {
+        self.fit
+            .report
+            .issues
+            .iter()
+            .map(|issue| UnknownItem {
+                line: issue.line,
+                text: scrub_label(&issue.text, 64),
+            })
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DoctrineRole {
     pub name: String,
@@ -137,6 +177,8 @@ pub enum PackError {
     FitOutsideRole(usize),
     RoleWithoutFit(String),
     Fit(usize, ImportFatal),
+    /// A fit line that is malformed, not merely unknown to the catalogue.
+    FitLine(usize, ImportIssueKind),
     /// Same doctrine and revision label as the loaded pack, different
     /// content. The organizer has to bump the label.
     RevisionConflict,
@@ -170,6 +212,7 @@ impl PackError {
             }
             Self::RoleWithoutFit(role) => format!("Role {role} has no fit."),
             Self::Fit(line, fatal) => format!("Fit at line {line}: {}", fatal.message()),
+            Self::FitLine(line, kind) => format!("Line {line}: {}.", kind.reason()),
             Self::RevisionConflict => {
                 "This pack reuses a loaded revision label with different content. \
                  Bump the revision or clear the loaded pack first."
@@ -193,12 +236,25 @@ fn directive(line: &str) -> Option<(String, &str)> {
     Some((key.trim().to_ascii_lowercase(), value.trim()))
 }
 
+/// A trailing ` xN` is a seat count. Anything after ` x` that starts like a
+/// number has to be a whole count from 1 to 256: `x0`, `x-2`, `x+3`, `x2.5`
+/// and `x 4` are refused, never read as part of the name with one seat.
 fn parse_role(value: &str, line: usize) -> Result<(String, u32), PackError> {
-    let (name, seats) = match value.rsplit_once(" x") {
-        Some((name, count)) if !count.is_empty() && count.chars().all(|c| c.is_ascii_digit()) => {
-            let seats = count
-                .parse::<u32>()
-                .ok()
+    let split = value
+        .rfind(" x")
+        .into_iter()
+        .chain(value.rfind(" X"))
+        .max()
+        .map(|at| (&value[..at], &value[at + 2..]));
+    let (name, seats) = match split {
+        Some((name, count))
+            if count
+                .trim_start()
+                .starts_with(|c: char| c.is_ascii_digit() || c == '-' || c == '+') =>
+        {
+            let seats = Some(count)
+                .filter(|text| text.chars().all(|c| c.is_ascii_digit()))
+                .and_then(|text| text.parse::<u32>().ok())
                 .filter(|n| (1..=MAX_ROLE_SEATS).contains(n))
                 .ok_or(PackError::BadSeats(line))?;
             (name.trim(), seats)
@@ -232,9 +288,11 @@ fn digest_line(line: &str) -> String {
 }
 
 impl DoctrinePack {
-    /// Parse and validate a whole pack. Any malformed directive, role or
-    /// unreadable hull refuses the pack, so nothing partial is ever loaded.
-    /// Lines a fit could not resolve stay on that fit as import issues.
+    /// Parse and validate a whole pack. Any malformed directive, role, seat
+    /// count, quantity, fit line or unreadable hull refuses the pack, so
+    /// nothing partial is ever loaded or pinned. The one thing a loaded fit
+    /// may still carry is a well-formed line the bundled catalogue cannot
+    /// name: see `DoctrineFit::unknown_items`.
     pub fn parse(text: &str, types: &FittingTypes) -> Result<Self, PackError> {
         if text.len() > MAX_PACK_BYTES {
             return Err(PackError::TooLarge);
@@ -329,10 +387,26 @@ impl DoctrinePack {
                 }
                 let line = offset + block.line - 1;
                 match super::parse_import(&block.text, types) {
-                    EftImportOutcome::Imported(fit) => fits.push(DoctrineFit {
-                        fit,
-                        source: block.text,
-                    }),
+                    EftImportOutcome::Imported(fit) => {
+                        if let Some(bad) = fit
+                            .report
+                            .issues
+                            .iter()
+                            .find(|issue| !catalogue_gap(issue.kind))
+                        {
+                            let at = line + bad.line.saturating_sub(1);
+                            return Err(PackError::FitLine(at, bad.kind));
+                        }
+                        if fit.ship_type_id <= 0
+                            || fit.items.iter().any(|i| i.type_id <= 0 || i.quantity <= 0)
+                        {
+                            return Err(PackError::FitLine(line, ImportIssueKind::InvalidQuantity));
+                        }
+                        fits.push(DoctrineFit {
+                            fit,
+                            source: block.text,
+                        });
+                    }
                     EftImportOutcome::Failed(fatal) => return Err(PackError::Fit(line, fatal)),
                 }
             }
@@ -621,23 +695,47 @@ fn valid_key(text: &str) -> bool {
             .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
 }
 
+/// When a reply issued at `now` lapses. A newer reply always carries a
+/// later expiry, which is how an organizer tells a fresh answer from a
+/// replayed one without a sixth field. With a form-up time the reply lasts
+/// until form-up plus one second for every minute since replies to it could
+/// first be issued (at most twelve hours past form-up). Without one, or
+/// after it, the reply lasts a day from the moment it is issued.
+pub fn reply_expiry(form_up: Option<i64>, now: i64) -> Option<i64> {
+    let limit = now.checked_add(MAX_REPLY_HORIZON_SECS)?;
+    match form_up {
+        Some(at) if at > limit => Some(limit),
+        Some(at) if at > now => {
+            let open = at.checked_sub(MAX_REPLY_HORIZON_SECS)?;
+            at.checked_add(now.checked_sub(open)? / 60)
+        }
+        _ => now.checked_add(DEFAULT_REPLY_SECS),
+    }
+}
+
 impl ReplyToken {
     /// Build a reply for one role of one plan. The inputs are the plan, the
     /// chosen role and tier, the local secret and the clock: no character
-    /// data can reach the token through this signature.
+    /// data can reach the token through this signature. `after` is the
+    /// expiry of the last reply this install issued for the plan, so two
+    /// answers given within the same minute still differ.
     pub fn issue(
         pack: &DoctrinePack,
         role: &str,
         tier: ReadinessTier,
         secret: &[u8; 32],
         now: i64,
+        after: Option<i64>,
     ) -> Option<Self> {
         pack.role(role)?;
         let limit = now.checked_add(MAX_REPLY_HORIZON_SECS)?;
-        let expires_at = match pack.form_up {
-            Some(at) if at > now => at.min(limit),
-            _ => now.checked_add(DEFAULT_REPLY_SECS)?,
-        };
+        let mut expires_at = reply_expiry(pack.form_up, now)?;
+        if let Some(last) = after {
+            expires_at = expires_at.max(last.checked_add(1)?);
+        }
+        if expires_at > limit {
+            return None;
+        }
         let token = Self {
             plan_revision: pack.revision.clone(),
             selected_role: role.to_string(),
@@ -680,6 +778,8 @@ pub enum Rejection {
     Expired,
     UnknownRole,
     Duplicate,
+    /// An earlier reply from a responder whose later reply is already held.
+    Superseded,
     Full,
 }
 
@@ -694,6 +794,9 @@ impl Rejection {
             Self::Expired => "Reply has expired. Nothing was added.",
             Self::UnknownRole => "Reply names a role this plan does not have.",
             Self::Duplicate => "Reply already counted. Nothing was added.",
+            Self::Superseded => {
+                "An earlier reply from this responder. Their later reply stays. Nothing was added."
+            }
             Self::Full => "Reply list is full. Remove the plan to start again.",
         }
     }
@@ -721,7 +824,9 @@ pub struct RoleSeats {
 #[derive(Debug, Clone, Default)]
 pub struct Tally {
     plan: Option<Arc<DoctrinePack>>,
-    /// One reply per response key, so one responder holds at most one seat.
+    /// The latest reply per response key, so one responder holds at most one
+    /// seat. A withdrawn or expired reply stays here: it is what refuses a
+    /// replay of the responder's earlier replies.
     replies: BTreeMap<String, ReplyToken>,
 }
 
@@ -796,6 +901,10 @@ impl Tally {
         }
         match self.replies.get(&token.response_key) {
             Some(held) if *held == token => Err(Rejection::Duplicate),
+            // Every reply a responder issues expires later than their last.
+            // One that does not is an earlier reply being pasted again, for
+            // example a Ready reply replayed after its sender withdrew.
+            Some(held) if token.expires_at <= held.expires_at => Err(Rejection::Superseded),
             Some(_) => Ok((token, Accepted::Replaced)),
             None if self.replies.len() >= MAX_REPLIES => Err(Rejection::Full),
             None => Ok((token, Accepted::Added)),
@@ -881,7 +990,11 @@ mod tests {
     }
 
     fn reply(plan: &DoctrinePack, role: &str, tier: ReadinessTier, who: u8) -> String {
-        ReplyToken::issue(plan, role, tier, &[who; 32], NOW)
+        reply_at(plan, role, tier, who, NOW)
+    }
+
+    fn reply_at(plan: &DoctrinePack, role: &str, tier: ReadinessTier, who: u8, at: i64) -> String {
+        ReplyToken::issue(plan, role, tier, &[who; 32], at, None)
             .unwrap()
             .render()
     }
@@ -990,17 +1103,104 @@ mod tests {
     }
 
     #[test]
-    fn fleet_fit_check_unresolved_item_stays_on_its_fit() {
-        let plan = pack("Definitely Not A Module");
-        assert_eq!(plan.unresolved_lines(), 1);
-        assert_eq!(plan.roles[0].fits[0].fit.report.issues.len(), 1);
+    fn fleet_fit_check_bad_seat_counts_are_refused_never_read_as_one_seat() {
+        for suffix in [
+            "x0", "x-2", "x+3", "x2.5", "x 4", "x257", "X0", "X-1", "x1 extra",
+        ] {
+            let text = format!("# Role: Tackle {suffix}\n[Rifter, A]");
+            assert_eq!(
+                DoctrinePack::parse(&text, &types()).unwrap_err(),
+                PackError::BadSeats(1),
+                "{suffix}"
+            );
+        }
+        // A real count in either letter case, and a name that only ends in x.
+        for (value, name, seats) in [
+            ("Tackle x2", "Tackle", 2),
+            ("Tackle X256", "Tackle", 256),
+            ("Wing x", "Wing x", 1),
+            ("Flex", "Flex", 1),
+        ] {
+            let text = format!("# Role: {value}\n[Rifter, A]");
+            let plan = DoctrinePack::parse(&text, &types()).unwrap();
+            assert_eq!(
+                (plan.roles[0].name.as_str(), plan.roles[0].seats),
+                (name, seats)
+            );
+        }
+    }
+
+    #[test]
+    fn fleet_fit_check_bad_quantities_and_malformed_fit_lines_refuse_the_pack() {
+        use ImportIssueKind::{BracketedLine, InvalidQuantity, MalformedChargeLine, StackedModule};
+        for (line, kind) in [
+            ("Rifter x0", InvalidQuantity),
+            ("Rifter x-5", InvalidQuantity),
+            ("Rifter x99999999999999999999", InvalidQuantity),
+            ("Damage Control II x-1", InvalidQuantity),
+            ("Damage Control II x2", StackedModule),
+            ("Damage Control II,", MalformedChargeLine),
+            ("[Spare parts]", BracketedLine),
+        ] {
+            let text = format!("# Doctrine: Brawl\n# Role: Tackle x2\n[Rifter, A]\n{line}\n");
+            let refused = DoctrinePack::parse(&text, &types()).unwrap_err();
+            assert_eq!(refused, PackError::FitLine(4, kind), "{line}");
+            assert!(refused.message().starts_with("Line 4: "), "{line}");
+            // Nothing is pinned from a refused pack either.
+            let mut tally = Tally::default();
+            assert!(DoctrinePack::parse(&text, &types())
+                .and_then(|plan| tally.pin(plan))
+                .is_err());
+            assert!(tally.plan().is_none());
+        }
+        // A bad segment in a Ship DNA line is refused the same way.
+        assert!(matches!(
+            DoctrinePack::parse("# Role: Scout\n587:2048;0::\n", &types()),
+            Err(PackError::FitLine(2, _))
+        ));
+    }
+
+    #[test]
+    fn fleet_fit_check_unknown_catalogue_items_stay_distinct_on_their_fit() {
+        let plan = pack(
+            "Definitely Not A Module\nDamage Control II\nAnother Mystery Part\n\
+             Definitely Not A Module\nThird <b>Unknown</b> Thing x4",
+        );
+        assert_eq!(plan.unresolved_lines(), 4);
+        let fit = &plan.roles[0].fits[0];
+        // One entry per pasted line, in order, never merged or counted as
+        // a resolved item.
+        assert_eq!(
+            fit.unknown_items(),
+            [
+                (2, "Definitely Not A Module"),
+                (4, "Another Mystery Part"),
+                (5, "Definitely Not A Module"),
+                (6, "Third b Unknown /b Thing x4"),
+            ]
+            .map(|(line, text)| UnknownItem {
+                line,
+                text: text.into()
+            })
+        );
+        assert_eq!(fit.fit.items.len(), 1);
+        assert!(plan.roles[0].fits[1].unknown_items().is_empty());
+        // The plan file keeps the organizer's own lines.
+        assert!(plan.plan_text().contains("Another Mystery Part"));
     }
 
     #[test]
     fn fleet_fit_check_reply_preview_is_exactly_the_five_allowlisted_fields() {
         let plan = pack("Damage Control II");
-        let token =
-            ReplyToken::issue(&plan, "Tackle", ReadinessTier::MissingStock, &SECRET, NOW).unwrap();
+        let token = ReplyToken::issue(
+            &plan,
+            "Tackle",
+            ReadinessTier::MissingStock,
+            &SECRET,
+            NOW,
+            None,
+        )
+        .unwrap();
         let text = token.render();
         let key = response_key(&SECRET, &plan.revision);
         assert_eq!(
@@ -1031,24 +1231,49 @@ mod tests {
         assert_ne!(response_key(&SECRET, &other.revision), key);
         assert_ne!(response_key(&[8; 32], &plan.revision), key);
         assert!(
-            ReplyToken::issue(&plan, "Logistics", ReadinessTier::Ready, &SECRET, NOW).is_none()
+            ReplyToken::issue(&plan, "Logistics", ReadinessTier::Ready, &SECRET, NOW, None)
+                .is_none()
         );
     }
 
     #[test]
-    fn fleet_fit_check_reply_expiry_follows_the_form_up_time() {
+    fn fleet_fit_check_every_later_reply_expires_later() {
         let text = format!(
             "# Form-up: 2026-11-20T19:00:00Z\n{}",
             pack_text("Damage Control II")
         );
         let plan = DoctrinePack::parse(&text, &types()).unwrap();
         let at = plan.form_up.unwrap();
-        let token = ReplyToken::issue(&plan, "Scout", ReadinessTier::Ready, &SECRET, NOW).unwrap();
-        assert_eq!(token.expires_at, at);
-        // A form-up in the past falls back to the default lifetime.
-        let late =
-            ReplyToken::issue(&plan, "Scout", ReadinessTier::Ready, &SECRET, at + 5).unwrap();
-        assert_eq!(late.expires_at, at + 5 + DEFAULT_REPLY_SECS);
+        let issue = |now, after| {
+            ReplyToken::issue(&plan, "Scout", ReadinessTier::Ready, &SECRET, now, after)
+                .map(|token| token.expires_at)
+        };
+        // Before form-up a reply lasts until shortly after it.
+        let first = issue(NOW, None).unwrap();
+        assert!((at..=at + 43_200).contains(&first), "{first}");
+        // A reply a minute later, a day later and after form-up each expire
+        // later than the one before, with no stored counter.
+        let mut last = first;
+        for now in [NOW + 60, NOW + 86_400, at - 1, at, at + 5, at + 86_400] {
+            let next = issue(now, None).unwrap();
+            assert!(next > last, "{now}");
+            assert!(next > now && next <= now + MAX_REPLY_HORIZON_SECS);
+            last = next;
+        }
+        assert_eq!(issue(at + 5, None), Some(at + 5 + DEFAULT_REPLY_SECS));
+        // Two answers inside one minute differ through `after`.
+        assert_eq!(issue(NOW + 1, None), Some(first));
+        assert_eq!(issue(NOW + 1, Some(first)), Some(first + 1));
+        // A form-up beyond the horizon is capped, and nothing is issued
+        // past the cap.
+        assert_eq!(
+            reply_expiry(Some(i64::MAX), NOW),
+            Some(NOW + MAX_REPLY_HORIZON_SECS)
+        );
+        let far = NOW - MAX_REPLY_HORIZON_SECS - 86_400;
+        assert_eq!(issue(far, None), Some(far + MAX_REPLY_HORIZON_SECS));
+        assert_eq!(issue(far, Some(far + MAX_REPLY_HORIZON_SECS)), None);
+        assert_eq!(reply_expiry(None, i64::MAX), None);
     }
 
     #[test]
@@ -1150,13 +1375,77 @@ mod tests {
         let mut tally = Tally::default();
         tally.pin(plan.clone()).unwrap();
         let tackle = reply(&plan, "Tackle", ReadinessTier::Ready, 1);
-        let scout = reply(&plan, "Scout", ReadinessTier::Ready, 1);
+        let scout = reply_at(&plan, "Scout", ReadinessTier::Ready, 1, NOW + 60);
         assert_eq!(tally.accept(&tackle, NOW), Ok(Accepted::Added));
-        assert_eq!(tally.accept(&scout, NOW), Ok(Accepted::Replaced));
-        let seats = tally.seats(NOW);
+        assert_eq!(tally.accept(&scout, NOW + 60), Ok(Accepted::Replaced));
+        let seats = tally.seats(NOW + 60);
         assert_eq!((seats[0].ready, seats[1].ready), (0, 1));
         assert_eq!(seats.iter().map(|s| s.ready + s.preparing).sum::<u32>(), 1);
         assert_eq!(tally.replies(), 1);
+    }
+
+    #[test]
+    fn fleet_fit_check_replayed_reply_after_withdrawal_is_refused_before_any_change() {
+        let dated = format!(
+            "# Form-up: 2026-11-20T19:00:00Z\n{}",
+            pack_text("Damage Control II")
+        );
+        for plan in [
+            pack("Damage Control II"),
+            DoctrinePack::parse(&dated, &types()).unwrap(),
+        ] {
+            let mut tally = Tally::default();
+            tally.pin(plan.clone()).unwrap();
+            let ready = reply(&plan, "Scout", ReadinessTier::Ready, 1);
+            let leave = reply_at(&plan, "Scout", ReadinessTier::Withdrawn, 1, NOW + 60);
+            assert_eq!(tally.accept(&ready, NOW), Ok(Accepted::Added));
+            assert_eq!(tally.accept(&leave, NOW + 60), Ok(Accepted::Replaced));
+            assert_eq!(tally.seats(NOW + 60)[1].vacant, 1);
+            // The original Ready reply is still unexpired and well formed.
+            let before = tally.clone();
+            assert!(ReplyToken::parse(&ready).unwrap().expires_at > NOW + 120);
+            assert_eq!(tally.accept(&ready, NOW + 120), Err(Rejection::Superseded));
+            assert_eq!(tally.accept(&leave, NOW + 120), Err(Rejection::Duplicate));
+            assert_eq!(tally, before);
+            let seats = &tally.seats(NOW + 120)[1];
+            assert_eq!((seats.ready, seats.vacant), (0, 1));
+            // Only a reply issued after the withdrawal takes the seat back.
+            let back = reply_at(&plan, "Scout", ReadinessTier::Ready, 1, NOW + 180);
+            assert_eq!(tally.accept(&back, NOW + 180), Ok(Accepted::Replaced));
+            assert_eq!(tally.seats(NOW + 180)[1].ready, 1);
+            assert_eq!(tally.accept(&ready, NOW + 240), Err(Rejection::Superseded));
+            assert_eq!(tally.accept(&leave, NOW + 240), Err(Rejection::Superseded));
+            assert_eq!(tally.seats(NOW + 240)[1].ready, 1);
+        }
+    }
+
+    #[test]
+    fn fleet_fit_check_replayed_reply_after_role_change_is_refused_before_any_change() {
+        let plan = pack("Damage Control II");
+        let mut tally = Tally::default();
+        tally.pin(plan.clone()).unwrap();
+        let tackle = reply(&plan, "Tackle", ReadinessTier::Ready, 1);
+        let scout = reply_at(&plan, "Scout", ReadinessTier::MissingStock, 1, NOW + 60);
+        tally.accept(&tackle, NOW).unwrap();
+        assert_eq!(tally.accept(&scout, NOW + 60), Ok(Accepted::Replaced));
+        let before = tally.clone();
+        assert_eq!(tally.accept(&tackle, NOW + 61), Err(Rejection::Superseded));
+        assert_eq!(tally, before);
+        let seats = tally.seats(NOW + 61);
+        assert_eq!((seats[0].ready, seats[0].vacant), (0, 3));
+        assert_eq!((seats[1].preparing, seats[1].vacant), (1, 0));
+        // A same-second answer for another role cannot be told from a
+        // replay, so it is refused rather than guessed at.
+        let same = reply_at(&plan, "Tackle", ReadinessTier::Ready, 1, NOW + 60);
+        assert_eq!(tally.accept(&same, NOW + 61), Err(Rejection::Superseded));
+        // Another responder's replies are unaffected.
+        let other = reply(&plan, "Tackle", ReadinessTier::Ready, 2);
+        assert_eq!(tally.accept(&other, NOW + 61), Ok(Accepted::Added));
+        // The held reply still refuses replays after it expires itself.
+        let later = NOW + 60 + DEFAULT_REPLY_SECS;
+        assert_eq!(tally.expired(later), 2);
+        assert_eq!(tally.accept(&tackle, later), Err(Rejection::Expired));
+        assert_eq!(tally.replies(), 2);
     }
 
     #[test]
@@ -1170,7 +1459,7 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(tally.seats(NOW)[0].vacant, 0);
-        let leave = reply(&plan, "Tackle", ReadinessTier::Withdrawn, 2);
+        let leave = reply_at(&plan, "Tackle", ReadinessTier::Withdrawn, 2, NOW + 1);
         assert_eq!(tally.accept(&leave, NOW), Ok(Accepted::Replaced));
         let seats = &tally.seats(NOW)[0];
         assert_eq!((seats.ready, seats.vacant), (2, 1));
@@ -1181,7 +1470,7 @@ mod tests {
             .unwrap();
         assert_eq!(tally.seats(NOW)[0].spare, 0);
         // Counted replies stop counting once they expire.
-        let later = NOW + DEFAULT_REPLY_SECS;
+        let later = NOW + 1 + DEFAULT_REPLY_SECS;
         assert_eq!(tally.seats(later)[0].vacant, 3);
         assert_eq!(tally.expired(later), 4);
     }

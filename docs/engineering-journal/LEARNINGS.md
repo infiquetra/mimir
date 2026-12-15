@@ -45,6 +45,62 @@
 
 **Refs.** `src/app/doctrine_check.rs`, `src/app/shell/doctrine_check.rs`, `tests/ui_kittest/doctrine_check.rs`.
 
+### A selectable label is a second copy button (#696)
+
+**Context.** The readiness reply preview sat next to a copy button that stays disabled until the pilot ticks a consent box. Security review of PR #735 found the consent could be skipped.
+
+**Evidence.** egui 0.37 labels are selectable by default (`style.interaction.selectable_labels`), and a selected label answers the keyboard copy shortcut. The headless test `fleet_fit_check_personal_audit_labels_shortfall_and_opt_in_reply` drags across a label and sends `egui::Event::Copy`: an ordinary label reaches the clipboard, the preview does not.
+
+**Mechanism.** The gate was on the button, and the text was reachable by another route. The same preview also re-issued its token every second on plans without a form-up time, because the expiry was `now + 24h`, and each new text cleared the consent box.
+
+**Fix (or queued).** The preview label is `selectable(false)`. The issued reply is stored and reused until its plan, role, tier or key would differ or it expires (`DoctrineCheck::refresh_reply`).
+
+**Generalizable rule.** When a control gates copying some text, every widget that displays that text is part of the gate. Text the user agreed to must not be regenerated from the clock.
+
+**Refs.** `src/ui/fittings.rs`, `src/app/doctrine_check.rs`.
+
+### The coverage gate answers "may I act now", not "is this read still good" (#696)
+
+**Context.** The first doctrine check asked `AppState::source_current` whether a pilot's skills and stock could be trusted, and read from EVE on every check.
+
+**Evidence.** `coverage_status` in `src/app/coverage.rs` returns `Offline` for a complete record before it looks at the record's expiry. `fleet_fit_check_fresh_local_snapshots_are_used_offline` shows `source_current` false and the doctrine check Ready for the same unexpired records.
+
+**Mechanism.** That gate protects actions that need the network to be safe, such as reserving stock. A read that was complete and has not expired is the same evidence with or without a connection.
+
+**Fix (or queued).** `held_locally` reads the coverage record itself: completed, authorized, observed, unexpired and not being re-read. Reading from EVE moved to its own `Refresh from EVE` action.
+
+**Generalizable rule.** Before reusing a freshness gate, check what else it folds in. A local-first feature needs "is this evidence fresh", which is narrower than "is everything fine right now".
+
+**Refs.** `src/app/doctrine_check.rs`, `src/app/shell/doctrine_check.rs`, `src/app/coverage.rs`.
+
+### A cached result needs the digest of what it read, checked where it is shown (#696)
+
+**Context.** The doctrine check cached its result and recomputed when a fingerprint of its inputs changed, but only while its own panel was open. The Corporation view shows counts from the same result.
+
+**Evidence.** The fingerprint hashed `station_ledger.len()`, so an edited reservation of the same length did not change it, and a closed panel skipped the comparison entirely. `fleet_fit_check_same_length_reservation_edit_invalidates_the_result` and `fleet_fit_check_cached_result_is_not_current_after_coverage_expires` pin both.
+
+**Mechanism.** A length is not a revision, and "recompute when the owner is visible" leaves every other reader of the cache unguarded.
+
+**Fix (or queued).** `evidence` hashes every reservation field, the stock snapshot, and each pilot's read freshness. The result stores that digest, `AppState::doctrine_current` compares it at every display and share, and the shell recomputes while the panel is closed.
+
+**Generalizable rule.** Store the digest with the cached value and validate it at the point of use, not at the point of refresh.
+
+**Refs.** `src/app/doctrine_check.rs`, `src/app/shell/doctrine_check.rs`, `src/ui/corporation.rs`.
+
+### The software-GPU crash can also end the library test step (#696 CI)
+
+**Context.** The Linux Test job for PR #735 at `0d6cbd0` died with SIGSEGV near the end of `cargo test --lib`, with no failing assertion.
+
+**Evidence.** All 25 doctrine tests in that run had already passed. The two library tests that create a wgpu device, `ui::canvases::polar_wgpu::tests::polar_dial_cpu_and_gpu_render_matching_bands` and `polar_gpu_callback_frame_cost_measured_on_adapter`, were both still running when the process died. Six local repeat runs of the same test binary produced no crash (one run had three unrelated connection-reset failures in the `esi::endpoints` mock-server tests). The 2026-11-29 entry records the same signature for the `ui_kittest` step.
+
+**Mechanism.** Unconfirmed. It matches the recorded Lavapipe behaviour: two test threads creating and tearing down devices in one process. The doctrine tests create no device.
+
+**Fix (or queued).** Queued: the library step still runs those two tests in parallel. Serializing them belongs to the card that owns `polar_wgpu.rs` or the workflow file.
+
+**Generalizable rule.** When a test process dies on a bare signal, list the tests that had started and not finished before suspecting the change under review.
+
+**Refs.** `.github/workflows/ci.yml`, `src/ui/canvases/polar_wgpu.rs`.
+
 ### A new control in a pinned view breaks every screenshot of that view (#696)
 
 **Context.** The doctrine self-check needed entry points in the Fittings and Corporation views, whose screenshots other cards own.

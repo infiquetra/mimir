@@ -287,7 +287,10 @@ fn seat_strip(ui: &mut egui::Ui, seats: &RoleSeats) {
 pub fn show_doctrine_tally(ui: &mut egui::Ui, state: &mut AppState) {
     let now = state.now_utc().timestamp();
     let demo = state.demo;
-    let local: Option<Vec<(usize, usize)>> = state.doctrine.current().and_then(|(pack, audit)| {
+    // Counts from a check are shown only while that check is still current:
+    // a closed panel must not leave Ready counts behind once a read expires
+    // or a reservation changes.
+    let local: Option<Vec<(usize, usize)>> = state.doctrine_current().and_then(|(pack, audit)| {
         let pinned = state.doctrine.organizer.tally.plan()?;
         (pinned.revision == pack.revision).then(|| {
             (0..pack.roles.len())
@@ -448,6 +451,8 @@ pub fn show_doctrine_tally(ui: &mut egui::Ui, state: &mut AppState) {
         );
         match &local {
             Some(rows) => {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs(30));
                 for (role, (ready, pilots)) in plan.roles.iter().zip(rows) {
                     ui.label(
                         RichText::new(format!(

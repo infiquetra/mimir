@@ -5494,7 +5494,6 @@ fn doctrine_pilot_name(state: &AppState, pilot: i64) -> String {
 /// the selected pilot's shortfall, and an opt-in reply preview. Everything
 /// shown here is computed locally from data already on this machine.
 pub fn show_doctrine_check(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResolver) {
-    let now = state.now_utc().timestamp();
     let mut close = false;
     ui.horizontal_wrapped(|ui| {
         close = ui.button("Close doctrine check").clicked();
@@ -5505,9 +5504,28 @@ pub fn show_doctrine_check(ui: &mut egui::Ui, state: &mut AppState, resolver: &N
         if state.doctrine.pack.is_some() {
             if ui
                 .add_enabled(!state.doctrine.busy(), egui::Button::new("Recheck pilots"))
+                .on_hover_text("Checks again from what is already on this machine")
                 .clicked()
             {
                 state.doctrine.action = Some(DoctrineAction::Recheck);
+            }
+            // The only control here that reads from EVE.
+            let online = !state.demo && !state.offline;
+            if ui
+                .add_enabled(
+                    online && !state.doctrine.busy(),
+                    egui::Button::new("Refresh from EVE"),
+                )
+                .on_hover_text("Reads skills, queues and stock for linked pilots from EVE")
+                .on_disabled_hover_text(if state.demo {
+                    "Demo pilots are bundled"
+                } else {
+                    "Offline · showing what is already on this machine"
+                })
+                .clicked()
+            {
+                tracing::debug!("[UI] requested doctrine refresh from EVE");
+                state.doctrine.action = Some(DoctrineAction::Refresh);
             }
             if ui.button("Clear pack").clicked() {
                 state.doctrine.action = Some(DoctrineAction::Clear);
@@ -5537,7 +5555,7 @@ pub fn show_doctrine_check(ui: &mut egui::Ui, state: &mut AppState, resolver: &N
                 if ui
                     .add_enabled(ready, egui::Button::new("Check doctrine"))
                     .on_hover_text(
-                        "Checks stock and skills for every linked pilot. Nothing is sent.",
+                        "Checks stock and skills already on this machine. Nothing is sent or fetched.",
                     )
                     .clicked()
                 {
@@ -5551,13 +5569,22 @@ pub fn show_doctrine_check(ui: &mut egui::Ui, state: &mut AppState, resolver: &N
         });
         return;
     }
-    if state.doctrine.loading || state.doctrine.current().is_none() {
+    // A result is drawn only while it still matches the linked pilots,
+    // fresh reads, stock and reservations it was computed from.
+    if state.doctrine.loading || state.doctrine_current().is_none() {
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.label("Checking linked pilots");
+            ui.label(if state.doctrine.loading {
+                "Refreshing linked pilots from EVE"
+            } else {
+                "Checking linked pilots"
+            });
         });
         return;
     }
+    // Look again before a read on this machine can quietly expire.
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_secs(30));
     // Shared handles: the frame reads the pack and results without copying.
     let (Some(pack), Some(audit)) = (state.doctrine.pack.clone(), state.doctrine.audit.clone())
     else {
@@ -5582,7 +5609,7 @@ pub fn show_doctrine_check(ui: &mut egui::Ui, state: &mut AppState, resolver: &N
         widgets::provenance_popover(
             ui,
             "Doctrine self-check",
-            "Stock counts free units at the station after Pantry reservations. Loaded charges are checked for skills, not stock. Skill gap times assume the clone may train the missing levels. Nothing on this screen is sent anywhere.",
+            "Checked against reads already on this machine. Only Refresh from EVE reads anything new. Stock counts free units at the station after Pantry reservations. A loaded charge with no stated quantity counts as one per module and is never shown as ready. Skill gap times assume the clone may train the missing levels. Nothing on this screen is sent anywhere.",
         );
     });
     ui.horizontal_wrapped(|ui| {
@@ -5656,7 +5683,7 @@ pub fn show_doctrine_check(ui: &mut egui::Ui, state: &mut AppState, resolver: &N
             doctrine_detail(ui, resolver, &name, role, cell);
         }
     }
-    doctrine_reply(ui, state, &pack, &audit, now);
+    doctrine_reply(ui, state, &pack, &audit);
 }
 
 fn doctrine_detail(
@@ -5692,6 +5719,7 @@ fn doctrine_detail(
                 units,
                 multibuy,
                 unlisted,
+                charge_floor,
                 ..
             } => {
                 let place = station.map_or_else(
@@ -5729,10 +5757,31 @@ fn doctrine_detail(
                     }
                 });
                 ui.label(widgets::numeric_text(multibuy.as_str()));
+                if *charge_floor {
+                    ui.colored_label(
+                        TOKENS.text_muted,
+                        "Loaded charges are listed at one per module · the pack states no quantity",
+                    );
+                }
             }
             Stock::Unknown(reason) => {
                 ui.colored_label(TOKENS.text_muted, *reason);
             }
+        }
+        // Each line the catalogue cannot name is listed on its own.
+        for unknown in role.fits[cell.best].unknown_items() {
+            ui.colored_label(
+                TOKENS.warning,
+                format!(
+                    "Fit line {} is not in the item catalogue · {}",
+                    unknown.line,
+                    if unknown.text.is_empty() {
+                        "unnamed"
+                    } else {
+                        unknown.text.as_str()
+                    }
+                ),
+            );
         }
         match &check.skills {
             Skills::Ready => {
@@ -5756,13 +5805,14 @@ fn doctrine_detail(
 }
 
 /// The opt-in reply. The preview is the exact text that would be copied,
-/// and the copy button stays off until the pilot confirms they read it.
+/// and the copy button is the only way to copy it: it stays off until the
+/// pilot confirms they read the preview, and the preview itself cannot be
+/// selected, so a keyboard copy cannot go around the confirmation.
 fn doctrine_reply(
     ui: &mut egui::Ui,
     state: &mut AppState,
     pack: &DoctrinePack,
     audit: &DoctrineAudit,
-    now: i64,
 ) {
     widgets::card(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -5791,13 +5841,12 @@ fn doctrine_reply(
             .as_deref()
             .and_then(|r| pack.roles.iter().position(|role| role.name == r));
         let best = index.and_then(|i| audit.best_tier(i));
-        let token = state.doctrine.reply_token(now);
+        // The reply stays exactly as issued until its plan, role or tier
+        // would differ or it expires. Issuing another withdraws consent.
+        let token = state.doctrine_reply();
         let text = token.as_ref().map(|t| t.render()).unwrap_or_default();
-        let reply = &mut state.doctrine.reply;
-        if reply.shown != text {
-            reply.shown.clone_from(&text);
-            reply.consent = false;
-        }
+        let doctrine = &mut state.doctrine;
+        let reply = &mut doctrine.reply;
         if text.is_empty() {
             ui.colored_label(
                 TOKENS.text_muted,
@@ -5820,7 +5869,11 @@ fn doctrine_reply(
             .corner_radius(egui::CornerRadius::same(TOKENS.radius_control))
             .inner_margin(egui::Margin::symmetric(8, 6))
             .show(ui, |ui| {
-                ui.add(egui::Label::new(widgets::numeric_text(text.as_str())).wrap());
+                ui.add(
+                    egui::Label::new(widgets::numeric_text(text.as_str()))
+                        .wrap()
+                        .selectable(false),
+                );
             });
         ui.colored_label(
             TOKENS.text_muted,
@@ -5836,6 +5889,8 @@ fn doctrine_reply(
                 .clicked()
             {
                 ui.ctx().copy_text(text.clone());
+                // Opting in is what lets the reply key outlive this session.
+                doctrine.action = Some(DoctrineAction::Shared);
                 tracing::debug!("[UI] copied doctrine readiness reply");
             }
         });
