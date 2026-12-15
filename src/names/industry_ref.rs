@@ -61,6 +61,32 @@ struct IndustryFile {
     products: Vec<IndustryProduct>,
     #[serde(default, deserialize_with = "de_tolerant_activities")]
     activities: Vec<IndustryActivity>,
+    /// Kept as raw JSON so a missing or malformed section reads as
+    /// "requirements unknown", never as "no skill needed".
+    #[serde(default)]
+    skills: Option<serde_json::Value>,
+}
+
+/// One bundled skill row: a blueprint needs `skill_id` at `level`
+/// to run one activity.
+#[derive(Debug, Clone, Deserialize)]
+struct IndustrySkill {
+    #[serde(rename = "typeId")]
+    type_id: i64,
+    #[serde(rename = "activityId")]
+    activity_id: i64,
+    #[serde(rename = "skillId")]
+    skill_id: i64,
+    level: i64,
+}
+
+/// What a catalogue knows about the skills its production jobs need.
+#[derive(Debug, Clone, Default)]
+struct JobSkills {
+    /// `(skill, level)` pairs keyed by (blueprint type, activity).
+    rows: HashMap<(i64, i64), Vec<(i64, i64)>>,
+    /// Pairs that had a row this loader could not trust.
+    invalid: HashSet<(i64, i64)>,
 }
 
 #[derive(Deserialize)]
@@ -236,6 +262,11 @@ pub struct IndustryRef {
     unusable_recipe_index: HashMap<i64, Vec<i64>>,
     ambiguous_products: HashSet<i64>,
     buildable_product_type_ids: Vec<i64>,
+    /// `None` when the source carried no usable skill section.
+    job_skills: Option<JobSkills>,
+    /// Hash of every row a schedule reads, so a replaced catalogue
+    /// is told from the one it replaced.
+    fingerprint: u64,
 }
 
 impl IndustryRef {
@@ -279,6 +310,7 @@ impl IndustryRef {
         let mut activity_times = HashMap::new();
         let mut unusable_recipes: HashMap<i64, Vec<i64>> = HashMap::new();
         let mut omitted_legacy_activities = 0;
+        let mut job_skills = JobSkills::default();
         read_records(
             conn,
             "blueprints",
@@ -313,6 +345,17 @@ impl IndustryRef {
                     if activity.time > 0 {
                         activity_times.insert((type_id, activity_id), activity.time);
                     }
+                    // Validated above: a known skill type, level 0 to 5.
+                    // Level 0 asks for nothing.
+                    let needs: Vec<(i64, i64)> = activity
+                        .skills
+                        .iter()
+                        .filter(|skill| skill.level > 0)
+                        .map(|skill| (skill.type_id, skill.level))
+                        .collect();
+                    if !needs.is_empty() {
+                        job_skills.rows.insert((type_id, activity_id), needs);
+                    }
                     materials.extend(activity.materials.into_iter().map(|material| {
                         IndustryMaterial {
                             type_id,
@@ -342,7 +385,8 @@ impl IndustryRef {
             activity_times,
             unusable_recipes,
             &HashSet::new(),
-        );
+        )
+        .with_job_skills(Some(job_skills));
         if catalogue.buildable_product_type_ids.is_empty() {
             return Err(catalogue_error(
                 "blueprints",
@@ -431,20 +475,53 @@ impl IndustryRef {
                 .or_insert(row.time);
         }
 
+        // Skill rows: a section that is missing or is not a list of
+        // rows leaves every requirement unknown. One bad row makes
+        // only its own blueprint and activity unknown.
+        let job_skills = file
+            .skills
+            .as_ref()
+            .and_then(serde_json::Value::as_array)
+            .and_then(|rows| {
+                let mut out = JobSkills::default();
+                for value in rows {
+                    let row = IndustrySkill::deserialize(value).ok()?;
+                    if row.activity_id != MANUFACTURING_ACTIVITY_ID
+                        && row.activity_id != REACTION_ACTIVITY_ID
+                    {
+                        continue;
+                    }
+                    let key = (row.type_id, row.activity_id);
+                    if row.type_id <= 0 || row.skill_id <= 0 || !(1..=5).contains(&row.level) {
+                        out.invalid.insert(key);
+                        skipped = skipped.saturating_add(1);
+                        continue;
+                    }
+                    out.rows
+                        .entry(key)
+                        .or_default()
+                        .push((row.skill_id, row.level));
+                }
+                Some(out)
+            });
+        let skills_known = job_skills.is_some();
+
         let catalogue = Self::indexed(
             materials,
             products,
             activity_times,
             unusable_recipes,
             &invalid_activities,
-        );
+        )
+        .with_job_skills(job_skills);
         tracing::info!(
-            "[INDUSTRY] industry data loaded materials={} products={} manufacturing={} reactions={} skipped={}",
+            "[INDUSTRY] industry data loaded materials={} products={} manufacturing={} reactions={} skipped={} skills_known={}",
             catalogue.material_count(),
             catalogue.product_count(),
             catalogue.manufacturing_blueprint_count(),
             catalogue.reaction_blueprint_count(),
-            skipped
+            skipped,
+            skills_known
         );
         if catalogue.buildable_product_type_ids.is_empty() {
             return Err(AppError::Message(
@@ -577,7 +654,84 @@ impl IndustryRef {
             unusable_recipe_index,
             ambiguous_products,
             buildable_product_type_ids,
+            job_skills: None,
+            fingerprint: 0,
         }
+    }
+
+    /// Attach the skill requirements and seal the fingerprint.
+    fn with_job_skills(mut self, job_skills: Option<JobSkills>) -> Self {
+        use std::hash::{Hash, Hasher};
+        self.job_skills = job_skills.map(|mut skills| {
+            for needs in skills.rows.values_mut() {
+                needs.sort_unstable();
+                // The same skill twice asks for the higher level.
+                needs.reverse();
+                needs.dedup_by_key(|&mut (skill, _)| skill);
+                needs.reverse();
+            }
+            skills
+        });
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for row in &self.materials {
+            (
+                row.type_id,
+                row.activity_id,
+                row.material_type_id,
+                row.quantity,
+            )
+                .hash(&mut hasher);
+        }
+        for row in &self.products {
+            (
+                row.type_id,
+                row.activity_id,
+                row.product_type_id,
+                row.quantity,
+            )
+                .hash(&mut hasher);
+        }
+        let mut times: Vec<_> = self.activity_times.iter().collect();
+        times.sort_unstable();
+        times.hash(&mut hasher);
+        if let Some(skills) = &self.job_skills {
+            let mut rows: Vec<_> = skills.rows.iter().collect();
+            rows.sort_unstable();
+            rows.hash(&mut hasher);
+            let mut invalid: Vec<_> = skills.invalid.iter().collect();
+            invalid.sort_unstable();
+            invalid.hash(&mut hasher);
+        }
+        self.job_skills.is_some().hash(&mut hasher);
+        self.fingerprint = hasher.finish();
+        self
+    }
+
+    /// The skills one blueprint needs to run one production
+    /// activity, as `(skill, level)` pairs. An empty list means the
+    /// catalogue says no skill is needed.
+    ///
+    /// `None` means the catalogue cannot say: it carried no skill
+    /// section, the blueprint has no recipe here at that activity,
+    /// or one of its skill rows was malformed. A caller must treat
+    /// that as unknown, never as "no skill needed".
+    pub fn job_skills(&self, blueprint_type_id: i64, activity_id: i64) -> Option<&[(i64, i64)]> {
+        let skills = self.job_skills.as_ref()?;
+        let key = (blueprint_type_id, activity_id);
+        let listed = match activity_id {
+            MANUFACTURING_ACTIVITY_ID => self.is_manufacturing_blueprint(blueprint_type_id),
+            REACTION_ACTIVITY_ID => self.is_reaction_blueprint(blueprint_type_id),
+            _ => false,
+        };
+        if !listed || skills.invalid.contains(&key) {
+            return None;
+        }
+        Some(skills.rows.get(&key).map_or(&[], Vec::as_slice))
+    }
+
+    /// Changes whenever any recipe, job time or skill row changes.
+    pub fn fingerprint(&self) -> u64 {
+        self.fingerprint
     }
 
     /// Base seconds per run for one blueprint at one production
@@ -793,6 +947,113 @@ mod tests {
         assert!(err.contains("blueprints"));
         assert!(err.contains("material"));
         assert!(!err.contains("38"));
+    }
+
+    #[test]
+    fn production_deadline_synced_catalogue_keeps_job_skill_requirements() {
+        let conn = test_records(&[
+            ("types", 681, r#"{"typeID":681}"#),
+            ("types", 682, r#"{"typeID":682}"#),
+            ("types", 38, r#"{"typeID":38}"#),
+            ("types", 165, r#"{"typeID":165}"#),
+            ("types", 166, r#"{"typeID":166}"#),
+            ("types", 3380, r#"{"typeID":3380}"#),
+            ("types", 3388, r#"{"typeID":3388}"#),
+            (
+                "blueprints",
+                681,
+                r#"{"blueprintTypeID":681,"maxProductionLimit":300,"activities":{"copying":{"time":10,"skills":[{"typeID":3388,"level":5}]},"manufacturing":{"time":600,"materials":[{"typeID":38,"quantity":86}],"products":[{"typeID":165,"quantity":1}],"skills":[{"typeID":3388,"level":2},{"typeID":3380,"level":4},{"typeID":3380,"level":0}]}}}"#,
+            ),
+            (
+                "blueprints",
+                682,
+                r#"{"blueprintTypeID":682,"maxProductionLimit":300,"activities":{"manufacturing":{"time":600,"materials":[{"typeID":38,"quantity":1}],"products":[{"typeID":166,"quantity":1}]}}}"#,
+            ),
+        ]);
+        let synced = IndustryRef::from_synced(&conn).unwrap();
+        // Sorted, level 0 dropped, the copying activity's skill left out.
+        assert_eq!(
+            synced.job_skills(681, MANUFACTURING_ACTIVITY_ID),
+            Some(&[(3380, 4), (3388, 2)][..])
+        );
+        // A recipe with no skill rows needs none, and says so.
+        assert_eq!(
+            synced.job_skills(682, MANUFACTURING_ACTIVITY_ID),
+            Some(&[][..])
+        );
+        // Not a recipe of this catalogue: unknown, not "none".
+        assert_eq!(synced.job_skills(681, REACTION_ACTIVITY_ID), None);
+        assert_eq!(synced.job_skills(999, MANUFACTURING_ACTIVITY_ID), None);
+        assert_eq!(synced.job_skills(681, 5), None);
+
+        // The same recipe with a different required level is a
+        // different catalogue.
+        conn.execute(
+            "UPDATE sde_records SET data = replace(data, '\"level\":4', '\"level\":5')
+             WHERE table_name = 'blueprints' AND record_id = 681",
+            [],
+        )
+        .unwrap();
+        let raised = IndustryRef::from_synced(&conn).unwrap();
+        assert_eq!(
+            raised.job_skills(681, MANUFACTURING_ACTIVITY_ID),
+            Some(&[(3380, 5), (3388, 2)][..])
+        );
+        assert_ne!(synced.fingerprint(), raised.fingerprint());
+    }
+
+    #[test]
+    fn production_deadline_bundled_skill_rows_are_unknown_when_missing_or_malformed() {
+        let recipe = r#""materials":[{"typeId":1001,"activityId":1,"materialTypeId":34,"quantity":1},
+            {"typeId":1002,"activityId":1,"materialTypeId":34,"quantity":1}],
+          "products":[{"typeId":1001,"activityId":1,"productTypeId":3001,"quantity":1},
+            {"typeId":1002,"activityId":1,"productTypeId":3002,"quantity":1}]"#;
+        // No skill section: nothing is known.
+        let bare = IndustryRef::from_json(&format!("{{{recipe}}}")).unwrap();
+        assert_eq!(bare.job_skills(1001, MANUFACTURING_ACTIVITY_ID), None);
+        // A section that is not a list of rows: nothing is known.
+        for section in [r#""skills":{}"#, r#""skills":[7]"#, r#""skills":null"#] {
+            let odd = IndustryRef::from_json(&format!("{{{recipe},{section}}}")).unwrap();
+            assert_eq!(odd.job_skills(1001, MANUFACTURING_ACTIVITY_ID), None);
+        }
+        // An empty list is a statement: no recipe needs a skill.
+        let none = IndustryRef::from_json(&format!(r#"{{{recipe},"skills":[]}}"#)).unwrap();
+        assert_eq!(
+            none.job_skills(1001, MANUFACTURING_ACTIVITY_ID),
+            Some(&[][..])
+        );
+        // One bad row hides only its own blueprint.
+        let mixed = IndustryRef::from_json(&format!(
+            r#"{{{recipe},"skills":[
+              {{"typeId":1001,"activityId":1,"skillId":3380,"level":9}},
+              {{"typeId":1002,"activityId":1,"skillId":3380,"level":3}},
+              {{"typeId":1002,"activityId":1,"skillId":3380,"level":2}},
+              {{"typeId":1002,"activityId":8,"skillId":3402,"level":1}}]}}"#
+        ))
+        .unwrap();
+        assert_eq!(mixed.job_skills(1001, MANUFACTURING_ACTIVITY_ID), None);
+        assert_eq!(
+            mixed.job_skills(1002, MANUFACTURING_ACTIVITY_ID),
+            Some(&[(3380, 3)][..]),
+            "a repeated skill asks for the higher level"
+        );
+        assert_ne!(bare.fingerprint(), none.fingerprint());
+        assert_ne!(none.fingerprint(), mixed.fingerprint());
+
+        // The bundled file: every recipe's requirement is known.
+        let bundled = IndustryRef::load_bundled().unwrap();
+        assert_eq!(
+            bundled.job_skills(2813, MANUFACTURING_ACTIVITY_ID),
+            Some(&[(3380, 5)][..])
+        );
+        assert_eq!(
+            bundled.job_skills(681, MANUFACTURING_ACTIVITY_ID),
+            Some(&[][..])
+        );
+        assert_eq!(
+            bundled.job_skills(46209, REACTION_ACTIVITY_ID),
+            Some(&[(45746, 3)][..])
+        );
     }
 
     #[test]

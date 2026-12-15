@@ -7,6 +7,7 @@
 
 use super::widgets;
 mod basket;
+pub mod schedule;
 use crate::app::state::{
     AppState, BlueprintKindFilter, BlueprintsData, IndustryData, IndustryJobsData, LoadState,
     SectionError, StepUpRequest, View,
@@ -1733,6 +1734,15 @@ pub fn show(
     widgets::mode_notice(ui, state.demo, state.offline);
     super::coverage::show(ui, state, false);
     show_production_chain_calculator(ui, state, resolver, industry_data, fitting_types);
+    if state.slot_scheduler.open {
+        if let Some(fitting_types) = fitting_types {
+            widgets::card(ui, |ui| {
+                schedule::show(ui, state, &|type_id| {
+                    reaction_item_name(type_id, fitting_types, resolver)
+                });
+            });
+        }
+    }
 
     let calculators = |ui: &mut egui::Ui, state: &mut AppState| {
         let button = ui.button("Calculators");
@@ -1740,6 +1750,17 @@ pub fn show(
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
                 ui.set_width(460.0);
+                if ui
+                    .toggle_value(&mut state.slot_scheduler.open, schedule::OPEN_LABEL)
+                    .changed()
+                {
+                    state.slot_scheduler.reveal = state.slot_scheduler.open;
+                    state.slot_scheduler.touch();
+                    tracing::debug!(
+                        "[UI] order schedule open={} from calculators",
+                        state.slot_scheduler.open
+                    );
+                }
                 egui::ScrollArea::vertical()
                     .max_height(360.0)
                     .show(ui, |ui| {

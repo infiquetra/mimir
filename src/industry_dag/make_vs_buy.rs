@@ -538,6 +538,40 @@ pub fn adjusted_requirements(
     Some(requirements)
 }
 
+/// Extra ISK of one purchase plan over another: what `buy` costs
+/// less what `wait` costs (#693 buy-or-wait comparison).
+///
+/// Each list holds the whole amount its plan buys of a type, one
+/// line per type, and is priced in full before the two totals are
+/// compared. Asks get dearer as they fill, so pricing only the
+/// difference between two amounts would price it at the cheapest
+/// asks, which the rest of the amount already uses. A type both
+/// plans buy in the same amount may be left out of both lists.
+///
+/// `ask_cost` prices one whole line and returns `None` when the
+/// visible asks cannot fill it. One unpriced line, or a type
+/// listed twice in one plan, makes the answer `None`, never a
+/// partial sum.
+pub fn swap_cost(
+    ask_cost: &dyn Fn(i64, i64) -> Option<f64>,
+    buy: &[(i64, i64)],
+    wait: &[(i64, i64)],
+) -> Option<f64> {
+    let total = |lines: &[(i64, i64)]| -> Option<f64> {
+        let mut sum = 0.0f64;
+        let mut seen = HashSet::with_capacity(lines.len());
+        for &(type_id, units) in lines {
+            if type_id <= 0 || units < 1 || !seen.insert(type_id) {
+                return None;
+            }
+            sum += ask_cost(type_id, units).filter(|cost| cost.is_finite() && *cost >= 0.0)?;
+        }
+        Some(sum)
+    };
+    let extra = total(buy)? - total(wait)?;
+    extra.is_finite().then_some(extra)
+}
+
 /// Caller-supplied market parameters for one valuation. There
 /// is deliberately no broker-fee rate: the product leg is an
 /// instant sell into buy orders, which pays sales tax only
@@ -1107,5 +1141,61 @@ mod tests {
         };
         let profile = EfficiencyProfile::from_blueprint(&wild, 0.0, 0.0);
         assert_eq!((profile.me_percent, profile.te_percent), (10, 0));
+    }
+
+    #[test]
+    fn production_deadline_swap_cost_needs_every_line_priced() {
+        let ask = |type_id: i64, units: i64| match type_id {
+            1 => Some(100.0 * units as f64),
+            2 => Some(5.0 * units as f64),
+            3 => Some(f64::NAN),
+            4 => Some(-1.0),
+            _ => None,
+        };
+        // Four of type 1 bought in place of forty of type 2.
+        assert_eq!(swap_cost(&ask, &[(1, 4)], &[(2, 40)]), Some(200.0));
+        // Buying can be cheaper than the inputs it replaces.
+        assert_eq!(swap_cost(&ask, &[(2, 1)], &[(1, 1)]), Some(-95.0));
+        assert_eq!(swap_cost(&ask, &[], &[]), Some(0.0));
+        // One unpriced, unusable or malformed line prices nothing.
+        for (added, removed) in [
+            (vec![(1, 4), (9, 1)], vec![]),
+            (vec![(1, 4)], vec![(9, 1)]),
+            (vec![(3, 1)], vec![]),
+            (vec![(4, 1)], vec![]),
+            (vec![(0, 1)], vec![]),
+            (vec![(1, 0)], vec![]),
+            // One type on two lines would use the same asks twice.
+            (vec![(1, 2), (1, 2)], vec![]),
+            (vec![], vec![(2, 20), (2, 4)]),
+        ] {
+            assert_eq!(swap_cost(&ask, &added, &removed), None);
+        }
+    }
+
+    #[test]
+    fn production_deadline_swap_cost_prices_each_plans_whole_quantity_across_the_asks() {
+        // Ore is asked at 5 for the first 20 units and 50 for the
+        // next four. A part is asked at 100, with ten on the book.
+        let asks = |ore_on_book: i64| {
+            move |type_id: i64, units: i64| match type_id {
+                34 if units <= ore_on_book => {
+                    Some(5.0 * units.min(20) as f64 + 50.0 * (units - 20).max(0) as f64)
+                }
+                3004 if units <= 10 => Some(100.0 * units as f64),
+                _ => None,
+            }
+        };
+        // Waiting buys 24 ore: 100 + 200. Buying four parts buys 20
+        // ore and the parts: 100 + 400. Buying costs 200 more.
+        let (buy, wait) = (vec![(34, 20), (3004, 4)], vec![(34, 24)]);
+        assert_eq!(swap_cost(&asks(24), &buy, &wait), Some(200.0));
+        // Pricing just the four-ore difference would use the asks at
+        // 5 that the other 20 already take, and say 380.
+        assert_eq!(swap_cost(&asks(24), &[(3004, 4)], &[(34, 4)]), Some(380.0));
+        // With 20 ore on the book the waiting plan cannot be filled.
+        // There is nothing to compare, so nothing is quoted.
+        assert_eq!(swap_cost(&asks(20), &buy, &wait), None);
+        assert_eq!(swap_cost(&asks(23), &buy, &wait), None);
     }
 }

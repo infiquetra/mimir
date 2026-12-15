@@ -1191,6 +1191,7 @@ pub struct AppState {
     pub offline: bool,
     pub coverage: super::coverage::Coverage,
     pub colony_forecast: super::colony_forecast::ColonyForecasts,
+    pub slot_scheduler: super::slot_scheduler::SlotScheduler,
     pub deadlines: super::deadlines::Digest,
     pub session: super::session::Planner,
     /// EVE client profile cloner in Settings (#707).
@@ -2082,6 +2083,7 @@ impl AppState {
         self.session = Default::default();
         self.portable_archive.forget();
         self.deadlines.forget(character_id);
+        self.slot_scheduler.forget(character_id);
         if self.active_character_id == Some(character_id) {
             self.basket.reset_pilot();
         }
@@ -2514,6 +2516,8 @@ impl AppState {
     /// `skill_catalogue_type_ids`).
     pub fn reset_for_mode_switch(&mut self) {
         self.session = Default::default();
+        // One mode's pilots, blueprints and order never reach the other.
+        self.slot_scheduler = Default::default();
         // Drops the demo tree. A live worker that is still running keeps its
         // ticket, so its report is always received even if a caller skipped
         // `set_demo_mode`.

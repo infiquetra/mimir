@@ -39,7 +39,7 @@
 //! `quantity_required` values — so the oracle tests above keep
 //! asserting the same literals.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::names::industry_ref::IndustryRef;
 
@@ -385,6 +385,142 @@ pub fn build_plan(
     })
 }
 
+/// One product an order builds: its single producing blueprint,
+/// the per-run batch and materials, and `level`, the longest
+/// path from any ordered product down to it. Every consumer of
+/// a product sits at a lower level than the product itself, so
+/// walking recipes by rising level sees all demand for a product
+/// before sizing its batch, and walking by falling level places
+/// every producer before its consumers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recipe {
+    pub product_type_id: i64,
+    pub blueprint_type_id: i64,
+    pub production_activity_id: i64,
+    pub batch: i64,
+    pub materials: Vec<(i64, i64)>,
+    pub level: usize,
+}
+
+/// The recipes an order builds, and the products it cannot.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OrderRecipes {
+    /// Sorted by level, then product.
+    pub built: Vec<Recipe>,
+    /// Products that should be buildable but whose recipe this
+    /// catalogue cannot give: several blueprints make them, the
+    /// tree was cut short there, or their only recipe is unusable.
+    /// They are not raw materials, so buying them is a choice the
+    /// pilot has to make, not a default.
+    pub unresolved: BTreeSet<i64>,
+}
+
+fn recipe_walk(
+    industry_data: &IndustryRef,
+    node: &ChainNode,
+    level: usize,
+    buy_type_ids: &HashSet<i64>,
+    recipes: &mut BTreeMap<i64, Recipe>,
+    unresolved: &mut BTreeSet<i64>,
+) -> Option<()> {
+    if buy_type_ids.contains(&node.type_id) {
+        return Some(());
+    }
+    if node.kind != ChainNodeKind::Produced {
+        if matches!(
+            node.kind,
+            ChainNodeKind::MultipleBlueprints | ChainNodeKind::Truncated
+        ) || !industry_data
+            .unusable_production_blueprints(node.type_id)
+            .is_empty()
+        {
+            unresolved.insert(node.type_id);
+        }
+        return Some(());
+    }
+    if let Some(known) = recipes.get_mut(&node.type_id) {
+        known.level = known.level.max(level);
+    } else {
+        let candidates = industry_data.blueprints_producing(node.type_id);
+        if candidates.len() != 1 {
+            return None;
+        }
+        let blueprint = candidates[0];
+        let activity = node.production_activity_id?;
+        let rows = match activity {
+            crate::names::industry_ref::MANUFACTURING_ACTIVITY_ID => {
+                industry_data.manufacturing_materials(blueprint)?
+            }
+            crate::names::industry_ref::REACTION_ACTIVITY_ID => {
+                industry_data.reaction_materials(blueprint)?
+            }
+            _ => return None,
+        };
+        let batch = industry_data
+            .product_row_for(blueprint, node.type_id)?
+            .quantity;
+        if batch < 1 {
+            return None;
+        }
+        recipes.insert(
+            node.type_id,
+            Recipe {
+                product_type_id: node.type_id,
+                blueprint_type_id: blueprint,
+                production_activity_id: activity,
+                batch,
+                materials: rows
+                    .iter()
+                    .map(|row| (row.material_type_id, row.quantity))
+                    .collect(),
+                level,
+            },
+        );
+    }
+    for child in &node.dependencies {
+        recipe_walk(
+            industry_data,
+            child,
+            level + 1,
+            buy_type_ids,
+            recipes,
+            unresolved,
+        )?;
+    }
+    Some(())
+}
+
+/// The recipes a multi-line order builds, shared between lines:
+/// a product two lines both need appears once, so its demand can
+/// be summed into one batch instead of one batch per line. A
+/// product in `buy_type_ids` and every raw or cycle leaf has no
+/// recipe. A leaf that is not raw (ambiguous, truncated, or with
+/// an unusable recipe) is returned as unresolved instead, so the
+/// caller can refuse to treat it as a purchase. `None` when a
+/// product id is invalid or the tree and the data disagree.
+pub fn order_recipes(
+    industry_data: &IndustryRef,
+    products: &[i64],
+    buy_type_ids: &HashSet<i64>,
+) -> Option<OrderRecipes> {
+    let mut recipes: BTreeMap<i64, Recipe> = BTreeMap::new();
+    let mut unresolved = BTreeSet::new();
+    for &product in products {
+        let tree = build_chain_for_plan(industry_data, product, 1, buy_type_ids)?;
+        recipe_walk(
+            industry_data,
+            &tree,
+            0,
+            buy_type_ids,
+            &mut recipes,
+            &mut unresolved,
+        )?;
+    }
+    let mut built: Vec<Recipe> = recipes.into_values().collect();
+    built.sort_by_key(|recipe| (recipe.level, recipe.product_type_id));
+    Some(OrderRecipes { built, unresolved })
+}
+
 /// The renderer's one call: parse the quantity text and build the chain,
 /// returning `Some` only when the parse and the build both succeed.
 pub fn production_chain_result(
@@ -434,6 +570,68 @@ mod tests {
             count += count_kind(child, kind);
         }
         count
+    }
+
+    #[test]
+    fn production_deadline_order_recipes_share_an_intermediate_between_lines() {
+        // 300 is made from the reaction product 200. 400 and 401
+        // are each made from the other, so each is listed once, at
+        // the depth the other's tree reaches it; the repeat inside
+        // each tree is a cycle leaf and is bought.
+        let data = fixture();
+        let found = order_recipes(&data, &[400, 401, 300], &HashSet::new()).expect("recipes");
+        assert!(found.unresolved.is_empty());
+        let recipes = found.built;
+        let rows: Vec<_> = recipes
+            .iter()
+            .map(|r| {
+                (
+                    r.product_type_id,
+                    r.blueprint_type_id,
+                    r.production_activity_id,
+                    r.batch,
+                    r.level,
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                (300, 100, 1, 1, 0),
+                (200, 101, 11, 10, 1),
+                (400, 102, 1, 1, 1),
+                (401, 103, 1, 1, 1),
+            ]
+        );
+        assert_eq!(recipes[1].materials, vec![(34, 7)]);
+        // Ordered alone, 400 sits above the 401 it consumes.
+        let alone = order_recipes(&data, &[400], &HashSet::new()).expect("recipes");
+        assert_eq!(
+            alone
+                .built
+                .iter()
+                .map(|r| (r.product_type_id, r.level))
+                .collect::<Vec<_>>(),
+            vec![(400, 0), (401, 1)]
+        );
+        // A bought intermediate has no recipe and hides its inputs.
+        let bought = order_recipes(&data, &[300], &HashSet::from([200]))
+            .expect("recipes")
+            .built;
+        assert_eq!(bought.len(), 1);
+        assert_eq!(bought[0].materials, vec![(200, 2), (34, 5)]);
+        // An ambiguous product (600 has two blueprints) has no one
+        // recipe. It is reported as unresolved, not as a raw material,
+        // unless the caller chose to buy it.
+        let ambiguous = order_recipes(&data, &[600], &HashSet::new()).expect("leaf");
+        assert!(ambiguous.built.is_empty());
+        assert_eq!(ambiguous.unresolved, BTreeSet::from([600]));
+        let chosen = order_recipes(&data, &[600], &HashSet::from([600])).expect("leaf");
+        assert!(chosen.built.is_empty() && chosen.unresolved.is_empty());
+        // A raw material is neither built nor unresolved.
+        let raw = order_recipes(&data, &[34], &HashSet::new()).expect("leaf");
+        assert!(raw.built.is_empty() && raw.unresolved.is_empty());
+        assert_eq!(order_recipes(&data, &[0], &HashSet::new()), None);
     }
 
     #[test]

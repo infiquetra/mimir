@@ -42,6 +42,7 @@ mod scout;
 mod sde_settings;
 mod session;
 mod shopping;
+mod slot_scheduler;
 mod starmap;
 mod trade_reconciliation;
 mod wealth;

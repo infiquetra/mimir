@@ -177,6 +177,7 @@ mod portable_archive;
 mod profile_cloner;
 mod scout;
 mod session;
+mod slot_scheduler;
 mod trade_reconciliation;
 mod variants;
 mod wealth;
@@ -4530,6 +4531,7 @@ impl MimirApp {
         self.drain_doctrine_check();
         self.drain_hauling();
         self.drain_colony_forecast();
+        self.drain_slot_scheduler();
         self.drain_basket();
         self.drain_variants();
         self.drain_wealth();

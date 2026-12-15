@@ -18,6 +18,7 @@
 
 pub mod layout;
 pub mod make_vs_buy;
+pub mod slot_scheduler;
 
 use std::collections::BTreeMap;
 
