@@ -264,13 +264,27 @@ pub enum CarryRefusal {
     LifetimeUnknown,
     /// The connection closes at or before the estimated pass.
     ClosesFirst,
+    /// The hauler's own mass is not known, so no limit can be checked.
+    HullMassUnknown,
+    /// The report stops being usable at or before the estimated pass.
+    ReportLapsesFirst,
+    /// No total mass is on record for the connection, so repeated
+    /// passes cannot be counted against it.
+    TotalMassUnknown,
+    /// Earlier passes of the same plan use up the mass the connection
+    /// can be relied on to carry.
+    MassSpent,
 }
 
 /// Whether a ship of `mass_kg` may plan to pass `edge` at `pass_at` (#695).
 /// Stricter than [`edge_traversable`], which answers for this instant: a
 /// haul is flown later, and often more than once. A wormhole therefore
 /// needs a known per-jump mass limit and a known closing time after the
-/// pass. The report itself must still be usable at `now`.
+/// pass. The report itself must still be usable at `now` and at the
+/// pass: a public report with thirty seconds left cannot carry a leg
+/// that arrives in three minutes. A hull whose mass is not known (zero
+/// or less) fits no limit. The total-mass refusals are decided by the
+/// caller, which knows how many passes it has already planned.
 pub fn edge_carries(
     edge: &RouterEdge,
     mass_kg: i64,
@@ -286,6 +300,9 @@ pub fn edge_carries(
     if edge.kind == EdgeKind::Stargate {
         return Ok(());
     }
+    if mass_kg <= 0 {
+        return Err(CarryRefusal::HullMassUnknown);
+    }
     if edge
         .shared_limit
         .is_some_and(|band| mass_kg > band.mass_kg())
@@ -298,10 +315,14 @@ pub fn edge_carries(
         Some(_) => {}
     }
     match edge.expires_at {
-        None => Err(CarryRefusal::LifetimeUnknown),
-        Some(closes) if pass_at >= closes => Err(CarryRefusal::ClosesFirst),
-        Some(_) => Ok(()),
+        None => return Err(CarryRefusal::LifetimeUnknown),
+        Some(closes) if pass_at >= closes => return Err(CarryRefusal::ClosesFirst),
+        Some(_) => {}
     }
+    if edge.eligible_until.is_some_and(|until| pass_at >= until) {
+        return Err(CarryRefusal::ReportLapsesFirst);
+    }
+    Ok(())
 }
 
 /// Jump-equivalent penalty for *entering* a threatened system under
@@ -702,6 +723,32 @@ mod tests {
         assert_eq!(
             edge_carries(&stale, 1, NOW, NOW),
             Err(CarryRefusal::Expired)
+        );
+        // A report with thirty seconds left is usable now and cannot
+        // carry a pass three minutes away. The cutoff is checked at the
+        // pass, to the second.
+        let mut lapsing = open.clone();
+        lapsing.eligible_until = Some(NOW + 30);
+        assert_eq!(edge_carries(&lapsing, 1, NOW, NOW + 29), Ok(()));
+        assert_eq!(
+            edge_carries(&lapsing, 1, NOW, NOW + 30),
+            Err(CarryRefusal::ReportLapsesFirst)
+        );
+        assert_eq!(
+            edge_carries(&lapsing, 1, NOW, NOW + 180),
+            Err(CarryRefusal::ReportLapsesFirst)
+        );
+        // A hull whose mass is not set fits no limit. Zero kilograms is
+        // not a ship that passes everything.
+        for unknown in [0, -1] {
+            assert_eq!(
+                edge_carries(&open, unknown, NOW, NOW),
+                Err(CarryRefusal::HullMassUnknown)
+            );
+        }
+        assert_eq!(
+            edge_carries(&RouterEdge::stargate(1, 2), 0, NOW, NOW),
+            Ok(())
         );
         // A shared report's size band is a limit of its own.
         let mut banded = open.clone();

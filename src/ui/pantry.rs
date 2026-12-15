@@ -721,6 +721,11 @@ fn readiness_panel(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResol
                         kind: key.kind,
                         units,
                         station: key.station,
+                        // Which units of a pool get moved is not known,
+                        // so the assembled ones are taken to be among
+                        // them: the larger size is the safe one.
+                        assembled: crate::pantry::readiness::assembled_units(snapshot, *key)
+                            .clamp(0, units.max(0)),
                     })
                     .collect();
                 if !ticked.is_empty()

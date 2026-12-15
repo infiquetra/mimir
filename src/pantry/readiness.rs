@@ -259,6 +259,51 @@ impl StationReport {
     }
 }
 
+/// How many units of one stock pool sit assembled in the hangar (#695).
+///
+/// The asset list marks an assembled item as a singleton: a hull that has
+/// been boarded, or any item that was unpacked. The stock index counts
+/// such an item as one more unit of its pool, which is right for a fit
+/// and wrong for a haul, where an assembled hull takes many times its
+/// packaged volume. This walks the same hangar and unlocked-container
+/// chain the index does and counts only the singletons.
+pub fn assembled_units(snapshot: &PantrySnapshot, key: StockKey) -> i64 {
+    let by_id: HashMap<i64, &super::indexer::PantryItem> = snapshot
+        .items
+        .iter()
+        .map(|item| (item.item_id, item))
+        .collect();
+    let mut count = 0_i64;
+    for item in &snapshot.items {
+        if !item.is_singleton
+            || item.type_id != key.kind
+            || item.character_id != key.owner
+            || item.quantity <= 0
+            || item.is_blueprint
+            || item.is_blueprint_copy
+        {
+            continue;
+        }
+        let mut current = item;
+        for _ in 0..=64 {
+            if !matches!(current.location_flag.as_str(), "Hangar" | "Unlocked") {
+                break;
+            }
+            if current.location_type == "station" || current.location_id == key.station {
+                if current.location_id == key.station && current.location_flag == "Hangar" {
+                    count = count.saturating_add(item.quantity);
+                }
+                break;
+            }
+            match by_id.get(&current.location_id) {
+                Some(parent) if parent.character_id == key.owner => current = parent,
+                _ => break,
+            }
+        }
+    }
+    count
+}
+
 pub fn verified_station(names: &NameResolver, id: i64) -> bool {
     id > 0
         && names.cached(id).is_some()

@@ -31,6 +31,30 @@
 
 ## 2026-12-15
 
+### A cached answer about the future needs its own expiry, not a coarse time bucket (#695 review repair)
+
+**Evidence.** `haul_feasibility_kept_plan_is_dropped_the_second_a_wormhole_on_it_would_be_missed` in `src/app/hauling.rs`: a courier plan through a wormhole that closes 20 seconds after the delivery leg arrives is kept for 19 seconds and replaced on the 20th by a blocked one. Before the repair the plan was tied to the minute it was made in, and a plan 51 seconds old still promised a minute to spare.
+
+**Mechanism.** The digest that decides whether a kept plan is current covered what the pilot typed and the state of each report "now". Nothing in it changed while the clock ran toward a closing time, so the plan was reused until the minute rolled over. The solver already knew each leg's arrival and each wormhole's cutoff. It now returns the difference, and the app keeps the plan until exactly then.
+
+**Generalizable rule.** When a result depends on a future cutoff, have the computation return how long the result stays true, and cache it for that long. A time bucket is either too coarse to be right or too fine to be a cache.
+
+### "Hours left" is a reading taken at one moment, so store the moment (#695 review repair)
+
+**Evidence.** `haul_feasibility_courier_deadline_is_fixed_when_typed_and_ages` in `src/app/hauling.rs`: six minutes typed for a five-minute trip gives one minute to spare, and ten minutes later the same field gives "9m late". Before the repair it still gave one minute to spare, because the due time was worked out as now plus the hours on every recompute.
+
+**Mechanism.** A relative figure in an input field stays on screen unchanged while the thing it measures runs down. Recomputing from the field treats an old reading as a new one each time.
+
+**Generalizable rule.** Turn a typed duration into an absolute time once, when it is typed or edited, and show the remaining time back so the pilot can see it age.
+
+### A count of interchangeable units can hide a property that changes their size (#695 review repair)
+
+**Evidence.** `haul_feasibility_pantry_counts_only_assembled_hangar_items` in `src/app/hauling.rs`: the Pantry stock index counts five packaged Rifters and three assembled ones as eight units of one pool, and `assembled_units` in `src/pantry/readiness.rs` recovers the three. `haul_feasibility_assembled_hulls_keep_their_assembled_size_until_repackaged` shows the consequence: three hulls fit a 7,500 m3 hold packaged and not one fits assembled.
+
+**Mechanism.** The index was built to answer "are there enough parts for this fit", where an assembled hull and a packaged one are the same part. A haul asks a different question of the same number. The move sheet passed only the count, so the haul plan had no way to tell.
+
+**Generalizable rule.** When a count built for one purpose is handed to another, list which properties the first purpose ignored and carry the ones the second needs.
+
 ### A leg's arrival time, not the plan's start time, decides whether a wormhole can be used (#695)
 
 **Evidence.** `haul_feasibility_wormhole_that_closes_mid_haul_is_dropped_from_later_trips` in `src/exploration/hauling.rs`: a connection that closes four minutes in carries the first delivery, then the return leg and the second delivery go by stargate and the total is 25 jumps and four stops. The same test sets a deadline only the closed connection could meet and gets a breach.

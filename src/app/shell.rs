@@ -8194,7 +8194,8 @@ impl MimirApp {
             || self.state.impact_save.is_some()
             || self.state.skill_plan_action.is_some()
             || self.state.doctrine.action.is_some()
-            || self.state.hauling.action.is_some()
+            || (self.state.hauling.ticking()
+                && (self.state.view == View::StarMap || self.state.hauling.action.is_some()))
             || self
                 .state
                 .fit_training

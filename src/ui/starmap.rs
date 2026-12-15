@@ -1310,7 +1310,8 @@ fn haul_field(
     value: &mut f64,
     suffix: &str,
     hint: &str,
-) {
+) -> bool {
+    let mut edited = false;
     ui.horizontal(|ui| {
         let caption = ui.label(
             egui::RichText::new(label)
@@ -1333,8 +1334,10 @@ fn haul_field(
                 response = response.on_hover_text(hint);
             }
             *focused |= response.has_focus();
+            edited = response.changed();
         });
     });
+    edited
 }
 
 fn haul_caption(ui: &mut egui::Ui, text: &str) {
@@ -1390,6 +1393,7 @@ fn haul_inputs(ui: &mut egui::Ui, state: &mut AppState, sheet: Option<&HaulSheet
     use crate::exploration::router::RouteMode;
 
     let mut focused = false;
+    let now = state.now_utc().timestamp();
     ui.horizontal(|ui| {
         ui.selectable_value(&mut state.hauling.source, Source::Goods, "Goods");
         ui.selectable_value(
@@ -1403,13 +1407,24 @@ fn haul_inputs(ui: &mut egui::Ui, state: &mut AppState, sheet: Option<&HaulSheet
     }
     match state.hauling.source {
         Source::Goods => {
-            for (what, from) in sheet.map(|s| s.cargo.as_slice()).unwrap_or_default() {
+            for (what, detail) in sheet.map(|s| s.cargo.as_slice()).unwrap_or_default() {
                 ui.label(widgets::numeric_text(what).color(TOKENS.text_primary));
-                ui.label(
-                    egui::RichText::new(format!("at {from}"))
-                        .font(TOKENS.typography.small_font())
-                        .color(TOKENS.text_muted),
-                );
+                ui.label(widgets::numeric_text(detail).color(TOKENS.text_muted));
+            }
+            // Offered only when something in the plan sits assembled.
+            // Until it is ticked those units keep their assembled size.
+            if sheet.is_some_and(|s| s.repackable)
+                && ui
+                    .checkbox(
+                        &mut state.hauling.repackage,
+                        "Repackage assembled items first",
+                    )
+                    .on_hover_text(
+                        "Plan assembled items at their packaged size. The plan then holds only if you repackage them before loading.",
+                    )
+                    .changed()
+            {
+                tracing::debug!("[STARMAP] haul plan repackaging choice changed");
             }
             if state.hauling.goods.is_empty() {
                 ui.label(
@@ -1435,7 +1450,7 @@ fn haul_inputs(ui: &mut egui::Ui, state: &mut AppState, sheet: Option<&HaulSheet
                 "Local price",
                 &mut state.hauling.local_price,
                 " ISK",
-                "What all of the goods cost at the destination. Used only when no fresh market read covers them.",
+                                "What all of the goods cost at this destination. Used only when no fresh market read covers them. Cleared when the destination changes.",
             );
         }
         Source::Courier => {
@@ -1461,14 +1476,38 @@ fn haul_inputs(ui: &mut egui::Ui, state: &mut AppState, sheet: Option<&HaulSheet
                 "",
             );
             haul_field(ui, &mut focused, "Reward", &mut terms.reward, " ISK", "");
-            haul_field(
+            if haul_field(
                 ui,
                 &mut focused,
                 "Hours to deliver",
                 &mut terms.hours,
                 " h",
-                "Time left on the contract. Zero checks no deadline.",
-            );
+                "Time left on the contract as you read it now. The due time is fixed when you type it and counts down from then. Zero checks no deadline.",
+            ) {
+                // Any edit fixes the due time afresh from this moment.
+                terms.anchored = None;
+            }
+            if let Some((_, due)) = terms.anchored {
+                let left = due - now;
+                ui.label(
+                    widgets::numeric_text(if left >= 0 {
+                        format!(
+                            "Due in {} · fixed when typed",
+                            crate::app::hauling::format_spare(left)
+                        )
+                    } else {
+                        format!(
+                            "Due {} ago · fixed when typed",
+                            crate::app::hauling::format_span(-left)
+                        )
+                    })
+                    .color(if left >= 0 {
+                        TOKENS.text_muted
+                    } else {
+                        TOKENS.negative
+                    }),
+                );
+            }
         }
     }
 
@@ -1762,6 +1801,14 @@ fn haul_result(ui: &mut egui::Ui, state: &mut AppState, sheet: Option<&HaulSheet
             tracing::debug!("[STARMAP] haul plan docking confirmation changed");
         }
     }
+    // What the pilot must do for the plan to hold. Never muted.
+    for condition in &sheet.conditions {
+        ui.label(
+            egui::RichText::new(condition)
+                .font(TOKENS.typography.body_font())
+                .color(TOKENS.warning),
+        );
+    }
     for note in &sheet.notes {
         ui.label(
             egui::RichText::new(note)
@@ -1791,7 +1838,9 @@ fn haul_result(ui: &mut egui::Ui, state: &mut AppState, sheet: Option<&HaulSheet
                 !sheet.itinerary.is_empty(),
                 egui::Button::new("Copy itinerary"),
             )
-            .on_hover_text("Every trip, load and leg as plain text")
+            .on_hover_text(
+                "The verdict, every restriction, and each trip, load and leg as plain text",
+            )
             .clicked()
         {
             ui.ctx().copy_text(sheet.itinerary.clone());
@@ -1891,6 +1940,91 @@ pub fn show_haul_plan(ui: &mut egui::Ui, state: &mut AppState) {
 mod tests {
     use super::*;
     use waypoint_guard::LocationLink;
+
+    /// #695: an assembled hull is never silently planned at its
+    /// packaged size. The panel shows both sizes, offers the choice only
+    /// when there is one, and states the requirement once it is taken.
+    #[test]
+    fn haul_feasibility_panel_shows_assembled_sizes_and_the_repackaging_condition() {
+        use crate::app::hauling::{bundled_reference, refresh, GoodsRow, World};
+        use crate::names::FittingTypes;
+        use egui_kittest::{kittest::Queryable, Harness};
+        use std::collections::HashMap;
+
+        const RIFTER: i64 = 587;
+        let graph = crate::starmap::UniverseGraph::shared_bundled().unwrap();
+        let types = FittingTypes::with_reference(
+            &HashMap::new(),
+            &HashMap::new(),
+            HashMap::from([(RIFTER, 2_500.0)]),
+        )
+        .unwrap();
+        let mut names = crate::names::NameResolver::new();
+        for (id, name) in [
+            (60_003_760, "Jita IV - Moon 4 - Caldari Navy Assembly Plant"),
+            (60_008_494, "Amarr VIII (Oris) - Emperor Family Academy"),
+        ] {
+            names.insert_with_category(id, name.into(), "station".into());
+        }
+        let mut state = AppState::new(true);
+        state.hauling.open_moves(
+            60_003_760,
+            [GoodsRow {
+                kind: RIFTER,
+                units: 3,
+                station: 60_008_494,
+                assembled: 2,
+            }],
+        );
+        state.hauling.cargo_m3 = 7_500.0;
+        state.hauling.mass_kg = 13_000_000;
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1280.0, 800.0))
+            .build_ui_state(
+                |ui, state| {
+                    crate::ui::theme::apply(ui.ctx());
+                    let world = World {
+                        graph: &graph,
+                        names: &names,
+                        types: &types,
+                        picker: None,
+                        reference: bundled_reference(),
+                    };
+                    refresh(state, &world);
+                    show_haul_plan(ui, state);
+                },
+                state,
+            );
+        h.run_steps(2);
+        // Two assembled hulls do not fit a hold sized for packaged ones.
+        h.get_by_label("Blocked");
+        h.get_by_label("2 × Rifter · assembled");
+        h.get_by_label("1 × Rifter");
+        let shown = |h: &Harness<'_, AppState>, part: &str| {
+            h.query_all_by_label_contains(part).next().is_some()
+        };
+        // Both sizes are on the row, and the note says which is used.
+        assert!(shown(&h, " each · 2,500 m³ packaged · at Amarr VIII"));
+        assert!(shown(
+            &h,
+            "2 × Rifter sit assembled in the hangar and are planned at "
+        ));
+        assert!(h.query_by_label("Feasible · 1 trip").is_none());
+        // Only the pilot's own statement plans them packaged, and the
+        // requirement then stands on the panel.
+        h.get_by_label("Repackage assembled items first").click();
+        h.run_steps(3);
+        assert!(h.state().hauling.repackage);
+        h.get_by_label("Feasible · 1 trip");
+        // On the cargo row and on the trip's load, with no "assembled".
+        assert_eq!(h.query_all_by_label("3 × Rifter").count(), 2);
+        assert!(!shown(&h, "Rifter · assembled"));
+        assert!(shown(
+            &h,
+            "Repackage 2 × Rifter before loading. They are planned at 2,500 m³ each, not the "
+        ));
+        assert!(!shown(&h, "sit assembled in the hangar"));
+    }
 
     #[test]
     fn demo_pulse_uses_the_fixture_clock_across_frames() {

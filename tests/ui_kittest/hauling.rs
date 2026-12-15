@@ -10,7 +10,7 @@ use egui_kittest::{
 };
 use mimir::{
     app::{
-        hauling::{refresh, CourierTerms, GoodsRow, Source, World},
+        hauling::{bundled_reference, refresh, CourierTerms, GoodsRow, Source, Travel, World},
         state::{AppState, View},
     },
     names::{FittingTypes, NameResolver},
@@ -18,7 +18,13 @@ use mimir::{
 };
 
 const JITA: i64 = 60003760;
-const AMARR: i64 = 60011866;
+/// The Amarr trade hub station.
+const AMARR: i64 = 60008494;
+/// The station the bundled demo names call by the Amarr hub's name.
+const DEMO_AMARR: i64 = 60011866;
+/// Two stations named into low-security systems for jump-drive plans.
+const LOW_FROM: i64 = 60_000_001;
+const LOW_TO: i64 = 60_000_002;
 const KEEP: i64 = 1_030_000_000_777;
 const KEEP_NAME: &str = "Perimeter - Tranquility Trading Tower";
 /// Damage Control II: 5 m3 a unit.
@@ -41,7 +47,42 @@ fn names() -> NameResolver {
     ] {
         names.insert_with_category(id, name.into(), category.into());
     }
+    let (from, to, _) = low_sec_pair();
+    for (station, system) in [(LOW_FROM, from), (LOW_TO, to)] {
+        names.insert_with_category(
+            station,
+            format!("{system} I - Moon 1 - Test Station"),
+            "station".into(),
+        );
+    }
     names
+}
+
+/// Two low-security systems one short jump apart, by name, and the
+/// light years between them as the jump planner measures them.
+fn low_sec_pair() -> (String, String, f64) {
+    use mimir::starmap::jump_planner::{distance_ly, is_cyno_legal};
+    let graph = UniverseGraph::shared_bundled().unwrap();
+    let legal: Vec<_> = graph
+        .nodes()
+        .iter()
+        .filter(|node| is_cyno_legal(node))
+        .collect();
+    legal
+        .iter()
+        .find_map(|from| {
+            legal.iter().find_map(|to| {
+                let ly = distance_ly(from.position_m, to.position_m);
+                (from.system_id != to.system_id && ly > 1.0 && ly < 2.5).then(|| {
+                    (
+                        graph.system_name(from.system_id).unwrap().to_string(),
+                        graph.system_name(to.system_id).unwrap().to_string(),
+                        ly,
+                    )
+                })
+            })
+        })
+        .unwrap()
 }
 
 /// The panel alone, kept current each frame the way the shell does it.
@@ -61,6 +102,7 @@ fn panel(size: (f32, f32), state: AppState) -> Harness<'static, AppState> {
                     names: &names,
                     types: &types,
                     picker: Some(&picker),
+                    reference: bundled_reference(),
                 };
                 refresh(state, &world);
                 mimir::ui::starmap::show_haul_plan(ui, state);
@@ -79,6 +121,7 @@ fn goods() -> AppState {
             kind: PARTS,
             units: 24,
             station: AMARR,
+            assembled: 0,
         }],
     );
     state.hauling.cargo_m3 = 70.0;
@@ -96,6 +139,7 @@ fn sealed() -> AppState {
         collateral: 500_000_000.0,
         reward: 12_000_000.0,
         hours: 72.0,
+        anchored: None,
     };
     state
 }
@@ -115,7 +159,13 @@ fn assert_clean(h: &Harness<'_, AppState>, size: (f32, f32)) {
     harness::check_paint_bounds(&h.output().shapes, size).unwrap();
     for text in harness::painter_texts(&h.output().shapes) {
         assert!(!harness::contains_raw_eve_id(&text), "raw id in {text:?}");
-        for id in ["60003760", "60011866", "1030000000777", "30000142"] {
+        for id in [
+            "60003760",
+            "60008494",
+            "60011866",
+            "1030000000777",
+            "30000142",
+        ] {
             assert!(!text.contains(id), "identifier in {text:?}");
         }
     }
@@ -130,6 +180,7 @@ fn hauling_feasible_plan_lists_trips_loads_and_copies_the_itinerary() {
             "Haul plan",
             "Feasible · 2 trips",
             "24 × Damage Control II",
+            "5 m³ each · at Amarr VIII (Oris) - Emperor Family Academy",
             "Trip 1 of 2 · 70 m³",
             "Trip 2 of 2 · 50 m³",
             "14 × Damage Control II",
@@ -156,6 +207,13 @@ fn hauling_feasible_plan_lists_trips_loads_and_copies_the_itinerary() {
             text.starts_with("Haul to Jita IV - Moon 4 - Caldari Navy Assembly Plant · 2 trips · ")
         );
         assert!(text.contains("\nTrip 2 of 2 · 50 m³\n"));
+        // The copied plan opens with its verdict and its limits.
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[1], "Verdict: Feasible · 2 trips");
+        assert_eq!(
+            lines[2],
+            "Times assume leaving now. No route is called safe."
+        );
         h.get_by_label("Copy Multibuy list").click();
         h.step();
         assert_eq!(copied(&h).as_deref(), Some("Damage Control II x24"));
@@ -181,6 +239,9 @@ fn hauling_sealed_package_too_large_is_blocked_with_no_trips() {
             .accesskit_node()
             .is_disabled());
         assert!(h.query_by_label("Copy Multibuy list").is_none());
+        // The hours typed are a due time now, and it is shown.
+        h.get_by_label("Due in 3d 0h 00m · fixed when typed");
+        assert!(h.state().hauling.courier.anchored.is_some());
         assert_clean(&h, size);
     }
     // A hold that takes it whole clears the block.
@@ -217,11 +278,86 @@ fn hauling_unverified_structure_needs_the_pilots_own_confirmation() {
     h.run_steps(3);
     assert!(h.state().hauling.docking.contains(&KEEP));
     h.get_by_label("Feasible · 2 trips · docking confirmed by you");
+    // A copied plan carries the pilot's own word as exactly that.
+    // Below the fold at this size, so it is pressed by its action.
+    h.get_by_label("Copy itinerary").click_accesskit();
+    h.step();
+    let text = copied(&h).unwrap();
+    assert!(text.contains("\nVerdict: Feasible · 2 trips · docking confirmed by you\n"));
+    assert!(text.contains(
+        "\nDocking at Perimeter - Tranquility Trading Tower is your own confirmation, not a check.\n"
+    ));
     // Taking the confirmation back takes the claim back.
     h.get_by_label("I can dock at Perimeter - Tranquility Trading Tower")
         .click();
     h.run_steps(3);
     h.get_by_label("Not confirmed · 2 trips if docking works");
+    // Below the fold at this size, so it is pressed by its action.
+    h.get_by_label("Copy itinerary").click_accesskit();
+    h.step();
+    let text = copied(&h).unwrap();
+    assert!(text.contains("\nVerdict: Not confirmed · 2 trips if docking works\n"));
+    assert!(text.contains(
+        "\nNot verified: Docking access at Perimeter - Tranquility Trading Tower is not verified."
+    ));
+}
+
+#[test]
+fn hauling_jump_drive_leg_shows_its_light_years_and_unknown_fuel_use() {
+    let (from, to, ly) = low_sec_pair();
+    let mut state = goods();
+    state.hauling.open_moves(
+        LOW_TO,
+        [GoodsRow {
+            kind: PARTS,
+            units: 10,
+            station: LOW_FROM,
+            assembled: 0,
+        }],
+    );
+    state.hauling.travel = Travel::JumpDrive;
+    state.hauling.local_price = 900_000_000.0;
+    let distance = format!("1 jump · {ly:.3} ly");
+    let leg = format!("{from} → {to} · {distance} · ");
+    let mut h = panel((1280., 800.), state);
+    h.run_steps(2);
+    h.get_by_label("Feasible · 1 trip");
+    let drawn = harness::painter_texts(&h.output().shapes);
+    assert!(
+        drawn.iter().any(|text| text.starts_with(&leg)),
+        "no leg reads {leg:?} in {drawn:?}"
+    );
+    h.get_by_label("Copy itinerary").click();
+    h.step();
+    assert!(copied(&h).unwrap().contains(&distance));
+    assert_clean(&h, (1280., 800.));
+    // A jump ship whose fuel use was never set does not fly for free.
+    h.state_mut().starmap.fuel_per_ly = 0.0;
+    h.run_steps(3);
+    h.get_by_label("No comparison · fuel use is not known");
+    let drawn = harness::painter_texts(&h.output().shapes);
+    assert!(drawn
+        .iter()
+        .any(|text| text.starts_with(&leg) && text.ends_with("Fuel use not known")));
+    assert!(!drawn
+        .iter()
+        .any(|text| text.ends_with("No fuel") && text.starts_with(&leg)));
+}
+
+#[test]
+fn hauling_typed_local_price_is_cleared_when_the_destination_changes() {
+    let mut state = goods();
+    state.hauling.local_price = 2_500_000.0;
+    let mut h = panel((1280., 800.), state);
+    h.run_steps(2);
+    h.get_by_label("Local price is your own figure, not a market read.");
+    h.state_mut().hauling.destination = KEEP;
+    h.run_steps(3);
+    assert_eq!(h.state().hauling.local_price, 0.0);
+    h.get_by_label("No comparison · no local price");
+    assert!(h
+        .query_by_label("Local price is your own figure, not a market read.")
+        .is_none());
 }
 
 #[test]
@@ -253,22 +389,32 @@ fn pantry_app() -> mimir::MimirApp {
     let state = &mut app.state;
     let pilot = state.active_character_id.unwrap();
     let now = state.now_utc().timestamp();
-    // Three hulls and three Tritanium at Jita, two more at Amarr, for a
-    // plan that needs six.
+    // One packaged hull and three Tritanium at Jita. At the other
+    // station: two more Tritanium, and two hulls that sit assembled.
+    // The plan needs three hulls and six Tritanium at Jita.
     let mut stock = PantrySnapshot::new(
-        [(1, 587, JITA, 3), (2, 34, JITA, 3), (3, 34, AMARR, 2)]
-            .into_iter()
-            .map(|(item_id, type_id, location_id, quantity)| PantryItem {
+        [
+            (1, 587, JITA, 1, false),
+            (2, 34, JITA, 3, false),
+            (3, 34, DEMO_AMARR, 2, false),
+            (4, 587, DEMO_AMARR, 1, true),
+            (5, 587, DEMO_AMARR, 1, true),
+        ]
+        .into_iter()
+        .map(
+            |(item_id, type_id, location_id, quantity, is_singleton)| PantryItem {
                 character_id: pilot,
                 item_id,
                 type_id,
                 quantity,
                 location_id,
+                is_singleton,
                 location_flag: "Hangar".into(),
                 location_type: "station".into(),
                 ..Default::default()
-            })
-            .collect(),
+            },
+        )
+        .collect(),
         vec![],
     );
     stock.observed.insert(pilot, now);
@@ -317,6 +463,45 @@ fn hauling_pantry_move_sheet_opens_the_plan_only_for_ticked_moves() {
     h.get_by_label("Feasible · 1 trip");
     h.get_by_label("Trip 1 of 1 · 0.02 m³");
     harness::assert_structural(&h, View::StarMap, (1440., 900.));
+}
+
+#[test]
+fn hauling_pantry_hands_over_which_hulls_sit_assembled() {
+    let mut h = harness::shell_harness(pantry_app(), (1440., 900.));
+    harness::show_view(&mut h, View::Pantry);
+    h.get_by_label("Move 2 Rifter").click();
+    h.run_steps(2);
+    h.get_by_label("Plan haul").click();
+    h.run_steps(4);
+    let state = &h.state().state;
+    assert_eq!(state.view, View::StarMap);
+    // Both hulls are boarded singletons in the asset list, and the
+    // haul plan is told so. It does not get a bare count of two.
+    assert_eq!(state.hauling.goods.len(), 1);
+    assert_eq!(
+        (
+            state.hauling.goods[0].units,
+            state.hauling.goods[0].assembled
+        ),
+        (2, 2)
+    );
+    assert!(!state.hauling.repackage);
+    h.get_by_label("2 × Rifter · assembled");
+    // A Badger's 3,900 m³ would take two packaged frigates. It does
+    // not take one assembled, and the plan says so.
+    h.get_by_label("Hull").click();
+    h.run_steps(2);
+    h.get_by_label("Badger").click();
+    h.run_steps(4);
+    h.get_by_label("Blocked");
+    assert!(h.query_by_label("Feasible · 1 trip").is_none());
+    let outcome = h.state().state.hauling.outcome.clone().unwrap();
+    assert!(
+        outcome.sheet.blocks[0].starts_with("One Rifter is ")
+            && outcome.sheet.blocks[0].ends_with(" and fits no hold that accepts it."),
+        "{:?}",
+        outcome.sheet.blocks
+    );
 }
 
 #[test]

@@ -12,8 +12,10 @@
 //! - Goods divide by whole units only. A unit is never split.
 //! - Collateral is at risk and refundable. It is never a cost.
 //! - Nothing is called feasible on an unverified input: docking that was
-//!   not confirmed, a missing volume, a connection whose closing time is
+//!   not confirmed, a missing volume, a connection whose closing time,
+//!   jump mass limit or total mass is unknown, a hull whose mass is
 //!   unknown.
+//! - A wormhole's mass is spent by every pass the plan itself makes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -266,16 +268,39 @@ pub struct Job {
 pub struct LegEstimate {
     pub jumps: u32,
     pub seconds: i64,
-    pub fuel_units: i64,
+    /// `None` when the fuel this leg burns cannot be worked out.
+    pub fuel_units: Option<i64>,
     /// Systems passed, origin first.
     pub path: Vec<i64>,
     /// Whether the path uses a wormhole.
     pub shortcut: bool,
+    /// Light years of each jump-drive jump, in order. Empty by stargate.
+    pub jump_ly: Vec<f64>,
+    /// How many more seconds the departure could slip before this
+    /// estimate stops holding. `None` when nothing on the path runs out.
+    pub slack_secs: Option<i64>,
+}
+
+impl LegEstimate {
+    /// A leg that starts and ends in the same system.
+    pub fn stay(system: i64) -> Self {
+        Self {
+            jumps: 0,
+            seconds: 0,
+            fuel_units: Some(0),
+            path: vec![system],
+            shortcut: false,
+            jump_ly: Vec::new(),
+            slack_secs: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LegRefusal {
     NoPath,
+    /// The leg starts or ends in a system the pilot said to avoid.
+    Avoided(i64),
     /// A jump planner's own sentence, already free of identifiers.
     Refused(String),
 }
@@ -290,8 +315,6 @@ pub enum Note {
         to: i64,
         reason: CarryRefusal,
     },
-    /// A hull was sized assembled because no packaged size is on record.
-    AssembledSize { kind: i64 },
 }
 
 /// Answers how long a leg takes when it is flown at `depart`.
@@ -346,6 +369,10 @@ pub enum Block {
         to: i64,
         why: String,
     },
+    /// A stop is in a system the pilot said to avoid.
+    Avoided {
+        system: i64,
+    },
     DeadlineMissed {
         late_secs: i64,
     },
@@ -381,6 +408,8 @@ pub struct Load {
     pub cargo: Cargo,
     pub units: i64,
     pub volume: Volume,
+    /// Which size these units were packed at.
+    pub basis: Basis,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -405,13 +434,16 @@ pub struct Leg {
     pub seconds: i64,
     pub depart_at: i64,
     pub arrive_at: i64,
-    pub fuel_units: i64,
-    /// `None` when fuel is burned and no fuel price is known.
+    /// `None` when the fuel burned cannot be worked out.
+    pub fuel_units: Option<i64>,
+    /// `None` when fuel is burned and its amount or price is not known.
     pub fuel_cost: Option<f64>,
     /// Volume in the holds while this leg is flown.
     pub aboard: Volume,
     pub shortcut: bool,
     pub path: Vec<i64>,
+    /// Light years of each jump-drive jump, in order. Empty by stargate.
+    pub jump_ly: Vec<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -438,8 +470,10 @@ pub struct Totals {
     pub jumps: u32,
     /// Flight and stops, first departure to last unload.
     pub seconds: i64,
-    pub fuel_units: i64,
-    /// Fuel actually paid for. `None` when a price is missing.
+    /// `None` when a leg's fuel use cannot be worked out.
+    pub fuel_units: Option<i64>,
+    /// Fuel actually paid for. `None` when an amount or a price is
+    /// missing.
     pub fuel_cost: Option<f64>,
     /// `seconds` at the pilot's hourly figure. Not money spent.
     pub time_cost: f64,
@@ -457,6 +491,8 @@ pub enum Winner {
 pub enum Gap {
     LocalPrice,
     PickupPrice,
+    /// How much fuel the trip burns is not known.
+    FuelUse,
     FuelPrice,
 }
 
@@ -501,6 +537,10 @@ pub struct Plan {
     pub comparison: Option<Comparison>,
     pub courier: Option<Courier>,
     pub finished_at: Option<i64>,
+    /// How many seconds the start could slip before this plan stops
+    /// being what a fresh one would say: a wormhole on a leg closes, or
+    /// the deadline is passed. `None` when nothing in it runs out.
+    pub holds_secs: Option<i64>,
 }
 
 /// More trips than this is a sign the hold is wrong, not a plan.
@@ -525,6 +565,7 @@ fn blocked(
         comparison: None,
         courier: None,
         finished_at: None,
+        holds_secs: None,
     }
 }
 
@@ -582,6 +623,7 @@ fn pack(job: &Job, order: &[i64]) -> Result<Vec<Vec<Load>>, Block> {
                 cargo: Cargo::Package,
                 units: 1,
                 volume,
+                basis: Basis::Packaged,
             });
         }
         for (line, unit, left) in &mut lines {
@@ -605,6 +647,7 @@ fn pack(job: &Job, order: &[i64]) -> Result<Vec<Vec<Load>>, Block> {
                     cargo: Cargo::Item(line.kind),
                     units: take,
                     volume: Volume(volume),
+                    basis: line.basis,
                 });
             }
         }
@@ -684,6 +727,7 @@ fn refuse(job: &Job) -> Vec<Block> {
 fn refusal(from: i64, to: i64, refused: LegRefusal) -> Block {
     match refused {
         LegRefusal::NoPath => Block::NoRoute { from, to },
+        LegRefusal::Avoided(system) => Block::Avoided { system },
         LegRefusal::Refused(why) => Block::LegRefused { from, to, why },
     }
 }
@@ -716,12 +760,7 @@ pub fn plan(job: &Job, legs: &mut dyn Legs) -> Plan {
     }
     let doubts: Vec<Doubt> = doubts.into_iter().collect();
     let asserted: Vec<i64> = asserted.into_iter().collect();
-    let mut notes: BTreeSet<Note> = job
-        .lines
-        .iter()
-        .filter(|line| line.basis == Basis::Assembled)
-        .map(|line| Note::AssembledSize { kind: line.kind })
-        .collect();
+    let mut notes: BTreeSet<Note> = BTreeSet::new();
     let blocks = refuse(job);
     if !blocks.is_empty() {
         return blocked(blocks, doubts, notes.into_iter().collect(), asserted);
@@ -761,9 +800,11 @@ pub fn plan(job: &Job, legs: &mut dyn Legs) -> Plan {
     let mut at = job.start;
     let mut trips = Vec::new();
     let mut totals = Totals {
+        fuel_units: Some(0),
         fuel_cost: Some(0.0),
         ..Totals::default()
     };
+    let mut holds: Option<i64> = None;
     let mut package_at = None;
     for (index, loads) in sheets.into_iter().enumerate() {
         let visits: Vec<i64> = order
@@ -796,12 +837,15 @@ pub fn plan(job: &Job, legs: &mut dyn Legs) -> Plan {
             };
             let seconds = estimate.seconds.max(0);
             let arrive = clock.saturating_add(seconds);
-            let fuel_units = estimate.fuel_units.max(0);
-            let fuel_cost = if fuel_units == 0 {
-                Some(0.0)
-            } else {
-                fuel_unit.map(|price| price * fuel_units as f64)
+            let fuel_units = estimate.fuel_units.map(|units| units.max(0));
+            let fuel_cost = match fuel_units {
+                Some(0) => Some(0.0),
+                Some(units) => fuel_unit.map(|price| price * units as f64),
+                None => None,
             };
+            if let Some(slack) = estimate.slack_secs {
+                holds = Some(holds.map_or(slack, |held| held.min(slack)).max(0));
+            }
             let kind = if last {
                 LegKind::Deliver
             } else if aboard == 0 {
@@ -823,9 +867,13 @@ pub fn plan(job: &Job, legs: &mut dyn Legs) -> Plan {
                 aboard: Volume(aboard),
                 shortcut: estimate.shortcut,
                 path: estimate.path,
+                jump_ly: estimate.jump_ly,
             });
             totals.jumps = totals.jumps.saturating_add(estimate.jumps);
-            totals.fuel_units = totals.fuel_units.saturating_add(fuel_units);
+            totals.fuel_units = totals
+                .fuel_units
+                .zip(fuel_units)
+                .map(|(sum, units)| sum.saturating_add(units));
             totals.fuel_cost = totals
                 .fuel_cost
                 .zip(fuel_cost)
@@ -863,9 +911,14 @@ pub fn plan(job: &Job, legs: &mut dyn Legs) -> Plan {
     let margin = job
         .deadline
         .zip(due)
-        .map(|(deadline, done)| deadline - done);
-    if let Some(late) = margin.filter(|spare| *spare < 0) {
-        blocks.push(Block::DeadlineMissed { late_secs: -late });
+        .map(|(deadline, done)| deadline.saturating_sub(done));
+    match margin {
+        Some(late) if late < 0 => blocks.push(Block::DeadlineMissed {
+            late_secs: late.saturating_neg(),
+        }),
+        // Leaving any later than this misses the deadline.
+        Some(spare) => holds = Some(holds.map_or(spare, |held| held.min(spare))),
+        None => {}
     }
 
     let courier = job.package.map(|package| Courier {
@@ -901,6 +954,7 @@ pub fn plan(job: &Job, legs: &mut dyn Legs) -> Plan {
         comparison,
         courier,
         finished_at: Some(clock),
+        holds_secs: holds,
     }
 }
 
@@ -911,6 +965,8 @@ fn compare(money: &Money, totals: &Totals) -> Comparison {
         Some(Gap::LocalPrice)
     } else if pickup.is_none() {
         Some(Gap::PickupPrice)
+    } else if totals.fuel_units.is_none() {
+        Some(Gap::FuelUse)
     } else if totals.fuel_cost.is_none() {
         Some(Gap::FuelPrice)
     } else {
@@ -936,20 +992,34 @@ fn compare(money: &Money, totals: &Totals) -> Comparison {
         gap,
         entered: money.local.entered()
             || money.pickup.entered()
-            || (totals.fuel_units > 0 && money.fuel_unit.entered()),
+            || (totals.fuel_units.is_some_and(|units| units > 0) && money.fuel_unit.entered()),
     }
+}
+
+/// A wormhole a haul may consider, with what is known of its mass.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Shortcut {
+    pub edge: RouterEdge,
+    /// The least total mass in kilograms the connection can be relied
+    /// on to pass before it collapses. `None` when no total is on
+    /// record. Both directions of one connection share it.
+    pub total_kg: Option<i64>,
 }
 
 /// Legs flown through stargates and whatever wormholes can be planned on.
 ///
 /// A wormhole is used on a leg only when [`router::edge_carries`] accepts
-/// it for the leg's estimated arrival. A later trip is checked again at
-/// its own time, so a connection that closes mid-haul drops out of the
-/// trips after it.
+/// it for the leg's estimated arrival and its remaining mass covers one
+/// more pass of this hull. A later trip is checked again at its own
+/// time, so a connection that closes mid-haul, or that the haul itself
+/// uses up, drops out of the trips after it.
 pub struct GateLegs<'a> {
     nodes: &'a [SystemNode],
     gates: Vec<RouterEdge>,
     shortcuts: Vec<RouterEdge>,
+    /// Mass still to spend per connection, by its two systems in order.
+    budget: HashMap<(i64, i64), Option<i64>>,
+    avoid: BTreeSet<i64>,
     mode: RouteMode,
     mass_kg: i64,
     per_jump_secs: i64,
@@ -960,6 +1030,10 @@ pub struct GateLegs<'a> {
     notes: BTreeSet<Note>,
 }
 
+fn pair(edge: &RouterEdge) -> (i64, i64) {
+    (edge.from_id.min(edge.to_id), edge.from_id.max(edge.to_id))
+}
+
 impl<'a> GateLegs<'a> {
     /// `avoid` systems are never entered or left, as a stop or in
     /// passing.
@@ -967,7 +1041,7 @@ impl<'a> GateLegs<'a> {
     pub fn new(
         nodes: &'a [SystemNode],
         gates: Vec<RouterEdge>,
-        shortcuts: Vec<RouterEdge>,
+        shortcuts: Vec<Shortcut>,
         avoid: &BTreeSet<i64>,
         mode: RouteMode,
         mass_kg: i64,
@@ -978,13 +1052,28 @@ impl<'a> GateLegs<'a> {
     ) -> Self {
         let open =
             |edge: &RouterEdge| !avoid.contains(&edge.from_id) && !avoid.contains(&edge.to_id);
+        let mut budget: HashMap<(i64, i64), Option<i64>> = HashMap::new();
+        let mut edges = Vec::new();
+        for shortcut in shortcuts {
+            if shortcut.edge.kind != EdgeKind::Wormhole || !open(&shortcut.edge) {
+                continue;
+            }
+            // One side of a connection may carry the type and the other
+            // not. The smallest total on record is the one relied on.
+            let known = shortcut.total_kg.map(|kg| kg.max(0));
+            let held = budget.entry(pair(&shortcut.edge)).or_insert(known);
+            *held = match (*held, known) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            edges.push(shortcut.edge);
+        }
         Self {
             nodes,
             gates: gates.into_iter().filter(|e| open(e)).collect(),
-            shortcuts: shortcuts
-                .into_iter()
-                .filter(|e| e.kind == EdgeKind::Wormhole && open(e))
-                .collect(),
+            shortcuts: edges,
+            budget,
+            avoid: avoid.clone(),
             mode,
             mass_kg,
             per_jump_secs: per_jump_secs.max(0),
@@ -1034,23 +1123,39 @@ impl<'a> GateLegs<'a> {
         }
         used
     }
-}
 
-impl Legs for GateLegs<'_> {
-    fn leg(&mut self, from: i64, to: i64, depart: i64) -> Result<LegEstimate, LegRefusal> {
+    /// Whether `edge` can be planned on for a pass at `pass_at`: the
+    /// router's own check, then the mass this plan has left on it.
+    fn carries(&self, edge: &RouterEdge, pass_at: i64) -> Result<(), CarryRefusal> {
+        router::edge_carries(edge, self.mass_kg, self.now, pass_at)?;
+        match self.budget.get(&pair(edge)).copied().flatten() {
+            None => Err(CarryRefusal::TotalMassUnknown),
+            Some(left) if left < self.mass_kg => Err(CarryRefusal::MassSpent),
+            Some(_) => Ok(()),
+        }
+    }
+
+    /// One leg. With `fly` the wormhole passes are counted against each
+    /// connection's mass, so the next leg sees what is left.
+    fn estimate(
+        &mut self,
+        from: i64,
+        to: i64,
+        depart: i64,
+        fly: bool,
+    ) -> Result<LegEstimate, LegRefusal> {
+        // A stop inside an avoided system is refused even when the leg
+        // to it is no jump at all.
+        if let Some(system) = [from, to].into_iter().find(|s| self.avoid.contains(s)) {
+            return Err(LegRefusal::Avoided(system));
+        }
         if from == to {
-            return Ok(LegEstimate {
-                jumps: 0,
-                seconds: 0,
-                fuel_units: 0,
-                path: vec![from],
-                shortcut: false,
-            });
+            return Ok(LegEstimate::stay(from));
         }
         let mut refused: BTreeMap<usize, CarryRefusal> = BTreeMap::new();
         let mut active = Vec::new();
         for (index, edge) in self.shortcuts.iter().enumerate() {
-            match router::edge_carries(edge, self.mass_kg, self.now, depart) {
+            match self.carries(edge, depart) {
                 Ok(()) => active.push(index),
                 Err(reason) => {
                     refused.insert(index, reason);
@@ -1065,19 +1170,16 @@ impl Legs for GateLegs<'_> {
             // Judge every wormhole on the path by the leg's arrival. That
             // is later than the true pass, so it errs toward leaving a
             // closing connection out.
-            let late: Vec<usize> = self
+            let late: Vec<(usize, CarryRefusal)> = self
                 .used(&route, &active)
                 .into_iter()
-                .filter(|&i| {
-                    router::edge_carries(&self.shortcuts[i], self.mass_kg, self.now, arrive)
-                        .is_err()
-                })
+                .filter_map(|i| Some((i, self.carries(&self.shortcuts[i], arrive).err()?)))
                 .collect();
             if late.is_empty() {
                 break Some(route);
             }
-            for index in late {
-                refused.insert(index, CarryRefusal::ClosesFirst);
+            for (index, reason) in late {
+                refused.insert(index, reason);
                 active.retain(|&i| i != index);
             }
         };
@@ -1109,13 +1211,50 @@ impl Legs for GateLegs<'_> {
         }
         let route = route.ok_or(LegRefusal::NoPath)?;
         let jumps = route.jumps();
+        let seconds = i64::from(jumps) * self.per_jump_secs;
+        let arrive = depart.saturating_add(seconds);
+        let passed = self.used(&route, &active);
+        // The leg holds until the first wormhole on it closes or its
+        // report lapses: one second before that at the latest.
+        let slack_secs = passed
+            .iter()
+            .flat_map(|&i| {
+                [
+                    self.shortcuts[i].expires_at,
+                    self.shortcuts[i].eligible_until,
+                ]
+            })
+            .flatten()
+            .map(|cutoff| cutoff.saturating_sub(arrive).saturating_sub(1).max(0))
+            .min();
+        if fly {
+            for &index in &passed {
+                if let Some(Some(left)) = self.budget.get_mut(&pair(&self.shortcuts[index])) {
+                    *left = left.saturating_sub(self.mass_kg);
+                }
+            }
+        }
         Ok(LegEstimate {
             jumps,
-            seconds: i64::from(jumps) * self.per_jump_secs,
-            fuel_units: 0,
-            shortcut: !self.used(&route, &active).is_empty(),
+            seconds,
+            fuel_units: Some(0),
+            shortcut: !passed.is_empty(),
             path: route.system_ids,
+            jump_ly: Vec::new(),
+            slack_secs,
         })
+    }
+}
+
+impl Legs for GateLegs<'_> {
+    fn leg(&mut self, from: i64, to: i64, depart: i64) -> Result<LegEstimate, LegRefusal> {
+        self.estimate(from, to, depart, true)
+    }
+
+    /// Asked only to put pickups in order, so no mass is spent.
+    fn probe(&mut self, from: i64, to: i64, at: i64) -> Result<u32, LegRefusal> {
+        self.estimate(from, to, at, false)
+            .map(|estimate| estimate.jumps)
     }
 
     fn notes(&mut self) -> Vec<Note> {
@@ -1206,9 +1345,11 @@ mod tests {
             Ok(LegEstimate {
                 jumps,
                 seconds: i64::from(jumps) * 60,
-                fuel_units: i64::from(jumps) * self.fuel_per_jump,
+                fuel_units: Some(i64::from(jumps) * self.fuel_per_jump),
                 path: vec![from, to],
                 shortcut: false,
+                jump_ly: Vec::new(),
+                slack_secs: None,
             })
         }
     }
@@ -1508,12 +1649,14 @@ mod tests {
             plan(&wrapped, &mut flat()).blocks,
             [Block::PackageSizeUnknown]
         );
-        // An assembled hull size is used, and said.
+        // An assembled hull is packed at the size its line gives, and
+        // the load says which size that was.
         let mut hull = line(587, 1, 27_289.0, amarr);
         hull.basis = Basis::Assembled;
         let result = plan(&job(vec![hull], vec![cargo(30_000.0)]), &mut flat());
         assert_eq!(result.verdict, Verdict::Feasible);
-        assert_eq!(result.notes, [Note::AssembledSize { kind: 587 }]);
+        assert_eq!(result.trips[0].loads[0].basis, Basis::Assembled);
+        assert_eq!(result.trips[0].loads[0].volume, m3(27_289.0));
     }
 
     #[test]
@@ -1575,7 +1718,7 @@ mod tests {
         assert_eq!(courier.delivered_at, Some(NOW + takes));
         assert_eq!(courier.collateral_at_risk, 500_000_000.0);
         // 1,600 fuel at 1,000 ISK, and 20 minutes at 60M an hour.
-        assert_eq!(result.totals.fuel_units, 1_600);
+        assert_eq!(result.totals.fuel_units, Some(1_600));
         assert_eq!(result.totals.fuel_cost, Some(1_600_000.0));
         assert_eq!(result.totals.time_cost, 20_000_000.0);
         // Reward less fuel and time. Collateral appears nowhere in it.
@@ -1703,8 +1846,16 @@ mod tests {
         }
     }
 
-    /// Systems 1..=13 on a gate line. A wormhole joins 1 and 13.
-    fn chain(hole: RouterEdge) -> (Vec<SystemNode>, Vec<RouterEdge>, Vec<RouterEdge>) {
+    /// Systems 1..=13 on a gate line. A wormhole joins 1 and 13, with
+    /// far more total mass than any of these hauls spends.
+    fn chain(hole: RouterEdge) -> (Vec<SystemNode>, Vec<RouterEdge>, Vec<Shortcut>) {
+        chain_with(hole, Some(1_800_000_000))
+    }
+
+    fn chain_with(
+        hole: RouterEdge,
+        total_kg: Option<i64>,
+    ) -> (Vec<SystemNode>, Vec<RouterEdge>, Vec<Shortcut>) {
         let nodes: Vec<SystemNode> = (1..=13).map(node).collect();
         let mut gates = Vec::new();
         for id in 1..13 {
@@ -1713,7 +1864,11 @@ mod tests {
         }
         let mut back = hole.clone();
         (back.from_id, back.to_id) = (hole.to_id, hole.from_id);
-        (nodes, gates, vec![hole, back])
+        let shortcuts = [hole, back]
+            .into_iter()
+            .map(|edge| Shortcut { edge, total_kg })
+            .collect();
+        (nodes, gates, shortcuts)
     }
 
     const HAULER_KG: i64 = 13_000_000;
@@ -1817,7 +1972,44 @@ mod tests {
         unverified.verified = false;
         let mut stale = RouterEdge::wormhole(13, 1, "B274", Some(300_000_000), Some(NOW + 9_000));
         stale.eligible_until = Some(NOW);
+        // Usable now, and gone thirty seconds on: before the leg leaves.
+        let mut lapsing = RouterEdge::wormhole(13, 1, "B274", Some(300_000_000), Some(NOW + 9_000));
+        lapsing.eligible_until = Some(NOW + 30);
+        let sound = RouterEdge::wormhole(13, 1, "B274", Some(300_000_000), Some(NOW + 9_000));
+        // No total mass on record, and a hull whose own mass is not set.
+        for (total, mass, reason) in [
+            (None, HAULER_KG, CarryRefusal::TotalMassUnknown),
+            (Some(1_800_000_000), 0, CarryRefusal::HullMassUnknown),
+            (Some(HAULER_KG - 1), HAULER_KG, CarryRefusal::MassSpent),
+        ] {
+            let (nodes, gates, shortcuts) = chain_with(sound.clone(), total);
+            let mut legs = GateLegs::new(
+                &nodes,
+                gates,
+                shortcuts,
+                &BTreeSet::new(),
+                RouteMode::Shortest,
+                mass,
+                60,
+                NOW,
+                &threats,
+                false,
+            );
+            let result = plan(&goods, &mut legs);
+            assert_eq!(result.verdict, Verdict::Feasible);
+            let deliver = &result.trips[0].legs[1];
+            assert_eq!((deliver.jumps, deliver.shortcut), (12, false));
+            assert_eq!(
+                result.notes,
+                [Note::ShortcutLeftOut {
+                    from: 13,
+                    to: 1,
+                    reason,
+                }]
+            );
+        }
         let cases = [
+            (lapsing, Some(CarryRefusal::ReportLapsesFirst)),
             (
                 RouterEdge::wormhole(13, 1, "B274", None, Some(NOW + 9_000)),
                 Some(CarryRefusal::MassUnknown),
@@ -1901,8 +2093,259 @@ mod tests {
         let shut = run(&[3, 5]);
         assert_eq!(shut.verdict, Verdict::Blocked);
         assert_eq!(shut.blocks, [Block::NoRoute { from: 4, to: 1 }]);
-        // Avoiding a stop itself is the same honest refusal.
-        assert_eq!(run(&[4]).blocks, [Block::NoRoute { from: 4, to: 1 }]);
+        // Avoiding a stop itself is refused by name, at the first leg
+        // that touches it.
+        let stop_shut = run(&[4]);
+        assert_eq!(stop_shut.verdict, Verdict::Blocked);
+        assert_eq!(stop_shut.blocks, [Block::Avoided { system: 4 }]);
+        assert_eq!(run(&[1]).blocks, [Block::Avoided { system: 1 }]);
+    }
+
+    #[test]
+    fn haul_feasibility_plan_says_how_long_it_holds_and_fails_right_after() {
+        let far = stop(AMARR, 13);
+        let threats = HashMap::new();
+        // Open for 200 more seconds. The package leaves the pickup after
+        // a two-minute stop and arrives one jump later, at +180.
+        let hole = RouterEdge::wormhole(13, 1, "B274", Some(300_000_000), Some(NOW + 200));
+        let (nodes, gates, shortcuts) = chain(hole);
+        let run = |at: i64| {
+            let mut wrapped = job(Vec::new(), vec![cargo(70.0)]);
+            wrapped.package = Some(sealed(50.0, far));
+            wrapped.now = at;
+            wrapped.deadline = Some(NOW + 360);
+            let mut legs = GateLegs::new(
+                &nodes,
+                gates.clone(),
+                shortcuts.clone(),
+                &BTreeSet::new(),
+                RouteMode::Shortest,
+                HAULER_KG,
+                60,
+                at,
+                &threats,
+                false,
+            );
+            plan(&wrapped, &mut legs)
+        };
+        let first = run(NOW);
+        assert_eq!(first.verdict, Verdict::Feasible);
+        assert_eq!(first.courier.unwrap().margin_secs, Some(60));
+        // The wormhole runs out before the deadline does: 19 seconds.
+        assert_eq!(first.holds_secs, Some(19));
+        // Still the same plan at the last second it claims to hold for.
+        let last = run(NOW + 19);
+        assert_eq!(last.verdict, Verdict::Feasible);
+        assert!(last.trips[0].legs[1].shortcut);
+        assert_eq!(last.holds_secs, Some(0));
+        // One second on the wormhole is missed, the gates take twelve
+        // jumps, and the delivery is late. A plan kept for 51 seconds
+        // would still have promised a minute to spare.
+        for late in [20, 51] {
+            let missed = run(NOW + late);
+            assert_eq!(missed.verdict, Verdict::Blocked);
+            assert_eq!(
+                missed.blocks,
+                [Block::DeadlineMissed {
+                    late_secs: 600 + late
+                }]
+            );
+            assert!(!missed.trips[0].legs[1].shortcut);
+        }
+        // With no wormhole the deadline margin alone bounds it.
+        let mut wrapped = job(Vec::new(), vec![cargo(70.0)]);
+        wrapped.package = Some(sealed(50.0, far));
+        wrapped.deadline = Some(NOW + 1_000);
+        let by_gate = plan(&wrapped, &mut flat());
+        assert_eq!(by_gate.holds_secs, by_gate.courier.unwrap().margin_secs);
+        // And with nothing that runs out, nothing bounds it.
+        wrapped.deadline = None;
+        assert_eq!(plan(&wrapped, &mut flat()).holds_secs, None);
+    }
+
+    #[test]
+    fn haul_feasibility_repeated_passes_spend_the_wormholes_total_mass() {
+        let far = stop(AMARR, 13);
+        let threats = HashMap::new();
+        // A B274 takes 375M kg a jump and 2.0B kg in all. A tenth less,
+        // 1.8B kg, is what can be counted on. A 300M kg hull fits six
+        // times and not a seventh.
+        const HEAVY_KG: i64 = 300_000_000;
+        let hole = RouterEdge::wormhole(13, 1, "B274", Some(375_000_000), Some(NOW + 900_000));
+        let (nodes, gates, shortcuts) = chain_with(hole.clone(), Some(1_800_000_000));
+        // Five trips: nine legs between the two systems.
+        let goods = job(vec![line(34, 350, 1.0, far)], vec![cargo(70.0)]);
+        let mut legs = GateLegs::new(
+            &nodes,
+            gates.clone(),
+            shortcuts.clone(),
+            &BTreeSet::new(),
+            RouteMode::Shortest,
+            HEAVY_KG,
+            60,
+            NOW,
+            &threats,
+            false,
+        );
+        // Asking how far a leg is spends nothing.
+        for _ in 0..20 {
+            assert_eq!(legs.probe(13, 1, NOW), Ok(1));
+        }
+        let result = plan(&goods, &mut legs);
+        assert_eq!(result.verdict, Verdict::Feasible);
+        assert_sound(&goods, &result);
+        assert_eq!(result.trips.len(), 5);
+        let flown: Vec<(u32, bool)> = result
+            .trips
+            .iter()
+            .flat_map(|trip| &trip.legs)
+            .filter(|leg| leg.from != leg.to)
+            .map(|leg| (leg.jumps, leg.shortcut))
+            .collect();
+        // Six passes in both directions together, then the gates.
+        let mut expected = vec![(1, true); 6];
+        expected.extend([(12, false); 3]);
+        assert_eq!(flown, expected);
+        assert!(flown.iter().filter(|leg| leg.1).count() as i64 * HEAVY_KG <= 1_800_000_000);
+        assert_eq!(
+            result.notes,
+            [
+                Note::ShortcutLeftOut {
+                    from: 1,
+                    to: 13,
+                    reason: CarryRefusal::MassSpent,
+                },
+                Note::ShortcutLeftOut {
+                    from: 13,
+                    to: 1,
+                    reason: CarryRefusal::MassSpent,
+                },
+            ]
+        );
+        // The time is the real one: six short legs and three long ones.
+        assert_eq!(result.totals.seconds, (6 + 36) * 60 + 10 * 120);
+
+        // When only one side of the connection carries a total, that
+        // total still binds both directions.
+        let (_, _, mut lopsided) = chain_with(hole, Some(700_000_000));
+        lopsided[1].total_kg = None;
+        let mut legs = GateLegs::new(
+            &nodes,
+            gates,
+            lopsided,
+            &BTreeSet::new(),
+            RouteMode::Shortest,
+            HEAVY_KG,
+            60,
+            NOW,
+            &threats,
+            false,
+        );
+        let result = plan(&goods, &mut legs);
+        let passes = result
+            .trips
+            .iter()
+            .flat_map(|trip| &trip.legs)
+            .filter(|leg| leg.shortcut)
+            .count();
+        assert_eq!(passes, 2);
+    }
+
+    #[test]
+    fn haul_feasibility_stops_inside_an_avoided_system_are_refused_even_with_no_jump() {
+        let threats = HashMap::new();
+        let nodes: Vec<SystemNode> = (1..=3).map(node).collect();
+        let gates = vec![RouterEdge::stargate(1, 2), RouterEdge::stargate(2, 1)];
+        // Two stations in system 1, which is also the destination's.
+        let goods = job(vec![line(34, 10, 1.0, stop(AMARR, 1))], vec![cargo(70.0)]);
+        let run = |avoid: &[i64]| {
+            let avoid: BTreeSet<i64> = avoid.iter().copied().collect();
+            let mut legs = GateLegs::new(
+                &nodes,
+                gates.clone(),
+                Vec::new(),
+                &avoid,
+                RouteMode::Shortest,
+                HAULER_KG,
+                60,
+                NOW,
+                &threats,
+                false,
+            );
+            plan(&goods, &mut legs)
+        };
+        let open = run(&[]);
+        assert_eq!(open.verdict, Verdict::Feasible);
+        assert_eq!(open.totals.jumps, 0);
+        let shut = run(&[1]);
+        assert_eq!(shut.verdict, Verdict::Blocked);
+        assert_eq!(shut.blocks, [Block::Avoided { system: 1 }]);
+        assert!(shut.trips.is_empty());
+        // Avoiding somewhere else changes nothing.
+        assert_eq!(run(&[2]).verdict, Verdict::Feasible);
+    }
+
+    /// A jump drive whose fuel use was never set.
+    struct Thirsty {
+        fuel: Option<i64>,
+    }
+
+    impl Legs for Thirsty {
+        fn leg(&mut self, from: i64, to: i64, _: i64) -> Result<LegEstimate, LegRefusal> {
+            if from == to {
+                return Ok(LegEstimate::stay(from));
+            }
+            Ok(LegEstimate {
+                jumps: 2,
+                seconds: 600,
+                fuel_units: self.fuel,
+                path: vec![from, 7, to],
+                shortcut: false,
+                jump_ly: vec![1.295, 4.5],
+                slack_secs: None,
+            })
+        }
+    }
+
+    #[test]
+    fn haul_feasibility_unknown_fuel_use_is_never_counted_as_free() {
+        let amarr = stop(AMARR, 9);
+        let mut goods = job(vec![line(34, 10, 1.0, amarr)], vec![cargo(70.0)]);
+        goods.money.local = Price::Verified(50_000_000.0);
+        goods.money.fuel_unit = Price::Entered(1_000.0);
+        let result = plan(&goods, &mut Thirsty { fuel: None });
+        assert_eq!(result.verdict, Verdict::Feasible);
+        assert_eq!(result.totals.fuel_units, None);
+        assert_eq!(result.totals.fuel_cost, None);
+        let outcome = result.comparison.unwrap();
+        assert_eq!(outcome.gap, Some(Gap::FuelUse));
+        assert_eq!(
+            (outcome.winner, outcome.saving, outcome.haul),
+            (None, None, None)
+        );
+        // The same trip with a known burn does produce a winner.
+        let known = plan(&goods, &mut Thirsty { fuel: Some(4_000) });
+        assert_eq!(known.totals.fuel_units, Some(4_000));
+        assert_eq!(known.comparison.unwrap().winner, Some(Winner::Haul));
+        // A courier reward is not called clear of fuel either.
+        let mut wrapped = job(Vec::new(), vec![cargo(70.0)]);
+        wrapped.package = Some(sealed(50.0, amarr));
+        wrapped.money.fuel_unit = Price::Entered(1_000.0);
+        let courier = plan(&wrapped, &mut Thirsty { fuel: None });
+        assert_eq!(courier.courier.unwrap().net, None);
+    }
+
+    #[test]
+    fn haul_feasibility_jump_distances_reach_each_leg() {
+        let amarr = stop(AMARR, 9);
+        let goods = job(vec![line(34, 10, 1.0, amarr)], vec![cargo(70.0)]);
+        let result = plan(&goods, &mut Thirsty { fuel: Some(10) });
+        let [approach, deliver] = &result.trips[0].legs[..] else {
+            panic!("two legs");
+        };
+        assert!(approach.jump_ly.is_empty());
+        assert_eq!(deliver.jump_ly, [1.295, 4.5]);
+        assert_eq!(deliver.jumps, 2);
     }
 
     #[test]
