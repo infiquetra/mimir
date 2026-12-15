@@ -9,7 +9,7 @@ use egui_kittest::{kittest::Queryable, Harness};
 use mimir::app::state::{
     AppState, CharacterOrdersData, MarketData, MarketSelection, PublicOrdersData,
 };
-use mimir::app::trade_reconciliation::{Action, Fee, FeeKind, Fill, Ledger};
+use mimir::app::trade_reconciliation::{Action, Fee, FeeKind, Fill, Gap, Ledger};
 use mimir::esi::models::{CharacterOrder, RegionalOrder};
 use mimir::names::resolver::NameResolver;
 use mimir::storage::repositories::CharacterRow;
@@ -21,6 +21,8 @@ const PYE: i64 = 35;
 const JITA: i64 = 60003760;
 const FORGE: i64 = 10000002;
 const NOV_20: i64 = 1_795_132_800;
+const DAY: i64 = 86_400;
+const JITA_NAME: &str = "Jita IV - Moon 4 - Caldari Navy Assembly Plant";
 
 fn fill(owner: i64, id: i64, at: i64, kind: i64, units: i64, isk: i64, buy: bool) -> Fill {
     Fill {
@@ -47,7 +49,13 @@ fn fee(owner: i64, id: i64, kind: FeeKind, isk: i64, trade: Option<i64>) -> Fee 
     }
 }
 
-fn order(id: i64, buy: bool, price: f64, remaining: i64) -> CharacterOrder {
+/// 36 hours before the state's clock: the demo anchor in demo mode, the
+/// real clock in live mode, so live fixtures never expire with time.
+fn issued(state: &AppState) -> String {
+    (state.now_utc() - chrono::Duration::hours(36)).to_rfc3339()
+}
+
+fn order(id: i64, buy: bool, price: f64, remaining: i64, issued: &str) -> CharacterOrder {
     CharacterOrder {
         order_id: id,
         type_id: TRIT,
@@ -57,14 +65,14 @@ fn order(id: i64, buy: bool, price: f64, remaining: i64) -> CharacterOrder {
         volume_remain: remaining,
         volume_total: remaining,
         is_buy_order: buy,
-        issued: "2026-11-27T00:00:00Z".into(),
+        issued: issued.into(),
         duration: 90,
         escrow: buy.then_some(price * remaining as f64),
         ..Default::default()
     }
 }
 
-fn rival(id: i64, buy: bool, price: f64, units: i64) -> RegionalOrder {
+fn rival(id: i64, buy: bool, price: f64, units: i64, issued: &str) -> RegionalOrder {
     RegionalOrder {
         order_id: id,
         type_id: TRIT,
@@ -73,6 +81,8 @@ fn rival(id: i64, buy: bool, price: f64, units: i64) -> RegionalOrder {
         volume_remain: units,
         volume_total: units,
         is_buy_order: buy,
+        issued: issued.into(),
+        duration: 90,
         ..Default::default()
     }
 }
@@ -80,8 +90,10 @@ fn rival(id: i64, buy: bool, price: f64, units: i64) -> RegionalOrder {
 /// Lyra buys 12 Tritanium at 100 ISK and sells 1 at 130 ISK with a named
 /// 5 ISK tax: +25.00 ISK realized, 11 open at cost. Orion holds Pyerite.
 /// Lyra lists 10 Tritanium at 130 and bids 90 for 20 while rivals ask 120
-/// and bid 95. Unmatched: Orion also sells 2 Tritanium with no purchase of
-/// his own, a broker fee names no sale, and the book is not current.
+/// for 50 and bid 95 for 40, enough depth for both. Unmatched: Orion also
+/// sells 2 Tritanium with no purchase of his own and a named 6 ISK tax, a
+/// broker fee names no sale, a tax names a trade that is not stored, and
+/// the book is not current.
 fn fixture(unmatched: bool) -> AppState {
     let mut state = AppState::new(!unmatched);
     state.characters = [(LYRA, "Lyra Vale"), (ORION, "Orion Shore")]
@@ -100,14 +112,21 @@ fn fixture(unmatched: bool) -> AppState {
             fill(ORION, 3, NOV_20, PYE, 5, 20, true),
         ],
         fees: vec![fee(LYRA, 9, FeeKind::SalesTax, 5, Some(2))],
-        transfers: vec![],
+        ..Default::default()
     };
     if unmatched {
         ledger
             .fills
             .push(fill(ORION, 4, NOV_20 + 7_200, TRIT, 2, 130, false));
         ledger.fees.push(fee(ORION, 10, FeeKind::Broker, 3, None));
+        ledger
+            .fees
+            .push(fee(ORION, 11, FeeKind::SalesTax, 6, Some(4)));
+        ledger
+            .fees
+            .push(fee(LYRA, 12, FeeKind::SalesTax, 2, Some(99)));
     }
+    let at = issued(&state);
     state.trade.adopt(ledger);
     state.market = mimir::app::state::LoadState::Ready(MarketData {
         selection: MarketSelection {
@@ -118,25 +137,37 @@ fn fixture(unmatched: bool) -> AppState {
         },
         public_orders: Ok(PublicOrdersData {
             orders: vec![
-                rival(80, false, 120.0, 50),
-                rival(81, true, 95.0, 40),
-                rival(70, false, 130.0, 10),
+                rival(80, false, 120.0, 50, &at),
+                rival(81, true, 95.0, 40, &at),
+                rival(70, false, 130.0, 10, &at),
             ],
             truncated: false,
         }),
         history: Ok(Vec::new()),
         character_orders: Ok(CharacterOrdersData {
-            orders: vec![order(70, false, 130.0, 10), order(71, true, 90.0, 20)],
+            orders: vec![
+                order(70, false, 130.0, 10, &at),
+                order(71, true, 90.0, 20, &at),
+            ],
             truncated: false,
         }),
     });
     state
 }
 
+const ITEMS: [&str; 11] = [
+    "Item A", "Item B", "Item C", "Item D", "Item E", "Item F", "Item G", "Item H", "Item I",
+    "Item J", "Item K",
+];
+
 fn resolver() -> NameResolver {
     let mut resolver = NameResolver::new();
     resolver.insert(TRIT, "Tritanium".into());
     resolver.insert(PYE, "Pyerite".into());
+    resolver.insert(JITA, JITA_NAME.into());
+    for (i, name) in ITEMS.iter().enumerate() {
+        resolver.insert(200 + i as i64, (*name).into());
+    }
     resolver
 }
 
@@ -212,18 +243,21 @@ fn realized_trade_return_reconciled_ledger_and_ranked_move_label_every_figure() 
             "Include Lyra Vale in trading",
             "Include Orion Shore in trading",
             "Repricing after fees",
-            "1 · Tritanium · Buy · 20 at 90.00 ISK",
+            "1 · Tritanium · Buy · 20 at 90.00 ISK · Jita IV - Moon 4 - Caldari Navy Assembly Plant",
             "Move to 95.01 ISK · best rival 95.00 ISK × 40 · 40 units ahead",
             "Relist fee 100.00 ISK · break-even 101.00 ISK · net after fees +119.80 ISK",
-            "2 · Tritanium · Sell · 10 at 130.00 ISK",
+            "2 · Tritanium · Sell · 10 at 130.00 ISK · Jita IV - Moon 4 - Caldari Navy Assembly Plant",
             "Move to 119.90 ISK · best rival 120.00 ISK × 50 · 50 units ahead",
-            "Relist fee 100.00 ISK · break-even 118.92 ISK · net after fees +9.08 ISK",
+            // 118.92 ISK breaks even exactly; EVE accepts 119.00 at this price.
+            "Relist fee 100.00 ISK · break-even 119.00 ISK · net after fees +9.08 ISK",
             "Idle 1d 12h · expires in 88d 12h",
         ] {
             assert!(has(&h, label), "missing {label:?}");
         }
         assert!(h.query_by_label_contains("Unmatched sales").is_none());
-        assert!(h.query_by_label_contains("Fees not tied").is_none());
+        assert!(h.query_by_label_contains("Fees ").is_none());
+        assert!(h.query_by_label_contains("History gap").is_none());
+        assert!(h.query_by_label_contains("Thin book").is_none());
         assert!(h.query_by_label_contains("out of date").is_none());
         assert_clean(&h, size);
         assert!(h.state().trade.action.is_none(), "rendering queues nothing");
@@ -242,11 +276,13 @@ fn realized_trade_return_unmatched_sale_and_stale_book_are_never_counted_or_rank
         for label in [
             "Tritanium · Orion Shore · 2 units unmatched · 260.00 ISK · 2026-11-20",
             "Cover 2 Tritanium from Lyra Vale",
-            "Fees not tied to one sale · Sales tax 0.00 ISK · Broker and relist fees 3.00 ISK · 1 journal line",
+            "Fees on unmatched sales · Sales tax 6.00 ISK · Broker and relist fees 0.00 ISK",
+            "Fees with no sale named · Sales tax 0.00 ISK · Broker and relist fees 3.00 ISK · 1 journal line",
+            "Fees naming a trade not stored here · Sales tax 2.00 ISK · Broker and relist fees 0.00 ISK · 1 journal line",
             "No order is worth repricing after fees",
             "Not ranked",
-            "Tritanium · Sell · Order book out of date · refresh before repricing",
-            "Tritanium · Buy · Order book out of date · refresh before repricing",
+            "Tritanium · Sell · Jita IV - Moon 4 - Caldari Navy Assembly Plant · Order book out of date · refresh before repricing",
+            "Tritanium · Buy · Jita IV - Moon 4 - Caldari Navy Assembly Plant · Order book out of date · refresh before repricing",
         ] {
             assert!(has(&h, label), "missing {label:?}");
         }
@@ -272,7 +308,8 @@ fn realized_trade_return_moves_and_selection_need_explicit_clicks() {
         Some(Action::Cover {
             from: LYRA,
             to: ORION,
-            sale: 4
+            sale: 4,
+            units: 2
         })
     );
     h.get_by_label("Include Orion Shore in trading").click();
@@ -285,6 +322,75 @@ fn realized_trade_return_moves_and_selection_need_explicit_clicks() {
     h.get_by_label("Include Lyra Vale in trading").click();
     h.run_steps(2);
     h.get_by_label("Realized 0.00 ISK");
+}
+
+/// Lyra bought 2 Tritanium on 20 November, then a refresh left a gap
+/// before her 23 November sale; Orion has 9 more unmatched sales and Lyra
+/// holds 11 different items.
+fn long_lists() -> AppState {
+    let mut state = fixture(false);
+    let mut ledger = Ledger {
+        fills: vec![
+            fill(LYRA, 1, NOV_20, TRIT, 2, 100, true),
+            fill(LYRA, 30, NOV_20 + 3 * DAY, TRIT, 1, 130, false),
+        ],
+        gaps: vec![Gap {
+            owner: LYRA,
+            after_at: NOV_20,
+            after_id: 1,
+            before_at: NOV_20 + 3 * DAY,
+            before_id: 30,
+        }],
+        ..Default::default()
+    };
+    for i in 0..9 {
+        ledger
+            .fills
+            .push(fill(ORION, 40 + i, NOV_20 + DAY + i, PYE, 1, 20, false));
+    }
+    for (i, _) in ITEMS.iter().enumerate() {
+        let i = i as i64;
+        ledger.fills.push(fill(
+            LYRA,
+            60 + i,
+            NOV_20 + 4 * DAY,
+            200 + i,
+            1,
+            100 - i,
+            true,
+        ));
+    }
+    state.trade.adopt(ledger);
+    state
+}
+
+#[test]
+fn realized_trade_return_history_gap_and_long_lists_stay_reachable() {
+    let size = harness::VIEWPORTS[0];
+    let mut h = panel(long_lists(), size);
+    expand(&mut h);
+    h.get_by_label(
+        "History gap · Lyra Vale · 2026-11-20 to 2026-11-23 · 2 units bought before it set aside",
+    );
+    h.get_by_label(
+        "Tritanium · Lyra Vale · 1 unit unmatched · 130.00 ISK · 2026-11-23 · after a history gap",
+    );
+    let rows = |h: &Harness<'_, AppState>| h.query_all_by_label_contains(" unmatched · ").count();
+    assert_eq!(rows(&h), 8);
+    h.get_by_label("2 more unmatched sales");
+    h.get_by_label("Show all 10 unmatched sales").click();
+    h.run_steps(2);
+    assert_eq!(rows(&h), 10);
+    h.get_by_label("Show fewer unmatched sales");
+    assert!(
+        h.query_by_label("Item K").is_none(),
+        "the 11th holding starts hidden"
+    );
+    h.get_by_label("Show all 11 holdings").click();
+    h.run_steps(2);
+    h.get_by_label("Item K");
+    h.get_by_label("Show fewer holdings");
+    assert_clean(&h, size);
 }
 
 #[cfg(target_os = "linux")]

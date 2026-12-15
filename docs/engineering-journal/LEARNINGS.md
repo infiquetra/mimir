@@ -31,6 +31,38 @@
 
 ## 2026-12-15
 
+### Raising an order's price pays the full broker fee on the increase (#691 repair)
+
+**Evidence.** PR #737 review P1-1: a buy order for 100 units raised from 50 to 100 ISK against a 99.99 bid, resold at 115, showed +142.50 ISK. EVE's rule adds the full 3% broker fee on the 5,000 ISK increase, giving -7.50. The EVE University Trading page (read 2026-12-15) gives the relist fee as (50% − 6% × Advanced Broker Relations) × broker rate × new order value, plus the full broker rate × any increase in order value, with a 100 ISK minimum on the whole fee. `SaleFees::modify_fee_cents` in `src/trade_calculator.rs` now follows that rule in integer parts per million. `realized_trade_return_raising_a_bid_pays_broker_fee_on_the_increase` and `realized_trade_return_modify_fee_uses_exact_integer_eve_rule` pin the example, plus the 150 × 66.70 ISK boundary: 1.5% is 150.075 ISK, which half-to-even rounds to 150.08, while the float path gave 150.07.
+
+**Mechanism.** A modification is charged on two values, the old order total and the new one. A model that only sees the new total cannot charge the increase. A raise is common for buy orders, because outbidding moves the price up. It is also what the break-even search crosses for any order.
+
+**Generalizable rule.** Price any order change from both its old and its new totals, and keep percentage fees as integer ratios when the result is rounded ties-to-even.
+
+### A recorded move must be resized against the sale it backs every time it is replayed (#691 repair)
+
+**Evidence.** PR #737 review P1-4. Orion buys before Lyra, Vega sells before Orion, and two moves are recorded: Orion to Vega, then Lyra to Orion. When the first move is undone or Vega is removed, the second move still took Lyra's unit, so Orion sold his own older lot and kept Lyra's as open stock. `realized_trade_return_moves_are_rechecked_against_the_sale_after_undo_or_removal` in `src/app/trade_reconciliation.rs` replays that chain through undo, reload and removal.
+
+**Mechanism.** A move is a claim about one sale's shortfall at one moment. Capping it only by the sender's stock treats it as an unconditional handover. Earlier edits to the chain change the shortfall without touching the move. `reconcile` now moves no more than the sale still lacks at that point, which is its units less what the receiver already holds.
+
+**Generalizable rule.** A stored correction that exists to fill a deficit must be re-derived against that deficit on every replay, not just capped by what the source can give.
+
+### A history walk that stops short must be checked against the history already stored (#691 repair)
+
+**Evidence.** PR #737 review P1-6. `get_wallet_transactions` keeps the rows it has when an older page fails or the four-page cap is reached. Without a check, a purchase stored from an earlier refresh could back a newer sale even though an intervening sale may have used it. `storage::trade_reconciliation::record` now records a gap when a batch of at least one full page starts newer than every stored transaction, and closes it once a later batch reaches back. `reconcile` sets the pilot's older lots aside at the gap. The evidence is three tests: `realized_trade_return_truncated_refresh_records_a_gap_until_history_meets`, `realized_trade_return_failed_older_transaction_page_keeps_the_newer_rows` (mock ESI server) and `realized_trade_return_history_gap_sets_older_lots_aside`.
+
+**Mechanism.** Pages walked back with `from_id` form one contiguous run from the newest row, so the run either meets the stored history or leaves a hole of unknown size. A walk can only stop short after a full page. A shorter batch is everything ESI still serves, so requiring a full page keeps casual traders whose last trade has simply aged out of ESI from being flagged.
+
+**Generalizable rule.** When a paginated read can stop early, compare where it ended with what is already persisted, and quarantine derived results across any hole until a later read closes it.
+
+### A background worker must not write before the frame loop accepts its result (#691 repair)
+
+**Evidence.** PR #737 review P1-8. The refresh worker stored trade rows before the frame loop's `self.state.demo` and generation check, so a refresh still in flight when the pilot switched to demo wrote to the live database. The rows are now stored by `accept_trade_wallet`, called only from the accepted branch of `BackendMsg::Refreshed`. `realized_trade_return_refresh_landing_after_demo_switch_writes_no_rows` stores one live refresh, switches to demo, lands a second refresh and finds no new row.
+
+**Mechanism.** The worker cannot see the mode switch. Only the frame loop knows whether a landing still belongs to the current live session, so a write made before that check acts on a decision nobody has made yet.
+
+**Generalizable rule.** Put every side effect of a background result behind the same acceptance check that decides whether its data is shown.
+
 ### Ties to even needs integer rates, because skill-adjusted tax rates are not exact in binary (#691)
 
 **Evidence.** `sales_tax_rate` builds the rate as `0.075 * (1.0 - 0.11 * level)`. Measured over every gross from 0.01 to 3,999.99 ISK whose exact tax ends in half a cent, multiplying by that float rate missed the tie 2, 24, 48, 166 and 500 times at Accounting levels 1 to 5 (500 of 500 at level 5); routing through ISK and back (`÷ 100 × 100`) missed 615 of the ties below 2,000 ISK even at level 0. `sales_tax_cents` in `src/trade_calculator.rs` uses `cents_share(gross, 7_500 - 825 * level, 100_000)` instead, and `realized_trade_return_split_lot_cost_and_fees_round_half_even_and_conserve` pins it.

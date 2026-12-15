@@ -10,7 +10,7 @@ use super::tokens::TOKENS;
 use super::widgets;
 use crate::app::basket::HUBS;
 use crate::app::state::{AppState, LoadState, View, WalletPeriod};
-use crate::app::trade_reconciliation::{self as trade, FeeKind, Report, Totals};
+use crate::app::trade_reconciliation::{self as trade, FeeKind, FeeSplit, Report, Totals};
 use crate::app::wealth::{self, Action, Basis, Part, Reconciliation, Snapshot};
 use crate::esi::models::WalletJournalItem;
 use crate::names::resolver::NameResolver;
@@ -1031,28 +1031,8 @@ pub fn show_trade(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResolv
             );
         }
         trade_totals(ui, &totals);
-        if totals.unassigned_lines > 0 {
-            ui.label(
-                egui::RichText::new(format!(
-                    "Fees not tied to one sale · {} {} · {} {} · {} journal {}",
-                    FeeKind::SalesTax.label(),
-                    cents_isk(totals.unassigned.tax, false),
-                    FeeKind::Broker.label(),
-                    cents_isk(totals.unassigned.broker, false),
-                    totals.unassigned_lines,
-                    if totals.unassigned_lines == 1 {
-                        "line"
-                    } else {
-                        "lines"
-                    }
-                ))
-                .font(TOKENS.typography.small_font())
-                .color(TOKENS.text_muted),
-            )
-            .on_hover_text(
-                "The journal names no transaction for these lines, so no sale is charged them.",
-            );
-        }
+        fee_buckets(ui, &totals);
+        gaps(ui, state, &report, &selected);
         unmatched(ui, state, resolver, &report, &selected);
         open_lots(ui, state, resolver, &report, &selected);
         moves(ui, state, resolver, &report, &selected);
@@ -1070,6 +1050,111 @@ pub fn show_trade(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResolv
         }
         trade_pilots(ui, state, &report);
     });
+}
+
+fn fee_line(ui: &mut egui::Ui, title: &str, fees: FeeSplit, lines: Option<usize>, why: &str) {
+    let count = lines.map_or(String::new(), |n| {
+        format!(" · {n} journal {}", if n == 1 { "line" } else { "lines" })
+    });
+    ui.label(
+        egui::RichText::new(format!(
+            "{title} · {} {} · {} {}{count}",
+            FeeKind::SalesTax.label(),
+            cents_isk(fees.tax, false),
+            FeeKind::Broker.label(),
+            cents_isk(fees.broker, false),
+        ))
+        .font(TOKENS.typography.small_font())
+        .color(TOKENS.text_muted),
+    )
+    .on_hover_text(why);
+}
+
+/// Every fee line kept out of realized profit, each in its own bucket so
+/// none disappears: fees named on unmatched units, lines naming no sale,
+/// lines naming a sale this device has not stored, and corporation lines.
+fn fee_buckets(ui: &mut egui::Ui, t: &Totals) {
+    if t.unmatched_fees.total() != 0 {
+        fee_line(
+            ui,
+            "Fees on unmatched sales",
+            t.unmatched_fees,
+            None,
+            "Named on sold units with no purchase lot behind them. Kept out of realized profit, like their cash.",
+        );
+    }
+    let buckets = [
+        (
+            "Fees with no sale named",
+            t.unnamed,
+            "The journal names no transaction for these lines, such as listing and relist fees, so no sale is charged them.",
+        ),
+        (
+            "Fees naming a trade not stored here",
+            t.missing,
+            "The journal names a transaction this device has not stored, so no sale is charged them.",
+        ),
+        (
+            "Fees on corporation-wallet trades",
+            t.excluded,
+            "Corporation-wallet trades are left out, and so are the fees the journal names on them.",
+        ),
+    ];
+    for (title, bucket, why) in buckets {
+        if bucket.lines > 0 {
+            fee_line(ui, title, bucket.fees, Some(bucket.lines), why);
+        }
+    }
+}
+
+/// Gaps in the selected pilots' stored transaction history, and the units
+/// set aside because rows between may be missing.
+fn gaps(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    report: &Report,
+    selected: &std::collections::BTreeSet<i64>,
+) {
+    for (g, aside) in report
+        .gaps
+        .iter()
+        .filter(|(g, _)| selected.contains(&g.owner))
+    {
+        ui.colored_label(
+            TOKENS.warning,
+            format!(
+                "History gap · {} · {} to {} · {} bought before it set aside",
+                pilot_name(state, g.owner),
+                day(g.after_at),
+                day(g.before_at),
+                units_text(*aside)
+            ),
+        )
+        .on_hover_text(
+            "A refresh stopped before it reached the trades already stored, so trades in \
+             between may be missing. Purchases before the gap do not back later sales until \
+             a refresh reaches back across it.",
+        );
+    }
+}
+
+/// Whether a long list is shown in full, remembered per list.
+fn show_all(ui: &mut egui::Ui, key: &str, total: usize, shown: usize, noun: &str) -> bool {
+    let id = ui.make_persistent_id(key);
+    let mut all = ui.data(|d| d.get_temp::<bool>(id).unwrap_or(false));
+    if total > shown {
+        let text = if all {
+            format!("Show fewer {noun}")
+        } else {
+            format!("Show all {} {noun}", widgets::format_count(total as i64))
+        };
+        if ui.button(text).clicked() {
+            all = !all;
+            ui.data_mut(|d| d.insert_temp(id, all));
+            tracing::debug!(all, "[UI] trading list length changed");
+        }
+    }
+    all
 }
 
 fn trade_totals(ui: &mut egui::Ui, t: &Totals) {
@@ -1124,17 +1209,23 @@ fn unmatched(
         .iter()
         .filter(|s| s.unmatched() > 0 && selected.contains(&s.owner))
         .collect();
-    for s in sales.iter().rev().take(8) {
+    let limit = if show_all(ui, "trade_unmatched_all", sales.len(), 8, "unmatched sales") {
+        sales.len()
+    } else {
+        8
+    };
+    for s in sales.iter().rev().take(limit) {
         let item = resolver.name(s.type_id);
         ui.horizontal_wrapped(|ui| {
             ui.colored_label(
                 TOKENS.warning,
                 format!(
-                    "{item} · {} · {} unmatched · {} · {}",
+                    "{item} · {} · {} unmatched · {} · {}{}",
                     pilot_name(state, s.owner),
                     units_text(s.unmatched()),
                     cents_isk(s.unmatched_cash, false),
-                    day(s.at)
+                    day(s.at),
+                    if s.after_gap { " · after a history gap" } else { "" }
                 ),
             );
             for &(from, held) in s.cover.iter().filter(|(p, _)| selected.contains(p)) {
@@ -1152,13 +1243,14 @@ fn unmatched(
                         from,
                         to: s.owner,
                         sale: s.id,
+                        units,
                     });
                 }
             }
         });
     }
-    if sales.len() > 8 {
-        muted(ui, &format!("{} more unmatched sales", sales.len() - 8));
+    if sales.len() > limit {
+        muted(ui, &format!("{} more unmatched sales", sales.len() - limit));
     }
 }
 
@@ -1186,6 +1278,11 @@ fn open_lots(
             .font(TOKENS.typography.body_font())
             .color(TOKENS.text_primary),
     );
+    let limit = if show_all(ui, "trade_open_all", rows.len(), 10, "holdings") {
+        rows.len()
+    } else {
+        10
+    };
     egui::Grid::new("trade_open_lots")
         .striped(true)
         .num_columns(5)
@@ -1199,7 +1296,7 @@ fn open_lots(
                 );
             }
             ui.end_row();
-            for ((owner, kind), (units, cost)) in rows.iter().take(10) {
+            for ((owner, kind), (units, cost)) in rows.iter().take(limit) {
                 ui.label(resolver.name(*kind));
                 ui.label(pilot_name(state, *owner));
                 ui.label(widgets::numeric_text(widgets::format_count(*units)));

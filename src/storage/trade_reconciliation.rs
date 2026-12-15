@@ -3,10 +3,13 @@
 //! ISK. Every row cascades from `characters`, and replaying an ESI page
 //! rewrites the same `(pilot, id)` row instead of adding a second one.
 //! Moves between pilots exist only when a pilot records one explicitly.
+//! A refresh that does not reach back to the history already stored leaves
+//! a recorded gap until a later refresh closes it.
 
-use rusqlite::{params, Connection, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 
 use crate::error::AppResult;
+use crate::esi::endpoints::TRANSACTION_PAGE_ROWS;
 use crate::esi::models::{WalletJournalItem, WalletTransactionItem};
 use crate::trade_calculator::{isk_cents, MAX_CENTS};
 
@@ -94,11 +97,25 @@ pub struct Transfer {
     pub at: i64,
 }
 
+/// Stored transactions jump from `after` to `before` without proof that
+/// nothing happened in between: a refresh stopped short (page cap or a
+/// failed older page) or ESI no longer serves the rows. Times are unix
+/// seconds and ids are ESI transaction ids.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gap {
+    pub owner: i64,
+    pub after_at: i64,
+    pub after_id: i64,
+    pub before_at: i64,
+    pub before_id: i64,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Ledger {
     pub fills: Vec<Fill>,
     pub fees: Vec<Fee>,
     pub transfers: Vec<Transfer>,
+    pub gaps: Vec<Gap>,
 }
 
 impl Ledger {
@@ -107,6 +124,7 @@ impl Ledger {
         self.fills.retain(|f| f.owner != owner);
         self.fees.retain(|f| f.owner != owner);
         self.transfers.retain(|t| t.from != owner && t.to != owner);
+        self.gaps.retain(|g| g.owner != owner);
     }
 
     /// Keep only rows whose pilots are all still on the roster.
@@ -115,6 +133,7 @@ impl Ledger {
         self.fees.retain(|f| roster.contains(&f.owner));
         self.transfers
             .retain(|t| roster.contains(&t.from) && roster.contains(&t.to));
+        self.gaps.retain(|g| roster.contains(&g.owner));
     }
 }
 
@@ -181,6 +200,19 @@ pub struct Recorded {
     pub fills: usize,
     pub fees: usize,
     pub rejected: usize,
+    /// This batch left a new gap after the history already stored.
+    pub gap: bool,
+    /// Earlier gaps this batch reached back across and closed.
+    pub closed: usize,
+}
+
+/// The oldest `(time, transaction id)` a batch of transactions reached.
+/// Rows rejected for other reasons still count: the walk read them.
+fn oldest_read(rows: &[WalletTransactionItem]) -> Option<(i64, i64)> {
+    rows.iter()
+        .filter(|row| row.transaction_id > 0)
+        .filter_map(|row| Some((timestamp(&row.date)?, row.transaction_id)))
+        .min()
 }
 
 fn immediate(db: &Connection) -> AppResult<Transaction<'_>> {
@@ -193,6 +225,14 @@ fn immediate(db: &Connection) -> AppResult<Transaction<'_>> {
 /// Store one pilot's wallet pages. Replaying pages already stored changes
 /// nothing: each `(pilot, transaction)` and `(pilot, journal line)` is one
 /// row, rewritten in place.
+///
+/// Continuity: ESI pages are a contiguous run back from the newest
+/// transaction. A walk can only stop short (page cap or a failed older
+/// page) after reading at least one full page, so when a batch of a full
+/// page or more starts newer than every transaction already stored for the
+/// pilot, rows in between may be missing and the span is kept as a
+/// [`Gap`]. A shorter batch is everything ESI still serves. A batch that
+/// reaches back to a gap's older side closes it.
 pub fn record(
     db: &Connection,
     owner: i64,
@@ -201,7 +241,35 @@ pub fn record(
 ) -> AppResult<Recorded> {
     let (fills, rejected) = fills_from(owner, transactions);
     let fees = fees_from(owner, journal);
+    let oldest = oldest_read(transactions);
     let tx = immediate(db)?;
+    let newest_stored: Option<(i64, i64)> = tx
+        .query_row(
+            "SELECT at, transaction_id FROM trade_fills WHERE character_id = ?1 \
+             ORDER BY at DESC, transaction_id DESC LIMIT 1",
+            params![owner],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let mut closed = 0;
+    let mut gap = false;
+    if let Some((at, id)) = oldest {
+        closed = tx.execute(
+            "DELETE FROM trade_gaps WHERE character_id = ?1 \
+             AND (?2 < after_at OR (?2 = after_at AND ?3 <= after_id))",
+            params![owner, at, id],
+        )?;
+        let cut = transactions.len() >= TRANSACTION_PAGE_ROWS;
+        if let Some((after_at, after_id)) = newest_stored.filter(|newest| cut && *newest < (at, id))
+        {
+            gap = tx.execute(
+                "INSERT INTO trade_gaps (character_id, after_at, after_id, before_at, before_id) \
+                 VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(character_id, after_at, after_id) \
+                 DO UPDATE SET before_at = excluded.before_at, before_id = excluded.before_id",
+                params![owner, after_at, after_id, at, id],
+            )? > 0;
+        }
+    }
     {
         let mut put = tx.prepare(
             "INSERT INTO trade_fills (character_id, transaction_id, at, type_id, location_id, \
@@ -239,11 +307,15 @@ pub fn record(
         fills: fills.len(),
         fees: fees.len(),
         rejected,
+        gap,
+        closed,
     };
     tracing::debug!(
         fills = recorded.fills,
         fees = recorded.fees,
         rejected = recorded.rejected,
+        gap = recorded.gap,
+        closed = recorded.closed,
         "[DB] stored trade ledger rows"
     );
     Ok(recorded)
@@ -317,25 +389,54 @@ pub fn load(db: &Connection) -> AppResult<Ledger> {
             })
         })?
         .collect::<Result<_, _>>()?;
+    let mut rows = db.prepare(
+        "SELECT character_id, after_at, after_id, before_at, before_id FROM trade_gaps \
+         ORDER BY character_id, after_at, after_id",
+    )?;
+    ledger.gaps = rows
+        .query_map([], |r| {
+            Ok(Gap {
+                owner: r.get(0)?,
+                after_at: r.get(1)?,
+                after_id: r.get(2)?,
+                before_at: r.get(3)?,
+                before_id: r.get(4)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
     tracing::debug!(
         fills = ledger.fills.len(),
         fees = ledger.fees.len(),
         transfers = ledger.transfers.len(),
+        gaps = ledger.gaps.len(),
         "[DB] loaded trade ledger"
     );
     Ok(ledger)
 }
 
-/// Keep one explicit move. Recording the same move for the same sale
-/// twice keeps the first.
-pub fn add_transfer(db: &Connection, t: &Transfer) -> AppResult<()> {
-    db.execute(
+/// Keep one explicit move. A second move from the same pilot for the same
+/// sale tops up the first by its units, and the result says so (`true`).
+/// Reconciliation still caps every move by what the sale lacks and what the
+/// source held, so a top-up can never cover more than that.
+pub fn add_transfer(db: &Connection, t: &Transfer) -> AppResult<bool> {
+    let tx = immediate(db)?;
+    let existing = tx
+        .query_row(
+            "SELECT 1 FROM trade_transfers WHERE to_id = ?1 AND sale_id = ?2 AND from_id = ?3",
+            params![t.to, t.sale, t.from],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    tx.execute(
         "INSERT INTO trade_transfers (from_id, to_id, type_id, units, sale_id, at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(to_id, sale_id, from_id) DO NOTHING",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(to_id, sale_id, from_id) \
+         DO UPDATE SET units = units + excluded.units",
         params![t.from, t.to, t.type_id, t.units, t.sale, t.at],
     )?;
-    tracing::debug!("[DB] recorded a move between pilots");
-    Ok(())
+    tx.commit()?;
+    tracing::debug!(topped_up = existing, "[DB] recorded a move between pilots");
+    Ok(existing)
 }
 
 pub fn remove_transfer(db: &Connection, id: i64) -> AppResult<()> {
@@ -427,7 +528,9 @@ mod tests {
             Recorded {
                 fills: 1,
                 fees: 2,
-                rejected: 1
+                rejected: 1,
+                gap: false,
+                closed: 0
             }
         );
         let once = load(&conn).unwrap();
@@ -469,9 +572,14 @@ mod tests {
             sale: 7,
             at: 1,
         };
-        add_transfer(&conn, &move_).unwrap();
-        add_transfer(&conn, &move_).unwrap();
-        assert_eq!(load(&conn).unwrap().transfers.len(), 1, "one move per sale");
+        assert!(!add_transfer(&conn, &move_).unwrap());
+        assert!(
+            add_transfer(&conn, &move_).unwrap(),
+            "a second move tops up"
+        );
+        let stored = load(&conn).unwrap().transfers;
+        assert_eq!(stored.len(), 1, "one move per sale and source");
+        assert_eq!(stored[0].units, 2);
         assert!(repositories::delete_character(&conn, LYRA).unwrap());
         for table in ["trade_fills", "trade_fees", "trade_transfers"] {
             assert_eq!(count(&conn, table, LYRA), 0, "{table} kept a removed pilot");
@@ -482,6 +590,65 @@ mod tests {
         assert!(left.transfers.is_empty(), "a move needs both pilots");
         // A pilot that was never linked cannot gain rows.
         assert!(record(&conn, LYRA, &[], &[sale(9, 1, 1.0)]).is_err());
+    }
+
+    fn dated(id: i64, date: &str, buy: bool) -> WalletTransactionItem {
+        WalletTransactionItem {
+            date: date.into(),
+            is_buy: buy,
+            ..sale(id, 1, 100.0)
+        }
+    }
+
+    #[test]
+    fn realized_trade_return_truncated_refresh_records_a_gap_until_history_meets() {
+        let conn = db::open_in_memory().unwrap();
+        pilot(&conn, LYRA);
+        pilot(&conn, ORION);
+        // First refresh: a purchase on 1 December.
+        let first = [dated(10, "2026-12-01T00:00:00Z", true)];
+        assert!(!record(&conn, LYRA, &[], &first).unwrap().gap);
+        // A short walk that starts newer than the stored history is all
+        // ESI still serves: no gap.
+        let short = [dated(25, "2026-12-08T00:00:00Z", false)];
+        assert!(!record(&conn, LYRA, &[], &short).unwrap().gap);
+        // A later walk stopped short after a full page (page cap or a
+        // failed older page): its oldest row is a 10 December sale, newer
+        // than anything stored.
+        let cut: Vec<_> = (0..TRANSACTION_PAGE_ROWS as i64)
+            .map(|i| dated(30 + i, "2026-12-10T00:00:00Z", false))
+            .collect();
+        let r = record(&conn, LYRA, &[], &cut).unwrap();
+        assert!(r.gap);
+        let gaps = load(&conn).unwrap().gaps;
+        assert_eq!(gaps.len(), 1);
+        let g = gaps[0];
+        assert_eq!((g.owner, g.after_id, g.before_id), (LYRA, 25, 30));
+        // Replaying the same short walk keeps one gap.
+        record(&conn, LYRA, &[], &cut).unwrap();
+        assert_eq!(load(&conn).unwrap().gaps.len(), 1);
+        // A walk that reaches back to the 8 December row closes it, with
+        // the missing 9 December sale now stored.
+        let full = [
+            dated(30, "2026-12-10T00:00:00Z", false),
+            dated(28, "2026-12-09T00:00:00Z", false),
+            dated(25, "2026-12-08T00:00:00Z", false),
+        ];
+        let r = record(&conn, LYRA, &[], &full).unwrap();
+        assert_eq!((r.gap, r.closed), (false, 1));
+        assert!(load(&conn).unwrap().gaps.is_empty());
+        // A pilot with no stored history has no gap to record, and an
+        // empty walk records nothing.
+        assert!(!record(&conn, ORION, &[], &cut).unwrap().gap);
+        assert!(!record(&conn, LYRA, &[], &[]).unwrap().gap);
+        // Gaps cascade with the pilot.
+        let later: Vec<_> = (0..TRANSACTION_PAGE_ROWS as i64)
+            .map(|i| dated(5_000 + i, "2026-12-14T00:00:00Z", true))
+            .collect();
+        assert!(record(&conn, ORION, &[], &later).unwrap().gap);
+        assert_eq!(load(&conn).unwrap().gaps.len(), 1);
+        assert!(repositories::delete_character(&conn, ORION).unwrap());
+        assert_eq!(count(&conn, "trade_gaps", ORION), 0);
     }
 
     #[test]

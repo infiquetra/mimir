@@ -116,17 +116,44 @@ impl SaleFees {
         })
     }
 
-    /// One modification of a posted order at `gross` order value: the same
-    /// relist discount and per-modification minimum that [`Self::proceeds`]
-    /// charges for each relist.
-    pub fn relist_fee(self, gross: f64) -> Option<f64> {
-        if !self.valid() || !gross.is_finite() || gross <= 0.0 {
+    /// Broker commission (broker fee plus SCC surcharge) in parts per
+    /// million of order value, rounded half to even at 0.0001%. Fee math in
+    /// cents uses this exact integer rate instead of a binary fraction.
+    pub fn commission_ppm(self) -> Option<i64> {
+        if !self.valid() {
             return None;
         }
-        let base_fee = gross * ((self.broker_percent + self.scc_percent) / 100.0);
-        let relist_rate = 0.50 - 0.06 * self.advanced_broker_relations as f64;
-        let fee = (base_fee * relist_rate).max(100.0);
-        fee.is_finite().then_some(fee)
+        let ppm = ((self.broker_percent + self.scc_percent) * 10_000.0).round_ties_even();
+        (ppm.is_finite() && ppm > 0.0 && ppm < 1_000_000.0).then_some(ppm as i64)
+    }
+
+    /// Broker fee for posting an order worth `gross` cents: the commission,
+    /// at least 100 ISK, rounded half to even.
+    pub fn listing_fee_cents(self, gross: i64) -> Option<i64> {
+        let ppm = self.commission_ppm()?;
+        if gross <= 0 {
+            return None;
+        }
+        ratio_half_even(i128::from(gross) * i128::from(ppm), 1_000_000)
+            .map(|fee| fee.max(MINIMUM_FEE_CENTS))
+    }
+
+    /// Fee for modifying a posted order from `old_gross` to `new_gross`
+    /// cents of order value, per EVE's relist rule: the commission on the
+    /// new order value, discounted by 50% plus 6% per Advanced Broker
+    /// Relations level, plus the full commission on any increase in order
+    /// value. At least 100 ISK for the whole fee, rounded once, half to even.
+    /// <https://www.eveonline.com/news/view/broker-relations>
+    /// <https://www.eveonline.com/news/view/patch-notes-version-19-06>
+    pub fn modify_fee_cents(self, old_gross: i64, new_gross: i64) -> Option<i64> {
+        let ppm = i128::from(self.commission_ppm()?);
+        if old_gross <= 0 || new_gross <= 0 {
+            return None;
+        }
+        let kept = i128::from(50 - 6 * self.advanced_broker_relations);
+        let increase = i128::from(new_gross.saturating_sub(old_gross).max(0));
+        let numerator = i128::from(new_gross) * ppm * kept + increase * ppm * 100;
+        ratio_half_even(numerator, 100_000_000).map(|fee| fee.max(MINIMUM_FEE_CENTS))
     }
 
     /// Compare zero and one relist regardless of the selected relist count.
@@ -156,6 +183,26 @@ pub fn isk_cents(isk: f64) -> Option<i64> {
     (scaled.is_finite() && scaled.abs() <= MAX_CENTS as f64).then_some(scaled as i64)
 }
 
+/// The broker's minimum fee on posting or modifying an order: 100 ISK.
+const MINIMUM_FEE_CENTS: i64 = 10_000;
+
+/// `numerator ÷ denominator` rounded to the nearest whole number with ties
+/// to even. `None` when the denominator is not positive or the result
+/// leaves the cents range.
+fn ratio_half_even(numerator: i128, denominator: i128) -> Option<i64> {
+    if denominator <= 0 {
+        return None;
+    }
+    let floor = numerator.div_euclid(denominator);
+    let twice = 2 * numerator.rem_euclid(denominator);
+    let rounded = if twice > denominator || (twice == denominator && floor % 2 != 0) {
+        floor + 1
+    } else {
+        floor
+    };
+    i64::try_from(rounded).ok().filter(|v| v.abs() <= MAX_CENTS)
+}
+
 /// `total × part ÷ whole`, rounded to the nearest cent with ties to even.
 /// Taking `part` of `whole` and then the rest always adds back to `total`
 /// exactly, so splitting a lot or a fee never creates or loses a cent.
@@ -166,16 +213,8 @@ pub fn cents_share(total: i64, part: i64, whole: i64) -> i64 {
     if part >= whole {
         return total;
     }
-    let numerator = i128::from(total) * i128::from(part);
-    let whole = i128::from(whole);
-    let floor = numerator.div_euclid(whole);
-    let twice = 2 * numerator.rem_euclid(whole);
-    let rounded = if twice > whole || (twice == whole && floor % 2 != 0) {
-        floor + 1
-    } else {
-        floor
-    };
-    rounded as i64
+    // |total × part ÷ whole| < |total| here, so the result always fits.
+    ratio_half_even(i128::from(total) * i128::from(part), i128::from(whole)).unwrap_or(total)
 }
 
 /// Sales tax on `gross` cents in exact integer arithmetic: 7.5% less 11%
@@ -196,6 +235,18 @@ pub fn price_tick(cents: i64) -> i64 {
 pub fn undercut(best: i64) -> Option<i64> {
     let below = best.checked_sub(1).filter(|p| *p > 0)?;
     Some(below - below % price_tick(below))
+}
+
+/// The lowest valid price at or above `cents`: where a sell order's
+/// break-even can actually be placed.
+pub fn tick_up(cents: i64) -> Option<i64> {
+    outbid(cents.checked_sub(1)?)
+}
+
+/// The highest valid price at or below `cents`: where a buy order's
+/// break-even can actually be placed.
+pub fn tick_down(cents: i64) -> Option<i64> {
+    undercut(cents.checked_add(1)?)
 }
 
 /// The lowest valid price strictly above `best`, for outbidding a bid.

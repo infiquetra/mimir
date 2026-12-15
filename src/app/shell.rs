@@ -3025,8 +3025,11 @@ impl MimirApp {
                         continue;
                     }
                     tracing::info!("[ESI] refresh complete character_id={}", character_id);
-                    // The worker stored this pilot's wallet pages first.
-                    self.state.trade.invalidate();
+                    // Trading rows are stored only here, once the refresh is
+                    // accepted for this live session: a refresh landing after
+                    // a switch to demo writes nothing (#691 repair).
+                    let mut wallet = wallet;
+                    self.accept_trade_wallet(character_id, &mut wallet);
                     // Update the roster row's public corp/alliance first so
                     // Dashboard, Characters, and schedule_name_resolution see
                     // real IDs immediately (not just after an app restart).
@@ -7301,16 +7304,6 @@ impl MimirApp {
                                 })
                                 .collect();
                             let _ = repositories::upsert_transactions(&conn, &transaction_rows);
-                            if crate::storage::trade_reconciliation::record(
-                                &conn,
-                                id,
-                                &wallet.journal,
-                                &wallet.transactions,
-                            )
-                            .is_err()
-                            {
-                                tracing::warn!("[DB] trading ledger rows were not stored");
-                            }
                             let loyalty_rows: Vec<repositories::LoyaltyRow> = wallet
                                 .loyalty
                                 .iter()

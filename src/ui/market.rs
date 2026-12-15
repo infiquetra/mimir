@@ -718,8 +718,8 @@ fn small(ui: &mut egui::Ui, text: impl Into<String>, ink: egui::Color32) -> egui
 }
 
 /// Why an order is not ranked, and whether that needs the pilot's attention.
-fn unranked_reason(verdict: &Verdict) -> (String, bool) {
-    match verdict {
+fn unranked_reason(c: &Candidate) -> (String, bool) {
+    match &c.verdict {
         Verdict::Worth(_) => (String::new(), false),
         Verdict::Loses(r) => (
             format!(
@@ -727,6 +727,14 @@ fn unranked_reason(verdict: &Verdict) -> (String, bool) {
                 cents_isk(r.impact.unwrap_or(0), true),
                 cents_isk(r.relist_fee, false),
                 r.break_even.map_or("none".into(), |p| cents_isk(p, false))
+            ),
+            true,
+        ),
+        Verdict::Thin(r) => (
+            format!(
+                "Thin book · {} of {} units could trade here now",
+                widgets::format_count(r.depth),
+                widgets::format_count(c.remaining)
             ),
             true,
         ),
@@ -798,8 +806,11 @@ pub fn show_repricing(
         )
         .on_hover_text(
             "A sell order is checked against the FIFO cost of its units; a buy order against \
-             reselling at this station's lowest competing ask. A move that loses money after \
-             its relist fee, a stale book or an item with no competition is never ranked.",
+             reselling at this station's lowest competing ask. The relist fee is EVE's fee to \
+             modify the order, including the full broker fee on any price increase. A move \
+             that loses money after that fee, a stale book, a book whose unexpired orders could \
+             not take the order's remaining units, or an item with no competition is never \
+             ranked. Break-even prices are rounded to prices EVE accepts.",
         );
         small(
             ui,
@@ -832,12 +843,13 @@ pub fn show_repricing(
             ui.add_space(4.0);
             ui.label(
                 egui::RichText::new(format!(
-                    "{} · {} · {} · {} at {}",
+                    "{} · {} · {} · {} at {} · {}",
                     rank + 1,
                     resolver.name(c.type_id),
                     if c.buy { "Buy" } else { "Sell" },
                     widgets::format_count(c.remaining),
-                    cents_isk(c.price, false)
+                    cents_isk(c.price, false),
+                    resolver.location_name(c.location)
                 ))
                 .font(TOKENS.typography.body_font())
                 .color(TOKENS.text_primary),
@@ -881,13 +893,14 @@ pub fn show_repricing(
             small(ui, "Not ranked", TOKENS.text_muted);
         }
         for c in others.iter().take(8) {
-            let (reason, attention) = unranked_reason(&c.verdict);
+            let (reason, attention) = unranked_reason(c);
             small(
                 ui,
                 format!(
-                    "{} · {} · {}",
+                    "{} · {} · {} · {}",
                     resolver.name(c.type_id),
                     if c.buy { "Buy" } else { "Sell" },
+                    resolver.location_name(c.location),
                     reason
                 ),
                 if attention {

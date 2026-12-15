@@ -490,3 +490,15 @@ CREATE TABLE IF NOT EXISTS trade_transfers (
     UNIQUE (to_id, sale_id, from_id)
 );
 CREATE INDEX IF NOT EXISTS idx_trade_transfers_from ON trade_transfers (from_id);
+-- Gaps in a pilot's stored transaction history: a refresh whose oldest row
+-- is newer than everything stored before it, so rows in between may be
+-- missing. Purchases before a gap never back sales after it. A later
+-- refresh that reaches back to `after` closes the gap.
+CREATE TABLE IF NOT EXISTS trade_gaps (
+    character_id INTEGER NOT NULL REFERENCES characters(character_id) ON DELETE CASCADE,
+    after_at INTEGER NOT NULL,
+    after_id INTEGER NOT NULL,
+    before_at INTEGER NOT NULL,
+    before_id INTEGER NOT NULL,
+    PRIMARY KEY (character_id, after_at, after_id)
+);
