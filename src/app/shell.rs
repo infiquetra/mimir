@@ -175,6 +175,7 @@ mod fit_training;
 mod profile_cloner;
 mod scout;
 mod session;
+mod trade_reconciliation;
 mod variants;
 mod wealth;
 
@@ -3024,6 +3025,11 @@ impl MimirApp {
                         continue;
                     }
                     tracing::info!("[ESI] refresh complete character_id={}", character_id);
+                    // Trading rows are stored only here, once the refresh is
+                    // accepted for this live session: a refresh landing after
+                    // a switch to demo writes nothing (#691 repair).
+                    let mut wallet = wallet;
+                    self.accept_trade_wallet(character_id, &mut wallet);
                     // Update the roster row's public corp/alliance first so
                     // Dashboard, Characters, and schedule_name_resolution see
                     // real IDs immediately (not just after an app restart).
@@ -4524,6 +4530,7 @@ impl MimirApp {
         self.drain_basket();
         self.drain_variants();
         self.drain_wealth();
+        self.drain_trade();
         self.drain_profile_cloner();
         if !self.state.portrait_requests.is_empty() {
             self.start_portrait_fetches();

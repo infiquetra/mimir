@@ -24,6 +24,50 @@
 
 ---
 
+## 2026-12-15
+
+### Repricing needs executable depth, and moves, gaps and fees stay explicit (#691 repair)
+
+**Decision.** These follow the PR #737 security review.
+- A repricing move is ranked only when the opposite side of the current book at that station could take the order's remaining units now: bids for a sell order, asks for a buy order. Depth is counted with the `station_fill` rules from `industry_dag::make_vs_buy`: one station, best price first, and a minimum volume the order can meet. A rival order counts for depth, best price and units ahead only while it is unexpired by its own issue date and duration. An order whose issue date cannot be read does not count. A thinner book is shown as "Thin book · N of M units could trade here now".
+- Break-even prices are rounded to a price EVE accepts (four significant figures), on the safe side: up for a sell order, down for a buy order.
+- Only personal, unexpired sell orders take FIFO lots when costing repricing.
+- A cover button carries the exact quantity it shows. A live cover is checked and written under one database lock against what storage holds now. It records exactly that many units, tops up an existing move from the same pilot for the same sale, or records nothing and says so.
+- Fee lines not charged to a matched sale are shown in four buckets:
+  - fees named on unmatched units
+  - lines naming no sale
+  - lines naming a sale not stored here
+  - lines naming a corporation trade
+- A history gap is recorded only for a batch of at least one full page.
+
+**Rejected alternatives.**
+- Counting depth on the same side as the order: those are competitors, not buyers or sellers.
+- Treating unreadable issue dates as current: that would rank on unproven orders.
+- Moving fewer units than clicked when the figures shrink: the pilot did not choose that quantity.
+- Keeping the single "Fees not tied to one sale" bucket: unmatched tax disappeared from it, and its tooltip was wrong for lines that do name a transaction.
+- Flagging every non-overlapping batch as a gap: that marks casual traders whose last trade aged out of ESI, and no later refresh could ever close the gap.
+
+**Rationale.** Every figure on the panel now traces to one rule the pilot can read: what the book could absorb, what EVE would charge, and which bucket a fee line sits in. Each figure fails toward "not ranked" or "set aside" rather than toward profit.
+
+**Revisit when.**
+- ESI documents its wallet transaction retention, so retention gaps can be told apart from no trades.
+- The book carries fill history that predicts resting-order fills better than current opposite-side depth.
+- EVE changes the relist rule.
+
+**Refs.** `src/app/trade_reconciliation.rs` (`reconcile`, `cover_move`, `verdict`, `break_even`, `sell_basis`), `src/trade_calculator.rs` (`modify_fee_cents`, `listing_fee_cents`, `tick_up`, `tick_down`), `src/storage/trade_reconciliation.rs` (`record`, `add_transfer`, `trade_gaps`), `src/app/shell/trade_reconciliation.rs` (`accept_trade_wallet`, `apply_trade`), `src/ui/wallet.rs` (`fee_buckets`, `gaps`, `show_all`), `src/ui/market.rs` (`unranked_reason`), `tests/ui_kittest/trade_reconciliation.rs`; LEARNINGS 2026-12-15 #691 repair entries.
+
+### Realized trading profit uses FIFO lots per pilot, journal-named fees and cents rounded half to even (#691)
+
+**Decision.** Each pilot's purchases open lots at their price plus any fee the wallet journal names for that purchase, and a sale consumes that pilot's oldest open lot of the same item first. Lots never pool across pilots. Units cross pilots only through a move the pilot records explicitly against the receiving pilot's sale; the move hands over the source pilot's oldest lots at their original cost, just before that sale, and never more units than the source held. Sold units with no lot behind them are unmatched: their cash is shown on its own and never earns profit. A fee counts against a trade only when its journal line names that market transaction; every other sales tax or broker line stays in a "Fees not tied to one sale" bucket. Corporation-wallet trades are left out. All figures are hundredths of ISK; a float becomes cents rounded half to even, a lot or fee split across units uses `cents_share` so the parts always add back to the whole, and sales tax is an integer ratio (7,500 less 825 per Accounting level, per 100,000). Repricing proposes one price tick (four significant figures) past the best competing order at the same station. A sell order is checked against the FIFO cost of its units (a pilot's orders of one item take lots cheapest order first); a buy order against reselling at that station's lowest competing ask with posted-order fees. Only moves that still make money after the relist fee are ranked, by net impact, then longest idle, then soonest expiry.
+
+**Rejected alternatives.** Average cost hides which purchase a sale used and the card names FIFO. Pooling lots across selected pilots would let one pilot's purchase back another's sale without evidence. Inferring moves from contracts or asset changes could invent a cost basis. Spreading unnamed broker fees across sales by time or volume is a guess. Floating-point currency cannot promise that the parts add up. Reading the existing `wallet_journal` table would lose the context columns that name a trade, and adding them would mean a migration in `repositories.rs`, which #704 owns in this wave.
+
+**Rationale.** Every figure on screen comes from one exact rule: matched cash less FIFO cost less named fees. Unmatched cash and unassigned fees are visible beside it instead of hidden inside it, so a missing purchase can never pass for profit.
+
+**Revisit when.** The journal starts naming orders for broker and relist fees, transfers between a player's own pilots become observable, character order history (cancelled and expired orders) is fetched, or EVE changes its price tick rule.
+
+**Refs.** `src/app/trade_reconciliation.rs`, `src/storage/trade_reconciliation.rs`, `src/app/shell/trade_reconciliation.rs`, `src/trade_calculator.rs` (`isk_cents`, `cents_share`, `sales_tax_cents`, `price_tick`, `relist_fee`), `src/ui/wallet.rs` (`show_trade`), `src/ui/market.rs` (`show_repricing`), `tests/ui_kittest/trade_reconciliation.rs`.
+
 ## 2026-12-14
 
 ### Reconcile net worth in hundredths and keep coverage apart from gains (#690)

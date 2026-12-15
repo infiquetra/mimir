@@ -1360,6 +1360,7 @@ pub struct AppState {
     pub industry_sci_percent: String,
     pub basket: super::basket::BasketState,
     pub wealth: super::wealth::WealthState,
+    pub trade: super::trade_reconciliation::TradeState,
     pub market_book_quantity: String,
     // View-local planetary UI state. The selected planet lives
     // outside `LoadState<PlanetaryData>` so a failed detail fetch
@@ -2082,6 +2083,7 @@ impl AppState {
         }
         self.coverage.forget(character_id);
         self.wealth.remove(character_id);
+        self.trade.remove(character_id);
         self.clear_private_drafts();
         if let Some(ledger) = &mut self.station_ledger {
             ledger.retain(|r| r.plan.pilot != character_id);
@@ -2517,6 +2519,7 @@ impl AppState {
         self.basket = Default::default();
         self.coverage = Default::default();
         self.wealth.reset();
+        self.trade.reset();
         self.clear_private_drafts();
         self.demo_variants = Default::default();
         tracing::debug!("[DEMO] reset_for_mode_switch");

@@ -451,3 +451,54 @@ BEGIN
     DELETE FROM wealth_snapshots WHERE snapshot_id = OLD.snapshot_id
     AND NOT EXISTS (SELECT 1 FROM wealth_owners WHERE snapshot_id = OLD.snapshot_id);
 END;
+-- Realized trading ledger (#691). Fills and fee lines copy only what lot
+-- matching needs from wallet transactions and journal lines, in hundredths
+-- of ISK. Each row cascades from `characters`, and replaying an ESI page
+-- rewrites the same (pilot, id) row instead of adding a second one.
+CREATE TABLE IF NOT EXISTS trade_fills (
+    character_id INTEGER NOT NULL REFERENCES characters(character_id) ON DELETE CASCADE,
+    transaction_id INTEGER NOT NULL CHECK (transaction_id > 0),
+    at INTEGER NOT NULL,
+    type_id INTEGER NOT NULL CHECK (type_id > 0),
+    location_id INTEGER NOT NULL,
+    units INTEGER NOT NULL CHECK (units > 0),
+    unit_cents INTEGER NOT NULL CHECK (unit_cents > 0),
+    is_buy INTEGER NOT NULL CHECK (is_buy IN (0, 1)),
+    is_personal INTEGER NOT NULL CHECK (is_personal IN (0, 1)),
+    PRIMARY KEY (character_id, transaction_id)
+);
+CREATE TABLE IF NOT EXISTS trade_fees (
+    character_id INTEGER NOT NULL REFERENCES characters(character_id) ON DELETE CASCADE,
+    journal_id INTEGER NOT NULL CHECK (journal_id > 0),
+    at INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('sales_tax', 'broker')),
+    cents INTEGER NOT NULL CHECK (cents <> 0),
+    trade_id INTEGER,
+    PRIMARY KEY (character_id, journal_id)
+);
+-- Moves a pilot recorded between two of their own pilots, each backing one
+-- sale by the receiving pilot. Lots only cross pilots through these rows.
+CREATE TABLE IF NOT EXISTS trade_transfers (
+    transfer_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    from_id INTEGER NOT NULL REFERENCES characters(character_id) ON DELETE CASCADE,
+    to_id INTEGER NOT NULL REFERENCES characters(character_id) ON DELETE CASCADE,
+    type_id INTEGER NOT NULL CHECK (type_id > 0),
+    units INTEGER NOT NULL CHECK (units > 0),
+    sale_id INTEGER NOT NULL,
+    at INTEGER NOT NULL,
+    CHECK (from_id <> to_id),
+    UNIQUE (to_id, sale_id, from_id)
+);
+CREATE INDEX IF NOT EXISTS idx_trade_transfers_from ON trade_transfers (from_id);
+-- Gaps in a pilot's stored transaction history: a refresh whose oldest row
+-- is newer than everything stored before it, so rows in between may be
+-- missing. Purchases before a gap never back sales after it. A later
+-- refresh that reaches back to `after` closes the gap.
+CREATE TABLE IF NOT EXISTS trade_gaps (
+    character_id INTEGER NOT NULL REFERENCES characters(character_id) ON DELETE CASCADE,
+    after_at INTEGER NOT NULL,
+    after_id INTEGER NOT NULL,
+    before_at INTEGER NOT NULL,
+    before_id INTEGER NOT NULL,
+    PRIMARY KEY (character_id, after_at, after_id)
+);
