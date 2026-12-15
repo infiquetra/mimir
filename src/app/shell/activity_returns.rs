@@ -4,7 +4,6 @@
 //! memory and reads the bundled store and order books: it never opens the
 //! database or the network. Nothing is counted in a run without the
 //! pilot's explicit action.
-use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use super::MimirApp;
@@ -17,7 +16,7 @@ use crate::{
     app::basket::{executable_orders, HUBS},
     error::AppResult,
     esi::endpoints::{basket::BasketClient, basket::Book, demo_loyalty, get_loyalty_store_offers},
-    industry_dag::make_vs_buy::basket::Snapshot,
+    industry_dag::make_vs_buy::{basket::Snapshot, station_fill_cents},
     storage::activity_returns as store,
     trade_calculator::isk_cents,
 };
@@ -29,15 +28,41 @@ impl MimirApp {
             self.load_activity();
         }
         self.land_lp();
+        self.forget_vanished_issuer();
         if let Some(action) = self.state.activity.action.take() {
             self.apply_activity(action);
         }
         if self.state.activity.open {
             self.observe_activity();
-            if !self.state.activity.lp.chosen.is_empty() {
-                self.state.activity.lp.held = self.lp_held();
-            }
         }
+        // Trade-in stock follows the pilot, hub and chosen offers whether or
+        // not the activity details are open.
+        let held = self.state.lp_held();
+        if self.state.activity.lp.held != held {
+            self.state.activity.lp.held = held;
+        }
+    }
+
+    /// A store whose LP balance is gone from the loaded wallet is no longer
+    /// this pilot's to rank.
+    fn forget_vanished_issuer(&mut self) {
+        let Some(corporation) = self.state.activity.lp.corporation else {
+            return;
+        };
+        let Some(wallet) = self.state.wallet.as_ready() else {
+            return;
+        };
+        if wallet
+            .loyalty
+            .iter()
+            .any(|r| r.corporation_id == corporation && r.loyalty_points > 0)
+        {
+            return;
+        }
+        let lp = &mut self.state.activity.lp;
+        lp.reset_pilot();
+        lp.notice = Some("That store's LP balance is gone · choose a store");
+        tracing::debug!("[WALLET] LP store dropped: its balance is gone");
     }
 
     fn with_activity_db<T>(
@@ -184,7 +209,12 @@ impl MimirApp {
                     })
                 }
             }
-            Action::Assign { run, keys } => {
+            Action::Assign { .. } | Action::ConfirmLateSale { .. } => {
+                let (run, keys, late) = match action {
+                    Action::ConfirmLateSale { run, key } => (run, vec![key], true),
+                    Action::Assign { run, keys } => (run, keys, false),
+                    _ => unreachable!(),
+                };
                 let events: Vec<Observed> = self
                     .state
                     .activity
@@ -193,13 +223,22 @@ impl MimirApp {
                     .filter(|e| keys.contains(&e.key))
                     .cloned()
                     .collect();
-                tracing::debug!(events = events.len(), "[WALLET] counting events in a run");
+                tracing::debug!(
+                    events = events.len(),
+                    late,
+                    "[WALLET] counting events in a run"
+                );
                 let count = |ledger: &Ledger| -> Result<Vec<Line>, Refusal> {
                     let mut fresh = ledger.clone();
                     let mut lines = Vec::new();
                     let mut refused = None;
                     for e in &events {
-                        match ar::assign(&fresh, e, run, now) {
+                        let line = if late {
+                            ar::assign_late_sale(&fresh, e, run, now)
+                        } else {
+                            ar::assign(&fresh, e, run, now)
+                        };
+                        match line {
                             Ok(line) => {
                                 fresh.lines.push(line.clone());
                                 lines.push(line);
@@ -244,7 +283,14 @@ impl MimirApp {
                 item,
                 units,
                 estimate,
+                at,
             } => {
+                // Loot was acquired during the run: by default at its end.
+                // Money moves now unless the pilot gives a time.
+                let at = at.unwrap_or_else(|| match self.state.activity.ledger.run(run) {
+                    Some(r) if kind == ar::Kind::Loot => r.ended_at.unwrap_or(now).min(now),
+                    _ => now,
+                });
                 let type_id = if matches!(kind, ar::Kind::Loot | ar::Kind::Sale) {
                     self.fitting_types
                         .as_deref()
@@ -259,23 +305,25 @@ impl MimirApp {
                     type_id,
                     units,
                     estimate,
-                    at: now,
+                    at,
                 };
                 tracing::debug!(kind = kind.key(), "[WALLET] adding a line to a run");
                 if demo {
                     let a = &mut self.state.activity;
-                    Some(ar::manual_line(&a.ledger, run, &entry).map(|mut line| {
-                        line.id = a.local_id();
-                        a.ledger.lines.push(line);
-                        a.line = ar::LineDraft {
-                            kind,
-                            ..Default::default()
-                        };
-                        "Line kept for this demo session"
-                    }))
+                    Some(
+                        ar::manual_line(&a.ledger, run, &entry, now).map(|mut line| {
+                            line.id = a.local_id();
+                            a.ledger.lines.push(line);
+                            a.line = ar::LineDraft {
+                                kind,
+                                ..Default::default()
+                            };
+                            "Line kept for this demo session"
+                        }),
+                    )
                 } else {
                     let outcome = self.activity_write(&roster, |db, ledger| {
-                        Ok(match ar::manual_line(ledger, run, &entry) {
+                        Ok(match ar::manual_line(ledger, run, &entry, now) {
                             Ok(line) => {
                                 store::add_lines(db, &[line])?;
                                 Ok("Line saved on this device")
@@ -566,7 +614,8 @@ impl MimirApp {
             .filter(|_| !self.state.demo && self.state.active_character_id == Some(pilot))
             .map(|w| (&w.journal[..], &w.transactions[..]));
         let rows = demo_rows.or(live_rows);
-        let logs = &self.state.recent_log_events;
+        let now = self.now();
+        let snapshots = self.quote_snapshots();
         let print = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -578,65 +627,101 @@ impl MimirApp {
                 transactions.len().hash(&mut h);
                 transactions.first().map(|t| t.transaction_id).hash(&mut h);
             }
+            let logs = &self.state.recent_log_events;
+            // Counts every line pushed, so an identical line still rebuilds.
+            self.state.daemon_event_count.hash(&mut h);
             logs.len().hash(&mut h);
             logs.last().map(|e| (&e.timestamp, &e.body)).hash(&mut h);
+            // A quote that lands, changes or expires rebuilds the estimates.
+            for snap in &snapshots {
+                (Arc::as_ptr(snap) as usize).hash(&mut h);
+                snap.books
+                    .keys()
+                    .filter(|&&kind| snap.book(snap.destination, kind, now).is_ok())
+                    .count()
+                    .hash(&mut h);
+            }
             h.finish()
         };
-        if a.observed_for == Some((pilot, print)) {
+        if self.state.activity.observed_for == Some((pilot, print)) {
             return;
         }
-        let mut seen: Vec<Observed> = Vec::new();
-        if let Some((journal, transactions)) = rows {
-            seen.extend(journal.iter().filter_map(|j| ar::from_journal(pilot, j)));
-            seen.extend(
-                transactions
-                    .iter()
-                    .filter_map(|t| ar::from_transaction(pilot, t)),
-            );
-        }
+        let ordinals = self
+            .state
+            .activity
+            .log_ids
+            .align(&self.state.recent_log_events);
         let types = self.fitting_types.clone();
         let resolver = &self.resolver;
+        let demo = self.state.demo;
         let prices = &self.state.mining_ore_price_per_unit;
         let ore = |ore: &str| {
             let kind = types
                 .as_deref()
                 .and_then(|t| resolver.inventory_type(ore, t))
                 .map(|(id, _)| id);
-            let estimate = prices
-                .get(ore)
-                .and_then(|p| isk_cents(*p))
-                .filter(|c| *c > 0);
-            (kind, estimate)
+            let quote = if demo {
+                // The bundled demo quotes, dated at the demo's own moment.
+                prices
+                    .get(ore)
+                    .and_then(|p| isk_cents(*p))
+                    .filter(|c| *c > 0)
+                    .map(|cents| ar::OreQuote { cents, at: now })
+            } else {
+                kind.and_then(|kind| ore_quote(&snapshots, kind, now))
+            };
+            (kind, quote)
         };
-        seen.extend(ar::from_mining_log(pilot, &name, logs, &ore));
+        let seen = ar::observe(
+            pilot,
+            rows,
+            &name,
+            &self.state.recent_log_events,
+            &ordinals,
+            &ore,
+        );
         let elsewhere = rows.is_none();
-        let count = seen.len();
+        let count = seen.events.len();
+        let unreadable = seen.unreadable;
         let a = &mut self.state.activity;
-        a.observed = seen;
+        a.observed = seen.events;
+        a.unreadable = unreadable;
         a.observed_for = Some((pilot, print));
         a.wallet_elsewhere = elsewhere;
-        tracing::debug!(events = count, "[WALLET] activity events rebuilt");
+        tracing::debug!(
+            events = count,
+            unreadable = unreadable.total(),
+            "[WALLET] activity events rebuilt"
+        );
     }
 
-    /// Units the active pilot holds at the chosen hub for the chosen offers'
-    /// trade-ins, when the pantry can vouch for them.
-    fn lp_held(&self) -> Option<BTreeMap<i64, i64>> {
-        let pilot = self.state.active_character_id?;
-        let pantry = self.state.pantry.as_ready()?;
-        let lp = &self.state.activity.lp;
-        let kinds = lp
-            .chosen_offers()
-            .iter()
-            .flat_map(|o| o.required_items.iter().map(|i| i.type_id))
-            .collect();
-        lp::held_at(
-            pantry,
-            pilot,
-            lp.hub.destination.station,
-            &kinds,
-            self.now(),
-        )
+    /// Verified order books held now, live only: the LP depth quote and the
+    /// Industry basket's.
+    fn quote_snapshots(&self) -> Vec<Arc<Snapshot>> {
+        if self.state.demo {
+            return Vec::new();
+        }
+        [
+            self.state.activity.lp.snapshot.clone(),
+            self.state.basket.snapshot.clone(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
     }
+}
+
+/// What one unit of an ore would sell for now at a verified hub book that
+/// is still current, dated when the book was read. `None` without one.
+fn ore_quote(snapshots: &[Arc<Snapshot>], kind: i64, now: i64) -> Option<ar::OreQuote> {
+    snapshots.iter().find_map(|snap| {
+        let book = snap.book(snap.destination, kind, now).ok()?;
+        let fill = station_fill_cents(&book.orders, snap.destination.station, kind, 1, true, now)?;
+        (fill.filled == 1 && fill.cents > 0).then_some(ar::OreQuote {
+            cents: fill.cents,
+            at: book.observed_at,
+        })
+    })
 }
 
 #[cfg(test)]
@@ -718,6 +803,7 @@ mod tests {
             name: String::new(),
             units: 0,
             estimate: None,
+            estimated_at: None,
             what: "Bounty",
         };
         app.state.activity.observed = vec![bounty.clone()];
@@ -778,6 +864,7 @@ mod tests {
                 item: String::new(),
                 units: 0,
                 estimate: None,
+                at: None,
             },
         );
         assert_eq!(app.state.activity.ledger.lines.len(), 1);
@@ -841,5 +928,426 @@ mod tests {
         app.drain_activity();
         assert_eq!(app.state.activity.lp.notice, None);
         assert!(app.state.activity.lp.store.is_none());
+    }
+
+    fn mined(listener: &str, ts: &str, body: &str) -> crate::daemon::LogEvent {
+        crate::daemon::LogEvent {
+            source: crate::daemon::LogSource::GameLog,
+            kind: crate::daemon::LogEventKind::Mining,
+            timestamp: Some(ts.into()),
+            listener: Some(listener.into()),
+            channel: None,
+            speaker: None,
+            body: body.into(),
+        }
+    }
+
+    fn open_run(app: &mut MimirApp, run: i64) {
+        app.state.activity.open = true;
+        app.state.activity.select(Some(run));
+        app.drain_activity();
+    }
+
+    #[test]
+    fn activity_returns_an_evicted_twin_line_cannot_be_counted_in_a_second_run() {
+        let (mut app, db, _dir) = live_app();
+        app.state.scout.clock = Some(T0 + 7_200);
+        let mining = Run {
+            activity: Activity::Mining,
+            ..run(ARIA)
+        };
+        act(&mut app, Action::SaveRun(mining.clone()));
+        act(&mut app, Action::SaveRun(mining));
+        let (a, b) = (
+            app.state.activity.ledger.runs[0].id,
+            app.state.activity.ledger.runs[1].id,
+        );
+        let twin = "You mined 50 units of Veldspar";
+        for _ in 0..2 {
+            app.state
+                .push_log_event(mined("Live Pilot", "2026.11.28 10:00:30", twin));
+        }
+        open_run(&mut app, a);
+        let seen = app.state.activity.observed.clone();
+        assert_eq!(seen.len(), 2);
+        assert_ne!(seen[0].key, seen[1].key);
+        let second = seen[1].key;
+        act(
+            &mut app,
+            Action::Assign {
+                run: a,
+                keys: vec![second],
+            },
+        );
+        assert_eq!(
+            app.state.activity.notice,
+            Some("Counted in this run on this device")
+        );
+        // Ninety-nine more lines push the first twin out of the ring.
+        for n in 0..99 {
+            let ts = format!("2026.11.28 10:01:{:02}", n % 60);
+            app.state
+                .push_log_event(mined("Other Pilot", &ts, "You mined 9 units of Scordite"));
+        }
+        app.drain_activity();
+        let survivor = app.state.activity.observed.clone();
+        assert_eq!(survivor.len(), 1);
+        assert_eq!(survivor[0].key, second, "the survivor keeps its identity");
+        // It cannot be counted again, in this run or the other.
+        app.state.activity.select(Some(b));
+        app.drain_activity();
+        act(
+            &mut app,
+            Action::Assign {
+                run: b,
+                keys: vec![survivor[0].key],
+            },
+        );
+        assert_eq!(app.state.activity.notice, Some(Refusal::Taken.label()));
+        // Nor through SQLite directly.
+        let stored = store::load(&db.lock().unwrap()).unwrap();
+        assert_eq!(stored.lines.len(), 1);
+        let mut again = stored.lines[0].clone();
+        again.run = b;
+        again.id = 0;
+        assert_eq!(store::add_lines(&db.lock().unwrap(), &[again]).unwrap(), 0);
+    }
+
+    fn railgun_store(fetched_at: i64, expires_at: i64) -> crate::esi::endpoints::LoyaltyStore {
+        crate::esi::endpoints::LoyaltyStore {
+            corporation_id: 1_000_166,
+            offers: vec![crate::esi::models::LoyaltyOffer {
+                offer_id: 7,
+                type_id: 1_225,
+                quantity: 1,
+                lp_cost: 1_500,
+                isk_cost: 500_000,
+                ak_cost: 0,
+                required_items: vec![crate::esi::models::LoyaltyRequiredItem {
+                    type_id: 2_048,
+                    quantity: 2,
+                }],
+            }],
+            rejected: 0,
+            fetched_at,
+            expires_at,
+        }
+    }
+
+    fn verdict(app: &MimirApp) -> lp::Verdict {
+        let lp = &app.state.activity.lp;
+        let offers = lp.chosen_offers();
+        let now = app.state.now_utc().timestamp();
+        lp::rank(&lp::Inputs {
+            offers: &offers,
+            snapshot: None,
+            destination: lp.hub.destination,
+            held: None,
+            fees: Default::default(),
+            redemptions: 10,
+            now,
+            offers_expire_at: lp.store.as_ref().map_or(now, |s| s.expires_at),
+        })[0]
+            .verdict
+            .clone()
+    }
+
+    #[test]
+    fn activity_returns_expired_offers_never_rank_through_a_failed_refresh() {
+        let (mut app, db, _dir) = live_app();
+        let now = T0 + 7_200;
+        app.state.scout.clock = Some(now);
+        let expired = lp::Verdict::NotRanked(lp::OFFERS_EXPIRED);
+        // A stored copy whose own expiry passed a minute ago.
+        store::save_store(&db.lock().unwrap(), &railgun_store(now - 600, now - 60)).unwrap();
+        act(&mut app, Action::LoadStore(1_000_166));
+        app.state.activity.lp.chosen.insert(7);
+        assert_eq!(verdict(&app), expired);
+        // The refresh fails (offline): the old copy stays shown, unranked.
+        let failed = Arc::new(Mutex::new(Some(Err("Could not read this loyalty store"))));
+        app.state.activity.lp.store_job = Some(Job::new(failed, None));
+        app.drain_activity();
+        assert_eq!(
+            app.state.activity.lp.notice,
+            Some("Could not read this loyalty store")
+        );
+        assert!(app.state.activity.lp.store.is_some());
+        assert_eq!(verdict(&app), expired);
+        // A fresh fetch whose response expires in five minutes recovers.
+        let fresh = Arc::new(Mutex::new(Some(Ok(railgun_store(now, now + 300)))));
+        app.state.activity.lp.store_job = Some(Job::new(fresh, None));
+        app.drain_activity();
+        assert_eq!(
+            app.state.activity.lp.origin,
+            Some(Origin::Current { fetched_at: now })
+        );
+        assert_eq!(verdict(&app), lp::Verdict::NotRanked("No market quote yet"));
+        // It expires while the view stays open, with no reload at all.
+        app.state.scout.clock = Some(now + 300);
+        assert_eq!(verdict(&app), expired);
+        let kept = store::load_store(&db.lock().unwrap(), 1_000_166)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            kept.expires_at,
+            now + 300,
+            "the response's own expiry is kept"
+        );
+    }
+
+    fn coverage(
+        owner: i64,
+        status: crate::storage::coverage::Status,
+        now: i64,
+    ) -> crate::storage::coverage::Record {
+        crate::storage::coverage::Record {
+            owner,
+            source: crate::storage::coverage::Source::Assets,
+            status,
+            requested_at: now - 120,
+            completed_at: now - 60,
+            observed_at: Some(now - 60),
+            expires_at: Some(now + 3_600),
+            retry_at: None,
+            etag: None,
+            pages: 1,
+            expected: Some(1),
+            count: 1,
+        }
+    }
+
+    #[test]
+    fn activity_returns_trade_in_stock_follows_pilot_hub_and_current_assets_only() {
+        use crate::pantry::indexer::StockKey;
+        use crate::storage::coverage::{Source as Covered, Status};
+        let (mut app, _db, _dir) = live_app();
+        let now = T0 + 7_200;
+        app.state.scout.clock = Some(now);
+        app.state.coverage.clock = Some(now);
+        let lp = &mut app.state.activity.lp;
+        lp.corporation = Some(1_000_166);
+        lp.store = Some(Arc::new(railgun_store(now, now + 300)));
+        lp.chosen.insert(7);
+        let mut pantry = crate::pantry::PantrySnapshot::default();
+        pantry.observed.insert(ARIA, now - 60);
+        for (hub, units) in [(HUBS[0], 10), (HUBS[1], 3)] {
+            pantry.station_stock.units.insert(
+                StockKey {
+                    kind: 2_048,
+                    owner: ARIA,
+                    station: hub.destination.station,
+                },
+                units,
+            );
+        }
+        app.state.pantry = crate::app::state::LoadState::Ready(pantry);
+        app.state.station_ledger = Some(Vec::new());
+        app.state.coverage.records.insert(
+            (ARIA, Covered::Assets),
+            coverage(ARIA, Status::Complete, now),
+        );
+        // The activity details stay collapsed: stock is read regardless.
+        assert!(!app.state.activity.open);
+        app.drain_activity();
+        let held = |app: &MimirApp| {
+            app.state
+                .activity
+                .lp
+                .held_for(Some(ARIA))
+                .map(|h| h.get(&2_048).copied())
+        };
+        assert_eq!(held(&app), Ok(Some(10)));
+        // Another hub: the old stock is never used for it.
+        app.state.activity.lp.select_hub(HUBS[1]);
+        assert!(held(&app).is_err());
+        app.drain_activity();
+        assert_eq!(held(&app), Ok(Some(3)));
+        // Another pilot's view of the same stock does not carry over.
+        assert!(app.state.activity.lp.held_for(Some(ARIA + 1)).is_err());
+        // Assets that are not current establish nothing.
+        for status in [Status::Revoked, Status::Stale, Status::Partial] {
+            app.state
+                .coverage
+                .records
+                .insert((ARIA, Covered::Assets), coverage(ARIA, status, now));
+            app.drain_activity();
+            assert_eq!(
+                held(&app),
+                Err("Assets not current for this pilot"),
+                "{status:?}"
+            );
+        }
+        let mut expired = coverage(ARIA, Status::Complete, now);
+        expired.expires_at = Some(now);
+        app.state
+            .coverage
+            .records
+            .insert((ARIA, Covered::Assets), expired);
+        app.drain_activity();
+        assert!(held(&app).is_err(), "expired");
+        app.state.coverage.records.insert(
+            (ARIA, Covered::Assets),
+            coverage(ARIA, Status::Complete, now),
+        );
+        app.state.offline = true;
+        app.drain_activity();
+        assert!(held(&app).is_err(), "offline");
+        app.state.offline = false;
+        // A refresh in flight: even a complete record is not current yet.
+        let mut lapsed = coverage(ARIA, Status::Complete, now);
+        lapsed.expires_at = Some(now - 1);
+        app.state
+            .coverage
+            .records
+            .insert((ARIA, Covered::Assets), lapsed);
+        let _pending = app
+            .state
+            .coverage
+            .begin(ARIA, Covered::Assets, now, 1)
+            .unwrap();
+        app.state.coverage.records.insert(
+            (ARIA, Covered::Assets),
+            coverage(ARIA, Status::Complete, now),
+        );
+        app.drain_activity();
+        assert!(held(&app).is_err(), "pending");
+        app.state.coverage.cancel();
+        app.drain_activity();
+        assert_eq!(held(&app), Ok(Some(3)));
+        // Fees: worst case unless skills are current, and always labelled.
+        assert_eq!(app.state.lp_fees().1, lp::FeeBasis::WorstCase);
+        assert_eq!(app.state.lp_fees().0.accounting_level, 0);
+        let mut skills = coverage(ARIA, Status::Complete, now);
+        skills.source = Covered::Skills;
+        app.state
+            .coverage
+            .records
+            .insert((ARIA, Covered::Skills), skills);
+        assert_eq!(app.state.lp_fees().1, lp::FeeBasis::Skills);
+        app.state.basket.override_skills = true;
+        assert_eq!(app.state.lp_fees().1, lp::FeeBasis::SetByHand);
+    }
+
+    #[test]
+    fn activity_returns_a_store_whose_balance_is_gone_is_forgotten() {
+        use crate::esi::models::LoyaltyPointItem;
+        let (mut app, _db, _dir) = live_app();
+        let wallet = |points| crate::app::state::WalletData {
+            loyalty: vec![LoyaltyPointItem {
+                corporation_id: 1_000_166,
+                loyalty_points: points,
+            }],
+            ..Default::default()
+        };
+        app.state.wallet = crate::app::state::LoadState::Ready(wallet(15_000));
+        app.state.activity.lp.corporation = Some(1_000_166);
+        app.state.activity.lp.chosen.insert(7);
+        app.drain_activity();
+        assert_eq!(app.state.activity.lp.corporation, Some(1_000_166));
+        // The balance is spent to zero, then the issuer is gone entirely.
+        for wallet in [wallet(0), Default::default()] {
+            app.state.activity.lp.corporation = Some(1_000_166);
+            app.state.wallet = crate::app::state::LoadState::Ready(wallet);
+            app.drain_activity();
+            let lp = &app.state.activity.lp;
+            assert_eq!(lp.corporation, None);
+            assert!(lp.chosen.is_empty());
+            assert_eq!(
+                lp.notice,
+                Some("That store's LP balance is gone · choose a store")
+            );
+        }
+    }
+
+    #[test]
+    fn activity_returns_ore_estimates_use_dated_verified_quotes_and_keep_their_time() {
+        let (mut app, _db, _dir) = live_app();
+        let now = T0 + 7_200;
+        app.state.scout.clock = Some(now);
+        app.fitting_types = Some(Arc::new(
+            crate::names::fitting_types::FittingTypes::load_bundled().unwrap(),
+        ));
+        act(
+            &mut app,
+            Action::SaveRun(Run {
+                activity: Activity::Mining,
+                ..run(ARIA)
+            }),
+        );
+        let id = app.state.activity.ledger.runs[0].id;
+        app.state.push_log_event(mined(
+            "Live Pilot",
+            "2026.11.28 10:00:30",
+            "You mined 100 units of Veldspar",
+        ));
+        // The demo-only price map is never read in live mode.
+        app.state
+            .mining_ore_price_per_unit
+            .insert("Veldspar".into(), 99.0);
+        let quote = |price: f64, observed_at: i64| {
+            let hub = HUBS[0].destination;
+            Arc::new(Snapshot {
+                destination: hub,
+                books: [(
+                    1_230,
+                    Book {
+                        orders: vec![crate::esi::models::RegionalOrder {
+                            order_id: 1,
+                            type_id: 1_230,
+                            location_id: hub.station,
+                            price,
+                            volume_remain: 1_000,
+                            volume_total: 1_000,
+                            min_volume: 1,
+                            is_buy_order: true,
+                            issued: "2026-11-28T09:00:00Z".into(),
+                            duration: 90,
+                            range: "station".into(),
+                            ..Default::default()
+                        }],
+                        observed_at,
+                        expires_at: observed_at + 300,
+                        pages: 1,
+                        expected: 1,
+                        issue: None,
+                    },
+                )]
+                .into(),
+            })
+        };
+        open_run(&mut app, id);
+        let estimate = |app: &MimirApp| {
+            let e = &app.state.activity.observed[0];
+            (e.estimate, e.estimated_at)
+        };
+        assert_eq!(estimate(&app), (None, None), "no verified quote yet");
+        app.state.activity.lp.snapshot = Some(quote(15.0, now - 30));
+        app.drain_activity();
+        assert_eq!(estimate(&app), (Some(1_500), Some(now - 30)));
+        // Counted later, the line keeps the quote's time, not the click's.
+        app.state.scout.clock = Some(now + 200);
+        let key = app.state.activity.observed[0].key;
+        act(
+            &mut app,
+            Action::Assign {
+                run: id,
+                keys: vec![key],
+            },
+        );
+        let line = app.state.activity.ledger.lines[0].clone();
+        assert_eq!(
+            (line.estimate, line.estimated_at),
+            (Some(1_500), Some(now - 30))
+        );
+        act(&mut app, Action::RemoveLine(line.id));
+        // The quote expires: the same log row is no longer priced.
+        app.state.scout.clock = Some(now + 270);
+        app.drain_activity();
+        assert_eq!(estimate(&app), (None, None));
+        // A refreshed quote prices it again, dated when it was read.
+        app.state.activity.lp.snapshot = Some(quote(16.0, now + 260));
+        app.drain_activity();
+        assert_eq!(estimate(&app), (Some(1_600), Some(now + 260)));
+        assert_eq!(app.state.recent_log_events.len(), 1, "log rows unchanged");
     }
 }

@@ -8,12 +8,20 @@
 //!   the pilot it belongs to whose time window holds it, counts only once
 //!   the pilot assigns it, and can be assigned to at most one run. An event
 //!   that two of the pilot's runs could hold is never suggested: the pilot
-//!   picks the run.
-//! - Realized cash and unsold loot never add up. A sale assigned to a run
-//!   takes its units out of that run's unsold loot, oldest loot first and
-//!   one for one, adds what the sale received for those units, and retires
-//!   the estimate of exactly those units. Sale units beyond the run's loot
-//!   earn the run nothing.
+//!   picks the run. A mining log line keeps the occurrence number it got
+//!   when it was read, so evicting an identical earlier line from the log
+//!   ring never gives it a second identity.
+//! - An event without a readable time is never offered; it is counted, per
+//!   source, so the gap shows.
+//! - A sale inside the run's window is suggested like any event. A sale
+//!   after the run ended is only ever a late sale the pilot confirms
+//!   explicitly, never part of a bulk count.
+//! - Realized cash and unsold loot never add up. A sale takes its units out
+//!   of the run's loot acquired by the time of the sale and not taken by a
+//!   sale counted before it, oldest first and one for one, adds what the
+//!   sale received for those units, and retires the estimate of exactly
+//!   those units. A sale that would take nothing is refused rather than
+//!   stored for zero credit.
 //! - Runs that lost a ship stay in every figure. Open and zero-length runs
 //!   have no hourly figure and are listed as such; nothing divides by zero.
 //! - Loot without a price is counted as unpriced, never valued at 0 ISK.
@@ -301,6 +309,7 @@ pub enum Refusal {
     UnknownItem,
     ZeroEstimate,
     AssignedOutside,
+    LateSale,
 }
 
 impl Refusal {
@@ -315,12 +324,13 @@ impl Refusal {
             Self::OtherPilot => "That event belongs to another pilot",
             Self::Taken => "Already counted in a run",
             Self::OutsideWindow => "Outside this run's time window",
-            Self::NoLoot => "This run has no unsold loot of that item",
+            Self::NoLoot => "No unsold loot of that item before this sale",
             Self::Amount => "Enter an amount above 0 ISK",
             Self::Units => "Enter a whole number of units above 0",
             Self::UnknownItem => "No item with that exact name",
             Self::ZeroEstimate => "Leave the estimate blank when the loot has no price",
             Self::AssignedOutside => "Assigned events would fall outside the new times",
+            Self::LateSale => "Sold after the run ended · confirm it as a late sale",
         }
     }
 }
@@ -398,12 +408,14 @@ pub struct Observed {
     pub name: String,
     pub units: i64,
     pub estimate: Option<i64>,
+    /// When the quote behind `estimate` was read, never when it was used.
+    pub estimated_at: Option<i64>,
     /// A short plain description, never a raw id or a journal description.
     pub what: &'static str,
 }
 
 impl Observed {
-    fn line(&self, run: i64, now: i64) -> Line {
+    fn line(&self, run: i64) -> Line {
         Line {
             id: 0,
             run,
@@ -417,7 +429,7 @@ impl Observed {
             name: self.name.clone(),
             units: self.units,
             estimate: self.estimate,
-            estimated_at: self.estimate.map(|_| now),
+            estimated_at: self.estimate.and(self.estimated_at),
         }
     }
 }
@@ -448,6 +460,12 @@ fn journal_label(ref_type: &str) -> &'static str {
 /// A journal line as an event. Market lines are left out: the transaction
 /// behind them is its own event.
 pub fn from_journal(pilot: i64, row: &WalletJournalItem) -> Option<Observed> {
+    journal_event(pilot, row).and_then(Result::ok)
+}
+
+/// `None` when the row is not an event; `Err` when it is one whose time
+/// cannot be read, so it is counted instead of offered.
+fn journal_event(pilot: i64, row: &WalletJournalItem) -> Option<Result<Observed, Source>> {
     if row.id <= 0
         || matches!(
             row.ref_type.as_str(),
@@ -460,27 +478,40 @@ pub fn from_journal(pilot: i64, row: &WalletJournalItem) -> Option<Observed> {
     if cents == 0 {
         return None;
     }
-    Some(Observed {
+    let cents = cents.checked_abs()?;
+    let Some(at) = rfc3339(&row.date) else {
+        return Some(Err(Source::Journal));
+    };
+    Some(Ok(Observed {
         pilot,
         key: EventKey {
             source: Source::Journal,
             id: row.id,
         },
-        at: rfc3339(&row.date)?,
-        kind: if cents > 0 { Kind::Income } else { Kind::Spent },
+        at,
+        kind: if row.amount > 0.0 {
+            Kind::Income
+        } else {
+            Kind::Spent
+        },
         part: None,
-        cents: cents.checked_abs()?,
+        cents,
         type_id: 0,
         name: String::new(),
         units: 0,
         estimate: None,
+        estimated_at: None,
         what: journal_label(&row.ref_type),
-    })
+    }))
 }
 
 /// A personal wallet transaction as an event: a purchase is money spent, a
 /// sale may realize a run's loot.
 pub fn from_transaction(pilot: i64, row: &WalletTransactionItem) -> Option<Observed> {
+    transaction_event(pilot, row).and_then(Result::ok)
+}
+
+fn transaction_event(pilot: i64, row: &WalletTransactionItem) -> Option<Result<Observed, Source>> {
     if row.transaction_id <= 0
         || row.type_id <= 0
         || !row.is_personal
@@ -490,13 +521,16 @@ pub fn from_transaction(pilot: i64, row: &WalletTransactionItem) -> Option<Obser
     }
     let unit = isk_cents(row.unit_price).filter(|c| *c > 0)?;
     let cents = unit.checked_mul(row.quantity).filter(|c| *c <= MAX_CENTS)?;
-    Some(Observed {
+    let Some(at) = rfc3339(&row.date) else {
+        return Some(Err(Source::Transaction));
+    };
+    Some(Ok(Observed {
         pilot,
         key: EventKey {
             source: Source::Transaction,
             id: row.transaction_id,
         },
-        at: rfc3339(&row.date)?,
+        at,
         kind: if row.is_buy { Kind::Spent } else { Kind::Sale },
         part: None,
         cents,
@@ -504,16 +538,32 @@ pub fn from_transaction(pilot: i64, row: &WalletTransactionItem) -> Option<Obser
         name: String::new(),
         units: row.quantity,
         estimate: None,
+        estimated_at: None,
         what: if row.is_buy { "Purchase" } else { "Sale" },
-    })
+    }))
 }
 
-/// A stable id for one part of one log line: FNV-1a over its timestamp,
-/// text, part and how many identical lines came before it.
-pub fn log_line_id(timestamp: &str, body: &str, part: CyclePart, occurrence: u32) -> i64 {
+/// A stable id for one part of one log line: FNV-1a over its listener,
+/// timestamp, text, part, the occurrence number the line got when it was
+/// read, and its place among the parts of the same line.
+pub fn log_line_id(
+    listener: &str,
+    timestamp: &str,
+    body: &str,
+    part: CyclePart,
+    occurrence: u32,
+    index: u32,
+) -> i64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let parts = [timestamp.as_bytes(), body.as_bytes(), part.key().as_bytes()];
-    for bytes in parts.iter().copied().chain([&occurrence.to_le_bytes()[..]]) {
+    let fields = [
+        listener.as_bytes(),
+        timestamp.as_bytes(),
+        body.as_bytes(),
+        part.key().as_bytes(),
+        &occurrence.to_le_bytes()[..],
+        &index.to_le_bytes()[..],
+    ];
+    for bytes in fields {
         for b in bytes.iter().chain([&0xffu8]) {
             hash ^= u64::from(*b);
             hash = hash.wrapping_mul(0x0100_0000_01b3);
@@ -522,56 +572,139 @@ pub fn log_line_id(timestamp: &str, body: &str, part: CyclePart, occurrence: u32
     (hash & (i64::MAX as u64)) as i64
 }
 
-/// What the shell knows about an ore by its logged name: its type, and an
-/// estimate per unit from a cached hub quote.
-pub type OreLookup<'a> = &'a dyn Fn(&str) -> (Option<i64>, Option<i64>);
+/// Identical mining lines tracked at once, before older seconds are
+/// forgotten. Identical lines share a second, so only recent ones matter.
+const LOG_ID_KEYS: usize = 10_000;
 
-/// This pilot's mining log lines as events. Only lines the pilot's own
-/// client wrote (`listener`) are read. Base and critical lines are ore
-/// brought back; residue is ore lost, named by the cycle before it.
+/// Occurrence numbers for log lines, given once when a line enters the
+/// shell's log ring and kept in step with it. Two identical lines (same
+/// listener, second and text) are 0 and 1 for good: the ring dropping the
+/// first never renumbers the second, so it cannot be counted twice.
+#[derive(Clone, Debug, Default)]
+pub struct LogIds {
+    counts: BTreeMap<(Option<String>, i64, String), u32>,
+    ordinals: std::collections::VecDeque<u32>,
+}
+
+impl LogIds {
+    fn next(&mut self, event: &LogEvent) -> u32 {
+        if event.kind != LogEventKind::Mining {
+            return 0;
+        }
+        let at = event
+            .timestamp
+            .as_deref()
+            .and_then(parse_log_timestamp_to_unix)
+            .unwrap_or(i64::MIN);
+        if self.counts.len() >= LOG_ID_KEYS {
+            let newest = self.counts.keys().map(|k| k.1).max().unwrap_or(at);
+            self.counts
+                .retain(|k, _| k.1 >= newest.saturating_sub(3_600));
+        }
+        let count = self
+            .counts
+            .entry((event.listener.clone(), at, event.body.clone()))
+            .or_default();
+        let n = *count;
+        *count = count.saturating_add(1);
+        n
+    }
+
+    /// A line entering the ring. Call before it is pushed.
+    pub fn ingest(&mut self, event: &LogEvent) {
+        let n = self.next(event);
+        self.ordinals.push_back(n);
+    }
+
+    /// The ring kept its newest `len` lines.
+    pub fn trim(&mut self, len: usize) {
+        while self.ordinals.len() > len {
+            self.ordinals.pop_front();
+        }
+    }
+
+    /// Occurrence numbers aligned with the ring. Lines placed in the ring
+    /// without [`Self::ingest`] (the demo seed) are numbered once, in ring
+    /// order, the first time they are seen.
+    pub fn align(&mut self, ring: &[LogEvent]) -> Vec<u32> {
+        self.trim(ring.len());
+        let missing = ring.len() - self.ordinals.len();
+        let front: Vec<u32> = ring[..missing].iter().map(|e| self.next(e)).collect();
+        for n in front.into_iter().rev() {
+            self.ordinals.push_front(n);
+        }
+        self.ordinals.iter().copied().collect()
+    }
+}
+
+/// A dated per-unit estimate: what the quote said and when it was read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OreQuote {
+    pub cents: i64,
+    pub at: i64,
+}
+
+/// What the shell knows about an ore by its logged name: its type, and a
+/// dated estimate per unit from a verified quote.
+pub type OreLookup<'a> = &'a dyn Fn(&str) -> (Option<i64>, Option<OreQuote>);
+
+/// This pilot's mining log lines as events, and how many of their mining
+/// lines had no readable time. Only lines the pilot's own client wrote
+/// (`listener`) are read. Base and critical lines are ore brought back;
+/// residue is ore lost, named by the cycle logged before it, known or not.
+/// `ordinals` comes from [`LogIds::align`] for the same `events`.
 pub fn from_mining_log(
     pilot: i64,
     listener: &str,
     events: &[LogEvent],
+    ordinals: &[u32],
     ore: OreLookup<'_>,
-) -> Vec<Observed> {
+) -> (Vec<Observed>, usize) {
     let mut out = Vec::new();
-    let mut seen: BTreeMap<(String, String, CyclePart), u32> = BTreeMap::new();
+    let mut unreadable = 0usize;
     let mut last_ore: Option<String> = None;
-    for event in events {
+    for (i, event) in events.iter().enumerate() {
         if event.kind != LogEventKind::Mining || event.listener.as_deref() != Some(listener) {
             continue;
         }
-        let Some(stamp) = event.timestamp.as_deref() else {
+        let lines = parse_mining_lines(&event.body);
+        if lines.is_empty() {
             continue;
-        };
-        let Some(at) = parse_log_timestamp_to_unix(stamp) else {
-            continue;
-        };
-        for line in parse_mining_lines(&event.body) {
-            let name = match (&line.ore, line.part) {
-                (Some(name), _) => name.clone(),
-                (None, _) => last_ore.clone().unwrap_or_default(),
+        }
+        let stamp = event.timestamp.as_deref().unwrap_or("");
+        let at = parse_log_timestamp_to_unix(stamp);
+        let occurrence = ordinals.get(i).copied().unwrap_or(0);
+        for (index, line) in lines.into_iter().enumerate() {
+            let name = match &line.ore {
+                Some(name) => name.clone(),
+                None => last_ore.clone().unwrap_or_default(),
             };
             if line.part != CyclePart::Residue {
                 last_ore = Some(name.clone());
             }
-            let count = seen
-                .entry((stamp.to_string(), event.body.clone(), line.part))
-                .or_default();
-            let occurrence = *count;
-            *count += 1;
-            let (type_id, estimate) = if name.is_empty() {
+            let Some(at) = at else {
+                unreadable += 1;
+                continue;
+            };
+            let (type_id, quote) = if name.is_empty() {
                 (None, None)
             } else {
                 ore(&name)
             };
             let residue = line.part == CyclePart::Residue;
+            let quote = quote.filter(|q| !residue && q.cents > 0);
             out.push(Observed {
                 pilot,
                 key: EventKey {
                     source: Source::MiningLog,
-                    id: log_line_id(stamp, &event.body, line.part, occurrence),
+                    id: log_line_id(
+                        listener,
+                        stamp,
+                        &event.body,
+                        line.part,
+                        occurrence,
+                        index as u32,
+                    ),
                 },
                 at,
                 kind: if residue { Kind::Residue } else { Kind::Loot },
@@ -580,40 +713,172 @@ pub fn from_mining_log(
                 type_id: type_id.unwrap_or(0),
                 name,
                 units: line.units,
-                estimate: if residue { None } else { estimate },
+                estimate: quote.map(|q| q.cents),
+                estimated_at: quote.map(|q| q.at),
                 what: line.part.label(),
             });
         }
     }
-    out
+    (out, unreadable)
 }
 
-/// Whether this run could hold the event: same pilot, inside its window.
-/// A sale can come any time after the run began, but only for an item the
-/// run brought back.
+/// Event-shaped rows left out because their time could not be read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Unreadable {
+    pub journal: usize,
+    pub transactions: usize,
+    pub mining: usize,
+}
+
+impl Unreadable {
+    pub fn total(self) -> usize {
+        self.journal + self.transactions + self.mining
+    }
+}
+
+/// Everything one pilot's wallet rows and log lines offer, with the rows
+/// left out for an unreadable time counted by source.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Observation {
+    pub events: Vec<Observed>,
+    pub unreadable: Unreadable,
+}
+
+pub fn observe(
+    pilot: i64,
+    wallet: Option<(&[WalletJournalItem], &[WalletTransactionItem])>,
+    listener: &str,
+    logs: &[LogEvent],
+    ordinals: &[u32],
+    ore: OreLookup<'_>,
+) -> Observation {
+    let mut seen = Observation::default();
+    if let Some((journal, transactions)) = wallet {
+        for row in journal {
+            match journal_event(pilot, row) {
+                Some(Ok(e)) => seen.events.push(e),
+                Some(Err(_)) => seen.unreadable.journal += 1,
+                None => {}
+            }
+        }
+        for row in transactions {
+            match transaction_event(pilot, row) {
+                Some(Ok(e)) => seen.events.push(e),
+                Some(Err(_)) => seen.unreadable.transactions += 1,
+                None => {}
+            }
+        }
+    }
+    let (mined, unreadable) = from_mining_log(pilot, listener, logs, ordinals, ore);
+    seen.events.extend(mined);
+    seen.unreadable.mining = unreadable;
+    seen
+}
+
+/// Sales matched against loot, from [`fifo`].
+struct Matched<'a> {
+    /// Loot left per line, oldest first.
+    loot: Vec<(&'a Line, i64)>,
+    /// Units each sale took, in the order sales were counted.
+    taken: Vec<(&'a Line, i64)>,
+    /// The estimate of every unit taken.
+    retired: i64,
+}
+
+/// Every sale of the run matched against its loot: each sale takes units
+/// of its item acquired no later than the sale, oldest first, from what the
+/// sales counted before it left. Sales go in the order they were counted,
+/// so counting a sale never changes what an earlier one received. Returns
+/// the loot left per line, the units each sale took and the estimate of the
+/// units taken.
+fn fifo<'a>(lines: &[&'a Line]) -> Matched<'a> {
+    let mut loot: Vec<(&Line, i64)> = lines
+        .iter()
+        .filter(|l| l.kind == Kind::Loot)
+        .map(|l| (*l, l.units.max(0)))
+        .collect();
+    loot.sort_by_key(|(l, _)| (l.at, l.id));
+    let mut sales: Vec<&Line> = lines
+        .iter()
+        .filter(|l| l.kind == Kind::Sale)
+        .copied()
+        .collect();
+    // Stable: lines not stored yet (id 0) keep the order they were added.
+    sales.sort_by_key(|l| l.id);
+    let mut taken = Vec::with_capacity(sales.len());
+    let mut retired = 0i64;
+    for sale in sales {
+        let mut want = sale.units.max(0);
+        for (line, left) in loot
+            .iter_mut()
+            .filter(|(l, _)| l.type_id == sale.type_id && l.at <= sale.at)
+        {
+            let take = want.min(*left);
+            *left -= take;
+            want -= take;
+            if let Some(estimate) = line.estimate {
+                retired = retired.saturating_add(estimate.saturating_mul(take));
+            }
+        }
+        taken.push((sale, sale.units.max(0) - want));
+    }
+    Matched {
+        loot,
+        taken,
+        retired,
+    }
+}
+
+/// Units this sale would take from the run's loot, placed among the run's
+/// other sales by time.
+pub fn sale_match(ledger: &Ledger, run: i64, sale: &Line) -> i64 {
+    if sale.type_id <= 0 || sale.units <= 0 {
+        return 0;
+    }
+    let probe = Line {
+        id: i64::MAX,
+        run,
+        ..sale.clone()
+    };
+    let mut lines: Vec<&Line> = ledger.lines_of(run).collect();
+    lines.push(&probe);
+    fifo(&lines)
+        .taken
+        .into_iter()
+        .find(|(l, _)| l.id == i64::MAX)
+        .map_or(0, |(_, units)| units)
+}
+
+/// Whether this run could hold the event: same pilot, inside its window. A
+/// sale must also find unsold loot of its item acquired before it.
 fn fits(ledger: &Ledger, run: &Run, event: &Observed, now: i64) -> bool {
-    if event.pilot != run.pilot {
+    if event.pilot != run.pilot || !run.holds(event.at, now) {
         return false;
     }
-    if event.kind == Kind::Sale {
-        let (start, _) = run.window(now);
-        return event.at >= start
-            && event.at <= now
-            && event.type_id > 0
-            && ledger
-                .lines_of(run.id)
-                .any(|l| l.kind == Kind::Loot && l.type_id == event.type_id);
-    }
-    run.holds(event.at, now)
+    event.kind != Kind::Sale || sale_match(ledger, run.id, &event.line(run.id)) > 0
 }
 
-/// Is this event the pilot's to confirm for this run alone, or do several
-/// of the pilot's runs fit it?
+/// A sale after the run ended that the run's loot could still supply.
+fn fits_late(ledger: &Ledger, run: &Run, event: &Observed, now: i64) -> bool {
+    let (_, end) = run.window(now);
+    event.pilot == run.pilot
+        && event.kind == Kind::Sale
+        && run.ended_at.is_some()
+        && event.at > end
+        && event.at <= now
+        && sale_match(ledger, run.id, &event.line(run.id)) > 0
+}
+
+/// Is this event the pilot's to confirm for this run alone, do several of
+/// the pilot's runs fit it, or is it a sale after the run ended?
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Fit {
     Suggested,
     /// Every run that fits, this one included. The pilot must pick.
     Ambiguous(Vec<i64>),
+    /// A sale after the run ended: never suggested or counted in bulk, only
+    /// confirmed one at a time. Every run whose loot could supply it.
+    LateSale(Vec<i64>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -622,38 +887,52 @@ pub struct Candidate {
     pub fit: Fit,
 }
 
-/// Events the pilot could assign to this run: the run's own pilot, inside
-/// its window, and not counted in any run yet.
+/// Events the pilot could assign to this run: the run's own pilot, not
+/// counted in any run yet, and inside its window, or a late sale its loot
+/// could supply.
 pub fn candidates(ledger: &Ledger, observed: &[Observed], run: i64, now: i64) -> Vec<Candidate> {
     let Some(this) = ledger.run(run) else {
         return Vec::new();
     };
     let mut out: Vec<Candidate> = observed
         .iter()
-        .filter(|e| ledger.taken(e.pilot, e.key).is_none() && fits(ledger, this, e, now))
-        .map(|e| {
-            let runs: Vec<i64> = ledger
-                .runs
-                .iter()
-                .filter(|r| fits(ledger, r, e, now))
-                .map(|r| r.id)
-                .collect();
-            Candidate {
-                event: e.clone(),
-                fit: if runs.len() > 1 {
+        .filter(|e| ledger.taken(e.pilot, e.key).is_none())
+        .filter_map(|e| {
+            let fit = if fits(ledger, this, e, now) {
+                let runs: Vec<i64> = ledger
+                    .runs
+                    .iter()
+                    .filter(|r| fits(ledger, r, e, now))
+                    .map(|r| r.id)
+                    .collect();
+                if runs.len() > 1 {
                     Fit::Ambiguous(runs)
                 } else {
                     Fit::Suggested
-                },
-            }
+                }
+            } else if fits_late(ledger, this, e, now) {
+                Fit::LateSale(
+                    ledger
+                        .runs
+                        .iter()
+                        .filter(|r| fits_late(ledger, r, e, now))
+                        .map(|r| r.id)
+                        .collect(),
+                )
+            } else {
+                return None;
+            };
+            Some(Candidate {
+                event: e.clone(),
+                fit,
+            })
         })
         .collect();
     out.sort_by_key(|c| (c.event.at, c.event.key));
     out
 }
 
-/// The line that counts this event in this run, or why it cannot.
-pub fn assign(ledger: &Ledger, event: &Observed, run: i64, now: i64) -> Result<Line, Refusal> {
+fn assignable<'a>(ledger: &'a Ledger, event: &Observed, run: i64) -> Result<&'a Run, Refusal> {
     let this = ledger.run(run).ok_or(Refusal::UnknownRun)?;
     if event.pilot != this.pilot {
         return Err(Refusal::OtherPilot);
@@ -661,14 +940,40 @@ pub fn assign(ledger: &Ledger, event: &Observed, run: i64, now: i64) -> Result<L
     if ledger.taken(event.pilot, event.key).is_some() {
         return Err(Refusal::Taken);
     }
-    if !fits(ledger, this, event, now) {
-        return Err(if event.kind == Kind::Sale {
-            Refusal::NoLoot
-        } else {
-            Refusal::OutsideWindow
-        });
+    Ok(this)
+}
+
+/// The line that counts this event in this run, or why it cannot. A sale
+/// after the run ended is refused here: see [`assign_late_sale`].
+pub fn assign(ledger: &Ledger, event: &Observed, run: i64, now: i64) -> Result<Line, Refusal> {
+    let this = assignable(ledger, event, run)?;
+    if fits(ledger, this, event, now) {
+        return Ok(event.line(run));
     }
-    Ok(event.line(run, now))
+    Err(if fits_late(ledger, this, event, now) {
+        Refusal::LateSale
+    } else if event.kind == Kind::Sale && this.holds(event.at, now) {
+        Refusal::NoLoot
+    } else {
+        Refusal::OutsideWindow
+    })
+}
+
+/// A sale after the run ended, confirmed explicitly by the pilot.
+pub fn assign_late_sale(
+    ledger: &Ledger,
+    event: &Observed,
+    run: i64,
+    now: i64,
+) -> Result<Line, Refusal> {
+    let this = assignable(ledger, event, run)?;
+    if fits_late(ledger, this, event, now) {
+        Ok(event.line(run))
+    } else if event.kind == Kind::Sale && sale_match(ledger, run, &event.line(run)) == 0 {
+        Err(Refusal::NoLoot)
+    } else {
+        Err(Refusal::OutsideWindow)
+    }
 }
 
 /// A line the pilot types in. Amounts are positive; loot without an
@@ -683,7 +988,10 @@ pub struct Manual {
     pub at: i64,
 }
 
-pub fn manual_line(ledger: &Ledger, run: i64, entry: &Manual) -> Result<Line, Refusal> {
+/// `entry.at` is when the loot was acquired or the money moved; loot must
+/// fall inside the run's window, and a sale must take some of the run's
+/// loot acquired by then.
+pub fn manual_line(ledger: &Ledger, run: i64, entry: &Manual, now: i64) -> Result<Line, Refusal> {
     let this = ledger.run(run).ok_or(Refusal::UnknownRun)?;
     let item = matches!(entry.kind, Kind::Loot | Kind::Sale);
     if item && entry.type_id <= 0 {
@@ -705,7 +1013,14 @@ pub fn manual_line(ledger: &Ledger, run: i64, entry: &Manual) -> Result<Line, Re
             _ => {}
         }
     }
-    Ok(Line {
+    let (start, _) = this.window(now);
+    if entry.at > now
+        || entry.at < start
+        || (entry.kind == Kind::Loot && !this.holds(entry.at, now))
+    {
+        return Err(Refusal::OutsideWindow);
+    }
+    let line = Line {
         id: 0,
         run,
         pilot: this.pilot,
@@ -726,11 +1041,16 @@ pub fn manual_line(ledger: &Ledger, run: i64, entry: &Manual) -> Result<Line, Re
         } else {
             None
         },
+        // A typed estimate is the pilot's own, made now.
         estimated_at: entry
             .estimate
             .filter(|_| entry.kind == Kind::Loot)
-            .map(|_| entry.at),
-    })
+            .map(|_| now),
+    };
+    if line.kind == Kind::Sale && sale_match(ledger, run, &line) == 0 {
+        return Err(Refusal::NoLoot);
+    }
+    Ok(line)
 }
 
 /// Units by mining part, summed across ores.
@@ -798,27 +1118,16 @@ pub fn run_return(ledger: &Ledger, run: &Run) -> RunReturn {
     let spent = sum(of(Kind::Spent).map(|l| l.cents));
     let hull_loss = sum(of(Kind::HullLoss).map(|l| l.cents));
 
-    // Loot left per line, oldest first; sales take from it one for one.
-    let mut loot: Vec<(&Line, i64)> = of(Kind::Loot).map(|l| (*l, l.units.max(0))).collect();
-    loot.sort_by_key(|(l, _)| (l.at, l.id));
-    let mut sales_lines: Vec<&Line> = of(Kind::Sale).copied().collect();
-    sales_lines.sort_by_key(|l| (l.at, l.id));
-    let (mut sales, mut retired, mut beyond) = (0i64, 0i64, 0i64);
-    for sale in sales_lines {
-        let mut want = sale.units.max(0);
-        for (line, left) in loot.iter_mut().filter(|(l, _)| l.type_id == sale.type_id) {
-            let take = want.min(*left);
-            if take == 0 {
-                continue;
-            }
-            *left -= take;
-            want -= take;
-            if let Some(estimate) = line.estimate {
-                retired = retired.saturating_add(estimate.saturating_mul(take));
-            }
-        }
-        let matched = sale.units.max(0) - want;
-        beyond = beyond.saturating_add(want);
+    // Loot left per line, oldest first; each sale takes from loot acquired
+    // by its own time, one for one.
+    let Matched {
+        loot,
+        taken,
+        retired,
+    } = fifo(&lines);
+    let (mut sales, mut beyond) = (0i64, 0i64);
+    for (sale, matched) in taken {
+        beyond = beyond.saturating_add(sale.units.max(0) - matched);
         sales = sales.saturating_add(cents_share(sale.cents, matched, sale.units.max(1)));
     }
     let remaining = loot.iter().filter(|(_, left)| *left > 0);
@@ -997,16 +1306,20 @@ pub fn compare(ledger: &Ledger, pilots: &BTreeSet<i64>) -> Comparison {
     Comparison { runs, activities }
 }
 
-/// Parse `YYYY-MM-DD HH:MM` as EVE time (UTC).
+/// Parse `YYYY-MM-DD HH:MM:SS` (or `HH:MM`, at the start of the minute) as
+/// EVE time (UTC).
 pub fn parse_eve_time(text: &str) -> Option<i64> {
-    chrono::NaiveDateTime::parse_from_str(text.trim(), "%Y-%m-%d %H:%M")
+    let text = text.trim();
+    chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S")
+        .or_else(|_| chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M"))
         .ok()
         .map(|t| t.and_utc().timestamp())
 }
 
+/// To the second, so a saved or edited run keeps exactly the times it had.
 pub fn format_eve_time(at: i64) -> String {
     chrono::DateTime::<chrono::Utc>::from_timestamp(at, 0)
-        .map_or_else(String::new, |t| t.format("%Y-%m-%d %H:%M").to_string())
+        .map_or_else(String::new, |t| t.format("%Y-%m-%d %H:%M:%S").to_string())
 }
 
 /// Whole minutes as seconds, 0 to 24 hours.
@@ -1063,13 +1376,13 @@ impl RunDraft {
     /// The run this form describes, or why it is not one yet.
     pub fn run(&self, pilot: i64) -> Result<Run, &'static str> {
         let started_at =
-            parse_eve_time(&self.start).ok_or("Start as YYYY-MM-DD HH:MM, EVE time")?;
+            parse_eve_time(&self.start).ok_or("Start as YYYY-MM-DD HH:MM:SS, EVE time")?;
         let ended_at = if self.end.trim().is_empty() {
             None
         } else {
             Some(
                 parse_eve_time(&self.end)
-                    .ok_or("End as YYYY-MM-DD HH:MM, or blank while running")?,
+                    .ok_or("End as YYYY-MM-DD HH:MM:SS, or blank while running")?,
             )
         };
         let prep_secs = parse_minutes(&self.prep).ok_or(Refusal::ExtraTime.label())?;
@@ -1097,6 +1410,9 @@ pub struct LineDraft {
     pub item: String,
     pub units: String,
     pub estimate: String,
+    /// When the loot was acquired or the money moved, EVE time. Blank is
+    /// the end of the run for loot and now for anything else.
+    pub at: String,
 }
 
 impl Default for LineDraft {
@@ -1107,6 +1423,7 @@ impl Default for LineDraft {
             item: String::new(),
             units: String::new(),
             estimate: String::new(),
+            at: String::new(),
         }
     }
 }
@@ -1130,6 +1447,11 @@ pub enum Action {
         run: i64,
         keys: Vec<EventKey>,
     },
+    /// One sale after the run ended, confirmed explicitly by the pilot.
+    ConfirmLateSale {
+        run: i64,
+        key: EventKey,
+    },
     AddLine {
         run: i64,
         kind: Kind,
@@ -1137,6 +1459,8 @@ pub enum Action {
         item: String,
         units: i64,
         estimate: Option<i64>,
+        /// `None` is the form's default: see [`LineDraft::at`].
+        at: Option<i64>,
     },
     RemoveLine(i64),
     LoadStore(i64),
@@ -1156,7 +1480,15 @@ pub struct ActivityState {
     pub expanded: Option<Activity>,
     /// Events seen for the selected run's pilot, rebuilt by the shell.
     pub observed: Vec<Observed>,
+    /// Rows of that pilot left out because their time could not be read.
+    pub unreadable: Unreadable,
     pub observed_for: Option<(i64, u64)>,
+    /// Occurrence numbers of the shell's log ring, kept as lines arrive.
+    pub log_ids: LogIds,
+    /// Which page of candidates is shown, and whether the bulk count's
+    /// contents are listed.
+    pub page: usize,
+    pub preview: bool,
     /// True when the selected run's pilot is not the one whose wallet is
     /// loaded, so only their log lines can be offered.
     pub wallet_elsewhere: bool,
@@ -1181,10 +1513,20 @@ impl ActivityState {
         self.observed_for = None;
     }
 
+    /// A pilot picked another run: start its candidates from the top.
+    pub fn select(&mut self, run: Option<i64>) {
+        if self.selected != run {
+            self.page = 0;
+            self.preview = false;
+        }
+        self.selected = run;
+    }
+
     /// Drop everything of a removed pilot.
     pub fn remove(&mut self, pilot: i64) {
         self.ledger.forget(pilot);
         self.observed.retain(|e| e.pilot != pilot);
+        self.unreadable = Unreadable::default();
         self.observed_for = None;
         if self
             .selected
@@ -1206,7 +1548,10 @@ impl ActivityState {
         self.line = LineDraft::default();
         self.expanded = None;
         self.observed.clear();
+        self.unreadable = Unreadable::default();
         self.observed_for = None;
+        self.page = 0;
+        self.preview = false;
         self.action = None;
         self.notice = None;
         self.lp.reset_pilot();

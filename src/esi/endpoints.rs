@@ -353,8 +353,16 @@ pub async fn get_loyalty_points(
 /// reaches a log line.
 pub const LOYALTY_OFFERS_ROUTE: &str = "/loyalty/stores/{corporation_id}/offers/";
 
-/// ESI renews loyalty store offers once a day at 11:05 UTC.
+/// The daily renewal time third-party notes give for loyalty store offers
+/// (11:05 UTC). Unverified, so it only bounds the fallback below; the
+/// response's own cache headers decide when a copy expires.
 const OFFERS_RENEW_SECS_OF_DAY: i64 = 11 * 3_600 + 5 * 60;
+
+/// The longest a copy without cache headers is trusted.
+const OFFERS_FALLBACK_SECS: i64 = 3_600;
+
+/// The longest any copy is trusted, whatever its headers say.
+const OFFERS_MAX_SECS: i64 = 86_400;
 
 /// One store's checked offers and the moment this copy goes stale.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -370,6 +378,36 @@ impl LoyaltyStore {
     pub fn is_fresh(&self, now: i64) -> bool {
         self.fetched_at <= now && now < self.expires_at
     }
+}
+
+/// When a store copy fetched at `fetched_at` stops being current, from the
+/// response's own headers: `Cache-Control: max-age` first (it overrides
+/// `Expires`), then `Expires`. An `Expires` that cannot be read means
+/// already expired. Only when neither header is present does the copy last
+/// an hour, or less when the daily renewal comes sooner. Never more than a
+/// day.
+pub fn loyalty_offers_expiry(headers: &reqwest::header::HeaderMap, fetched_at: i64) -> i64 {
+    let text = |name| headers.get(name).and_then(|v| v.to_str().ok());
+    let max_age = text(reqwest::header::CACHE_CONTROL).and_then(|value| {
+        value.split(',').find_map(|directive| {
+            let directive = directive.trim().to_ascii_lowercase();
+            if directive == "no-store" || directive == "no-cache" {
+                return Some(0);
+            }
+            directive
+                .strip_prefix("max-age=")
+                .and_then(|secs| secs.trim_matches('"').parse::<u32>().ok())
+                .map(i64::from)
+        })
+    });
+    let until = match (max_age, text(reqwest::header::EXPIRES)) {
+        (Some(secs), _) => fetched_at.saturating_add(secs),
+        (None, Some(date)) => chrono::DateTime::parse_from_rfc2822(date.trim())
+            .map_or(fetched_at, |date| date.timestamp()),
+        (None, None) => loyalty_offers_expire_after(fetched_at)
+            .min(fetched_at.saturating_add(OFFERS_FALLBACK_SECS)),
+    };
+    until.min(fetched_at.saturating_add(OFFERS_MAX_SECS))
 }
 
 /// The first daily renewal strictly after `fetched_at`.
@@ -395,12 +433,17 @@ pub async fn get_loyalty_store_offers(
         return Err(EsiError::Message("invalid loyalty store".into()).into());
     }
     tracing::debug!("[ESI] GET {LOYALTY_OFFERS_ROUTE}");
-    let value: serde_json::Value = client
-        .public_get_redacted(
+    let (value, headers): (serde_json::Value, _) = client
+        .public_get_redacted_with_headers(
             &format!("/loyalty/stores/{corporation_id}/offers/"),
             LOYALTY_OFFERS_ROUTE,
         )
         .await?;
+    let expires_at = loyalty_offers_expiry(&headers, now);
+    tracing::debug!(
+        current_secs = expires_at - now,
+        "[ESI] loyalty store copy current until its response expiry"
+    );
     let parsed = parse_loyalty_offers(&value)
         .ok_or_else(|| EsiError::Decode("invalid loyalty store offers".into()))?;
     if parsed.rejected > 0 {
@@ -414,7 +457,7 @@ pub async fn get_loyalty_store_offers(
         offers: parsed.offers,
         rejected: parsed.rejected,
         fetched_at: now,
-        expires_at: loyalty_offers_expire_after(now),
+        expires_at,
     })
 }
 
@@ -3175,6 +3218,46 @@ mod tests {
     }
 
     #[test]
+    fn activity_returns_loyalty_offers_expire_when_the_response_says() {
+        use reqwest::header::{HeaderMap, HeaderValue, CACHE_CONTROL, EXPIRES};
+        let fetched = 1_795_860_000; // 2026-11-28 10:00:00 UTC
+        let headers = |pairs: &[(reqwest::header::HeaderName, &str)]| {
+            let mut map = HeaderMap::new();
+            for (name, value) in pairs {
+                map.insert(name.clone(), HeaderValue::from_str(value).unwrap());
+            }
+            map
+        };
+        // An Expires earlier than the daily renewal wins.
+        let early = headers(&[(EXPIRES, "Sat, 28 Nov 2026 10:05:00 GMT")]);
+        assert_eq!(loyalty_offers_expiry(&early, fetched), fetched + 300);
+        // max-age overrides Expires.
+        let both = headers(&[
+            (CACHE_CONTROL, "public, max-age=120"),
+            (EXPIRES, "Sat, 28 Nov 2026 10:05:00 GMT"),
+        ]);
+        assert_eq!(loyalty_offers_expiry(&both, fetched), fetched + 120);
+        // An unreadable Expires, or no-store, is already expired.
+        let bad = headers(&[(EXPIRES, "0")]);
+        assert_eq!(loyalty_offers_expiry(&bad, fetched), fetched);
+        let none = headers(&[(CACHE_CONTROL, "no-store")]);
+        assert_eq!(loyalty_offers_expiry(&none, fetched), fetched);
+        // No cache headers at all: an hour, or the renewal if sooner.
+        assert_eq!(
+            loyalty_offers_expiry(&HeaderMap::new(), fetched),
+            fetched + 3_600
+        );
+        assert_eq!(
+            loyalty_offers_expiry(&HeaderMap::new(), fetched + 3_600),
+            fetched + 3_900,
+            "11:00 fetch, 11:05 renewal"
+        );
+        // Never trusted past a day, whatever the headers say.
+        let far = headers(&[(CACHE_CONTROL, "max-age=9999999")]);
+        assert_eq!(loyalty_offers_expiry(&far, fetched), fetched + 86_400);
+    }
+
+    #[test]
     fn activity_returns_demo_loyalty_fixture_is_checked_like_live_offers() {
         let demo = demo_loyalty(1_795_867_200);
         assert_eq!(demo.stores.len(), 1);
@@ -3199,14 +3282,14 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             for body in [
-                r#"[{"offer_id":1,"type_id":2,"quantity":1,"lp_cost":0,"isk_cost":1,"required_items":[]},{"offer_id":3,"type_id":4,"quantity":1,"lp_cost":10,"isk_cost":5,"required_items":[]}]"#,
+                r#"[{"offer_id":1,"type_id":2,"quantity":1,"lp_cost":0,"isk_cost":1,"required_items":[]},{"offer_id":3,"type_id":4,"quantity":1,"lp_cost":10,"isk_cost":5,"required_items":[{"type_id":34,"quantity":5},{"type_id":34,"quantity":5}]}]"#,
                 r#"{"offers":"nope"}"#,
             ] {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut buf = [0u8; 4096];
                 let _ = socket.read(&mut buf).await.unwrap();
                 let reply = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nexpires: Thu, 01 Jan 1970 00:03:20 GMT\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
                     body.len(),
                     body
                 );
@@ -3220,6 +3303,16 @@ mod tests {
         assert_eq!(store.offers.len(), 1);
         assert_eq!(store.offers[0].lp_cost, 10);
         assert_eq!(store.rejected, 1);
+        // The response's own Expires (100 s after this fetch), not a day.
+        assert_eq!(store.expires_at, 200);
+        // A repeated trade-in item arrives as one combined need.
+        assert_eq!(
+            store.offers[0].required_items,
+            vec![LoyaltyRequiredItem {
+                type_id: 34,
+                quantity: 10
+            }]
+        );
         assert!(get_loyalty_store_offers(&client, 1_000_166, 100)
             .await
             .is_err());

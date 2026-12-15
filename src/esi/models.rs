@@ -1180,6 +1180,26 @@ fn bounded(value: Option<&serde_json::Value>, min: i64, max: i64) -> Option<i64>
         .filter(|v| (min..=max).contains(v))
 }
 
+/// One entry per trade-in item, in first-seen order. A store may list the
+/// same item twice; priced or held separately, both entries would read the
+/// same market depth and the same hangar stock. `None` when a combined
+/// quantity passes [`MAX_OFFER_UNITS`].
+pub fn combine_required_items(items: &[LoyaltyRequiredItem]) -> Option<Vec<LoyaltyRequiredItem>> {
+    let mut out: Vec<LoyaltyRequiredItem> = Vec::with_capacity(items.len());
+    for item in items {
+        match out.iter_mut().find(|o| o.type_id == item.type_id) {
+            Some(o) => {
+                o.quantity = o
+                    .quantity
+                    .checked_add(item.quantity)
+                    .filter(|q| *q <= MAX_OFFER_UNITS)?;
+            }
+            None => out.push(*item),
+        }
+    }
+    Some(out)
+}
+
 fn parse_offer(value: &serde_json::Value) -> Option<LoyaltyOffer> {
     let offer = value.as_object()?;
     let required_items = offer
@@ -1195,6 +1215,7 @@ fn parse_offer(value: &serde_json::Value) -> Option<LoyaltyOffer> {
             })
         })
         .collect::<Option<Vec<_>>>()?;
+    let required_items = combine_required_items(&required_items)?;
     let ak_cost = match offer.get("ak_cost") {
         None | Some(serde_json::Value::Null) => 0,
         some => bounded(some, 0, MAX_OFFER_LP)?,
@@ -1779,6 +1800,35 @@ mod tests {
         assert_eq!(item.flag, "Cargo");
         assert_eq!(item.quantity, -3);
         assert_eq!(item.type_id, 36);
+    }
+
+    #[test]
+    fn activity_returns_repeated_trade_in_items_combine_or_refuse_the_offer() {
+        let body = serde_json::json!([
+            {"offer_id": 1, "type_id": 636, "quantity": 1, "lp_cost": 10, "isk_cost": 0,
+             "required_items": [{"type_id": 34, "quantity": 5},
+                                {"type_id": 35, "quantity": 1},
+                                {"type_id": 34, "quantity": 5}]},
+            {"offer_id": 2, "type_id": 636, "quantity": 1, "lp_cost": 10, "isk_cost": 0,
+             "required_items": [{"type_id": 34, "quantity": 1_000_000},
+                                {"type_id": 34, "quantity": 1}]}
+        ]);
+        let parsed = parse_loyalty_offers(&body).unwrap();
+        assert_eq!(parsed.offers.len(), 1);
+        assert_eq!(
+            parsed.offers[0].required_items,
+            vec![
+                LoyaltyRequiredItem {
+                    type_id: 34,
+                    quantity: 10
+                },
+                LoyaltyRequiredItem {
+                    type_id: 35,
+                    quantity: 1
+                },
+            ]
+        );
+        assert_eq!(parsed.rejected, 1, "a combined need past the limit");
     }
 
     #[test]

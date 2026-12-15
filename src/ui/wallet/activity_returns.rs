@@ -15,7 +15,7 @@ use crate::mining::ledger::CyclePart;
 use crate::names::resolver::NameResolver;
 use crate::ui::{tokens::TOKENS, widgets};
 
-/// Candidate rows shown before the rest are counted in bulk or narrowed.
+/// Candidate rows on one page; the pilot pages through the rest.
 const SHOWN_CANDIDATES: usize = 10;
 
 fn span(secs: i64) -> String {
@@ -300,7 +300,7 @@ fn drill_down(ui: &mut egui::Ui, state: &mut AppState, comparison: &ar::Comparis
 
 fn select(state: &mut AppState, run: &ar::Run) {
     let a = &mut state.activity;
-    a.selected = Some(run.id);
+    a.select(Some(run.id));
     a.draft = RunDraft::of(run);
     a.line = ar::LineDraft::default();
     a.observed_for = None;
@@ -386,7 +386,7 @@ fn run_form(ui: &mut egui::Ui, state: &mut AppState, pilot: i64) {
             if ui.button("New run").clicked() {
                 let a = &mut state.activity;
                 a.draft = RunDraft::default();
-                a.selected = None;
+                a.select(None);
                 a.notice = None;
             }
             if ui
@@ -412,9 +412,9 @@ fn fight_times(state: &mut AppState, pilot: i64) {
     match encounter_spans(&state.recent_log_events, &name).first() {
         Some(&(first, last, _)) => {
             let d = &mut state.activity.draft;
+            // To the second: the first and last hit, nothing either side.
             d.start = ar::format_eve_time(first);
-            // Minutes are whole: round the end up so the last hit is inside.
-            d.end = ar::format_eve_time(last.saturating_add(59));
+            d.end = ar::format_eve_time(last);
             state.activity.notice = None;
         }
         None => state.activity.notice = Some("No fight in this pilot's combat log"),
@@ -471,14 +471,7 @@ fn run_detail(
         cents_isk(r.realized, true),
         hourly(r.per_hour)
     )));
-    let mut held = format!("Unsold estimate {}", cents_isk(r.unsold, false));
-    if r.retired > 0 {
-        held.push_str(&format!(
-            " · {} of estimate replaced by sales",
-            cents_isk(r.retired, false)
-        ));
-    }
-    muted(ui, &held);
+    muted(ui, &unsold_text(r));
     if r.unpriced_lines > 0 {
         ui.colored_label(
             TOKENS.warning,
@@ -530,6 +523,53 @@ fn run_detail(
     line_form(ui, state, r.run);
 }
 
+/// What the run's unsold loot is worth, never `0.00 ISK` for loot nobody
+/// priced: all-unpriced loot is not quoted, and a mix is a priced subtotal.
+fn unsold_text(r: &RunReturn) -> String {
+    let priced = r.loot_lines - r.unpriced_lines;
+    let mut text = if r.loot_lines == 0 {
+        "No unsold loot".to_owned()
+    } else if priced == 0 {
+        "Unsold loot not quoted · value unavailable".to_owned()
+    } else if r.unpriced_lines > 0 {
+        format!(
+            "Unsold estimate {} for priced loot only · {} unpriced left out",
+            cents_isk(r.unsold, false),
+            r.unpriced_lines
+        )
+    } else {
+        format!("Unsold estimate {}", cents_isk(r.unsold, false))
+    };
+    if r.retired > 0 {
+        text.push_str(&format!(
+            " · {} of estimate replaced by sales",
+            cents_isk(r.retired, false)
+        ));
+    }
+    text
+}
+
+/// Rows left out of the candidates because their time cannot be read.
+fn unreadable_text(u: ar::Unreadable) -> Option<String> {
+    if u.total() == 0 {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for (n, one, many) in [
+        (u.journal, "journal row", "journal rows"),
+        (u.transactions, "transaction", "transactions"),
+        (u.mining, "mining line", "mining lines"),
+    ] {
+        if n > 0 {
+            parts.push(format!("{n} {}", if n == 1 { one } else { many }));
+        }
+    }
+    Some(format!(
+        "Not offered, no readable time: {} · left unassigned",
+        parts.join(" · ")
+    ))
+}
+
 fn candidate_text(resolver: &NameResolver, c: &Candidate) -> String {
     let e = &c.event;
     let what = match e.kind {
@@ -570,33 +610,58 @@ fn candidates(
             "Wallet not loaded for this pilot · only their log lines are offered",
         );
     }
+    if let Some(text) = unreadable_text(state.activity.unreadable) {
+        ui.colored_label(TOKENS.warning, text);
+    }
     if found.is_empty() {
         muted(ui, "Nothing uncounted inside this run's window");
         return;
     }
-    let suggested: Vec<ar::EventKey> = found
-        .iter()
-        .filter(|c| c.fit == Fit::Suggested)
-        .map(|c| c.event.key)
-        .collect();
-    if suggested.len() > 1
-        && ui
-            .button(format!("Count all {} suggested", suggested.len()))
-            .on_hover_text(
-                "Events that fit this run alone. Events that fit several runs wait for a choice.",
-            )
-            .clicked()
-    {
-        state.activity.action = Some(Action::Assign {
-            run,
-            keys: suggested,
+    let suggested: Vec<&Candidate> = found.iter().filter(|c| c.fit == Fit::Suggested).collect();
+    if suggested.len() > 1 {
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button(format!("Count all {} suggested", suggested.len()))
+                .on_hover_text(
+                    "Events that fit this run alone, inside its window. Events that fit several runs and late sales wait for a choice.",
+                )
+                .clicked()
+            {
+                state.activity.action = Some(Action::Assign {
+                    run,
+                    keys: suggested.iter().map(|c| c.event.key).collect(),
+                });
+            }
+            let mut preview = state.activity.preview;
+            if ui
+                .toggle_value(&mut preview, "Show what it counts")
+                .changed()
+            {
+                state.activity.preview = preview;
+            }
         });
+        if state.activity.preview {
+            egui::ScrollArea::vertical()
+                .id_salt("activity_bulk_preview")
+                .max_height(TOKENS.typography.body * 12.0)
+                .show(ui, |ui| {
+                    for c in &suggested {
+                        muted(ui, &candidate_text(resolver, c));
+                    }
+                });
+        }
     }
-    for c in found.iter().take(SHOWN_CANDIDATES) {
+    let pages = found.len().div_ceil(SHOWN_CANDIDATES);
+    let page = state.activity.page.min(pages - 1);
+    let first = page * SHOWN_CANDIDATES;
+    for c in found.iter().skip(first).take(SHOWN_CANDIDATES) {
         ui.horizontal_wrapped(|ui| {
             ui.label(widgets::numeric_text(candidate_text(resolver, c)));
-            let clicked = match &c.fit {
-                Fit::Suggested => ui.small_button("Count").clicked(),
+            let action = match &c.fit {
+                Fit::Suggested => ui.small_button("Count").clicked().then(|| Action::Assign {
+                    run,
+                    keys: vec![c.event.key],
+                }),
                 Fit::Ambiguous(runs) => {
                     ui.colored_label(
                         TOKENS.warning,
@@ -605,25 +670,56 @@ fn candidates(
                             runs.len()
                         ),
                     );
-                    ui.small_button("Count in this run").clicked()
+                    ui.small_button("Count in this run")
+                        .clicked()
+                        .then(|| Action::Assign {
+                            run,
+                            keys: vec![c.event.key],
+                        })
+                }
+                Fit::LateSale(_) => {
+                    ui.colored_label(
+                        TOKENS.warning,
+                        "Sold after this run ended · never counted in bulk",
+                    );
+                    ui.small_button("Confirm late sale")
+                        .on_hover_text("Count this sale against this run's loot")
+                        .clicked()
+                        .then_some(Action::ConfirmLateSale {
+                            run,
+                            key: c.event.key,
+                        })
                 }
             };
-            if clicked {
-                state.activity.action = Some(Action::Assign {
-                    run,
-                    keys: vec![c.event.key],
-                });
+            if action.is_some() {
+                state.activity.action = action;
             }
         });
     }
-    if found.len() > SHOWN_CANDIDATES {
-        muted(
-            ui,
-            &format!(
-                "{} more · count the suggested ones together or narrow the run's times",
-                found.len() - SHOWN_CANDIDATES
-            ),
-        );
+    if pages > 1 {
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(page > 0, egui::Button::new("Earlier events"))
+                .clicked()
+            {
+                state.activity.page = page - 1;
+            }
+            muted(
+                ui,
+                &format!(
+                    "Events {} to {} of {}",
+                    first + 1,
+                    (first + SHOWN_CANDIDATES).min(found.len()),
+                    found.len()
+                ),
+            );
+            if ui
+                .add_enabled(page + 1 < pages, egui::Button::new("Later events"))
+                .clicked()
+            {
+                state.activity.page = page + 1;
+            }
+        });
     }
 }
 
@@ -666,8 +762,17 @@ fn line_form(ui: &mut egui::Ui, state: &mut AppState, run: i64) {
             text(ui, "Estimate each, ISK, blank if unpriced", small, |l| {
                 &mut l.estimate
             });
+            text(
+                ui,
+                "Acquired, EVE time, blank for run end",
+                small * 2.0,
+                |l| &mut l.at,
+            );
         } else {
             text(ui, "Amount, ISK", small, |l| &mut l.amount);
+            text(ui, "When, EVE time, blank for now", small * 2.0, |l| {
+                &mut l.at
+            });
         }
         if ui.button("Add line").clicked() {
             state.activity.action = None;
@@ -706,6 +811,11 @@ fn line_action(draft: &ar::LineDraft, run: i64) -> Result<Action, &'static str> 
             .ok_or(ar::Refusal::Amount.label())?;
         (cents, None)
     };
+    let at = if draft.at.trim().is_empty() {
+        None
+    } else {
+        Some(ar::parse_eve_time(&draft.at).ok_or("Time as YYYY-MM-DD HH:MM:SS, EVE time")?)
+    };
     Ok(Action::AddLine {
         run,
         kind: draft.kind,
@@ -717,6 +827,7 @@ fn line_action(draft: &ar::LineDraft, run: i64) -> Result<Action, &'static str> 
         },
         units,
         estimate,
+        at,
     })
 }
 
@@ -732,6 +843,7 @@ mod tests {
             item: "Tritanium".into(),
             units: units.into(),
             estimate: estimate.into(),
+            at: String::new(),
         };
         assert_eq!(
             line_action(&draft(Kind::Income, "1,250.50", "", ""), 7),
@@ -741,7 +853,8 @@ mod tests {
                 cents: 125_050,
                 item: String::new(),
                 units: 0,
-                estimate: None
+                estimate: None,
+                at: None
             })
         );
         assert_eq!(
@@ -752,10 +865,23 @@ mod tests {
                 cents: 0,
                 item: "Tritanium".into(),
                 units: 40,
-                estimate: None
+                estimate: None,
+                at: None
             }),
             "blank estimate is unpriced loot"
         );
+        // A typed acquisition time is kept to the second; a bad one is refused.
+        let mut dated = draft(Kind::Loot, "", "40", "");
+        dated.at = "2026-11-28 11:59:59".into();
+        assert!(matches!(
+            line_action(&dated, 7),
+            Ok(Action::AddLine {
+                at: Some(1_795_867_199),
+                ..
+            })
+        ));
+        dated.at = "yesterday".into();
+        assert!(line_action(&dated, 7).is_err());
         for (kind, amount, units, estimate) in [
             (Kind::Income, "0", "", ""),
             (Kind::Spent, "-5", "", ""),
@@ -777,5 +903,54 @@ mod tests {
         assert_eq!(short_isk(6_000_000, true), "+60.0k");
         assert_eq!(short_isk(0, true), "0");
         assert_eq!(short_isk(250_000_000_000, false), "2.50B");
+    }
+
+    fn run_return(loot_lines: usize, unpriced_lines: usize, unsold: i64) -> RunReturn {
+        RunReturn {
+            run: 1,
+            pilot: 1,
+            activity: Activity::Exploration,
+            income: 0,
+            spent: 0,
+            hull_loss: 0,
+            sales: 0,
+            realized: 0,
+            unsold,
+            retired: 0,
+            loot_lines,
+            unpriced_lines,
+            sold_beyond_loot: 0,
+            elapsed: ar::Elapsed::Secs(600),
+            per_hour: Some(0),
+            lost: false,
+            mining: ar::MiningUnits::default(),
+            lines: loot_lines,
+        }
+    }
+
+    #[test]
+    fn activity_returns_unpriced_loot_is_never_shown_as_a_zero_estimate() {
+        assert_eq!(unsold_text(&run_return(0, 0, 0)), "No unsold loot");
+        let all = unsold_text(&run_return(2, 2, 0));
+        assert_eq!(all, "Unsold loot not quoted · value unavailable");
+        assert!(!all.contains("0.00"));
+        assert_eq!(
+            unsold_text(&run_return(3, 1, 150_000)),
+            "Unsold estimate 1,500.00 ISK for priced loot only · 1 unpriced left out"
+        );
+        assert_eq!(
+            unsold_text(&run_return(1, 0, 150_000)),
+            "Unsold estimate 1,500.00 ISK"
+        );
+        assert_eq!(unreadable_text(ar::Unreadable::default()), None);
+        assert_eq!(
+            unreadable_text(ar::Unreadable {
+                journal: 2,
+                transactions: 1,
+                mining: 0,
+            })
+            .as_deref(),
+            Some("Not offered, no readable time: 2 journal rows · 1 transaction · left unassigned")
+        );
     }
 }

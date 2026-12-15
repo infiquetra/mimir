@@ -40,20 +40,56 @@ fn offer_text(resolver: &NameResolver, offer: &LoyaltyOffer) -> String {
     text
 }
 
-fn origin_text(origin: Origin) -> (String, egui::Color32) {
+/// Where the offers came from and whether they are still current now, by
+/// the store copy's own expiry, not by when it was loaded.
+fn origin_text(origin: Origin, expires_at: i64, now: i64) -> (String, egui::Color32) {
     match origin {
         Origin::Demo => ("Bundled demo offers".to_owned(), TOKENS.text_muted),
-        Origin::Current { fetched_at } => (
-            format!("Offers read {}", moment(fetched_at)),
-            TOKENS.text_muted,
-        ),
-        Origin::OutOfDate { fetched_at } => (
+        Origin::Current { fetched_at } | Origin::OutOfDate { fetched_at } if now >= expires_at => (
             format!(
-                "Stored offers from {} · out of date until they refresh",
-                moment(fetched_at)
+                "Offers read {} · expired {}, not ranked until refreshed",
+                moment(fetched_at),
+                moment(expires_at)
             ),
             TOKENS.warning,
         ),
+        Origin::Current { fetched_at } | Origin::OutOfDate { fetched_at } => (
+            format!(
+                "Offers read {} · current until {}",
+                moment(fetched_at),
+                moment(expires_at)
+            ),
+            TOKENS.text_muted,
+        ),
+    }
+}
+
+/// What the ranking may say about LP: the balance it was checked against,
+/// or that every figure is hypothetical without one.
+fn balance_text(balance: Option<i64>) -> (String, egui::Color32) {
+    match balance {
+        Some(points) => (
+            format!("Balance {} LP", widgets::format_count(points)),
+            TOKENS.text_muted,
+        ),
+        None => (
+            "No LP balance read · every figure is hypothetical".to_owned(),
+            TOKENS.warning,
+        ),
+    }
+}
+
+/// The LP an offer needs at these redemptions, and whether the balance
+/// covers it.
+fn lp_need_text(need: i64, balance: Option<i64>) -> (String, egui::Color32) {
+    let text = widgets::format_count(need);
+    match balance {
+        Some(points) if points >= need => (text, TOKENS.text_primary),
+        Some(points) => (
+            format!("{text} · short {}", widgets::format_count(need - points)),
+            TOKENS.warning,
+        ),
+        None => (format!("{text} · hypothetical"), TOKENS.warning),
     }
 }
 
@@ -78,9 +114,15 @@ pub fn show_lp_cash_out(ui: &mut egui::Ui, state: &mut AppState, resolver: &Name
             if state.activity.lp.loading() {
                 muted(ui, "Reading the market…");
             }
-            if let Some(origin) = state.activity.lp.origin {
-                let (text, ink) = origin_text(origin);
+            let lp = &state.activity.lp;
+            if let (Some(origin), Some(store)) = (lp.origin, lp.store.as_ref()) {
+                let now = state.now_utc().timestamp();
+                let (text, ink) = origin_text(origin, store.expires_at, now);
                 ui.colored_label(ink, text);
+                let expired = origin != Origin::Demo && now >= store.expires_at;
+                if expired && !lp.loading() && ui.small_button("Refresh offers").clicked() {
+                    state.activity.action = Some(Action::LoadStore(store.corporation_id));
+                }
             }
         });
         muted(
@@ -94,7 +136,13 @@ pub fn show_lp_cash_out(ui: &mut egui::Ui, state: &mut AppState, resolver: &Name
         if state.activity.lp.store.is_some() {
             offers(ui, state, resolver);
             controls(ui, state);
-            ranking(ui, state, resolver);
+            let balance = state.activity.lp.corporation.and_then(|corporation| {
+                balances
+                    .iter()
+                    .find(|(c, _)| *c == corporation)
+                    .map(|(_, points)| *points)
+            });
+            ranking(ui, state, resolver, balance);
         }
     });
 }
@@ -237,7 +285,7 @@ fn trade_in_text(q: &Quote) -> String {
     text
 }
 
-fn ranking(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResolver) {
+fn ranking(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResolver, balance: Option<i64>) {
     let lp = &state.activity.lp;
     let Some(snapshot) = lp.snapshot.clone() else {
         if !lp.chosen.is_empty() && !lp.loading() {
@@ -250,16 +298,18 @@ fn ranking(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResolver) {
         return;
     }
     let now = state.now_utc().timestamp();
-    let fees = state.basket_fees();
+    let (fees, basis) = state.lp_fees();
     let lp = &state.activity.lp;
+    let held = lp.held_for(state.active_character_id);
     let rows = lp::rank(&lp::Inputs {
         offers: &offers,
         snapshot: Some(&snapshot),
         destination: lp.hub.destination,
-        held: lp.held.as_ref(),
+        held: held.ok(),
         fees,
         redemptions: lp.redemptions().unwrap_or(0),
         now,
+        offers_expire_at: lp.store.as_ref().map_or(now, |s| s.expires_at),
     });
     let read = snapshot.books.values().map(|b| b.observed_at).min();
     let until = snapshot.books.values().map(|b| b.expires_at).min();
@@ -286,25 +336,35 @@ fn ranking(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResolver) {
         };
         ui.colored_label(ink, text);
     }
-    if lp.held.is_none() {
-        muted(
-            ui,
-            "Hangar not confirmed at this hub · every trade-in is priced at what buying it costs",
-        );
+    let (text, ink) = balance_text(balance);
+    ui.colored_label(ink, text);
+    if basis == lp::FeeBasis::WorstCase {
+        ui.colored_label(TOKENS.warning, basis.label());
     } else {
-        muted(
+        muted(ui, basis.label());
+    }
+    match held {
+        Err(why) if !lp.trade_in_kinds().is_empty() => {
+            ui.colored_label(
+                TOKENS.warning,
+                format!("{why} · every trade-in is priced at what buying it costs"),
+            );
+        }
+        Err(_) => {}
+        Ok(_) => muted(
             ui,
-            "Held trade-in items cost what the hub's bids would pay for them now, never 0 ISK",
-        );
+            "Free hangar units only, after reservations · held trade-ins cost what the hub's bids pay now",
+        ),
     }
     egui::Grid::new("lp_cash_out_depth")
         .striped(true)
-        .num_columns(8)
+        .num_columns(9)
         .spacing([TOKENS.typography.body, 4.0])
         .show(ui, |ui| {
             for title in [
                 "Rank",
                 "Offer",
+                "LP needed",
                 "ISK per LP",
                 "Net ISK",
                 "Sale after tax",
@@ -330,6 +390,8 @@ fn ranking(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResolver) {
                             widgets::format_count(q.units),
                             resolver.name(row.offer.type_id)
                         ));
+                        let (need, ink) = lp_need_text(q.lp, balance);
+                        ui.label(widgets::numeric_text(need).color(ink));
                         ui.label(
                             widgets::numeric_text(
                                 q.per_lp()
@@ -359,6 +421,7 @@ fn ranking(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResolver) {
                             widgets::format_count(row.offer.quantity),
                             resolver.name(row.offer.type_id)
                         ));
+                        ui.label("");
                         ui.colored_label(TOKENS.warning, *why);
                         for _ in 0..5 {
                             ui.label("");

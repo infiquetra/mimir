@@ -47,6 +47,22 @@
 
 **Generalizable rule.** Live-mode shell tests must store pilots under names the demo bundle does not use.
 
+### An event id built from a bounded ring's contents changes when the ring evicts (#701 repair)
+
+**Evidence.** PR #742 review P1-1: two identical "You mined 50 units" lines in one second got occurrence numbers 0 and 1 from a count over the 100-line ring. After the second was counted in run A and the first was evicted, the survivor was renumbered 0, got the first line's id, and could be stored in run B. `LogIds` in `src/app/activity_returns.rs` now numbers each line once as `AppState::push_log_event` ingests it. Tests: `activity_returns_a_mining_line_keeps_its_identity_after_an_identical_one_leaves_the_ring`, and `activity_returns_an_evicted_twin_line_cannot_be_counted_in_a_second_run` in `src/app/shell/activity_returns.rs` (refused by the pure check and by SQLite's unique key).
+
+**Mechanism.** Counting occurrences within whatever the ring holds now makes an event's identity depend on its neighbours, so identity moves whenever the window slides.
+
+**Generalizable rule.** Give an observed event its identity once, when it arrives, and never recompute it from a sliding window.
+
+### Catalyst ore grade names are not in the bundled catalogue, and an unknown cycle must clear the ore context (#701 repair)
+
+**Evidence.** PR #742 review P1-9: "Veldspar II-Grade" (type 17470, which `assets/sde/fitting_types.json` still names "Concentrated Veldspar"; EVE Ref, read 2026-12-15) measured 0 m³, and the 30 residue units after it were charged to an earlier "Veldspar" cycle. `catalogue_ore_volume` and `session_totals_scoped` in `src/mining/ledger.rs`; tests `activity_returns_catalyst_grades_resolve_through_the_bundled_catalogue` (real bundled lookup, and every bundled ore variant shares its base ore's volume) and `activity_returns_residue_after_an_unknown_ore_is_never_charged_to_an_older_one` (two listeners).
+
+**Mechanism.** The residue line names no ore, so it inherits the listener's last ore. The last ore was updated only when a cycle could be measured, so an unmeasured cycle left the previous ore in place to absorb its residue.
+
+**Generalizable rule.** When a step cannot be interpreted, clear the context it would have replaced, rather than letting stale context absorb what follows.
+
 ### Raising an order's price pays the full broker fee on the increase (#691 repair)
 
 **Evidence.** PR #737 review P1-1: a buy order for 100 units raised from 50 to 100 ISK against a 99.99 bid, resold at 115, showed +142.50 ISK. EVE's rule adds the full 3% broker fee on the 5,000 ISK increase, giving -7.50. The EVE University Trading page (read 2026-12-15) gives the relist fee as (50% − 6% × Advanced Broker Relations) × broker rate × new order value, plus the full broker rate × any increase in order value, with a 100 ISK minimum on the whole fee. `SaleFees::modify_fee_cents` in `src/trade_calculator.rs` now follows that rule in integer parts per million. `realized_trade_return_raising_a_bid_pays_broker_fee_on_the_increase` and `realized_trade_return_modify_fee_uses_exact_integer_eve_rule` pin the example, plus the 150 × 66.70 ISK boundary: 1.5% is 150.075 ISK, which half-to-even rounds to 150.08, while the float path gave 150.07.

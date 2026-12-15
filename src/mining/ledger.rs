@@ -46,8 +46,13 @@ pub struct SessionTotals {
     /// Bonus ore from critical successes, already inside `yield_m3`.
     pub critical_m3: f64,
     pub criticals: usize,
-    /// Residue units logged before any ore line named what was lost.
+    /// Residue units with no measured ore to charge them to: logged before
+    /// any ore line, or after a cycle of an ore whose volume is unknown.
     pub unplaced_residue_units: i64,
+    /// Units mined of ores whose volume is unknown, kept out of every m3.
+    pub unknown_ore_units: i64,
+    /// Lines in a known mining form whose figures could not be read.
+    pub malformed_lines: usize,
 }
 
 impl SessionTotals {
@@ -124,11 +129,17 @@ pub fn strip_markup(body: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Whole units such as `1,071`. Decimals, signs and values past
-/// [`MAX_LINE_UNITS`] are refused.
+/// Whole units such as `1,071`. Decimals, signs, misplaced thousands
+/// separators and values past [`MAX_LINE_UNITS`] are refused.
 fn whole_units(text: &str) -> Option<i64> {
+    let mut groups = text.split(',');
+    let first = groups.next()?;
+    let grouped = text.contains(',');
+    if first.is_empty() || (grouped && first.len() > 3) || groups.any(|g| g.len() != 3) {
+        return None;
+    }
     let digits = text.replace(',', "");
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     digits
@@ -190,7 +201,11 @@ pub fn parse_mining_lines(body: &str) -> Vec<MiningLine> {
         return Vec::new();
     };
     let (ore, residue) = match tail.split_once(" with a lost residue of ") {
-        Some((ore, lost)) => (ore, lost.strip_suffix(" units").map(whole_units)),
+        // A residue figure that cannot be read refuses the whole line.
+        Some((ore, lost)) => match lost.strip_suffix(" units").and_then(whole_units) {
+            Some(lost) => (ore, Some(lost)),
+            None => return Vec::new(),
+        },
         None => (tail, None),
     };
     let (Some(units), Some(ore)) = (whole_units(units), ore_name(ore)) else {
@@ -201,7 +216,7 @@ pub fn parse_mining_lines(body: &str) -> Vec<MiningLine> {
         units,
         ore: Some(ore.clone()),
     }];
-    if let Some(Some(lost)) = residue {
+    if let Some(lost) = residue {
         lines.push(MiningLine {
             part: CyclePart::Residue,
             units: lost,
@@ -210,6 +225,54 @@ pub fn parse_mining_lines(body: &str) -> Vec<MiningLine> {
     }
     lines
 }
+
+/// A body in one of the client's own mining forms whose figures cannot be
+/// read (a sign, a fraction, an oversized count, a bad thousands group).
+/// It is refused whole: never handed to the looser older-format reading,
+/// which would find some other number in it.
+pub fn malformed_mining_line(body: &str) -> bool {
+    let lower = strip_markup(body).to_ascii_lowercase();
+    let recognized = lower.starts_with("you mined ")
+        || lower.starts_with("critical mining success!")
+        || (lower.starts_with("additional ") && lower.ends_with(" as residue"));
+    recognized && parse_mining_lines(body).is_empty()
+}
+
+/// Ore grades as Catalyst-era clients name them ("Veldspar II-Grade").
+const ORE_GRADES: [&str; 5] = ["I-Grade", "II-Grade", "III-Grade", "IV-Grade", "V-Grade"];
+
+/// The ore a grade name belongs to: `Veldspar II-Grade` is `Veldspar`.
+pub fn ore_grade_base(name: &str) -> Option<&str> {
+    let (base, grade) = name.trim().rsplit_once(' ')?;
+    (ORE_GRADES.contains(&grade) && !base.trim().is_empty()).then(|| base.trim())
+}
+
+/// Cubic metres per unit of a logged ore, from the bundled catalogue only.
+/// The exact name first, then the type the pilot's resolved names give it,
+/// then, for a grade the catalogue does not name, its base ore: every grade
+/// of an ore shares the base ore's volume in the bundled catalogue. `None`
+/// when none of these is a catalogue row with a positive volume.
+pub fn catalogue_ore_volume(
+    types: &crate::names::FittingTypes,
+    resolved: Option<i64>,
+    name: &str,
+) -> Option<f64> {
+    use crate::names::NameLookup;
+    let positive = |v: Option<f64>| v.filter(|v| v.is_finite() && *v > 0.0);
+    if let NameLookup::Found(row) = types.lookup_quiet(name) {
+        return positive(row.volume);
+    }
+    if let Some(row) = resolved.and_then(|id| types.lookup_by_id(id)) {
+        return positive(row.volume);
+    }
+    match types.lookup_quiet(ore_grade_base(name)?) {
+        NameLookup::Found(row) if row.category_id == ASTEROID_CATEGORY => positive(row.volume),
+        _ => None,
+    }
+}
+
+/// The asteroid category in the bundled catalogue.
+const ASTEROID_CATEGORY: i64 = 25;
 
 /// Base yield, critical bonus and residue kept apart, in units and, where
 /// the ore's volume is known, cubic metres.
@@ -683,8 +746,9 @@ pub fn parse_mining_log_body(
             critical_m3,
         });
     }
-    if !lines.is_empty() {
-        // A residue line names no ore; the session total places it.
+    if !lines.is_empty() || malformed_mining_line(body) {
+        // A residue line names no ore; the session total places it. A
+        // malformed line of a known form is refused, not read loosely.
         return None;
     }
     if lower.contains("units of") {
@@ -769,8 +833,10 @@ fn session_totals_scoped(
     volume_of: &dyn Fn(&str) -> Option<f64>,
 ) -> SessionTotals {
     let mut totals = SessionTotals::default();
-    // The ore each listener mined last: a residue line names none.
-    let mut last_ore: Vec<(Option<String>, String)> = Vec::new();
+    // The measured ore each listener mined last: a residue line names none.
+    // A cycle of an unknown ore, or an unreadable line, clears it, so the
+    // residue after it is never charged to an older ore.
+    let mut last_ore: std::collections::BTreeMap<Option<String>, String> = Default::default();
     for event in events.iter().filter(|e| e.kind == LogEventKind::Mining) {
         if !all_listeners && event.listener.as_deref() != listener {
             continue;
@@ -782,11 +848,7 @@ fn session_totals_scoped(
             ore: None,
         }] = lines.as_slice()
         {
-            let ore = last_ore
-                .iter()
-                .find(|(who, _)| who == &event.listener)
-                .map(|(_, ore)| ore.clone());
-            match ore.as_deref().and_then(|name| {
+            match last_ore.get(&event.listener).and_then(|name| {
                 volume_of(name)
                     .filter(|v| v.is_finite() && *v > 0.0)
                     .map(|v| (name, v))
@@ -794,7 +856,7 @@ fn session_totals_scoped(
                 Some((name, volume)) => {
                     let lost = *units as f64 * volume;
                     totals.residue_m3 += lost;
-                    if let Some(entry) = totals.by_ore.iter_mut().find(|o| o.ore_name == name) {
+                    if let Some(entry) = totals.by_ore.iter_mut().find(|o| &o.ore_name == name) {
                         entry.residue_m3 += lost;
                     }
                 }
@@ -807,23 +869,43 @@ fn session_totals_scoped(
         }
         match parse_mining_log_body(&event.body, volume_of) {
             Some(sample) => {
-                match last_ore.iter_mut().find(|(who, _)| who == &event.listener) {
-                    Some((_, ore)) => ore.clone_from(&sample.ore_name),
-                    None => last_ore.push((event.listener.clone(), sample.ore_name.clone())),
-                }
+                last_ore.insert(event.listener.clone(), sample.ore_name.clone());
                 accumulate(&mut totals, sample)
             }
+            None if malformed_mining_line(&event.body) => {
+                last_ore.remove(&event.listener);
+                totals.malformed_lines += 1;
+            }
+            None if !lines.is_empty() => {
+                // A cycle of an ore whose volume is unknown: its units, and
+                // any residue on the same line, stay apart from every m3.
+                last_ore.remove(&event.listener);
+                for line in &lines {
+                    if line.part == CyclePart::Residue {
+                        totals.unplaced_residue_units =
+                            totals.unplaced_residue_units.saturating_add(line.units);
+                    } else {
+                        totals.unknown_ore_units =
+                            totals.unknown_ore_units.saturating_add(line.units);
+                    }
+                }
+                totals.skipped_unknown_ore += 1;
+            }
             None if ascii_lower_copy(&event.body).contains("units of") => {
+                last_ore.remove(&event.listener);
                 totals.skipped_unknown_ore += 1
             }
             None => {}
         }
     }
     tracing::debug!(
-        "[MINING] session totals samples={} criticals={} skipped_unknown={}",
+        "[MINING] session totals samples={} criticals={} skipped_unknown={} unknown_units={} unplaced_residue={} malformed={}",
         totals.samples,
         totals.criticals,
-        totals.skipped_unknown_ore
+        totals.skipped_unknown_ore,
+        totals.unknown_ore_units,
+        totals.unplaced_residue_units,
+        totals.malformed_lines
     );
     totals
 }
@@ -1184,5 +1266,167 @@ mod tests {
         let crit = parse_mining_log_body(CRIT, &veldspar).expect("critical line");
         assert_eq!(crit.critical_m3, crit.yield_m3);
         assert!(parse_mining_log_body(RESIDUE, &veldspar).is_none());
+    }
+
+    #[test]
+    fn activity_returns_catalyst_grades_resolve_through_the_bundled_catalogue() {
+        let types = crate::names::FittingTypes::load_bundled().expect("bundled catalogue");
+        // The catalogue names the base ore; a grade resolves to its volume.
+        assert_eq!(catalogue_ore_volume(&types, None, "Veldspar"), Some(0.1));
+        assert_eq!(
+            catalogue_ore_volume(&types, None, "Veldspar II-Grade"),
+            Some(0.1)
+        );
+        assert_eq!(
+            catalogue_ore_volume(&types, None, "Scordite IV-Grade"),
+            Some(0.15)
+        );
+        // A name the pilot's resolved names tie to a catalogue row (17470 is
+        // Veldspar II-Grade, the catalogue's Concentrated Veldspar).
+        assert_eq!(
+            catalogue_ore_volume(&types, Some(17_470), "Veldspar II-Grade"),
+            Some(0.1)
+        );
+        // Not an ore grade, or no such ore: unknown, never a guess.
+        assert_eq!(
+            catalogue_ore_volume(&types, None, "Unknownite II-Grade"),
+            None
+        );
+        assert_eq!(catalogue_ore_volume(&types, None, "Veldspar Grade"), None);
+        assert_eq!(catalogue_ore_volume(&types, None, "Rifter II-Grade"), None);
+        assert_eq!(ore_grade_base("Dark Ochre III-Grade"), Some("Dark Ochre"));
+        // Why a grade may take its base ore's volume: in the bundled
+        // catalogue every named variant of an ore has the base ore's volume.
+        let raw: serde_json::Value =
+            serde_json::from_str(include_str!("../../assets/sde/fitting_types.json")).unwrap();
+        let ores: Vec<(String, f64)> = raw["types"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|t| t["categoryId"] == 25)
+            .filter_map(|t| Some((t["typeName"].as_str()?.to_owned(), t["volume"].as_f64()?)))
+            .filter(|(name, _)| !name.contains("Compressed"))
+            .collect();
+        for base in [
+            "Veldspar",
+            "Scordite",
+            "Pyroxeres",
+            "Kernite",
+            "Arkonor",
+            "Mercoxit",
+        ] {
+            let volume = catalogue_ore_volume(&types, None, base).unwrap();
+            let variants: Vec<_> = ores.iter().filter(|(n, _)| n.ends_with(base)).collect();
+            assert!(variants.len() >= 3, "{base}");
+            assert!(
+                variants.iter().all(|(_, v)| (*v - volume).abs() < 1e-12),
+                "{base}"
+            );
+        }
+        // The shipped Catalyst lines, measured with the real catalogue.
+        let volume_of = |name: &str| catalogue_ore_volume(&types, None, name);
+        let sample = parse_mining_log_body(BASE, &volume_of).expect("graded ore");
+        assert!((sample.yield_m3 - 107.1).abs() < 1e-9);
+    }
+
+    #[test]
+    fn activity_returns_residue_after_an_unknown_ore_is_never_charged_to_an_older_one() {
+        let types = crate::names::FittingTypes::load_bundled().expect("bundled catalogue");
+        let volume_of = |name: &str| catalogue_ore_volume(&types, None, name);
+        let event = |who: &str, body: &str| LogEvent {
+            source: LogSource::GameLog,
+            kind: LogEventKind::Mining,
+            timestamp: Some("2026.11.28 10:00:00".into()),
+            listener: Some(who.into()),
+            channel: None,
+            speaker: None,
+            body: body.into(),
+        };
+        let known = "You mined 100 units of Veldspar";
+        let unknown = "You mined 40 units of Mysterium II-Grade";
+        let residue = "Additional 30 units depleted from asteroid as residue";
+        let events = vec![
+            event("Aria", known),
+            event("Marcus", known),
+            event("Aria", unknown),
+            event("Aria", residue),
+            event("Marcus", residue),
+        ];
+        let aria = session_totals_for_listener(&events, Some("Aria"), &volume_of);
+        assert!((aria.yield_m3 - 10.0).abs() < 1e-9);
+        assert_eq!(
+            aria.residue_m3, 0.0,
+            "nothing charged to the older Veldspar"
+        );
+        assert_eq!(aria.unplaced_residue_units, 30);
+        assert_eq!(aria.unknown_ore_units, 40);
+        assert_eq!(aria.by_ore[0].residue_m3, 0.0);
+        // Marcus mined only Veldspar: his residue is Veldspar's.
+        let marcus = session_totals_for_listener(&events, Some("Marcus"), &volume_of);
+        assert!((marcus.residue_m3 - 3.0).abs() < 1e-9);
+        assert_eq!(marcus.unplaced_residue_units, 0);
+        // An older client's residue on an unknown ore's own line stays apart.
+        let same_line = vec![event(
+            "Aria",
+            "You mined 10 units of Mysterium with a lost residue of 4 units",
+        )];
+        let t = session_totals_for_listener(&same_line, Some("Aria"), &volume_of);
+        assert_eq!((t.unknown_ore_units, t.unplaced_residue_units), (10, 4));
+        assert_eq!(t.residue_m3, 0.0);
+    }
+
+    #[test]
+    fn activity_returns_malformed_counts_never_reach_the_loose_legacy_reading() {
+        let volume_of = |name: &str| (name == "Veldspar").then_some(0.1);
+        let event = |body: &str| LogEvent {
+            source: LogSource::GameLog,
+            kind: LogEventKind::Mining,
+            timestamp: Some("2026.11.28 10:00:00".into()),
+            listener: Some("Aria".into()),
+            channel: None,
+            speaker: None,
+            body: body.into(),
+        };
+        let malformed = [
+            "You mined -5 units of Veldspar",
+            "You mined 1.5 units of Veldspar",
+            "You mined 99999999999999999999 units of Veldspar",
+            "You mined 1,0,71 units of Veldspar",
+            "You mined 10,71 units of Veldspar",
+            "You mined 1071, units of Veldspar",
+            "You mined ,071 units of Veldspar",
+            "You mined 1,0710 units of Veldspar",
+            "You mined 100 units of Veldspar with a lost residue of -3 units",
+            "Critical mining success! You mined an additional -2 units of Veldspar",
+            "Additional 1.5 units depleted from asteroid as residue",
+        ];
+        for body in malformed {
+            assert!(malformed_mining_line(body), "{body}");
+            assert!(parse_mining_log_body(body, &volume_of).is_none(), "{body}");
+        }
+        let events: Vec<LogEvent> = malformed
+            .iter()
+            .copied()
+            .chain(["You mined 1,071 units of Veldspar"])
+            .map(event)
+            .collect();
+        let t = session_totals_for_listener(&events, Some("Aria"), &volume_of);
+        assert_eq!(t.malformed_lines, malformed.len());
+        assert_eq!(t.samples, 1, "only the well-formed line counts");
+        assert!((t.yield_m3 - 107.1).abs() < 1e-9);
+        // Grouped thousands are read exactly.
+        assert_eq!(
+            parse_mining_lines("You mined 1,234,567 units of Veldspar")[0].units,
+            1_234_567
+        );
+        // The legacy volume forms still read as before.
+        let fixture =
+            parse_mining_log_body("Mining yield: Veldspar 120 m3 residue 30 m3", &volume_of)
+                .expect("fixture form");
+        assert!((fixture.residue_m3 - 30.0).abs() < 1e-9);
+        assert!(!malformed_mining_line(
+            "Mining yield: Veldspar 120 m3 residue 30 m3"
+        ));
+        assert!(!malformed_mining_line("Your Miner hits Veldspar"));
     }
 }

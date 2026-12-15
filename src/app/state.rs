@@ -2805,11 +2805,13 @@ impl AppState {
             tracing::debug!("[MINING] mining session start stamped");
         }
         self.daemon_event_count = self.daemon_event_count.saturating_add(1);
+        self.activity.log_ids.ingest(&event);
         self.recent_log_events.push(event);
         if self.recent_log_events.len() > RECENT_LOG_EVENTS_CAP {
             let excess = self.recent_log_events.len() - RECENT_LOG_EVENTS_CAP;
             self.recent_log_events.drain(..excess);
         }
+        self.activity.log_ids.trim(self.recent_log_events.len());
     }
 
     /// Receive one new classification from an authorized clipboard read.

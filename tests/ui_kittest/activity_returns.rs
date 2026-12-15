@@ -8,7 +8,9 @@
 use crate::harness;
 use egui_kittest::{kittest::Queryable, Harness};
 use mimir::app::activity_returns::lp::Origin;
-use mimir::app::activity_returns::{Action, Activity, Kind, Ledger, Line, Run};
+use mimir::app::activity_returns::{
+    Action, Activity, EventKey, Kind, Ledger, Line, Observed, Run, Source, Unreadable,
+};
 use mimir::app::state::{AppState, LoadState, WalletData};
 use mimir::esi::endpoints::basket::Book;
 use mimir::esi::endpoints::demo_loyalty;
@@ -339,8 +341,14 @@ fn activity_returns_lp_depth_table_ranks_liquid_offers_above_the_thin_trap() {
             "Bundled demo offers",
             "Demo Defense League · 15,250 LP",
             "Jita IV-4 · Caldari Navy Assembly Plant orders read 2026-11-28 12:00 UTC · current until 2026-11-28 12:05 UTC",
-            "Hangar not confirmed at this hub · every trade-in is priced at what buying it costs",
+            "Hangar not read for this hub yet · every trade-in is priced at what buying it costs",
+            "Balance 15,250 LP",
+            "Sales tax at this pilot's current Accounting skill",
             "Rank",
+            "LP needed",
+            "10,000",
+            "15,000",
+            "20,000 · short 4,750",
             "ISK per LP",
             "Not ranked",
             "Needs analysis kredits",
@@ -370,6 +378,208 @@ fn activity_returns_lp_depth_table_ranks_liquid_offers_above_the_thin_trap() {
         assert_clean(&h, size);
         assert!(h.state().activity.action.is_none());
     }
+}
+
+/// Run 1 holds eleven bounties alone; run 2 overlaps its last eleven
+/// minutes, so eleven more fit both. A railgun sold after run 1 ended is a
+/// late sale its loot could supply. Five rows had no readable time.
+fn many_candidates() -> AppState {
+    let mut state = comparison();
+    let start = NOON - 3 * HOUR;
+    let ledger = Ledger {
+        runs: vec![
+            run(1, Activity::Exploration, start, Some(30 * MIN), 0),
+            run(
+                2,
+                Activity::Exploration,
+                start + 19 * MIN,
+                Some(30 * MIN),
+                0,
+            ),
+        ],
+        lines: vec![Line {
+            at: start + MIN,
+            ..goods(1, 1, Kind::Loot, RAILGUN, 5, Some(1_000))
+        }],
+    };
+    state.activity.adopt(ledger);
+    let bounty = |n: i64, at: i64| Observed {
+        pilot: LYRA,
+        key: EventKey {
+            source: Source::Journal,
+            id: n,
+        },
+        at,
+        kind: Kind::Income,
+        part: None,
+        cents: (n + 1) * ISK,
+        type_id: 0,
+        name: String::new(),
+        units: 0,
+        estimate: None,
+        estimated_at: None,
+        what: "Bounty",
+    };
+    let mut observed: Vec<Observed> = (0..11)
+        .map(|n| bounty(n, start + 2 * MIN + n * MIN))
+        .chain((11..22).map(|n| bounty(n, start + 19 * MIN + (n - 11) * MIN)))
+        .collect();
+    observed.push(Observed {
+        key: EventKey {
+            source: Source::Transaction,
+            id: 99,
+        },
+        at: start + HOUR,
+        kind: Kind::Sale,
+        type_id: RAILGUN,
+        units: 2,
+        cents: 2_500 * ISK,
+        what: "Sale",
+        ..bounty(99, 0)
+    });
+    let a = &mut state.activity;
+    a.open = true;
+    a.select(Some(1));
+    a.observed = observed;
+    a.observed_for = Some((LYRA, 0));
+    a.unreadable = Unreadable {
+        journal: 2,
+        transactions: 0,
+        mining: 3,
+    };
+    state
+}
+
+#[test]
+fn activity_returns_every_candidate_is_reachable_and_bulk_shows_what_it_counts() {
+    // Tall enough that every control is on screen to click.
+    let size = (harness::VIEWPORTS[0].0, 2_400.0);
+    let mut h = panel(many_candidates(), size, false);
+    h.run_steps(2);
+    for label in [
+        "Not offered, no readable time: 2 journal rows · 3 mining lines · left unassigned",
+        "Count all 11 suggested",
+        "Events 1 to 10 of 23",
+    ] {
+        assert!(has(&h, label), "missing {label:?}");
+    }
+    // Every suggested event is listed before the bulk count, page or not.
+    h.get_by_label("Show what it counts").click();
+    h.run_steps(2);
+    assert_eq!(
+        h.query_all_by_label_contains("Bounty +11.00 ISK").count(),
+        1,
+        "the 11th suggestion is in the preview though not on this page"
+    );
+    h.get_by_label("Later events").click();
+    h.run_steps(2);
+    assert!(has(&h, "Events 11 to 20 of 23"));
+    // On this page only the 11th suggestion takes a plain Count.
+    assert_eq!(h.query_all_by_label("Count").count(), 1);
+    h.get_by_label("Count").click();
+    h.run_steps(2);
+    assert_eq!(
+        h.state_mut().activity.action.take(),
+        Some(Action::Assign {
+            run: 1,
+            keys: vec![EventKey {
+                source: Source::Journal,
+                id: 10,
+            }],
+        })
+    );
+    // The 11th event that fits both runs, then the late sale, on the last
+    // page; the late sale is confirmed alone, never in the bulk count.
+    h.get_by_label("Later events").click();
+    h.run_steps(2);
+    assert!(has(&h, "Events 21 to 23 of 23"));
+    assert_eq!(h.query_all_by_label("Count in this run").count(), 2);
+    assert!(has(&h, "Sold after this run ended · never counted in bulk"));
+    h.get_by_label("Confirm late sale").click();
+    h.run_steps(2);
+    assert_eq!(
+        h.state_mut().activity.action.take(),
+        Some(Action::ConfirmLateSale {
+            run: 1,
+            key: EventKey {
+                source: Source::Transaction,
+                id: 99,
+            },
+        })
+    );
+    h.get_by_label("Count all 11 suggested").click();
+    h.run_steps(2);
+    let Some(Action::Assign { run, keys }) = h.state_mut().activity.action.take() else {
+        panic!("bulk count queued nothing");
+    };
+    assert_eq!(run, 1);
+    assert_eq!(keys.len(), 11);
+    assert!(keys
+        .iter()
+        .all(|k| k.source == Source::Journal && k.id < 11));
+    assert_clean(&h, size);
+}
+
+#[test]
+fn activity_returns_lp_ranking_shows_what_the_balance_covers_and_when_offers_expire() {
+    let size = harness::VIEWPORTS[0];
+    let with = |points: Option<i64>| {
+        let mut state = cash_out();
+        state.wallet = LoadState::Ready(WalletData {
+            loyalty: points
+                .map(|p| LoyaltyPointItem {
+                    corporation_id: LEAGUE,
+                    loyalty_points: p,
+                })
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        });
+        state
+    };
+    // Exactly enough for the booster's 15,000 LP.
+    let h = panel(with(Some(15_000)), size, true);
+    assert!(has(&h, "Balance 15,000 LP"));
+    assert!(has(&h, "15,000"), "covered, so no shortfall");
+    assert!(has(&h, "20,000 · short 5,000"));
+    assert!(has(&h, "10,000"));
+    // Not enough for any of them.
+    let h = panel(with(Some(1)), size, true);
+    assert!(has(&h, "10,000 · short 9,999"));
+    // Cleared: no balance to check, so every figure says hypothetical.
+    let h = panel(with(None), size, true);
+    assert!(has(&h, "No LP balance read · every figure is hypothetical"));
+    assert!(has(&h, "10,000 · hypothetical"));
+    assert_clean(&h, size);
+    // A live copy past its own expiry: shown, never ranked, one click from
+    // a refresh.
+    let mut state = with(Some(15_250));
+    let lp = &mut state.activity.lp;
+    let mut store = (**lp.store.as_ref().unwrap()).clone();
+    store.fetched_at = NOON - 600;
+    store.expires_at = NOON - 60;
+    lp.store = Some(Arc::new(store));
+    lp.origin = Some(Origin::Current {
+        fetched_at: NOON - 600,
+    });
+    let mut h = panel(state, size, true);
+    assert!(has(
+        &h,
+        "Offers read 2026-11-28 11:50 UTC · expired 2026-11-28 11:59 UTC, not ranked until refreshed"
+    ));
+    assert!(
+        h.query_all_by_label("Offers expired · refresh the store")
+            .count()
+            >= 3
+    );
+    assert!(h.query_by_label("+272.38 ISK").is_none());
+    h.get_by_label("Refresh offers").click();
+    h.run_steps(2);
+    assert_eq!(
+        h.state_mut().activity.action.take(),
+        Some(Action::LoadStore(LEAGUE))
+    );
+    assert_clean(&h, size);
 }
 
 #[cfg(target_os = "linux")]

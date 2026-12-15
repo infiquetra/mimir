@@ -253,16 +253,21 @@ pub fn station_fill(
     }
 }
 
-/// True while an order is still on the market by its own issue date and
-/// duration. An order whose issue date cannot be read is not counted.
+/// How far ahead of the quote time an order's issue date may be before it
+/// is refused: room for the market server's clock running a little ahead,
+/// never minutes.
+pub const ORDER_CLOCK_SKEW_SECS: i64 = 30;
+
+/// True while an order is on the market at `now` by its own issue date and
+/// duration: issued no later than `now` (within [`ORDER_CLOCK_SKEW_SECS`])
+/// and expiring after it. An order whose issue date cannot be read is not
+/// counted.
 pub fn order_live(order: &RegionalOrder, now: i64) -> bool {
     chrono::DateTime::parse_from_rfc3339(order.issued.trim())
         .ok()
-        .map(|issued| {
-            issued
-                .timestamp()
-                .saturating_add(order.duration.clamp(0, 365).saturating_mul(86_400))
-        })
+        .map(|issued| issued.timestamp())
+        .filter(|issued| *issued <= now.saturating_add(ORDER_CLOCK_SKEW_SECS))
+        .map(|issued| issued.saturating_add(order.duration.clamp(0, 365).saturating_mul(86_400)))
         .is_some_and(|expires| expires > now)
 }
 
@@ -1349,5 +1354,47 @@ mod tests {
         assert!(order_live(&orders[0], now));
         assert!(!order_live(&orders[1], now));
         assert!(!order_live(&orders[2], now));
+    }
+
+    #[test]
+    fn activity_returns_orders_issued_after_the_quote_or_expired_by_it_never_count() {
+        let now = 1_795_867_200; // 2026-11-28 12:00:00 UTC
+        let at = |secs: i64| {
+            chrono::DateTime::from_timestamp(secs, 0)
+                .unwrap()
+                .to_rfc3339()
+        };
+        let bid = |issued: i64, duration: i64| RegionalOrder {
+            order_id: 1,
+            location_id: 1,
+            type_id: 34,
+            price: 10.0,
+            volume_remain: 5,
+            min_volume: 1,
+            is_buy_order: true,
+            issued: at(issued),
+            duration,
+            ..Default::default()
+        };
+        // Issued exactly at the quote, or a clock skew up to 30 s ahead.
+        assert!(order_live(&bid(now, 1), now));
+        assert!(order_live(&bid(now + ORDER_CLOCK_SKEW_SECS, 1), now));
+        // Past the skew, and two minutes ahead, the bid is not on the market.
+        assert!(!order_live(&bid(now + ORDER_CLOCK_SKEW_SECS + 1, 1), now));
+        assert!(!order_live(&bid(now + 120, 90), now));
+        // Expiry: live a second before it, gone at it.
+        assert!(order_live(&bid(now - 86_400 + 1, 1), now));
+        assert!(!order_live(&bid(now - 86_400, 1), now));
+        // A future bid adds nothing to a fill; the issued-now bid fills it.
+        let book = [
+            RegionalOrder {
+                order_id: 2,
+                price: 50.0,
+                ..bid(now + 120, 90)
+            },
+            bid(now, 90),
+        ];
+        let fill = station_fill_cents(&book, 1, 34, 10, true, now).unwrap();
+        assert_eq!((fill.filled, fill.cents), (5, 5_000));
     }
 }

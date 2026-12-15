@@ -362,6 +362,7 @@ mod tests {
             name: String::new(),
             units: 0,
             estimate: None,
+            estimated_at: None,
             what: "Bounty",
         }
     }
@@ -511,5 +512,19 @@ mod tests {
         let read = load_store(&conn, 1_000_166).unwrap().unwrap();
         assert!(read.offers.is_empty());
         assert_eq!(read.rejected, 3);
+        // A copy stored with a repeated trade-in item replays combined.
+        let mut repeated = store.clone();
+        repeated.offers[0].required_items = vec![
+            LoyaltyRequiredItem {
+                type_id: 34,
+                quantity: 600,
+            },
+            LoyaltyRequiredItem {
+                type_id: 34,
+                quantity: 400,
+            },
+        ];
+        save_store(&conn, &repeated).unwrap();
+        assert_eq!(load_store(&conn, 1_000_166).unwrap(), Some(store));
     }
 }

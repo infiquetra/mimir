@@ -9,8 +9,10 @@
 //! at the hub is charged at what it would sell for now, after sales tax.
 //! Anything else, held units the bids cannot take included, is charged at
 //! what buying it costs. Nothing is ever charged at 0 ISK. An offer that
-//! needs analysis kredits, a book that is missing, stale or partial, or a
-//! trade-in the market cannot supply is listed as not ranked, with why.
+//! needs analysis kredits, a book that is missing, stale or partial, a
+//! store copy past its expiry, or a trade-in the market cannot supply is
+//! listed as not ranked, with why. Offers whose bids take every unit rank
+//! ahead of offers whose bids take only part, whatever the rate.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -109,9 +111,12 @@ pub struct Inputs<'a> {
     pub fees: SaleFees,
     pub redemptions: i64,
     pub now: i64,
+    /// When the store copy the offers came from stops being current.
+    pub offers_expire_at: i64,
 }
 
 const TOO_LARGE: &str = "Too large to price";
+pub const OFFERS_EXPIRED: &str = "Offers expired · refresh the store";
 
 fn quote(offer: &LoyaltyOffer, i: &Inputs<'_>) -> Result<Quote, &'static str> {
     let r = i.redemptions;
@@ -143,26 +148,35 @@ fn quote(offer: &LoyaltyOffer, i: &Inputs<'_>) -> Result<Quote, &'static str> {
     let tax = sales_tax_cents(sale.cents, i.fees.accounting_level);
     let mut trade_ins = Vec::new();
     let mut inputs: i128 = 0;
+    // One need per item: a repeated item must not read the same depth or
+    // the same held stock twice.
+    let mut needs: Vec<(i64, i64)> = Vec::new();
     for item in &offer.required_items {
         let need = item.quantity.checked_mul(r).ok_or(TOO_LARGE)?;
+        match needs.iter_mut().find(|(kind, _)| *kind == item.type_id) {
+            Some((_, total)) => *total = total.checked_add(need).ok_or(TOO_LARGE)?,
+            None => needs.push((item.type_id, need)),
+        }
+    }
+    for (type_id, need) in needs {
         let orders = &snapshot
-            .book(i.destination, item.type_id, i.now)
+            .book(i.destination, type_id, i.now)
             .map_err(|_| "Trade-in item not quoted")?
             .orders;
         let held = i
             .held
-            .and_then(|h| h.get(&item.type_id))
+            .and_then(|h| h.get(&type_id))
             .copied()
             .unwrap_or(0)
             .clamp(0, need);
         // What the held units would fetch now, after sales tax.
-        let sold = station_fill_cents(orders, station, item.type_id, held, true, i.now)
-            .ok_or(TOO_LARGE)?;
+        let sold =
+            station_fill_cents(orders, station, type_id, held, true, i.now).ok_or(TOO_LARGE)?;
         let held_cents = sold.cents - sales_tax_cents(sold.cents, i.fees.accounting_level);
         // Everything else at what buying it costs.
         let to_buy = need - sold.filled;
-        let bought = station_fill_cents(orders, station, item.type_id, to_buy, false, i.now)
-            .ok_or(TOO_LARGE)?;
+        let bought =
+            station_fill_cents(orders, station, type_id, to_buy, false, i.now).ok_or(TOO_LARGE)?;
         if bought.filled < to_buy {
             return Err(if held > 0 {
                 "Held trade-in items have no price here"
@@ -172,7 +186,7 @@ fn quote(offer: &LoyaltyOffer, i: &Inputs<'_>) -> Result<Quote, &'static str> {
         }
         inputs += i128::from(held_cents) + i128::from(bought.cents);
         trade_ins.push(TradeIn {
-            type_id: item.type_id,
+            type_id,
             units: need,
             held: sold.filled,
             held_cents,
@@ -211,14 +225,22 @@ fn quote(offer: &LoyaltyOffer, i: &Inputs<'_>) -> Result<Quote, &'static str> {
     })
 }
 
-/// Rank offers by exact net ISK per LP at the chosen redemptions, best
-/// first. Ties keep a liquid book ahead, then the lower offer id. Offers
-/// that cannot be priced follow in their store order with their reason.
+/// Rank offers whose bids take every unit first, then offers whose bids
+/// take only part; within each, by exact net ISK per LP at the chosen
+/// redemptions, best first, then the lower offer id. Offers that cannot be
+/// priced, every offer of an expired store copy included, follow in their
+/// store order with their reason.
 pub fn rank(inputs: &Inputs<'_>) -> Vec<Row> {
     let mut ranked = Vec::new();
     let mut not = Vec::new();
+    let expired = inputs.now >= inputs.offers_expire_at;
     for offer in inputs.offers {
-        match quote(offer, inputs) {
+        let quoted = if expired {
+            Err(OFFERS_EXPIRED)
+        } else {
+            quote(offer, inputs)
+        };
+        match quoted {
             Ok(q) => ranked.push(Row {
                 offer: offer.clone(),
                 verdict: Verdict::Ranked(q),
@@ -230,9 +252,9 @@ pub fn rank(inputs: &Inputs<'_>) -> Vec<Row> {
         }
     }
     ranked.sort_by(|a, b| match (&a.verdict, &b.verdict) {
-        (Verdict::Ranked(x), Verdict::Ranked(y)) => y
-            .rate_cmp(x)
-            .then_with(|| matches!(y.depth, Depth::Liquid).cmp(&matches!(x.depth, Depth::Liquid)))
+        (Verdict::Ranked(x), Verdict::Ranked(y)) => matches!(y.depth, Depth::Liquid)
+            .cmp(&matches!(x.depth, Depth::Liquid))
+            .then_with(|| y.rate_cmp(x))
             .then(a.offer.offer_id.cmp(&b.offer.offer_id)),
         _ => std::cmp::Ordering::Equal,
     });
@@ -256,26 +278,32 @@ pub fn quote_types<'a>(offers: impl IntoIterator<Item = &'a LoyaltyOffer>) -> BT
     types
 }
 
-/// Units of these items the pilot holds at the station, from a pantry
-/// observation of that pilot under a day old. `None` when holdings cannot
-/// be established: then every trade-in is charged at what buying it costs.
+/// Free units of these items the pilot holds at the station: a pantry
+/// observation of that pilot under a day old, less what station readiness
+/// reservations claim and the pilot's protected floor there, as the
+/// Industry basket counts stock. `Err` says why holdings cannot be
+/// established: then every trade-in is charged at what buying it costs.
 pub fn held_at(
     pantry: &crate::pantry::PantrySnapshot,
+    reservations: Option<&[crate::pantry::readiness::Reservation]>,
     pilot: i64,
     station: i64,
     kinds: &BTreeSet<i64>,
     now: i64,
-) -> Option<BTreeMap<i64, i64>> {
-    let observed = *pantry.observed.get(&pilot)?;
-    if pantry.step_up_character_ids.contains(&pilot)
-        || !(0..86_400).contains(&now.saturating_sub(observed))
-    {
-        return None;
+) -> Result<BTreeMap<i64, i64>, &'static str> {
+    const UNREAD: &str = "Hangar not read for this pilot";
+    let observed = *pantry.observed.get(&pilot).ok_or(UNREAD)?;
+    if pantry.step_up_character_ids.contains(&pilot) {
+        return Err("Hangar needs this pilot to sign in again");
     }
+    if !(0..86_400).contains(&now.saturating_sub(observed)) {
+        return Err("Hangar read over a day ago");
+    }
+    let reservations = reservations.ok_or("Station reservations not loaded")?;
     let mut held = BTreeMap::new();
     for &kind in kinds {
         if pantry.station_stock.uncertain.contains(&(pilot, kind)) {
-            return None;
+            return Err("Hangar stock uncertain for a trade-in item");
         }
         let key = crate::pantry::indexer::StockKey {
             kind,
@@ -283,11 +311,40 @@ pub fn held_at(
             station,
         };
         let units = pantry.station_stock.units.get(&key).copied().unwrap_or(0);
-        if units > 0 {
-            held.insert(kind, units);
+        let mut reserved = 0i64;
+        let mut floor = 0;
+        for row in reservations {
+            reserved = reserved
+                .checked_add(row.claims.get(&key).copied().unwrap_or(0))
+                .ok_or(TOO_LARGE)?;
+            if row.plan.pilot == pilot && row.plan.destination == station {
+                floor = floor.max(*row.plan.protected.get(&kind).unwrap_or(&0));
+            }
+        }
+        let free = units
+            .checked_sub(floor)
+            .map(|u| u.max(0))
+            .and_then(|u| u.checked_sub(reserved))
+            .ok_or(TOO_LARGE)?;
+        if free < 0 {
+            return Err("Reservations claim more than the hangar holds");
+        }
+        if free > 0 {
+            held.insert(kind, free);
         }
     }
-    Some(held)
+    Ok(held)
+}
+
+/// Trade-in stock read for one pilot, hub and set of items. It is used only
+/// while all three still match what is chosen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldStock {
+    pub pilot: i64,
+    pub station: i64,
+    pub kinds: BTreeSet<i64>,
+    /// Free units by item, or why none are counted.
+    pub units: Result<BTreeMap<i64, i64>, &'static str>,
 }
 
 /// Where the shown offers came from.
@@ -345,8 +402,8 @@ pub struct LpState {
     pub hub: Hub,
     pub snapshot: Option<Arc<Snapshot>>,
     /// Trade-in units the pilot holds at the hub, when the pantry vouches
-    /// for them. Refreshed by the shell.
-    pub held: Option<BTreeMap<i64, i64>>,
+    /// for them. Refreshed by the shell every frame offers are chosen.
+    pub held: Option<HeldStock>,
     pub notice: Option<&'static str>,
     pub(crate) store_job: Option<Job<StoreResult>>,
     pub(crate) quote_job: Option<Job<Snapshot>>,
@@ -385,6 +442,29 @@ impl LpState {
             .filter(|r| (1..=MAX_REDEMPTIONS).contains(r))
     }
 
+    /// Every trade-in item of the chosen offers.
+    pub fn trade_in_kinds(&self) -> BTreeSet<i64> {
+        self.chosen_offers()
+            .iter()
+            .flat_map(|o| o.required_items.iter().map(|i| i.type_id))
+            .collect()
+    }
+
+    /// The held stock read for this pilot, the chosen hub and the chosen
+    /// offers' trade-ins, or why there is none.
+    pub fn held_for(&self, pilot: Option<i64>) -> Result<&BTreeMap<i64, i64>, &'static str> {
+        match &self.held {
+            Some(h)
+                if Some(h.pilot) == pilot
+                    && h.station == self.hub.destination.station
+                    && h.kinds == self.trade_in_kinds() =>
+            {
+                h.units.as_ref().map_err(|why| *why)
+            }
+            _ => Err("Hangar not read for this hub yet"),
+        }
+    }
+
     pub fn chosen_offers(&self) -> Vec<LoyaltyOffer> {
         self.store
             .as_ref()
@@ -401,6 +481,7 @@ impl LpState {
     /// Choose or drop an offer. Choosing is refused once the quote would
     /// need more market types than one request may read.
     pub fn toggle(&mut self, offer: &LoyaltyOffer) -> bool {
+        self.held = None;
         if self.chosen.remove(&offer.offer_id) {
             return true;
         }
@@ -433,6 +514,7 @@ impl LpState {
             self.hub = hub;
             self.snapshot = None;
             self.quote_job = None;
+            self.held = None;
         }
     }
 
@@ -441,5 +523,78 @@ impl LpState {
             hub: self.hub,
             ..Self::default()
         };
+    }
+}
+
+/// What sales tax the ranking assumes, and on what basis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeeBasis {
+    /// Levels typed into the Industry basket's fee override.
+    SetByHand,
+    /// This pilot's current skills (or the demo pilot's).
+    Skills,
+    /// Skills not current: Accounting 0, the highest sales tax there is.
+    WorstCase,
+}
+
+impl FeeBasis {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SetByHand => "Sales tax at the fee levels set by hand in the Industry basket",
+            Self::Skills => "Sales tax at this pilot's current Accounting skill",
+            Self::WorstCase => "Skills not current · sales tax at Accounting 0, the most it can be",
+        }
+    }
+}
+
+impl crate::app::state::AppState {
+    /// Fees for an LP cash-out ranking. Skill levels count only while the
+    /// pilot's skills are current; otherwise the worst case, labelled.
+    pub fn lp_fees(&self) -> (SaleFees, FeeBasis) {
+        use crate::storage::coverage::Source;
+        if self.basket.override_skills {
+            return (self.basket.fees, FeeBasis::SetByHand);
+        }
+        let current = self
+            .active_character_id
+            .is_some_and(|id| self.demo || self.source_current(id, Source::Skills));
+        if current {
+            (self.basket_fees(), FeeBasis::Skills)
+        } else {
+            (SaleFees::default(), FeeBasis::WorstCase)
+        }
+    }
+
+    /// Free trade-in stock at the chosen hub for the chosen offers, only
+    /// while the pilot's assets are current.
+    pub fn lp_held(&self) -> Option<HeldStock> {
+        use crate::storage::coverage::Source;
+        let pilot = self.active_character_id?;
+        let lp = &self.activity.lp;
+        let kinds = lp.trade_in_kinds();
+        if kinds.is_empty() {
+            return None;
+        }
+        let station = lp.hub.destination.station;
+        let units = if !self.demo && !self.source_current(pilot, Source::Assets) {
+            Err("Assets not current for this pilot")
+        } else if let Some(pantry) = self.pantry.as_ready() {
+            held_at(
+                pantry,
+                self.station_ledger.as_deref(),
+                pilot,
+                station,
+                &kinds,
+                self.now_utc().timestamp(),
+            )
+        } else {
+            Err("Hangar not read for this pilot")
+        };
+        Some(HeldStock {
+            pilot,
+            station,
+            kinds,
+            units,
+        })
     }
 }
