@@ -161,13 +161,27 @@ pub enum CloneError {
     )]
     RolledBack { cause: FsError, restored: usize },
     #[error(
-        "A write failed ({cause}) and {unrestored} file(s) could not be put back. \
+        "A write failed ({cause}) and {unrestored} file(s) were not put back. \
          The backup from before the change is kept"
     )]
     RollbackIncomplete {
         cause: FsError,
         bundle: String,
         unrestored: usize,
+    },
+    #[error("Files changed since the preview, so nothing was written. Check again")]
+    Changed,
+    #[error("Could not prepare the change, so no profile file was changed: {0}")]
+    Prepare(FsError),
+    #[error(
+        "Stopped part way because an EVE client may be running. Files replaced: {written}. \
+         Files left alone: {remaining}. The backup from before the change is kept. \
+         Quit EVE, then roll back or clone again"
+    )]
+    Interrupted {
+        written: usize,
+        remaining: usize,
+        bundle: String,
     },
     #[error("The backup is damaged or incomplete, so nothing was changed")]
     BadBundle,
@@ -206,19 +220,33 @@ fn checked_name(name: &str) -> Result<DatKind, Rejection> {
         .ok_or(Rejection::FileName)
 }
 
-fn checked_folder(dir: &Path) -> Result<&str, Rejection> {
-    if !dir.is_absolute()
-        || dir
-            .components()
-            .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
-    {
+/// A profile folder is exactly `<root>/<install>_tranquility/settings_<name>`.
+/// Anything else, however it is spelled, is outside the root the pilot chose.
+fn checked_folder<'a>(root: &Path, dir: &'a Path) -> Result<&'a str, Rejection> {
+    let plain = |path: &Path| {
+        path.is_absolute()
+            && !path
+                .components()
+                .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
+    };
+    if !plain(root) || !plain(dir) {
         return Err(Rejection::Escapes);
     }
-    dir.file_name()
-        .and_then(|name| name.to_str())
-        .and_then(|name| name.strip_prefix("settings_"))
-        .filter(|name| !name.is_empty())
-        .ok_or(Rejection::Folder)
+    let inside = dir.strip_prefix(root).map_err(|_| Rejection::Escapes)?;
+    match inside.components().collect::<Vec<_>>()[..] {
+        [Component::Normal(install), Component::Normal(folder)]
+            if install
+                .to_str()
+                .is_some_and(|name| name.ends_with("_tranquility")) =>
+        {
+            folder
+                .to_str()
+                .and_then(|name| name.strip_prefix("settings_"))
+                .filter(|name| !name.is_empty())
+                .ok_or(Rejection::Folder)
+        }
+        _ => Err(Rejection::Folder),
+    }
 }
 
 fn rejected(error: FsError) -> CloneError {
@@ -272,8 +300,8 @@ pub fn default_root() -> Option<PathBuf> {
 
 /// Lists the character and account files of one profile folder. The folder is
 /// refused if it, a parent, or any entry in it is a symbolic link.
-pub fn inspect(fs: &dyn ProfileFs, dir: &Path) -> Result<Vec<DatFile>, CloneError> {
-    checked_folder(dir).map_err(CloneError::Rejected)?;
+pub fn inspect(fs: &dyn ProfileFs, root: &Path, dir: &Path) -> Result<Vec<DatFile>, CloneError> {
+    checked_folder(root, dir).map_err(CloneError::Rejected)?;
     let mut files = Vec::new();
     for entry in fs.list(dir).map_err(rejected)? {
         if entry.kind == EntryKind::Symlink {
@@ -329,7 +357,7 @@ pub fn discover(fs: &dyn ProfileFs, root: &Path) -> Result<Vec<Profile>, CloneEr
             };
             let dir = home.join(&folder.name);
             let (files, blocked) = match folder.kind {
-                EntryKind::Dir => match inspect(fs, &dir) {
+                EntryKind::Dir => match inspect(fs, root, &dir) {
                     Ok(files) => (files, None),
                     Err(CloneError::Rejected(why)) => (Vec::new(), Some(why)),
                     Err(_) => continue,
@@ -364,6 +392,32 @@ pub struct Replacement {
     pub target_len: u64,
     pub target_modified: Option<i64>,
     pub identical: bool,
+    pub source_sha256: String,
+    pub target_sha256: String,
+}
+
+/// One copy the pilot saw as a difference and asked for, with the content
+/// hashes of both files as they were shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Confirmed {
+    pub source: String,
+    pub target: String,
+    pub source_sha256: String,
+    pub target_sha256: String,
+}
+
+/// The rows of a preview that would change a file. Identical targets are
+/// never part of a clone.
+pub fn confirm(rows: &[Replacement]) -> Vec<Confirmed> {
+    rows.iter()
+        .filter(|row| !row.identical)
+        .map(|row| Confirmed {
+            source: row.source.clone(),
+            target: row.target.clone(),
+            source_sha256: row.source_sha256.clone(),
+            target_sha256: row.target_sha256.clone(),
+        })
+        .collect()
 }
 
 fn check_pairs(files: &[DatFile], pairs: &[(String, String)]) -> Result<(), Rejection> {
@@ -407,10 +461,11 @@ fn read_sources(
 /// Compares each source with its target without writing anything.
 pub fn preview(
     fs: &dyn ProfileFs,
+    root: &Path,
     dir: &Path,
     pairs: &[(String, String)],
 ) -> Result<Vec<Replacement>, CloneError> {
-    let files = inspect(fs, dir)?;
+    let files = inspect(fs, root, dir)?;
     check_pairs(&files, pairs).map_err(CloneError::Rejected)?;
     let sources = read_sources(fs, dir, pairs)?;
     let mut rows = Vec::new();
@@ -426,6 +481,8 @@ pub fn preview(
             target_len: current.len() as u64,
             target_modified: file.and_then(|file| file.modified),
             identical: *bytes == current,
+            source_sha256: digest(bytes),
+            target_sha256: digest(&current),
         });
     }
     Ok(rows)
@@ -444,6 +501,9 @@ struct Manifest {
     version: u32,
     reason: Reason,
     files: Vec<ManifestFile>,
+    /// Files that did not exist before the batch. Restoring removes them.
+    #[serde(default)]
+    absent: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -462,6 +522,8 @@ pub struct Bundle {
     pub created: i64,
     pub reason: Reason,
     pub files: Vec<String>,
+    /// Files the batch created. Restoring this backup removes them again.
+    pub absent: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -485,14 +547,21 @@ fn profile_key(dir: &Path) -> String {
     digest(dir.to_string_lossy().as_bytes())[..16].to_string()
 }
 
-/// `YYYYMMDDTHHMMSSZ` with an optional `-N` suffix, and nothing else.
-fn bundle_time(id: &str) -> Option<i64> {
+/// `YYYYMMDDTHHMMSSZ` with an optional `-N` suffix, and nothing else. Returns
+/// the time and the serial within that second, where no suffix is serial one.
+fn bundle_order(id: &str) -> Option<(i64, u32)> {
     let (stamp, serial) = match id.split_once('-') {
         Some((stamp, serial)) => (stamp, Some(serial)),
         None => (id, None),
     };
-    if serial.is_some_and(|n| n.is_empty() || n.len() > 3 || !n.bytes().all(|b| b.is_ascii_digit()))
-        || stamp.len() != 16
+    let serial = match serial {
+        None => 1,
+        Some(n) if n.len() <= 3 && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit()) => {
+            n.parse().ok().filter(|n| *n > 1)?
+        }
+        Some(_) => return None,
+    };
+    if stamp.len() != 16
         || !stamp
             .bytes()
             .all(|b| b.is_ascii_digit() || b == b'T' || b == b'Z')
@@ -500,18 +569,22 @@ fn bundle_time(id: &str) -> Option<i64> {
         return None;
     }
     let time = NaiveDateTime::parse_from_str(stamp, STAMP).ok()?;
-    Some(time.and_utc().timestamp())
+    Some((time.and_utc().timestamp(), serial))
 }
 
 fn read_manifest(fs: &dyn ProfileFs, bundle: &Path) -> Option<Manifest> {
     let raw = fs.read(bundle, MANIFEST, MAX_MANIFEST_BYTES).ok()?;
     let manifest: Manifest = serde_json::from_slice(&raw).ok()?;
     let mut names = BTreeSet::new();
+    let listed = manifest
+        .files
+        .iter()
+        .map(|file| &file.name)
+        .chain(&manifest.absent);
     (manifest.version == 1
-        && manifest
-            .files
-            .iter()
-            .all(|file| checked_name(&file.name).is_ok() && names.insert(file.name.as_str())))
+        && listed
+            .into_iter()
+            .all(|name| checked_name(name).is_ok() && names.insert(name.as_str())))
     .then_some(manifest)
 }
 
@@ -521,26 +594,37 @@ pub fn bundles(fs: &dyn ProfileFs, backups: &Path, dir: &Path) -> Vec<Bundle> {
     let folder = backups.join(profile_key(dir));
     let mut found = Vec::new();
     for entry in fs.list(&folder).unwrap_or_default() {
-        let Some(created) = bundle_time(&entry.name).filter(|_| entry.kind == EntryKind::Dir)
-        else {
+        let Some(order) = bundle_order(&entry.name).filter(|_| entry.kind == EntryKind::Dir) else {
             continue;
         };
         if let Some(manifest) = read_manifest(fs, &folder.join(&entry.name)) {
-            found.push(Bundle {
+            let bundle = Bundle {
                 id: entry.name,
-                created,
+                created: order.0,
                 reason: manifest.reason,
                 files: manifest.files.into_iter().map(|file| file.name).collect(),
-            });
+                absent: manifest.absent,
+            };
+            found.push((order, bundle));
         }
     }
-    found.sort_by(|a, b| (b.created, &b.id).cmp(&(a.created, &a.id)));
-    found
+    // By time, then by the serial as a number, so `-10` follows `-9`.
+    found.sort_by_key(|(order, _)| std::cmp::Reverse(*order));
+    found.into_iter().map(|(_, bundle)| bundle).collect()
+}
+
+/// One file a batch should end up with.
+struct Write {
+    name: String,
+    /// The bytes to end with. `None` removes the file.
+    want: Option<Vec<u8>>,
+    /// The hash the target must have right now for the batch to go ahead.
+    expect: Option<String>,
 }
 
 /// Reads a backup and checks every file against its recorded size and hash.
-fn load(fs: &dyn ProfileFs, folder: &Path, id: &str) -> Result<Vec<(String, Vec<u8>)>, CloneError> {
-    bundle_time(id).ok_or(CloneError::BadBundle)?;
+fn load(fs: &dyn ProfileFs, folder: &Path, id: &str) -> Result<Vec<Write>, CloneError> {
+    bundle_order(id).ok_or(CloneError::BadBundle)?;
     let bundle = folder.join(id);
     let entries = fs.list(&bundle).map_err(|_| CloneError::BadBundle)?;
     let manifest = read_manifest(fs, &bundle).ok_or(CloneError::BadBundle)?;
@@ -557,7 +641,7 @@ fn load(fs: &dyn ProfileFs, folder: &Path, id: &str) -> Result<Vec<(String, Vec<
     {
         return Err(CloneError::BadBundle);
     }
-    let mut files = Vec::new();
+    let mut writes = Vec::new();
     for file in &manifest.files {
         let bytes = fs
             .read(&bundle, &file.name, MAX_DAT_BYTES)
@@ -565,9 +649,18 @@ fn load(fs: &dyn ProfileFs, folder: &Path, id: &str) -> Result<Vec<(String, Vec<
         if bytes.len() as u64 != file.len || digest(&bytes) != file.sha256 {
             return Err(CloneError::BadBundle);
         }
-        files.push((file.name.clone(), bytes));
+        writes.push(Write {
+            name: file.name.clone(),
+            want: Some(bytes),
+            expect: None,
+        });
     }
-    Ok(files)
+    writes.extend(manifest.absent.into_iter().map(|name| Write {
+        name,
+        want: None,
+        expect: None,
+    }));
+    Ok(writes)
 }
 
 fn refuse_if_running(probe: &dyn ClientProbe) -> Result<(), CloneError> {
@@ -584,39 +677,73 @@ fn refuse_if_running(probe: &dyn ClientProbe) -> Result<(), CloneError> {
     }
 }
 
+/// A missing file reads as `None`.
+fn read_opt(fs: &dyn ProfileFs, dir: &Path, name: &str) -> Result<Option<Vec<u8>>, FsError> {
+    match fs.read(dir, name, MAX_DAT_BYTES) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(FsError::NotFound) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 struct Change {
     name: String,
-    bytes: Vec<u8>,
+    /// The bytes to end with. `None` removes the file.
+    want: Option<Vec<u8>>,
     /// The target's bytes before the batch. `None` when it did not exist.
     prior: Option<Vec<u8>>,
+    /// Sibling files holding `want` and `prior`, written before any target
+    /// changes so that neither the batch nor its rollback needs new space.
+    staged_new: String,
+    staged_old: String,
 }
 
-/// Write beside the target, then rename over it. Readers see the old file or
-/// the new one, never part of either.
-fn replace(fs: &dyn ProfileFs, dir: &Path, name: &str, bytes: &[u8]) -> Result<(), FsError> {
-    let temp = format!(".{name}.{:016x}.vardis-tmp", rand::random::<u64>());
-    fs.create(dir, &temp, bytes)?;
-    fs.rename(dir, &temp, name).inspect_err(|_| {
-        let _ = fs.remove(dir, &temp);
-    })
-}
-
-/// Put one target back to its state before the batch. Looks at what is on disk
-/// now, so it is correct whichever step of the write failed.
-fn undo(fs: &dyn ProfileFs, dir: &Path, change: &Change) -> Result<bool, FsError> {
-    let current = match fs.read(dir, &change.name, MAX_DAT_BYTES) {
-        Ok(bytes) => Some(bytes),
-        Err(FsError::NotFound) => None,
-        Err(error) => return Err(error),
-    };
-    if current == change.prior {
-        return Ok(false);
+impl Change {
+    fn new(write: Write, prior: Option<Vec<u8>>) -> Self {
+        let nonce = rand::random::<u64>();
+        Self {
+            staged_new: format!(".{}.{nonce:016x}.vardis-new", write.name),
+            staged_old: format!(".{}.{nonce:016x}.vardis-old", write.name),
+            name: write.name,
+            want: write.want,
+            prior,
+        }
     }
-    match &change.prior {
-        Some(bytes) => replace(fs, dir, &change.name, bytes)?,
+}
+
+enum Undo {
+    Restored,
+    /// The target already holds what it held before the batch.
+    Untouched,
+    /// The target holds bytes this batch did not write, so it is left alone.
+    Foreign,
+    /// An EVE client is running or cannot be ruled out, so nothing is written.
+    Blocked,
+}
+
+/// Put one target back, by rename or removal only, and only if it still holds
+/// exactly what this batch wrote.
+fn undo(
+    fs: &dyn ProfileFs,
+    probe: &dyn ClientProbe,
+    dir: &Path,
+    change: &Change,
+) -> Result<Undo, FsError> {
+    let current = read_opt(fs, dir, &change.name)?;
+    if current == change.prior {
+        return Ok(Undo::Untouched);
+    }
+    if current != change.want {
+        return Ok(Undo::Foreign);
+    }
+    if refuse_if_running(probe).is_err() {
+        return Ok(Undo::Blocked);
+    }
+    match change.prior {
+        Some(_) => fs.rename(dir, &change.staged_old, &change.name)?,
         None => fs.remove(dir, &change.name)?,
     }
-    Ok(true)
+    Ok(Undo::Restored)
 }
 
 fn discard(fs: &dyn ProfileFs, folder: &Path, name: &str, changes: &[Change]) {
@@ -652,9 +779,10 @@ fn snapshot(
     let staging = folder.join(&partial);
     let build = || {
         fs.make_dir(&staging)?;
-        let mut files = Vec::new();
+        let (mut files, mut absent) = (Vec::new(), Vec::new());
         for change in changes {
             let Some(prior) = &change.prior else {
+                absent.push(change.name.clone());
                 continue;
             };
             fs.create(&staging, &change.name, prior)?;
@@ -671,6 +799,7 @@ fn snapshot(
             version: 1,
             reason,
             files,
+            absent,
         };
         let json = serde_json::to_vec_pretty(&manifest)
             .map_err(|_| FsError::Other(std::io::ErrorKind::InvalidData))?;
@@ -680,15 +809,112 @@ fn snapshot(
     };
     match build() {
         Ok(manifest) => Ok(Bundle {
-            created: bundle_time(&id).unwrap_or_else(|| now.timestamp()),
+            created: bundle_order(&id).map_or_else(|| now.timestamp(), |order| order.0),
             id,
             reason,
             files: manifest.files.into_iter().map(|file| file.name).collect(),
+            absent: manifest.absent,
         }),
         Err(error) => {
             discard(fs, folder, &partial, changes);
             Err(error)
         }
+    }
+}
+
+enum Outcome {
+    Done,
+    /// Stopped before any target changed.
+    Untouched(CloneError),
+    /// A client appeared after this many targets were replaced. Nothing more
+    /// was written, not even to undo, because EVE may be using the files.
+    Interrupted(usize),
+    Failed {
+        cause: FsError,
+        restored: usize,
+        unrestored: usize,
+    },
+}
+
+/// Stage, replace, verify, and on failure put back what this batch changed.
+fn commit(fs: &dyn ProfileFs, probe: &dyn ClientProbe, dir: &Path, changes: &[Change]) -> Outcome {
+    if let Err(refusal) = refuse_if_running(probe) {
+        return Outcome::Untouched(refusal);
+    }
+    // Every byte the batch or its rollback can need goes to disk first. After
+    // this point a full disk cannot leave the folder half changed, because
+    // replacing and restoring are renames and removals only.
+    for change in changes {
+        let staged = [
+            (&change.staged_new, &change.want),
+            (&change.staged_old, &change.prior),
+        ];
+        for (name, bytes) in staged {
+            if let Some(bytes) = bytes {
+                if let Err(error) = fs.create(dir, name, bytes) {
+                    return Outcome::Untouched(CloneError::Prepare(error));
+                }
+            }
+        }
+    }
+
+    let mut attempted = 0;
+    let mut failure = None;
+    for (index, change) in changes.iter().enumerate() {
+        // EVE rewrites these files when a client exits, which would silently
+        // undo the batch, so look again before every single replacement.
+        if let Err(refusal) = refuse_if_running(probe) {
+            return match index {
+                0 => Outcome::Untouched(refusal),
+                written => Outcome::Interrupted(written),
+            };
+        }
+        // The target must still hold the bytes that were backed up.
+        match read_opt(fs, dir, &change.name) {
+            Ok(current) if current == change.prior => {}
+            Ok(_) if index == 0 => return Outcome::Untouched(CloneError::Changed),
+            Ok(_) => failure = Some(FsError::Mismatch),
+            Err(error) => failure = Some(error),
+        }
+        if failure.is_some() {
+            break;
+        }
+        attempted = index + 1;
+        let step = match change.want {
+            Some(_) => fs.rename(dir, &change.staged_new, &change.name),
+            None => fs.remove(dir, &change.name),
+        };
+        if let Err(error) = step {
+            failure = Some(error);
+            break;
+        }
+    }
+    if failure.is_none() {
+        failure = changes
+            .iter()
+            .find_map(|change| match read_opt(fs, dir, &change.name) {
+                Ok(current) if current == change.want => None,
+                Ok(_) => Some(FsError::Mismatch),
+                Err(error) => Some(error),
+            });
+    }
+    let Some(cause) = failure else {
+        return Outcome::Done;
+    };
+    // Only targets this batch tried to replace are candidates, and each is
+    // put back only if it still holds exactly what the batch wrote.
+    let (mut restored, mut unrestored) = (0, 0);
+    for change in changes[..attempted].iter().rev() {
+        match undo(fs, probe, dir, change) {
+            Ok(Undo::Restored) => restored += 1,
+            Ok(Undo::Untouched) => {}
+            Ok(Undo::Foreign | Undo::Blocked) | Err(_) => unrestored += 1,
+        }
+    }
+    Outcome::Failed {
+        cause,
+        restored,
+        unrestored,
     }
 }
 
@@ -698,24 +924,26 @@ fn apply(
     probe: &dyn ClientProbe,
     dir: &Path,
     backups: &Path,
-    writes: Vec<(String, Vec<u8>)>,
+    writes: Vec<Write>,
     reason: Reason,
     now: DateTime<Utc>,
 ) -> Result<Receipt, CloneError> {
     refuse_if_running(probe)?;
     let mut changes = Vec::new();
     let mut unchanged = 0;
-    for (name, bytes) in writes {
-        let prior = match fs.read(dir, &name, MAX_DAT_BYTES) {
-            Ok(prior) => Some(prior),
-            // Only a restore may bring back a file that has since been removed.
-            Err(FsError::NotFound) if reason == Reason::Restore => None,
-            Err(error) => return Err(rejected(error)),
-        };
-        if prior.as_deref() == Some(bytes.as_slice()) {
+    for write in writes {
+        let prior = read_opt(fs, dir, &write.name).map_err(rejected)?;
+        if let Some(expected) = &write.expect {
+            // The pilot confirmed a specific difference. Anything else on disk
+            // now is a file they have not seen.
+            if prior.as_deref().map(digest).as_ref() != Some(expected) {
+                return Err(CloneError::Changed);
+            }
+        }
+        if prior == write.want {
             unchanged += 1;
         } else {
-            changes.push(Change { name, bytes, prior });
+            changes.push(Change::new(write, prior));
         }
     }
     if changes.is_empty() {
@@ -727,95 +955,109 @@ fn apply(
     }
 
     let folder = backups.join(profile_key(dir));
+    refuse_if_running(probe)?;
     let bundle = snapshot(fs, &folder, &changes, reason, now).map_err(CloneError::Backup)?;
-    // Look again right before the first profile write. EVE rewrites these
-    // files when a client exits, which would silently undo the batch.
-    if let Err(refusal) = refuse_if_running(probe) {
-        discard(fs, &folder, &bundle.id, &changes);
-        return Err(refusal);
+    let outcome = commit(fs, probe, dir, &changes);
+    for change in &changes {
+        let _ = fs.remove(dir, &change.staged_new);
+        let _ = fs.remove(dir, &change.staged_old);
     }
-
-    let mut failure = changes
-        .iter()
-        .find_map(|change| replace(fs, dir, &change.name, &change.bytes).err());
-    if failure.is_none() {
-        failure =
-            changes
-                .iter()
-                .find_map(|change| match fs.read(dir, &change.name, MAX_DAT_BYTES) {
-                    Ok(bytes) if bytes == change.bytes => None,
-                    Ok(_) => Some(FsError::Mismatch),
-                    Err(error) => Some(error),
-                });
-    }
-    if let Some(cause) = failure {
-        let (mut restored, mut unrestored) = (0, 0);
-        for change in changes.iter().rev() {
-            match undo(fs, dir, change) {
-                Ok(true) => restored += 1,
-                Ok(false) => {}
-                Err(_) => unrestored += 1,
-            }
+    match outcome {
+        Outcome::Done => {
+            tracing::debug!(
+                written = changes.len(),
+                unchanged,
+                "[DAEMON] profile files replaced after backup"
+            );
+            Ok(Receipt {
+                bundle: Some(bundle),
+                written: changes.len(),
+                unchanged,
+            })
         }
-        tracing::warn!(
+        Outcome::Untouched(error) => {
+            // No target changed, so there is nothing this backup could undo.
+            discard(fs, &folder, &bundle.id, &changes);
+            Err(error)
+        }
+        Outcome::Interrupted(written) => {
+            tracing::warn!(written, "[DAEMON] profile batch halted for an EVE client");
+            Err(CloneError::Interrupted {
+                written,
+                remaining: changes.len() - written,
+                bundle: bundle.id,
+            })
+        }
+        Outcome::Failed {
+            cause,
             restored,
             unrestored,
-            "[DAEMON] profile write failed and was rolled back"
-        );
-        return Err(if unrestored == 0 {
-            CloneError::RolledBack { cause, restored }
-        } else {
-            CloneError::RollbackIncomplete {
-                cause,
-                bundle: bundle.id,
+        } => {
+            tracing::warn!(
+                restored,
                 unrestored,
-            }
-        });
+                "[DAEMON] profile write failed and was rolled back"
+            );
+            Err(if unrestored == 0 {
+                CloneError::RolledBack { cause, restored }
+            } else {
+                CloneError::RollbackIncomplete {
+                    cause,
+                    bundle: bundle.id,
+                    unrestored,
+                }
+            })
+        }
     }
-    tracing::debug!(
-        written = changes.len(),
-        unchanged,
-        "[DAEMON] profile files replaced after backup"
-    );
-    Ok(Receipt {
-        bundle: Some(bundle),
-        written: changes.len(),
-        unchanged,
-    })
 }
 
-/// Copies each source over its target. `pairs` holds bare file names inside
-/// `dir`. Targets that already match are left untouched and not backed up.
+/// Copies each confirmed source over its target. Both files must still have
+/// the content the pilot was shown, or nothing is written.
 pub fn clone_profile(
     fs: &dyn ProfileFs,
     probe: &dyn ClientProbe,
+    root: &Path,
     dir: &Path,
     backups: &Path,
-    pairs: &[(String, String)],
+    plan: &[Confirmed],
     now: DateTime<Utc>,
 ) -> Result<Receipt, CloneError> {
-    let files = inspect(fs, dir)?;
-    check_pairs(&files, pairs).map_err(CloneError::Rejected)?;
-    refuse_if_running(probe)?;
-    let sources = read_sources(fs, dir, pairs)?;
-    let writes = pairs
+    let files = inspect(fs, root, dir)?;
+    let pairs: Vec<(String, String)> = plan
         .iter()
-        .map(|(source, target)| (target.clone(), sources[source].clone()))
+        .map(|item| (item.source.clone(), item.target.clone()))
         .collect();
+    check_pairs(&files, &pairs).map_err(CloneError::Rejected)?;
+    refuse_if_running(probe)?;
+    let sources = read_sources(fs, dir, &pairs)?;
+    let mut writes = Vec::new();
+    for item in plan {
+        let bytes = &sources[&item.source];
+        if digest(bytes) != item.source_sha256 {
+            return Err(CloneError::Changed);
+        }
+        writes.push(Write {
+            name: item.target.clone(),
+            want: Some(bytes.clone()),
+            expect: Some(item.target_sha256.clone()),
+        });
+    }
     apply(fs, probe, dir, backups, writes, Reason::Clone, now)
 }
 
-/// Puts every file of one backup back, byte for byte. The files it replaces
-/// are backed up first, so a restore can itself be undone.
+/// Puts the profile back to the state one backup recorded, byte for byte:
+/// saved files return and files that did not exist then are removed. What it
+/// replaces is backed up first, so a restore can itself be undone.
 pub fn restore(
     fs: &dyn ProfileFs,
     probe: &dyn ClientProbe,
+    root: &Path,
     dir: &Path,
     backups: &Path,
     id: &str,
     now: DateTime<Utc>,
 ) -> Result<Receipt, CloneError> {
-    inspect(fs, dir)?;
+    inspect(fs, root, dir)?;
     refuse_if_running(probe)?;
     let writes = load(fs, &backups.join(profile_key(dir)), id)?;
     apply(fs, probe, dir, backups, writes, Reason::Restore, now)
@@ -1083,6 +1325,17 @@ impl MemoryFs {
         }
     }
 
+    /// Every regular file in the tree with its bytes, for whole-tree checks.
+    pub fn files(&self) -> BTreeMap<PathBuf, Vec<u8>> {
+        self.nodes()
+            .iter()
+            .filter_map(|(path, node)| match node {
+                Node::File(bytes, _) => Some((path.clone(), bytes.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn folder(nodes: &BTreeMap<PathBuf, Node>, dir: &Path) -> Result<(), FsError> {
         if !dir.is_absolute() || dir.components().any(|part| part == Component::ParentDir) {
             return Err(FsError::NotRegular);
@@ -1220,6 +1473,7 @@ impl ProfileFs for MemoryFs {
 mod tests {
     use super::*;
 
+    const ROOT: &str = "/virtual/CCP/EVE";
     const DIR: &str = "/virtual/CCP/EVE/client_tq_tranquility/settings_Default";
     const BACKUPS: &str = "/virtual/backups";
 
@@ -1245,6 +1499,44 @@ mod tests {
 
     fn pair(source: &str, target: &str) -> (String, String) {
         (source.to_string(), target.to_string())
+    }
+
+    fn closed() -> FixedProbe {
+        FixedProbe(Some(Vec::new()))
+    }
+
+    /// What the pilot would confirm after previewing these pairs right now.
+    fn plan(fs: &MemoryFs, pairs: &[(String, String)]) -> Vec<Confirmed> {
+        confirm(&preview(fs, Path::new(ROOT), Path::new(DIR), pairs).unwrap())
+    }
+
+    /// A request that names files without having previewed them.
+    fn unseen(source: &str, target: &str) -> Vec<Confirmed> {
+        vec![Confirmed {
+            source: source.to_string(),
+            target: target.to_string(),
+            source_sha256: String::new(),
+            target_sha256: String::new(),
+        }]
+    }
+
+    fn clone_in(
+        fs: &MemoryFs,
+        probe: &dyn ClientProbe,
+        dir: &Path,
+        plan: &[Confirmed],
+    ) -> Result<Receipt, CloneError> {
+        let (root, backups) = (Path::new(ROOT), Path::new(BACKUPS));
+        clone_profile(fs, probe, root, dir, backups, plan, now())
+    }
+
+    fn restore_in(fs: &MemoryFs, probe: &dyn ClientProbe, id: &str) -> Result<Receipt, CloneError> {
+        let (root, dir, backups) = (Path::new(ROOT), Path::new(DIR), Path::new(BACKUPS));
+        restore(fs, probe, root, dir, backups, id, now())
+    }
+
+    fn saved(fs: &MemoryFs) -> Vec<Bundle> {
+        bundles(fs, Path::new(BACKUPS), Path::new(DIR))
     }
 
     #[test]
@@ -1278,20 +1570,23 @@ mod tests {
 
     #[test]
     fn bundle_names_cannot_carry_a_path() {
-        assert_eq!(bundle_time("20261210T121500Z"), Some(1_796_904_900));
-        assert!(bundle_time("20261210T121500Z-2").is_some());
+        assert_eq!(bundle_order("20261210T121500Z"), Some((1_796_904_900, 1)));
+        assert_eq!(bundle_order("20261210T121500Z-2"), Some((1_796_904_900, 2)));
+        assert!(bundle_order("20261210T121500Z-10") > bundle_order("20261210T121500Z-9"));
         for id in [
             "",
             "..",
             "../20261210T121500Z",
             "20261210T121500Z/..",
             "20261210T121500Z-",
+            "20261210T121500Z-1",
+            "20261210T121500Z-02",
             "20261210T121500Z-1234",
             "20261210T121500Z.partial",
             "+0261210T121500Z",
             "20261310T121500Z",
         ] {
-            assert_eq!(bundle_time(id), None, "{id}");
+            assert_eq!(bundle_order(id), None, "{id}");
         }
     }
 
@@ -1319,15 +1614,8 @@ mod tests {
     fn the_system_probe_cannot_tell_off_macos_so_every_write_is_refused() {
         let fs = tree();
         let before = fs.nodes().clone();
-        let pairs = [pair("core_char_11.dat", "core_char_12.dat")];
-        let result = clone_profile(
-            &fs,
-            &SystemProbe,
-            Path::new(DIR),
-            Path::new(BACKUPS),
-            &pairs,
-            now(),
-        );
+        let plan = plan(&fs, &[pair("core_char_11.dat", "core_char_12.dat")]);
+        let result = clone_in(&fs, &SystemProbe, Path::new(DIR), &plan);
         assert_eq!(result, Err(CloneError::ProbeUnavailable));
         assert_eq!(*fs.nodes(), before);
         assert_eq!(default_root(), None);
@@ -1336,76 +1624,117 @@ mod tests {
     #[test]
     fn clone_backs_up_then_replaces_and_restore_returns_every_byte() {
         let fs = tree();
-        let (dir, backups) = (Path::new(DIR), Path::new(BACKUPS));
+        let dir = Path::new(DIR);
         let pairs = [
             pair("core_char_11.dat", "core_char_12.dat"),
             pair("core_user_7.dat", "core_user_8.dat"),
         ];
-        let before = preview(&fs, dir, &pairs).unwrap();
+        let before = preview(&fs, Path::new(ROOT), dir, &pairs).unwrap();
         assert!(before.iter().all(|row| !row.identical));
         assert_eq!((before[0].source_len, before[0].target_len), (40, 50));
+        assert_eq!(before[0].source_sha256, digest(&[1; 40]));
+        assert_eq!(before[0].target_sha256, digest(&[2; 50]));
 
-        let probe = FixedProbe(Some(Vec::new()));
-        let receipt = clone_profile(&fs, &probe, dir, backups, &pairs, now()).unwrap();
+        let receipt = clone_in(&fs, &closed(), dir, &confirm(&before)).unwrap();
         assert_eq!((receipt.written, receipt.unchanged), (2, 0));
         assert_eq!(fs.file(&dir.join("core_char_12.dat")).unwrap(), vec![1; 40]);
         assert_eq!(fs.file(&dir.join("core_user_8.dat")).unwrap(), vec![3; 60]);
-        assert!(preview(&fs, dir, &pairs)
-            .unwrap()
-            .iter()
-            .all(|r| r.identical));
-        // No temporary file stays behind beside the targets.
+        // No staged file stays behind beside the targets.
         assert_eq!(fs.list(dir).unwrap().len(), 6);
 
-        let saved = bundles(&fs, backups, dir);
-        assert_eq!(saved.len(), 1);
-        assert_eq!(saved[0].id, "20261210T121500Z");
-        assert_eq!(saved[0].reason, Reason::Clone);
-        assert_eq!(saved[0].files, ["core_char_12.dat", "core_user_8.dat"]);
+        let kept = saved(&fs);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].id, "20261210T121500Z");
+        assert_eq!(kept[0].reason, Reason::Clone);
+        assert_eq!(kept[0].files, ["core_char_12.dat", "core_user_8.dat"]);
+        assert!(kept[0].absent.is_empty());
 
-        // A second run has nothing to change and takes no backup.
-        let again = clone_profile(&fs, &probe, dir, backups, &pairs, now()).unwrap();
-        assert_eq!((again.bundle, again.written, again.unchanged), (None, 0, 2));
+        // A second preview finds nothing to confirm, so nothing is submitted.
+        let after = preview(&fs, Path::new(ROOT), dir, &pairs).unwrap();
+        assert!(after.iter().all(|row| row.identical));
+        assert!(confirm(&after).is_empty());
+        let again = clone_in(&fs, &closed(), dir, &[]).unwrap();
+        assert_eq!(again, Receipt::default());
 
-        let undone = restore(&fs, &probe, dir, backups, &saved[0].id, now()).unwrap();
+        let undone = restore_in(&fs, &closed(), &kept[0].id).unwrap();
         assert_eq!(undone.written, 2);
         assert_eq!(fs.file(&dir.join("core_char_12.dat")).unwrap(), vec![2; 50]);
         assert_eq!(fs.file(&dir.join("core_user_8.dat")).unwrap(), vec![4; 70]);
         // The restore saved the cloned state under the next free name.
-        let saved = bundles(&fs, backups, dir);
-        assert_eq!(saved[0].id, "20261210T121500Z-2");
-        assert_eq!(saved[0].reason, Reason::Restore);
+        let kept = saved(&fs);
+        assert_eq!(kept[0].id, "20261210T121500Z-2");
+        assert_eq!(kept[0].reason, Reason::Restore);
+    }
+
+    #[test]
+    fn only_the_confirmed_content_is_ever_replaced() {
+        let dir = Path::new(DIR);
+        let pairs = [
+            pair("core_char_11.dat", "core_char_12.dat"),
+            pair("core_user_7.dat", "core_user_8.dat"),
+        ];
+        // The source, or either target, changes after the pilot confirmed.
+        for (name, bytes) in [
+            ("core_char_11.dat", vec![9_u8; 40]),
+            ("core_char_12.dat", vec![9; 50]),
+            // Even a change that makes the target match the source.
+            ("core_user_8.dat", vec![3; 60]),
+        ] {
+            let fs = tree();
+            let confirmed = plan(&fs, &pairs);
+            assert_eq!(confirmed.len(), 2);
+            fs.add_file(&dir.join(name), &bytes, 200);
+            let changed = fs.nodes().clone();
+            assert_eq!(
+                clone_in(&fs, &closed(), dir, &confirmed),
+                Err(CloneError::Changed),
+                "{name}"
+            );
+            assert_eq!(*fs.nodes(), changed, "nothing written, no backup");
+        }
+
+        // A target that already matched is not in the plan, so an edit made to
+        // it afterwards is not this batch's to overwrite.
+        let fs = tree();
+        fs.add_file(&dir.join("core_user_8.dat"), &[3; 60], 100);
+        let confirmed = plan(&fs, &pairs);
+        assert_eq!(confirmed.len(), 1);
+        assert_eq!(confirmed[0].target, "core_char_12.dat");
+        fs.add_file(&dir.join("core_user_8.dat"), b"edited elsewhere", 300);
+        let receipt = clone_in(&fs, &closed(), dir, &confirmed).unwrap();
+        assert_eq!(receipt.written, 1);
+        assert_eq!(
+            fs.file(&dir.join("core_user_8.dat")).unwrap(),
+            b"edited elsewhere"
+        );
+        assert_eq!(saved(&fs)[0].files, ["core_char_12.dat"]);
     }
 
     #[test]
     fn running_or_unknown_clients_refuse_before_any_write() {
-        let (dir, backups) = (Path::new(DIR), Path::new(BACKUPS));
         let pairs = [pair("core_char_11.dat", "core_char_12.dat")];
         for (probe, expected) in [
             (FixedProbe(Some(vec![4242])), CloneError::ClientRunning(1)),
             (FixedProbe(None), CloneError::ProbeUnavailable),
         ] {
             let fs = tree();
+            let confirmed = plan(&fs, &pairs);
             let before = fs.nodes().clone();
             assert_eq!(
-                clone_profile(&fs, &probe, dir, backups, &pairs, now()),
+                clone_in(&fs, &probe, Path::new(DIR), &confirmed),
                 Err(expected.clone())
             );
-            assert_eq!(
-                restore(&fs, &probe, dir, backups, "20261210T121500Z", now()),
-                Err(expected)
-            );
+            assert_eq!(restore_in(&fs, &probe, "20261210T121500Z"), Err(expected));
             assert_eq!(*fs.nodes(), before);
         }
     }
 
     #[test]
     fn unsafe_folders_names_and_pairings_are_rejected() {
-        let (dir, backups) = (Path::new(DIR), Path::new(BACKUPS));
-        let probe = FixedProbe(Some(Vec::new()));
+        let dir = Path::new(DIR);
         let run = |fs: &MemoryFs, dir: &Path, source: &str, target: &str| {
             let before = fs.nodes().clone();
-            let result = clone_profile(fs, &probe, dir, backups, &[pair(source, target)], now());
+            let result = clone_in(fs, &closed(), dir, &unseen(source, target));
             assert_eq!(*fs.nodes(), before);
             match result {
                 Err(CloneError::Rejected(why)) => why,
@@ -1425,10 +1754,7 @@ mod tests {
             run(&fs, &Path::new(DIR).join(".."), a, b),
             Rejection::Escapes
         );
-        assert_eq!(
-            run(&fs, Path::new("/virtual/CCP/EVE"), a, b),
-            Rejection::Folder
-        );
+        assert_eq!(run(&fs, Path::new(ROOT), a, b), Rejection::Folder);
 
         // Any link inside the folder blocks the whole folder.
         let fs = tree();
@@ -1449,9 +1775,88 @@ mod tests {
     }
 
     #[test]
+    fn a_settings_folder_must_sit_exactly_under_the_selected_root() {
+        let fs = tree();
+        let (a, b) = ("core_char_11.dat", "core_char_12.dat");
+        // Real folders with real settings files, in every wrong place.
+        let wrong = [
+            (
+                "/elsewhere/CCP/EVE/client_tq_tranquility/settings_Default",
+                Rejection::Escapes,
+            ),
+            (
+                "/virtual/CCP/client_tq_tranquility/settings_Default",
+                Rejection::Escapes,
+            ),
+            ("/virtual/CCP/EVE/settings_Default", Rejection::Folder),
+            (
+                "/virtual/CCP/EVE/client_tq_tranquility/deep/settings_Default",
+                Rejection::Folder,
+            ),
+            (
+                "/virtual/CCP/EVE/client_sisi_singularity/settings_Default",
+                Rejection::Folder,
+            ),
+            (
+                "/virtual/CCP/EVE/client_tq_tranquility/profile_Default",
+                Rejection::Folder,
+            ),
+            (
+                "/virtual/CCP/EVE/client_tq_tranquility/settings_",
+                Rejection::Folder,
+            ),
+        ];
+        for (path, _) in wrong {
+            fs.add_file(&Path::new(path).join(a), &[1; 40], 100);
+            fs.add_file(&Path::new(path).join(b), &[2; 50], 100);
+        }
+        let before = fs.nodes().clone();
+        let (root, backups) = (Path::new(ROOT), Path::new(BACKUPS));
+        for (path, why) in wrong {
+            let dir = Path::new(path);
+            let refused = Err(CloneError::Rejected(why));
+            assert_eq!(
+                inspect(&fs, root, dir),
+                refused.clone().map(|_: ()| vec![]),
+                "{path}"
+            );
+            assert_eq!(
+                preview(&fs, root, dir, &[pair(a, b)]),
+                refused.clone().map(|_: ()| vec![])
+            );
+            assert_eq!(
+                clone_in(&fs, &closed(), dir, &unseen(a, b)),
+                refused.clone().map(|_: ()| Receipt::default())
+            );
+            assert_eq!(
+                restore(
+                    &fs,
+                    &closed(),
+                    root,
+                    dir,
+                    backups,
+                    "20261210T121500Z",
+                    now()
+                ),
+                refused.map(|_: ()| Receipt::default())
+            );
+        }
+        assert_eq!(*fs.nodes(), before);
+        // Discovery under the root never offers any of them.
+        let found = discover(&fs, root).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].dir, Path::new(DIR));
+        // A root that is not a plain absolute path binds nothing.
+        assert_eq!(
+            inspect(&fs, Path::new("virtual/CCP/EVE"), Path::new(DIR)),
+            Err(CloneError::Rejected(Rejection::Escapes))
+        );
+    }
+
+    #[test]
     fn discovery_lists_profiles_and_marks_linked_folders_blocked() {
         let fs = tree();
-        let root = Path::new("/virtual/CCP/EVE");
+        let root = Path::new(ROOT);
         let home = root.join("client_tq_tranquility");
         fs.add_file(&home.join("settings_Fleet/core_char_21.dat"), b"x", 5);
         fs.add_symlink(&home.join("settings_Linked"));
@@ -1483,31 +1888,94 @@ mod tests {
     fn a_damaged_backup_restores_nothing() {
         let fs = tree();
         let (dir, backups) = (Path::new(DIR), Path::new(BACKUPS));
-        let probe = FixedProbe(Some(Vec::new()));
-        let pairs = [pair("core_char_11.dat", "core_char_12.dat")];
-        let receipt = clone_profile(&fs, &probe, dir, backups, &pairs, now()).unwrap();
+        let confirmed = plan(&fs, &[pair("core_char_11.dat", "core_char_12.dat")]);
+        let receipt = clone_in(&fs, &closed(), dir, &confirmed).unwrap();
         let id = receipt.bundle.unwrap().id;
         let bundle = backups.join(profile_key(dir)).join(&id);
         let cloned = fs.nodes().clone();
 
         fs.add_file(&bundle.join("core_char_12.dat"), &[9; 50], 0);
         let tampered = fs.nodes().clone();
-        assert_eq!(
-            restore(&fs, &probe, dir, backups, &id, now()),
-            Err(CloneError::BadBundle)
-        );
+        assert_eq!(restore_in(&fs, &closed(), &id), Err(CloneError::BadBundle));
         assert_eq!(*fs.nodes(), tampered);
 
-        *fs.nodes() = cloned;
+        *fs.nodes() = cloned.clone();
         fs.add_file(&bundle.join("core_char_11.dat"), &[9; 40], 0);
+        assert_eq!(restore_in(&fs, &closed(), &id), Err(CloneError::BadBundle));
         assert_eq!(
-            restore(&fs, &probe, dir, backups, &id, now()),
+            restore_in(&fs, &closed(), "../../settings_Default"),
             Err(CloneError::BadBundle)
         );
-        assert_eq!(
-            restore(&fs, &probe, dir, backups, "../../settings_Default", now()),
-            Err(CloneError::BadBundle)
-        );
+
+        // A manifest may not name a file twice, as saved or as absent.
+        *fs.nodes() = cloned;
+        let manifest = fs.file(&bundle.join(MANIFEST)).unwrap();
+        let mut json: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
+        json["absent"] = serde_json::json!(["core_char_12.dat"]);
+        fs.add_file(&bundle.join(MANIFEST), json.to_string().as_bytes(), 0);
+        assert_eq!(restore_in(&fs, &closed(), &id), Err(CloneError::BadBundle));
+        json["absent"] = serde_json::json!(["../core_char_13.dat"]);
+        fs.add_file(&bundle.join(MANIFEST), json.to_string().as_bytes(), 0);
+        assert_eq!(restore_in(&fs, &closed(), &id), Err(CloneError::BadBundle));
         assert_eq!(fs.file(&dir.join("core_char_12.dat")).unwrap(), vec![1; 40]);
+    }
+
+    #[test]
+    fn undoing_a_restore_removes_the_file_the_restore_brought_back() {
+        let fs = tree();
+        let dir = Path::new(DIR);
+        let target = dir.join("core_char_12.dat");
+        let confirmed = plan(&fs, &[pair("core_char_11.dat", "core_char_12.dat")]);
+        let first = clone_in(&fs, &closed(), dir, &confirmed)
+            .unwrap()
+            .bundle
+            .unwrap();
+
+        // The file is deleted later. Restoring the first backup recreates it.
+        fs.remove(dir, "core_char_12.dat").unwrap();
+        let gone = fs.nodes().clone();
+        let back = restore_in(&fs, &closed(), &first.id).unwrap();
+        assert_eq!(fs.file(&target).unwrap(), vec![2; 50]);
+        let before_restore = back.bundle.unwrap();
+        assert_eq!(before_restore.absent, ["core_char_12.dat"]);
+        assert!(before_restore.files.is_empty());
+        assert_eq!(saved(&fs)[0], before_restore);
+
+        // Undoing that restore removes the file again instead of leaving it.
+        let undone = restore_in(&fs, &closed(), &before_restore.id).unwrap();
+        assert_eq!(undone.written, 1);
+        assert_eq!(fs.file(&target), None);
+        let profile = |nodes: &BTreeMap<PathBuf, Node>| -> Vec<_> {
+            nodes
+                .iter()
+                .filter(|(p, _)| p.starts_with(dir))
+                .map(|(p, n)| (p.clone(), n.clone()))
+                .collect()
+        };
+        assert_eq!(profile(&fs.nodes()), profile(&gone));
+        // And that undo recorded the file it removed, so it too can be undone.
+        assert_eq!(saved(&fs)[0].files, ["core_char_12.dat"]);
+    }
+
+    #[test]
+    fn backups_taken_in_the_same_second_sort_by_serial_number() {
+        let fs = tree();
+        let dir = Path::new(DIR);
+        let confirmed = plan(&fs, &[pair("core_char_11.dat", "core_char_12.dat")]);
+        clone_in(&fs, &closed(), dir, &confirmed).unwrap();
+        // Each restore of the newest backup flips the file and takes another.
+        for _ in 0..11 {
+            let newest = saved(&fs)[0].id.clone();
+            assert_eq!(restore_in(&fs, &closed(), &newest).unwrap().written, 1);
+        }
+        let ids: Vec<_> = saved(&fs).into_iter().map(|bundle| bundle.id).collect();
+        let mut expected: Vec<_> = (2..=12)
+            .rev()
+            .map(|n| format!("20261210T121500Z-{n}"))
+            .collect();
+        expected.push("20261210T121500Z".to_string());
+        assert_eq!(ids, expected);
+        // An odd number of flips after the clone leaves the original bytes.
+        assert_eq!(fs.file(&dir.join("core_char_12.dat")).unwrap(), vec![2; 50]);
     }
 }

@@ -5,8 +5,8 @@
 //! worker thread against the real settings folder.
 
 use crate::profile_cloner::{
-    self as engine, Bundle, ClientProbe, CloneError, DatFile, DatKind, FixedProbe, MemoryFs,
-    Profile, ProfileFs, Reason, Receipt, Replacement,
+    self as engine, Bundle, ClientProbe, CloneError, Confirmed, DatFile, DatKind, FixedProbe,
+    MemoryFs, Profile, ProfileFs, Reason, Receipt, Replacement,
 };
 use crate::storage::repositories::CharacterRow;
 use chrono::{DateTime, Utc};
@@ -21,8 +21,9 @@ pub const DEMO_BACKUPS: &str = "/vardis-demo/backups";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Scan,
-    /// The exact source and target pairs the pilot previewed.
-    Clone(Vec<(String, String)>),
+    /// Only the differences the pilot was shown, each with the content hashes
+    /// of its source and target at that moment.
+    Clone(Vec<Confirmed>),
     Restore(String),
 }
 
@@ -158,24 +159,42 @@ pub fn run(fs: &dyn ProfileFs, probe: &dyn ClientProbe, request: Request) -> Rep
         backups,
         now,
     } = request;
-    let mut outcome = match (action, selection.profile.clone()) {
-        (Action::Clone(pairs), Some(dir)) => Some(notice(
-            Reason::Clone,
-            engine::clone_profile(fs, probe, &dir, &backups, &pairs, now),
-        )),
-        (Action::Restore(id), Some(dir)) => Some(notice(
-            Reason::Restore,
-            engine::restore(fs, probe, &dir, &backups, &id, now),
-        )),
-        _ => None,
+    let mut outcome = None;
+    let scan = |outcome: &mut Option<Notice>| {
+        engine::discover(fs, &root).unwrap_or_else(|error| {
+            outcome.get_or_insert(Notice {
+                text: error.to_string(),
+                good: false,
+            });
+            Vec::new()
+        })
     };
-    let profiles = engine::discover(fs, &root).unwrap_or_else(|error| {
-        outcome.get_or_insert(Notice {
-            text: error.to_string(),
-            good: false,
+    let mut profiles = scan(&mut outcome);
+    if action != Action::Scan {
+        // The folder to change must be one this scan of the root just found
+        // and accepted. A path the view happens to hold is never trusted.
+        let bound = selection.profile.as_deref().and_then(|dir| {
+            profiles
+                .iter()
+                .find(|profile| profile.blocked.is_none() && profile.dir == dir)
         });
-        Vec::new()
-    });
+        outcome = Some(match (action, bound) {
+            (Action::Clone(plan), Some(profile)) => notice(
+                Reason::Clone,
+                engine::clone_profile(fs, probe, &root, &profile.dir, &backups, &plan, now),
+            ),
+            (Action::Restore(id), Some(profile)) => notice(
+                Reason::Restore,
+                engine::restore(fs, probe, &root, &profile.dir, &backups, &id, now),
+            ),
+            _ => Notice {
+                text: "That profile folder is no longer available. Nothing was changed."
+                    .to_string(),
+                good: false,
+            },
+        });
+        profiles = scan(&mut outcome);
+    }
     selection.settle(&profiles);
     let mut report = Report {
         clients: probe.client_pids().map(|pids| pids.len()),
@@ -187,7 +206,7 @@ pub fn run(fs: &dyn ProfileFs, probe: &dyn ClientProbe, request: Request) -> Rep
         .find(|profile| Some(&profile.dir) == selection.profile.as_ref())
     {
         let pairs = selection.pairs(&profile.files);
-        report.preview = engine::preview(fs, &profile.dir, &pairs).unwrap_or_default();
+        report.preview = engine::preview(fs, &root, &profile.dir, &pairs).unwrap_or_default();
         report.bundles = engine::bundles(fs, &backups, &profile.dir);
     }
     report.profiles = profiles;
@@ -269,6 +288,18 @@ impl Cloner {
         self.pending.is_some() || self.action.is_some()
     }
 
+    /// True while a live worker may still be reading or writing the real
+    /// settings folder. Demo mode cannot be entered or left until it reports.
+    pub fn working(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// What a clone would submit: the previewed rows that differ, and nothing
+    /// else. This is also the count the clone button shows.
+    pub fn plan(&self) -> Vec<Confirmed> {
+        engine::confirm(&self.preview)
+    }
+
     /// Whether the last check found no running client. Unknown counts as no.
     pub fn clear_to_write(&self) -> bool {
         self.clients == Some(0)
@@ -340,6 +371,34 @@ pub fn label(files: &[DatFile], name: &str, pilots: &[CharacterRow]) -> String {
         DatKind::Character => format!("Unlinked character {position}"),
         DatKind::Account => format!("Account {position}"),
     }
+}
+
+/// The name shown for each profile, in order. A folder name is the pilot's own
+/// text, so one that is long, holds a character the interface font cannot
+/// draw, or carries an identifier-shaped run of digits is replaced by a
+/// numbered label and never displayed.
+pub fn profile_labels(profiles: &[Profile]) -> Vec<String> {
+    let mut custom = 0;
+    profiles
+        .iter()
+        .map(|profile| {
+            let name = profile.name.as_str();
+            let plain = name.len() <= 32
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b" _.-".contains(&b));
+            let digits = name
+                .split(|c: char| !c.is_ascii_digit())
+                .map(str::len)
+                .max()
+                .unwrap_or(0);
+            if plain && digits < 5 {
+                return name.to_string();
+            }
+            custom += 1;
+            format!("Custom profile {custom}")
+        })
+        .collect()
 }
 
 pub fn time(seconds: i64) -> String {
@@ -437,11 +496,11 @@ mod tests {
         let target = Path::new(DEMO_ROOT)
             .join("demo_sharedcache_tq_tranquility/settings_Default/core_char_90000002.dat");
         let original = fs.file(&target).unwrap();
-        let pairs = cloner.selection.pairs(&cloner.profile().unwrap().files);
-        assert_eq!(pairs.len(), 4);
+        let plan = cloner.plan();
+        assert_eq!(plan.len(), 4);
 
         cloner.demo.as_mut().unwrap().client_running = true;
-        cloner.action = Some(Action::Clone(pairs.clone()));
+        cloner.action = Some(Action::Clone(plan.clone()));
         cloner.drain_demo(now());
         assert_eq!(cloner.clients, Some(1));
         let refused = cloner.notice.clone().unwrap();
@@ -450,7 +509,7 @@ mod tests {
         assert!(cloner.bundles.is_empty());
 
         cloner.demo.as_mut().unwrap().client_running = false;
-        cloner.action = Some(Action::Clone(pairs));
+        cloner.action = Some(Action::Clone(plan));
         cloner.drain_demo(now());
         assert_eq!(
             cloner.notice.clone().unwrap().text,
@@ -458,6 +517,8 @@ mod tests {
         );
         assert_ne!(fs.file(&target).unwrap(), original);
         assert!(cloner.preview.iter().all(|row| row.identical));
+        // Nothing differs any more, so there is nothing left to submit.
+        assert!(cloner.plan().is_empty());
         assert_eq!(cloner.bundles.len(), 1);
 
         cloner.action = Some(Action::Restore(cloner.bundles[0].id.clone()));
@@ -507,6 +568,131 @@ mod tests {
         cloner.action = Some(Action::Scan);
         cloner.drain_demo(now());
         assert_eq!(cloner.profile().unwrap().name, "Default");
+    }
+
+    #[test]
+    fn the_plan_holds_only_differences_and_a_stale_plan_writes_nothing() {
+        let mut cloner = Cloner::default();
+        cloner.drain_demo(now());
+        let fs = cloner.demo.as_ref().unwrap().fs.clone();
+        let dir = cloner.profile().unwrap().dir.clone();
+        let master = fs.file(&dir.join("core_char_90000001.dat")).unwrap();
+
+        // One target already matches the master, so it is shown as identical
+        // and is not part of what a clone submits.
+        fs.add_file(&dir.join("core_char_90000003.dat"), &master, 1);
+        cloner.action = Some(Action::Scan);
+        cloner.drain_demo(now());
+        assert_eq!(cloner.preview.len(), 4);
+        let plan = cloner.plan();
+        let targets: Vec<_> = plan.iter().map(|item| item.target.as_str()).collect();
+        assert_eq!(
+            targets,
+            [
+                "core_char_90000002.dat",
+                "core_char_90000004.dat",
+                "core_user_7000002.dat",
+            ]
+        );
+
+        // A confirmed target is edited before the clone runs. The whole
+        // batch stops, and the next preview shows the new difference.
+        fs.add_file(&dir.join("core_char_90000004.dat"), b"edited elsewhere", 2);
+        let edited = fs.files();
+        cloner.action = Some(Action::Clone(plan));
+        cloner.drain_demo(now());
+        let notice = cloner.notice.clone().unwrap();
+        assert!(!notice.good && notice.text.starts_with("Files changed since the preview"));
+        assert_eq!(fs.files(), edited);
+        assert!(cloner.bundles.is_empty());
+        assert_eq!(cloner.plan().len(), 3);
+    }
+
+    #[test]
+    fn an_action_on_a_folder_the_scan_did_not_accept_changes_nothing() {
+        let mut cloner = Cloner::default();
+        cloner.drain_demo(now());
+        let fs = cloner.demo.as_ref().unwrap().fs.clone();
+        let chosen = cloner.profile().unwrap().dir.clone();
+        let plan = cloner.plan();
+
+        // A folder with the same files that is not under the scanned root.
+        let outside = Path::new("/vardis-demo/other/x_tranquility/settings_Default");
+        for (path, bytes) in fs.files() {
+            if let Ok(name) = path.strip_prefix(&chosen) {
+                fs.add_file(&outside.join(name), &bytes, 1);
+            }
+        }
+        let before = fs.files();
+        let install = Path::new(DEMO_ROOT).join("demo_sharedcache_tq_tranquility");
+        for folder in [
+            Some(outside.to_path_buf()),
+            // Found by the scan, but blocked because it is a link.
+            Some(install.join("settings_Synced")),
+            Some(install.join("settings_Missing")),
+            Some(install.join("settings_Fleet/../settings_Default")),
+            Some(PathBuf::from(DEMO_ROOT)),
+            None,
+        ] {
+            for action in [
+                Action::Clone(plan.clone()),
+                Action::Restore("20261128T120000Z".to_string()),
+            ] {
+                cloner.selection.profile = folder.clone();
+                cloner.action = Some(action);
+                cloner.drain_demo(now());
+                let notice = cloner.notice.clone().unwrap();
+                assert!(!notice.good, "{folder:?}");
+                assert!(notice.text.contains("no longer available"), "{folder:?}");
+                assert_eq!(fs.files(), before, "{folder:?}");
+                // The selection falls back to a folder the scan accepted.
+                assert_eq!(cloner.selection.profile.as_deref(), Some(chosen.as_path()));
+            }
+        }
+    }
+
+    #[test]
+    fn identifier_shaped_or_unusual_folder_names_are_never_displayed() {
+        let named = |names: &[&str]| -> Vec<Profile> {
+            names
+                .iter()
+                .map(|name| Profile {
+                    dir: Path::new(DEMO_ROOT).join(format!("settings_{name}")),
+                    name: name.to_string(),
+                    install: 1,
+                    files: Vec::new(),
+                    blocked: None,
+                })
+                .collect()
+        };
+        let profiles = named(&[
+            "Default",
+            "90000001",
+            "Fleet PvP-2",
+            "Alt_2112000001",
+            "user7000001backup",
+            "Mining.2026",
+            "Scout\u{202e}txt",
+            "Récolte",
+            "an-extremely-long-custom-profile-folder-name",
+            "Team 1234",
+        ]);
+        assert_eq!(
+            profile_labels(&profiles),
+            [
+                "Default",
+                "Custom profile 1",
+                "Fleet PvP-2",
+                "Custom profile 2",
+                "Custom profile 3",
+                "Mining.2026",
+                "Custom profile 4",
+                "Custom profile 5",
+                "Custom profile 6",
+                "Team 1234",
+            ]
+        );
+        assert!(profile_labels(&[]).is_empty());
     }
 
     #[test]

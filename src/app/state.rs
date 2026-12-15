@@ -2504,8 +2504,12 @@ impl AppState {
     /// `skill_catalogue_type_ids`).
     pub fn reset_for_mode_switch(&mut self) {
         self.session = Default::default();
-        // Drops the demo tree and disowns any live worker still running.
+        // Drops the demo tree. A live worker that is still running keeps its
+        // ticket, so its report is always received even if a caller skipped
+        // `set_demo_mode`.
+        let working = self.profile_cloner.pending.take();
         self.profile_cloner = Default::default();
+        self.profile_cloner.pending = working;
         self.deadlines = Default::default();
         self.basket = Default::default();
         self.coverage = Default::default();
@@ -2811,6 +2815,25 @@ impl AppState {
     /// Reset all demo characters, per-character caches, and drafts when
     /// toggling demo mode off cleanly while preserving character-independent
     /// static reference data (`exploration`, `skill_catalogue_type_ids`).
+    /// Enter or leave demo mode. Refused while the EVE profile cloner is still
+    /// working on the real settings folder, because the switch would reset
+    /// the view that has to show how that work ended.
+    pub fn set_demo_mode(&mut self, on: bool) -> bool {
+        if self.profile_cloner.working() {
+            tracing::info!("[DEMO] mode switch refused while EVE profile work is running");
+            self.status_message =
+                "Wait for the EVE profile work to finish before switching demo mode.".to_string();
+            return false;
+        }
+        if on {
+            self.demo = true;
+            crate::demo::data::seed_demo_state(self);
+        } else {
+            self.clear_for_demo_exit();
+        }
+        true
+    }
+
     pub fn clear_for_demo_exit(&mut self) {
         tracing::info!("[DEMO] clearing demo state on demo exit");
         self.demo = false;

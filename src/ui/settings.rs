@@ -322,18 +322,14 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
         let mut demo = state.demo;
         if ui
             .add_enabled(
-                !state.auth.is_busy(),
+                !state.auth.is_busy() && !state.profile_cloner.working(),
                 egui::Checkbox::new(&mut demo, "Demo mode (offline sample data)"),
             )
+            .on_disabled_hover_text("Available when sign-in and EVE profile work have finished")
             .changed()
         {
             tracing::info!("[UI] demo toggle changed to {}", demo);
-            state.demo = demo;
-            if demo {
-                crate::demo::data::seed_demo_state(state);
-            } else {
-                state.clear_for_demo_exit();
-            }
+            state.set_demo_mode(demo);
         }
         ui.horizontal_wrapped(|ui| {
             ui.label("Startup view:");
@@ -665,12 +661,14 @@ fn counted(count: usize, noun: &str) -> String {
 pub fn show_profile_cloner(ui: &mut egui::Ui, state: &mut AppState) {
     use super::theme::{NEGATIVE, POSITIVE, POSITIVE_BG, TEXT_SECONDARY, WARNING, WARNING_BG};
     use super::widgets::{badge, numeric_text};
-    use crate::app::profile_cloner::{label, size, time, Action, Cloner};
+    use crate::app::profile_cloner::{label, profile_labels, size, time, Action, Cloner};
     use crate::profile_cloner::{DatKind, Reason};
 
     let pilots = &state.characters;
     let busy = state.profile_cloner.busy();
     let clear = state.profile_cloner.clear_to_write();
+    // Exactly what a clone submits, so the button count cannot drift from it.
+    let plan = state.profile_cloner.plan();
     let Cloner {
         scanned,
         profiles,
@@ -763,9 +761,10 @@ pub fn show_profile_cloner(ui: &mut egui::Ui, state: &mut AppState) {
         }
 
         let installs = profiles.iter().map(|p| p.install).max().unwrap_or(0);
+        let shown = profile_labels(profiles);
         ui.horizontal_wrapped(|ui| {
-            for profile in profiles.iter() {
-                let mut text = profile.name.clone();
+            for (profile, shown) in profiles.iter().zip(shown) {
+                let mut text = shown;
                 if installs > 1 {
                     text.push_str(&format!(" · install {}", profile.install));
                 }
@@ -882,7 +881,7 @@ pub fn show_profile_cloner(ui: &mut egui::Ui, state: &mut AppState) {
                 }
             });
 
-        let changing = preview.iter().filter(|row| !row.identical).count();
+        let changing = plan.len();
         ui.horizontal_wrapped(|ui| {
             let text = match changing {
                 0 => "Nothing to clone".to_string(),
@@ -894,12 +893,7 @@ pub fn show_profile_cloner(ui: &mut egui::Ui, state: &mut AppState) {
                 .clicked()
             {
                 tracing::info!(targets = changing, "[UI] EVE profile clone requested");
-                next = Some(Action::Clone(
-                    preview
-                        .iter()
-                        .map(|row| (row.source.clone(), row.target.clone()))
-                        .collect(),
-                ));
+                next = Some(Action::Clone(plan.clone()));
             }
             if let Some(notice) = notice {
                 let color = if notice.good { POSITIVE } else { NEGATIVE };

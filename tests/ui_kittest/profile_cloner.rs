@@ -218,6 +218,119 @@ fn profile_cloner_clone_then_one_click_rollback() {
     }
 }
 
+/// The virtual tree the demo card works on.
+fn demo_tree(h: &Harness<'static, AppState>) -> std::sync::Arc<mimir::profile_cloner::MemoryFs> {
+    h.state().profile_cloner.demo.as_ref().unwrap().fs.clone()
+}
+
+#[test]
+fn profile_cloner_clone_submits_only_the_rows_shown_as_different() {
+    let mut h = panel((1280.0, 800.0));
+    let fs = demo_tree(&h);
+    let dir = h.state().profile_cloner.profile().unwrap().dir.clone();
+    let master = fs.file(&dir.join("core_char_90000001.dat")).unwrap();
+    let matching = dir.join("core_char_90000003.dat");
+
+    // One target already matches the master character.
+    fs.add_file(&matching, &master, 1);
+    click(&mut h, "Check again");
+    h.get_by_label("Clone to 3 files");
+    assert_eq!(h.get_all_by_label("Identical").count(), 1);
+    assert_eq!(h.state().profile_cloner.plan().len(), 3);
+
+    // Another program rewrites that file after the preview was drawn. The
+    // button still says three files, and three is all the clone writes.
+    fs.add_file(&matching, b"saved by another program", 2);
+    click(&mut h, "Clone to 3 files");
+    h.get_by_label("Cloned 3 files after saving a backup");
+    h.get_by_label("Backup 2026-11-28 12:00 UTC · before clone · 3 files");
+    assert_eq!(fs.file(&matching).unwrap(), b"saved by another program");
+
+    // The next preview shows the rewritten file as a difference of its own.
+    h.get_by_label("Clone to 1 file");
+    assert_eq!(h.get_all_by_label("Identical").count(), 3);
+    assert_clean(&h, (1280.0, 800.0));
+    h.check_accessibility();
+}
+
+#[test]
+fn profile_cloner_never_displays_an_identifier_shaped_folder_name() {
+    let mut h = panel((1280.0, 800.0));
+    let fs = demo_tree(&h);
+    let chosen = h.state().profile_cloner.profile().unwrap().dir.clone();
+    let install = chosen.parent().unwrap();
+    // Folders a pilot named after a character or an account.
+    for folder in ["settings_90000001", "settings_Alt_7000001_backup"] {
+        fs.add_file(
+            &install.join(folder).join("core_char_90000001.dat"),
+            b"x",
+            1,
+        );
+    }
+    click(&mut h, "Check again");
+    let names: Vec<_> = h
+        .state()
+        .profile_cloner
+        .profiles
+        .iter()
+        .map(|profile| profile.name.clone())
+        .collect();
+    assert!(names.contains(&"90000001".to_string()), "{names:?}");
+    assert!(names.contains(&"Alt_7000001_backup".to_string()));
+
+    // Each gets a numbered label, and ordinary names are shown as they are.
+    for label in [
+        "Custom profile 1 · 1 character · 0 accounts",
+        "Custom profile 2 · 1 character · 0 accounts",
+        "Default · 4 characters · 2 accounts",
+        "Fleet · 2 characters · 1 account",
+        "Synced · blocked",
+    ] {
+        h.get_by_label(label);
+    }
+    // No label or painted text carries the digits from either folder name.
+    assert_clean(&h, (1280.0, 800.0));
+
+    // A masked profile can still be chosen and previewed.
+    click(&mut h, "Custom profile 1 · 1 character · 0 accounts");
+    let cloner = &h.state().profile_cloner;
+    assert_eq!(cloner.profile().unwrap().name, "90000001");
+    h.get_by_label("Nothing to clone");
+    assert_clean(&h, (1280.0, 800.0));
+    h.check_accessibility();
+}
+
+#[test]
+fn settings_demo_switch_waits_for_live_profile_work_to_finish() {
+    let mut state = AppState::new(false);
+    // A live worker is still running: the shell holds its ticket here.
+    state.profile_cloner.pending = Some(std::sync::Arc::new(()));
+    let mut h = Harness::builder()
+        .with_context_setup(mimir::ui::theme::apply)
+        .with_size(egui::vec2(1280.0, 800.0))
+        .with_step_dt(harness::STEP_DT)
+        .build_ui_state(
+            |ui, state: &mut AppState| {
+                egui::ScrollArea::vertical().show(ui, |ui| mimir::ui::settings::show(ui, state));
+            },
+            state,
+        );
+    h.run_steps(3);
+    let switch = h.get_by_label("Demo mode (offline sample data)");
+    assert!(switch.accesskit_node().is_disabled());
+    switch.click();
+    h.run_steps(3);
+    assert!(!h.state().demo && h.state().profile_cloner.working());
+
+    // The worker reports, and the switch is available again.
+    h.state_mut().profile_cloner.pending = None;
+    h.run_steps(3);
+    assert!(!h
+        .get_by_label("Demo mode (offline sample data)")
+        .accesskit_node()
+        .is_disabled());
+}
+
 #[test]
 fn profile_cloner_live_mode_reads_nothing_until_asked() {
     // No shell runs here, so a queued action proves the view only asked.

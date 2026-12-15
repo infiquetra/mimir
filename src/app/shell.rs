@@ -8661,13 +8661,13 @@ impl MimirApp {
                         self.state.login_requested = true;
                         self.activate_view(View::Characters);
                     }
+                    let idle = !self.state.auth.is_busy() && !self.state.profile_cloner.working();
                     if ui
-                        .add_enabled(!self.state.auth.is_busy(), egui::Button::new("Try demo"))
+                        .add_enabled(idle, egui::Button::new("Try demo"))
                         .clicked()
                     {
                         tracing::info!("[DEMO] demo requested from rail");
-                        self.state.demo = true;
-                        crate::demo::data::seed_demo_state(&mut self.state);
+                        self.state.set_demo_mode(true);
                     }
                 }
                 let mut pilot = None;
