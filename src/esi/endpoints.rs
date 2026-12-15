@@ -190,16 +190,26 @@ pub async fn get_wallet_journal_page(
 /// Defensive cap on paginated character endpoints when ESI omits `X-Pages`.
 pub const UNBOUNDED_PAGE_CAP: u32 = 50;
 
+/// Append the rows of `page` whose key has not been seen and return how
+/// many were new. Pages that overlap or replay never add a row twice.
+pub(crate) fn merge_page<T>(
+    all: &mut Vec<T>,
+    seen: &mut std::collections::HashSet<i64>,
+    page: Vec<T>,
+    key: impl Fn(&T) -> i64,
+) -> usize {
+    let before = all.len();
+    all.extend(page.into_iter().filter(|row| seen.insert(key(row))));
+    all.len() - before
+}
+
 /// Full wallet journal: walks pages until `X-Pages`/an empty page ends it
 /// (or `UNBOUNDED_PAGE_CAP` if `X-Pages` is omitted).
 pub async fn get_wallet_journal(
     client: &EsiClient,
     character_id: i64,
 ) -> AppResult<Vec<WalletJournalItem>> {
-    tracing::debug!(
-        "[WALLET] GET /characters/{}/wallet/journal/ (all pages)",
-        character_id
-    );
+    tracing::debug!("[WALLET] GET wallet journal (all pages)");
     let mut page = 1u32;
     let mut all: Vec<WalletJournalItem> = Vec::new();
     loop {
@@ -217,6 +227,8 @@ pub async fn get_wallet_journal(
             count,
             all.len() + count
         );
+        // Rows a page shift repeats are collapsed per (pilot, journal id)
+        // where they are stored, so the walker keeps ESI's rows as sent.
         all.extend(items);
         let last = match meta.pages {
             Some(total) => page >= total,
@@ -225,9 +237,8 @@ pub async fn get_wallet_journal(
                     true
                 } else if page >= UNBOUNDED_PAGE_CAP {
                     tracing::warn!(
-                        "[WALLET] journal stopped at missing X-Pages cap page={} character_id={}",
-                        page,
-                        character_id
+                        "[WALLET] journal stopped at missing X-Pages cap page={}",
+                        page
                     );
                     true
                 } else {
@@ -240,19 +251,55 @@ pub async fn get_wallet_journal(
         }
         page += 1;
     }
-    tracing::info!(
-        "[WALLET] journal fetched character_id={} rows={}",
-        character_id,
-        all.len()
-    );
+    tracing::info!("[WALLET] journal fetched rows={}", all.len());
     Ok(all)
 }
 
+/// ESI returns at most this many transactions per request.
+pub const TRANSACTION_PAGE_ROWS: usize = 2_500;
+/// Requests per refresh when walking back through full transaction pages.
+pub const TRANSACTION_MAX_PAGES: u32 = 4;
+
+/// Recent wallet transactions. A full page continues from its oldest
+/// transaction with `from_id`, and a row seen on an earlier page is never
+/// added twice. A failure after the first page keeps what arrived.
 pub async fn get_wallet_transactions(
     client: &EsiClient,
     character_id: i64,
 ) -> AppResult<Vec<WalletTransactionItem>> {
-    get_wallet_transactions_from(client, character_id, None).await
+    let mut all = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut from = None;
+    for page in 1..=TRANSACTION_MAX_PAGES {
+        let rows = match get_wallet_transactions_from(client, character_id, from).await {
+            Ok(rows) => rows,
+            Err(_) if page > 1 => {
+                // The error text can carry the request path; log the page only.
+                tracing::warn!(page, "[WALLET] older transactions unavailable");
+                break;
+            }
+            Err(e) => return Err(e),
+        };
+        let full = rows.len() >= TRANSACTION_PAGE_ROWS;
+        let oldest = rows
+            .iter()
+            .map(|r| r.transaction_id)
+            .filter(|id| *id > 0)
+            .min();
+        let count = rows.len();
+        let added = merge_page(&mut all, &mut seen, rows, |r| r.transaction_id);
+        tracing::debug!(
+            page,
+            rows = count,
+            repeated = count - added,
+            "[WALLET] transaction page"
+        );
+        match oldest {
+            Some(id) if full && added > 0 && from != Some(id) => from = Some(id),
+            _ => break,
+        }
+    }
+    Ok(all)
 }
 
 /// `from_id` pages backwards through older transactions (ESI semantics).
@@ -262,8 +309,8 @@ pub async fn get_wallet_transactions_from(
     from_id: Option<i64>,
 ) -> AppResult<Vec<WalletTransactionItem>> {
     tracing::debug!(
-        "[WALLET] GET /characters/{}/wallet/transactions/",
-        character_id
+        older = from_id.is_some(),
+        "[WALLET] GET wallet transactions"
     );
     let path = match from_id {
         Some(id) => format!("/characters/{character_id}/wallet/transactions/?from_id={id}"),
@@ -1309,6 +1356,26 @@ pub async fn get_sov_campaigns(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn realized_trade_return_overlapping_esi_pages_add_each_row_once() {
+        let mut all = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        assert_eq!(
+            super::merge_page(&mut all, &mut seen, vec![5, 4, 3], |r| *r),
+            3
+        );
+        // The next page repeats the boundary row; a replay adds nothing.
+        assert_eq!(
+            super::merge_page(&mut all, &mut seen, vec![3, 2, 1], |r| *r),
+            2
+        );
+        assert_eq!(
+            super::merge_page(&mut all, &mut seen, vec![5, 4, 3, 2, 1], |r| *r),
+            0
+        );
+        assert_eq!(all, vec![5, 4, 3, 2, 1]);
+    }
+
     use super::*;
     use crate::auth::token_store::{RefreshToken, StoredTokens, TokenStore};
     use std::sync::Arc;

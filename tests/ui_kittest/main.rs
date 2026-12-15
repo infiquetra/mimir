@@ -41,4 +41,5 @@ mod sde_settings;
 mod session;
 mod shopping;
 mod starmap;
+mod trade_reconciliation;
 mod wealth;

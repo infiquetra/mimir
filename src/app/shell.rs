@@ -175,6 +175,7 @@ mod fit_training;
 mod profile_cloner;
 mod scout;
 mod session;
+mod trade_reconciliation;
 mod variants;
 mod wealth;
 
@@ -3024,6 +3025,8 @@ impl MimirApp {
                         continue;
                     }
                     tracing::info!("[ESI] refresh complete character_id={}", character_id);
+                    // The worker stored this pilot's wallet pages first.
+                    self.state.trade.invalidate();
                     // Update the roster row's public corp/alliance first so
                     // Dashboard, Characters, and schedule_name_resolution see
                     // real IDs immediately (not just after an app restart).
@@ -4524,6 +4527,7 @@ impl MimirApp {
         self.drain_basket();
         self.drain_variants();
         self.drain_wealth();
+        self.drain_trade();
         self.drain_profile_cloner();
         if !self.state.portrait_requests.is_empty() {
             self.start_portrait_fetches();
@@ -7297,6 +7301,16 @@ impl MimirApp {
                                 })
                                 .collect();
                             let _ = repositories::upsert_transactions(&conn, &transaction_rows);
+                            if crate::storage::trade_reconciliation::record(
+                                &conn,
+                                id,
+                                &wallet.journal,
+                                &wallet.transactions,
+                            )
+                            .is_err()
+                            {
+                                tracing::warn!("[DB] trading ledger rows were not stored");
+                            }
                             let loyalty_rows: Vec<repositories::LoyaltyRow> = wallet
                                 .loyalty
                                 .iter()

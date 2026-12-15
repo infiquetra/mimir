@@ -29,6 +29,24 @@
 
 ---
 
+## 2026-12-15
+
+### Ties to even needs integer rates, because skill-adjusted tax rates are not exact in binary (#691)
+
+**Evidence.** `sales_tax_rate` builds the rate as `0.075 * (1.0 - 0.11 * level)`. Measured over every gross from 0.01 to 3,999.99 ISK whose exact tax ends in half a cent, multiplying by that float rate missed the tie 2, 24, 48, 166 and 500 times at Accounting levels 1 to 5 (500 of 500 at level 5); routing through ISK and back (`÷ 100 × 100`) missed 615 of the ties below 2,000 ISK even at level 0. `sales_tax_cents` in `src/trade_calculator.rs` uses `cents_share(gross, 7_500 - 825 * level, 100_000)` instead, and `realized_trade_return_split_lot_cost_and_fees_round_half_even_and_conserve` pins it.
+
+**Mechanism.** Ties to even only acts on a value that is exactly half a cent. A rate like 0.03375 has no exact binary form, so the product lands a hair above or below the half and ordinary rounding decides it. The declared policy then silently becomes "round to nearest".
+
+**Generalizable rule.** When a currency rule depends on exact ties, keep amounts in integer minor units and apply percentages as integer ratios; a float rate can only promise approximately-half.
+
+### Split a cost by subtracting each share from the remainder, never by rounding parts independently (#691)
+
+**Evidence.** In `realized_trade_return_split_lot_cost_and_fees_round_half_even_and_conserve`, a 3-unit lot costing 1.00 ISK sells one unit at a time as 0.33, 0.34 and 0.33 ISK: the middle share is 0.335 of the 0.67 left, rounded half to even. The generated-ledger test checks over 200 random ledgers that matched cash plus unmatched cash equals each sale's gross and that every named fee lands on exactly one side.
+
+**Mechanism.** Rounding each third of 1.00 ISK on its own gives 0.33 three times and loses a cent. `take` in `src/app/trade_reconciliation.rs` computes the share of what is still in the lot and subtracts it, so the last unit always carries exactly what remains, and fee splits use the same `cents_share`.
+
+**Generalizable rule.** Allocate money by taking each part's rounded share of the current remainder and subtracting it, so the parts sum to the whole by construction rather than by luck.
+
 ## 2026-12-14
 
 ### A cascade purge needs a trigger to remove the parent it empties (#690)

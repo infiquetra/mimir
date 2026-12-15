@@ -116,6 +116,19 @@ impl SaleFees {
         })
     }
 
+    /// One modification of a posted order at `gross` order value: the same
+    /// relist discount and per-modification minimum that [`Self::proceeds`]
+    /// charges for each relist.
+    pub fn relist_fee(self, gross: f64) -> Option<f64> {
+        if !self.valid() || !gross.is_finite() || gross <= 0.0 {
+            return None;
+        }
+        let base_fee = gross * ((self.broker_percent + self.scc_percent) / 100.0);
+        let relist_rate = 0.50 - 0.06 * self.advanced_broker_relations as f64;
+        let fee = (base_fee * relist_rate).max(100.0);
+        fee.is_finite().then_some(fee)
+    }
+
     /// Compare zero and one relist regardless of the selected relist count.
     pub fn one_relist_erases_profit(self, gross: f64, cost: f64) -> Option<bool> {
         if !cost.is_finite() || cost < 0.0 {
@@ -124,6 +137,76 @@ impl SaleFees {
         let initial = Self { relists: 0, ..self }.proceeds(gross)?;
         let once = Self { relists: 1, ..self }.proceeds(gross)?;
         Some(initial.net > cost && once.net <= cost)
+    }
+}
+
+/// Realized trading figures are whole hundredths of ISK. A float becomes
+/// cents by rounding to the nearest 0.01 ISK with ties to even, so the same
+/// inputs always give the same cents and repeated halves do not drift up.
+pub const ROUNDING_POLICY: &str = "Amounts round to 0.01 ISK, ties to even";
+
+/// Largest magnitude accepted as cents: far above any wallet, and small
+/// enough that sums and products checked in `i128` stay exact.
+pub const MAX_CENTS: i64 = 1_000_000_000_000_000;
+
+/// `isk` in hundredths, rounded half to even. `None` when not finite or
+/// beyond [`MAX_CENTS`].
+pub fn isk_cents(isk: f64) -> Option<i64> {
+    let scaled = (isk * 100.0).round_ties_even();
+    (scaled.is_finite() && scaled.abs() <= MAX_CENTS as f64).then_some(scaled as i64)
+}
+
+/// `total × part ÷ whole`, rounded to the nearest cent with ties to even.
+/// Taking `part` of `whole` and then the rest always adds back to `total`
+/// exactly, so splitting a lot or a fee never creates or loses a cent.
+pub fn cents_share(total: i64, part: i64, whole: i64) -> i64 {
+    if whole <= 0 || part <= 0 {
+        return 0;
+    }
+    if part >= whole {
+        return total;
+    }
+    let numerator = i128::from(total) * i128::from(part);
+    let whole = i128::from(whole);
+    let floor = numerator.div_euclid(whole);
+    let twice = 2 * numerator.rem_euclid(whole);
+    let rounded = if twice > whole || (twice == whole && floor % 2 != 0) {
+        floor + 1
+    } else {
+        floor
+    };
+    rounded as i64
+}
+
+/// Sales tax on `gross` cents in exact integer arithmetic: 7.5% less 11%
+/// per Accounting level, rounded half to even.
+pub fn sales_tax_cents(gross: i64, accounting_level: i64) -> i64 {
+    let level = accounting_level.clamp(0, 5);
+    cents_share(gross, 7_500 - 825 * level, 100_000)
+}
+
+/// Posted order prices keep four significant figures. The tick is the
+/// smallest step at this price, in cents.
+pub fn price_tick(cents: i64) -> i64 {
+    let digits = cents.max(1).ilog10() + 1;
+    10_i64.pow(digits.saturating_sub(4))
+}
+
+/// The highest valid price strictly below `best`, for undercutting an ask.
+pub fn undercut(best: i64) -> Option<i64> {
+    let below = best.checked_sub(1).filter(|p| *p > 0)?;
+    Some(below - below % price_tick(below))
+}
+
+/// The lowest valid price strictly above `best`, for outbidding a bid.
+pub fn outbid(best: i64) -> Option<i64> {
+    let above = best.checked_add(1).filter(|p| *p > 0 && *p <= MAX_CENTS)?;
+    let tick = price_tick(above);
+    let rest = above % tick;
+    if rest == 0 {
+        Some(above)
+    } else {
+        above.checked_add(tick - rest)
     }
 }
 
