@@ -617,6 +617,11 @@ pub struct CombatAarUiState {
     pub ai_model: String,
     pub ai_key_draft: String,
     pub ai_key_present: bool,
+    /// Whether `ai_key_present` is a fact. Nothing reads the
+    /// keychain at startup (#712 repair), so until the pilot saves
+    /// or removes a key, or an explicit Generate reads it, the
+    /// slot's status is unknown and `ai_key_present` stays false.
+    pub ai_key_checked: bool,
     pub ai_key_save_requested: bool,
     pub ai_key_delete_requested: bool,
     pub ai_generate_requested: bool,
@@ -686,17 +691,26 @@ pub struct PantryAdvisorUiState {
 /// Generate request, and the last validated narrative. Provider
 /// configuration stays in `CombatAarUiState`; nothing here holds
 /// key material. `generation` and `digest_sha256` together fence
-/// an in-flight answer: it lands only if both still match.
+/// an in-flight answer: it lands only if both still match. A
+/// request that has not been sent yet is stopped outright by
+/// `cancel` and `task` whenever the narrative is invalidated.
 #[derive(Debug, Clone)]
 pub struct SessionBriefingUiState {
     pub open: bool,
     pub window_minutes: u16,
-    /// Pilots the pilot chose to include. Empty means the active
-    /// pilot only. No other pilot is read or sent.
+    /// Pilots the pilot chose to include. Read only once
+    /// `pilots_chosen` is set. No other pilot is read or sent.
     pub pilots: std::collections::BTreeSet<i64>,
+    /// The pilot has made a choice. Until then the briefing covers
+    /// the active pilot; afterwards it covers exactly `pilots`,
+    /// which may be nobody.
+    pub pilots_chosen: bool,
     pub digest: Option<crate::ai::session_briefing::SessionDigest>,
     pub digest_sha256: Option<String>,
-    pub generate_requested: bool,
+    /// The pilot clicked Generate while the digest with this
+    /// SHA-256 was on screen. A request is sent only if the digest
+    /// still has that hash when the click is drained.
+    pub generate_requested: Option<String>,
     /// The unconfigured prompt was clicked: the shell drains
     /// this into the Settings view.
     pub configure_requested: bool,
@@ -708,6 +722,13 @@ pub struct SessionBriefingUiState {
     /// Why the last answer was withheld, itemized.
     pub rejections: Vec<String>,
     pub error: Option<String>,
+    /// Whether the digest on screen has left this device.
+    pub transmission: crate::ai::session_briefing::Transmission,
+    /// Set to stop the in-flight request before it reads the key
+    /// or sends.
+    pub cancel: Option<crate::ai::session_briefing::CancelFlag>,
+    /// The in-flight request's task, aborted on invalidation.
+    pub task: Option<tokio::task::AbortHandle>,
 }
 
 impl Default for SessionBriefingUiState {
@@ -716,9 +737,10 @@ impl Default for SessionBriefingUiState {
             open: false,
             window_minutes: crate::ai::session_briefing::DEFAULT_WINDOW,
             pilots: Default::default(),
+            pilots_chosen: false,
             digest: None,
             digest_sha256: None,
-            generate_requested: false,
+            generate_requested: None,
             configure_requested: false,
             in_flight: false,
             generation: 0,
@@ -726,16 +748,36 @@ impl Default for SessionBriefingUiState {
             briefing: None,
             rejections: Vec::new(),
             error: None,
+            transmission: Default::default(),
+            cancel: None,
+            task: None,
         }
     }
 }
 
 impl SessionBriefingUiState {
-    /// Drop the narrative and fence any in-flight answer. The
-    /// window, the chosen pilots and the panel stay as they are.
+    /// Stop the in-flight request, if there is one. A request that
+    /// has not read the key or been sent yet does neither; one that
+    /// is already out is dropped mid-flight. Fencing by generation
+    /// alone would only discard the answer.
+    pub fn stop_request(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            cancel.cancel();
+            tracing::debug!("[AI] session briefing request cancelled");
+        }
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+
+    /// Drop the narrative, stop any in-flight request and fence its
+    /// answer. The window, the chosen pilots and the panel stay as
+    /// they are.
     pub fn invalidate(&mut self) {
+        self.stop_request();
         self.generation = self.generation.wrapping_add(1);
-        self.generate_requested = false;
+        self.generate_requested = None;
+        self.transmission = Default::default();
         self.in_flight = false;
         self.request_sha256 = None;
         self.briefing = None;
@@ -761,12 +803,15 @@ impl SessionBriefingUiState {
         self.invalidate();
     }
 
-    /// Replace the chosen pilots.
+    /// Replace the chosen pilots. From here on the briefing covers
+    /// exactly this set: choosing nobody covers nobody, and never
+    /// falls back to the active pilot.
     pub fn choose_pilots(&mut self, pilots: std::collections::BTreeSet<i64>) {
-        if pilots == self.pilots {
+        if self.pilots_chosen && pilots == self.pilots {
             return;
         }
         self.pilots = pilots;
+        self.pilots_chosen = true;
         self.digest = None;
         self.digest_sha256 = None;
         self.invalidate();
@@ -2796,6 +2841,7 @@ impl AppState {
             std::mem::take(&mut self.combat_aar.ai_base_url),
             std::mem::take(&mut self.combat_aar.ai_model),
             self.combat_aar.ai_key_present,
+            self.combat_aar.ai_key_checked,
         );
         let generation = self.combat_aar.ai_generation.wrapping_add(1);
         self.combat_aar = CombatAarUiState {
@@ -2803,6 +2849,7 @@ impl AppState {
             ai_base_url: keep.1,
             ai_model: keep.2,
             ai_key_present: keep.3,
+            ai_key_checked: keep.4,
             ai_generation: generation,
             ..CombatAarUiState::default()
         };
@@ -2833,8 +2880,10 @@ impl AppState {
     /// Clear the session briefing (#712) so one pilot's or mode's
     /// digest and narrative never render in another context. The
     /// generation only ever rises, which fences an answer that is
-    /// still in flight.
+    /// still in flight, and a request that has not been sent yet is
+    /// stopped before it can read the key or reach the network.
     pub fn clear_session_briefing_state(&mut self) {
+        self.session_briefing.stop_request();
         let generation = self.session_briefing.generation.wrapping_add(1);
         self.session_briefing = SessionBriefingUiState {
             generation,

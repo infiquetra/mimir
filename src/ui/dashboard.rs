@@ -762,7 +762,7 @@ fn briefing_row(
     ui: &mut egui::Ui,
     action: &crate::ai::session_briefing::Action,
     now: i64,
-    rationale: Option<&str>,
+    reason: Option<crate::ai::session_briefing::ReasonCode>,
 ) {
     use super::tokens::TOKENS;
     ui.horizontal(|ui| {
@@ -793,6 +793,14 @@ fn briefing_row(
                     widgets::numeric_text(format!("{minutes} min")),
                 );
             }
+            if let Some(minutes) = action.training_minutes {
+                // A length, not a clock: it has no finish time until
+                // the pilot queues the training.
+                ui.colored_label(
+                    TOKENS.brass_sight,
+                    widgets::numeric_text(format!("{minutes} min training if queued")),
+                );
+            }
             if let Some(at) = action.due_at {
                 let color = if at <= now {
                     TOKENS.warning
@@ -811,10 +819,15 @@ fn briefing_row(
         });
     });
     let mut detail = vec![action.pilot.clone()];
+    if !action.local_label.is_empty() {
+        // The pilot's own name for it. It is shown here and is not
+        // part of what a Generate sends.
+        detail.push(format!("Named {} on this device", action.local_label));
+    }
     detail.extend(action.notes.iter().cloned());
     caption(ui, detail.join(" \u{00b7} "));
-    if let Some(rationale) = rationale.filter(|text| !text.is_empty()) {
-        ui.label(egui::RichText::new(rationale).color(TOKENS.text_primary));
+    if let Some(reason) = reason {
+        ui.label(egui::RichText::new(reason.text()).color(TOKENS.text_primary));
     }
 }
 
@@ -878,13 +891,37 @@ fn show_session_briefing(
     let Some(digest) = state.session_briefing.digest.clone() else {
         return;
     };
-    if digest.pilots.is_empty() {
+    if digest.pilots.is_empty() && !state.session_briefing.pilots_chosen {
         widgets::card(ui, |ui| {
             ui.colored_label(TOKENS.text_muted, "Link a pilot to compile a briefing.");
         });
         return;
     }
 
+    if digest.pilots.is_empty() {
+        // The pilot unticked everyone. Nobody is covered, and the
+        // active pilot is not quietly put back.
+        widgets::card(ui, |ui| {
+            ui.colored_label(
+                TOKENS.text_muted,
+                "No pilot is chosen. Tick at least one pilot to compile a briefing.",
+            );
+        });
+    } else {
+        show_session_digest(ui, state, &digest, now);
+    }
+    show_session_narrative(ui, state, &digest, now);
+}
+
+/// The deterministic digest card: computed on this device from
+/// state already in memory.
+fn show_session_digest(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    digest: &crate::ai::session_briefing::SessionDigest,
+    now: i64,
+) {
+    use super::tokens::TOKENS;
     widgets::card(ui, |ui| {
         ui.scope_builder(
             egui::UiBuilder::new()
@@ -897,9 +934,9 @@ fn show_session_briefing(
                             .strong()
                             .color(TOKENS.text_primary),
                     );
-                    caption(ui, "Computed on this device \u{00b7} nothing sent");
+                    caption(ui, "Computed on this device");
                 });
-                briefing_strip(ui, &digest, now);
+                briefing_strip(ui, digest, now);
                 for pilot in &digest.pilots {
                     caption(
                         ui,
@@ -947,19 +984,36 @@ fn show_session_briefing(
             },
         );
     });
+}
 
+/// The optional narrative card: the Generate action, what has and
+/// has not left this device, and the checked answer.
+fn show_session_narrative(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    digest: &crate::ai::session_briefing::SessionDigest,
+    now: i64,
+) {
+    use super::tokens::TOKENS;
+    use crate::ai::session_briefing as brief;
     widgets::card(ui, |ui| {
         ui.scope_builder(
             egui::UiBuilder::new()
                 .accessibility_role(egui::Role::Group)
                 .accessibility_label("AI briefing"),
             |ui| {
+                // The keychain is not read to draw this panel. A key
+                // whose status is unknown may be tried; Generate reads
+                // it only after the endpoint and size checks pass.
                 let configured = state.demo
                     || brief::briefing_configured(
                         state.combat_aar.ai_mode,
                         &state.combat_aar.ai_base_url,
                         &state.combat_aar.ai_model,
-                        state.combat_aar.ai_key_present,
+                        brief::KeyStatus::from_flags(
+                            state.combat_aar.ai_key_checked,
+                            state.combat_aar.ai_key_present,
+                        ),
                     );
                 let b = &mut state.session_briefing;
                 ui.horizontal_wrapped(|ui| {
@@ -979,18 +1033,25 @@ fn show_session_briefing(
                         "Send the digest's names, clocks and counts to your configured endpoint."
                     };
                     if ui.add_enabled(ready, button).on_hover_text(hint).clicked() {
-                        b.generate_requested = true;
+                        // The click is for the digest on screen. If the
+                        // facts move before it is drained, nothing is
+                        // sent and the pilot is asked to look again.
+                        b.generate_requested = b.digest_sha256.clone();
                         tracing::info!("[UI] session briefing generate clicked");
                     }
                     if b.in_flight {
                         ui.spinner();
-                        caption(ui, "Generating");
+                    } else if digest.pilots.is_empty() {
+                        caption(ui, "Choose a pilot first");
                     } else if digest.actions.is_empty() {
                         caption(ui, "Nothing to brief in this window");
                     } else {
                         caption(ui, "Optional \u{00b7} the digest above stands on its own");
                     }
                 });
+                if configured {
+                    caption(ui, b.transmission.label());
+                }
                 if let Some(error) = &b.error {
                     ui.colored_label(TOKENS.warning, error);
                 }
@@ -1015,22 +1076,23 @@ fn show_session_briefing(
                     ui.horizontal_wrapped(|ui| {
                         widgets::badge(
                             ui,
-                            "Figures verified against the digest",
+                            "Ranking verified against the digest",
                             TOKENS.positive_bg,
                             TOKENS.positive,
                         );
                         caption(ui, format!("Model {}", briefing.model_id));
                     });
-                    if !briefing.summary.is_empty() {
-                        ui.label(egui::RichText::new(&briefing.summary).color(TOKENS.text_primary));
-                    }
+                    // Nothing a model wrote is drawn. The sentences
+                    // are this app's own, picked by codes that were
+                    // checked against each action's facts.
+                    ui.label(egui::RichText::new(briefing.focus.text()).color(TOKENS.text_primary));
                     for bullet in &briefing.bullets {
                         // A bullet renders only through its digest
                         // action, so every figure on screen is the
                         // digest's own.
                         if let Some(action) = digest.action(&bullet.key) {
                             ui.separator();
-                            briefing_row(ui, action, now, Some(&bullet.rationale));
+                            briefing_row(ui, action, now, Some(bullet.reason));
                         }
                     }
                 }

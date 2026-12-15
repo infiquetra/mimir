@@ -172,6 +172,23 @@ pub trait SecretStore: Send + Sync {
     fn delete_key(&self) -> Result<(), String>;
 }
 
+/// A shared store is a store, so an app can hold one store and
+/// hand it to each request (#712 repair).
+impl<T: SecretStore + ?Sized> SecretStore for std::sync::Arc<T> {
+    fn has_key(&self) -> bool {
+        (**self).has_key()
+    }
+    fn get_key(&self) -> Option<String> {
+        (**self).get_key()
+    }
+    fn set_key(&self, key: &str) -> Result<(), String> {
+        (**self).set_key(key)
+    }
+    fn delete_key(&self) -> Result<(), String> {
+        (**self).delete_key()
+    }
+}
+
 /// OS-keyring secret store. No file fallback: a host
 /// without a keyring reports "no key" rather than writing
 /// a secret to disk.
@@ -313,17 +330,90 @@ pub trait ChatTransport: Send + Sync {
     ) -> impl Future<Output = Result<String, AiError>> + Send;
 }
 
+/// Largest response body the production transport hands back.
+/// The read stops at this size; nothing larger is ever buffered.
+pub const MAX_RESPONSE_BYTES: usize = 256 * 1024;
+
+/// How an endpoint host relates to this machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Loopback {
+    /// Any other host.
+    Remote,
+    /// A literal loopback address.
+    Address,
+    /// The name `localhost`, which the client pins to loopback.
+    Localhost,
+}
+
+/// Classify the host of an endpoint URL. A URL that does not
+/// parse is treated as remote.
+pub(crate) fn loopback_kind(url: &str) -> Loopback {
+    match url::Url::parse(url).ok().as_ref().and_then(url::Url::host) {
+        Some(url::Host::Domain(name)) if name.eq_ignore_ascii_case("localhost") => {
+            Loopback::Localhost
+        }
+        Some(url::Host::Ipv4(address)) if address.is_loopback() => Loopback::Address,
+        Some(url::Host::Ipv6(address)) if address.is_loopback() => Loopback::Address,
+        _ => Loopback::Remote,
+    }
+}
+
+/// The rules every chat request's client carries (#712 repair). It
+/// follows no redirect, because a redirect could carry the request
+/// and its bearer key to another host or down to plaintext. A
+/// loopback endpoint ignores every proxy setting, and the name
+/// `localhost` is pinned to the loopback addresses instead of being
+/// resolved. Taking the builder lets a test add a counting resolver
+/// and still exercise exactly these rules.
+pub(crate) fn harden(builder: reqwest::ClientBuilder, url: &str) -> reqwest::ClientBuilder {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    let mut builder = builder.redirect(reqwest::redirect::Policy::none());
+    let kind = loopback_kind(url);
+    if kind != Loopback::Remote {
+        builder = builder.no_proxy();
+    }
+    if kind == Loopback::Localhost {
+        // The port in a pinned address is ignored; the URL's port is used.
+        builder = builder.resolve_to_addrs(
+            "localhost",
+            &[
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0),
+            ],
+        );
+    }
+    tracing::debug!(
+        "[AI] chat client built redirects=false proxy_bypassed={} localhost_pinned={}",
+        kind != Loopback::Remote,
+        kind == Loopback::Localhost
+    );
+    builder
+}
+
+/// The client for one chat request, built under [`harden`].
+pub(crate) fn chat_client(url: &str, timeout: Duration) -> Result<reqwest::Client, AiError> {
+    let builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .user_agent(crate::config::EveConfig::USER_AGENT);
+    harden(builder, url)
+        .build()
+        .map_err(|error| AiError::Transport(error.without_url().to_string()))
+}
+
+fn response_too_large() -> AiError {
+    tracing::warn!("[AI] response refused over_limit=true limit={MAX_RESPONSE_BYTES}");
+    AiError::MalformedResponse(format!(
+        "response is larger than the {MAX_RESPONSE_BYTES} byte limit"
+    ))
+}
+
 /// Production reqwest transport (rustls, JSON).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ReqwestTransport;
 
 impl ChatTransport for ReqwestTransport {
     async fn post_chat(&self, request: ChatRequest) -> Result<String, AiError> {
-        let client = reqwest::Client::builder()
-            .timeout(request.timeout)
-            .user_agent(crate::config::EveConfig::USER_AGENT)
-            .build()
-            .map_err(|error| AiError::Transport(error.to_string()))?;
+        let client = chat_client(&request.url, request.timeout)?;
         let mut builder = client
             .post(&request.url)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -331,22 +421,39 @@ impl ChatTransport for ReqwestTransport {
         if let Some(key) = &request.bearer_key {
             builder = builder.bearer_auth(key);
         }
-        let response = builder
+        let mut response = builder
             .send()
             .await
             .map_err(|error| AiError::Transport(error.to_string()))?;
         let status = response.status();
-        let text = response
-            .text()
-            .await
-            .map_err(|error| AiError::Transport(error.to_string()))?;
+        // A refusal, a redirect or a server error is reported by its
+        // status alone; its body is never read.
         if !status.is_success() {
             return Err(AiError::Transport(format!(
                 "endpoint answered HTTP {}",
                 status.as_u16()
             )));
         }
-        Ok(text)
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
+        {
+            return Err(response_too_large());
+        }
+        // Read piece by piece and stop at the limit, so a body with
+        // no stated length cannot grow without bound.
+        let mut body: Vec<u8> = Vec::new();
+        while let Some(piece) = response
+            .chunk()
+            .await
+            .map_err(|error| AiError::Transport(error.to_string()))?
+        {
+            if body.len() + piece.len() > MAX_RESPONSE_BYTES {
+                return Err(response_too_large());
+            }
+            body.extend_from_slice(&piece);
+        }
+        Ok(String::from_utf8_lossy(&body).into_owned())
     }
 }
 

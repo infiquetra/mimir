@@ -31,8 +31,8 @@
 **Decision.**
 - The session briefing's facts are one `SessionDigest`, compiled from state already in memory: evidence coverage (#681), the reminder ledger's clocks (#687), the session planner's step and saved goals (#688), Pantry readiness for the active pilot's saved fits, and reported structure fuel from the corporation panel under its offline lease. Compiling it starts no request and reads no storage.
 - The digest type has no identifier field at all. It holds names, clocks, counts and words. Actions get positional keys (`A01`, `A02`, ...) after a fixed ranking, so there is no EVE number for a prompt to carry. A corporation structure appears by its type name only, never by the name its owner gave it. Text that could show a raw identifier is dropped before it enters the digest.
-- Only the pilots the pilot ticks are read. With none ticked, only the active pilot is.
-- A model's answer is accepted or refused as a whole. Every cited key must be in the digest, and each time, minute count, ISK figure and shortage must equal the digest's value, including "no value". Prose may contain no digit and no spelled-out number. Refusal reasons are written locally and never repeat the model's words. A refusal leaves the digest untouched.
+- Only the pilots the pilot ticks are read. Before the pilot has chosen, only the active pilot is; once they have chosen, exactly their choice is, including nobody (see the repair entry below).
+- A model's answer is accepted or refused as a whole. Every cited key must be in the digest, and each time, minute count, ISK figure and shortage must equal the digest's value, including "no value". The answer carries no prose at all, only reason codes (see the repair entry below; the first version allowed prose without numbers). Refusal reasons are written locally and never repeat the model's words. A refusal leaves the digest untouched.
 - The narrative draws each bullet through its digest action, so every figure on screen is the digest's own.
 - Plaintext `http` is allowed only to `localhost`, `127.0.0.1` and `[::1]`, in both the local and the bring-your-own-key mode. A URL that embeds a user name or password is refused. This check and the 256 KiB size check run before the key is read and before the transport is called.
 - An answer lands only when the app is not in demo mode, a request is still out, the generation matches, and the digest compiled at landing time has the hash the request was sent with. Switching pilot, removing a pilot and switching demo mode clear the whole briefing state; choosing another window or other pilots drops the digest and the narrative.
@@ -50,12 +50,45 @@
 
 **Revisit when.**
 - A Home Lab model served over plaintext on the local network must be usable for briefings: add an explicit per-endpoint opt-in instead of relaxing the rule.
-- Market orders gain an undercut solver whose result is in memory: add it as a digest source. Undercuts are named in the issue's objective but not in its inputs inventory, and no deterministic source exists today.
-- The shared transport stops following redirects, or gains a redirect policy: the endpoint check here judges only the configured URL.
 - Briefings should survive a restart: add a table keyed by digest hash, cleared with the pilot.
 - A redesign of the default Command Deck is approved: give the briefing its own entry there.
 
 **Refs.** `src/ai/session_briefing.rs` (`SessionDigest`, `validate`, `validate_briefing_endpoint`, `generate_briefing`), `src/app/session.rs` (`briefing_digest`, `refresh_briefing`, `evaluate_within`), `src/app/shell/session_briefing.rs` (`drain_session_briefing_with`, `land_session_briefing`), `src/app/state.rs` (`SessionBriefingUiState`), `src/ui/dashboard.rs` (`show_session_briefing`), `tests/ui_kittest/session_briefing.rs`, issue #712.
+
+### Session briefing repair: codes instead of prose, no key read at startup, and a click bound to its digest (#712 repair)
+
+**Decision.** The review of PR #743 found nine blocking and six smaller problems. These are the choices the repair made.
+- **A model chooses; it does not write.** An answer is a focus code, and for each bullet an action key, the action's figures repeated, and one reason code from a fixed list of twelve. Each code has a condition on the action's own facts (`ReasonCode::applies`), and the sentence on screen is this app's own (`ReasonCode::text`). A string that is not a code, a code the action does not support, and any field the schema does not have are each refused with a reason. No text a model wrote is drawn anywhere. The demo answer goes through the same check, so it can no longer call a blocked step ready.
+- **A saved fit's name stays on this device.** The prompt names a fit by its hull from the SDE and its place among the fits of that hull ("Rifter · fit 2"). The pilot's own name is kept in `Action::local_label`, shown beside the row, hashed with the digest, and left out of the prompt.
+- **Startup does not read the keychain.** The keyring crate has no way to ask whether a key exists without reading its value, so the startup probe is gone and the key's status is unknown until the pilot saves or removes a key, or an explicit Generate reads it after the endpoint and size checks pass. Every key store use in the shell now goes through one injected store, so a test can count reads from the first line of startup.
+- **The production client follows no redirect, uses no proxy for loopback, and pins `localhost`.** A redirect answer is reported by its status and its body is not read. The plaintext rule now requires the host to be written exactly as `localhost`, `127.0.0.1` or `[::1]`; a bare number, a short form and a trailing dot are refused.
+- **The response is read up to 256 KiB and no further**, with or without a stated length, and the body of an error status is not read.
+- **Invalidating a briefing stops its request.** A shared flag is checked before the key is read and again before the transport is called, and the task is aborted. The generation and hash fence still discards an answer that had already come back.
+- **A click names the digest it was made on.** The Generate button stores the hash on screen. The drain runs after the reminder ledger has caught up with the frame, recompiles the digest, and sends only if the hash is the same; otherwise it drops the click and asks the pilot to look again.
+- **A clock or a stock count is projected only with current access.** A reminder whose Skills or Jobs access is revoked is left out even while the ledger still holds it. Stock is Confirmed only when the asset evidence is current and is the observation the stock was read from; older stock is shown as Probable.
+- **Pilots are filtered before the planner runs**, so an unchosen pilot cannot win the next step or change the hash.
+- **Training that is not queued is a length, not a deadline.** It is sent as `training_minutes` with no `due_utc`. Only scheduled training has a finish time.
+- **Clearing the last pilot covers nobody.** The first default (the active pilot) is separate from an explicit empty choice.
+- **A snoozed clock waits for its snooze, and an acknowledged fuel clock is not brought back by the structure panel.** The two sources are matched on (structure, expiry), so a new expiry is a new clock.
+- **"Computed on this device" and what was sent are separate lines.** The second follows the request: nothing sent yet, sending, sent and verified, sent and withheld, attempted without a usable answer, refused on this device, or demo.
+- **Repricing moves join the digest.** `market_actions` reads the Market view's own `repricing` ranking for the active pilot's loaded orders, read-only, and lists up to three moves that still pay after the relist fee. A book that is not current becomes an evidence gap instead of a move.
+
+**Rejected alternatives.**
+- *Tightening the prose word list.* The first version refused digits and spelled-out numbers and still let through "finish in one hour" and an invented station. A list of forbidden words cannot cover invented names; a list of allowed claims can.
+- *Keeping the startup probe behind a "has key" flag in settings.* It moves the secret read to a file that can go out of date and still cannot tell a removed key from a present one.
+- *Fencing replies only.* The fence stops a stale answer from showing. It does not stop the queued task from reading the key and sending the old digest after a pilot switch.
+- *Following redirects on the same origin.* A same-port redirect to plaintext would send the bearer key again; reporting the status is simpler and loses nothing an OpenAI-compatible endpoint needs.
+- *Dropping fit readiness from the prompt.* It is the only stock signal in the digest; the hull and an ordinal say enough for a ranking.
+
+**Known cost.** Combat AAR coaching, the Pantry advisor and Settings still read `ai_key_present`, which is now false after a restart until the pilot saves the key again or a bring-your-own-key briefing request reads it. Their view files are outside this card. They should read the same three-state status the briefing does.
+
+**Revisit when.**
+- The keyring crate, or a platform call, can report that an item exists without returning its value: restore a status at startup.
+- Another AI view is opened for change: move it to `KeyStatus` so an unknown key is not shown as missing.
+- A Home Lab model served over plaintext on the local network must be usable for briefings: add an explicit per-endpoint opt-in instead of relaxing the rule.
+- Repricing is wanted for pilots other than the active one: the Market view loads orders for one pilot at a time, so that needs its own loader first.
+
+**Refs.** `src/ai/session_briefing.rs` (`ReasonCode`, `FocusCode`, `validate`, `CancelFlag`, `Transmission`, `KeyStatus`, `written_as_loopback`), `src/ai/provider.rs` (`chat_client`, `MAX_RESPONSE_BYTES`, `ReqwestTransport::post_chat`), `src/app/session.rs` (`clock_evidence`, `stock_current`, `market_actions`, `evaluate_within`), `src/app/shell/session_briefing.rs` (`drain_session_briefing_with`), `src/app/shell.rs` (`with_ai_secrets`, `begin_frame`), `src/app/state.rs` (`SessionBriefingUiState::stop_request`), PR #743 review.
 
 ### Repricing needs executable depth, and moves, gaps and fees stay explicit (#691 repair)
 
