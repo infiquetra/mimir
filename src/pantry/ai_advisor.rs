@@ -29,8 +29,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::ai::provider::{
-    validate_endpoint_url, AiConfig, AiError, AiMode, ChatRequest, ChatTransport, SecretStore,
-    MAX_REQUEST_BYTES,
+    validate_endpoint_url, AiConfig, AiError, AiMode, ChatRequest, ChatTransport, KeyStatus,
+    SecretStore, MAX_REQUEST_BYTES,
 };
 use crate::industry_dag::make_vs_buy::{quote_batch, OrderBooks};
 use crate::industry_dag::DagGraph;
@@ -361,14 +361,11 @@ impl PantryDagSnapshot {
     }
 }
 
-/// Whether the shared #641 provider settings can answer an
-/// advisor request right now: endpoint + model present, and a
-/// keychain key when the route is BYOK. Pure; drives the
-/// one-click Configure CTA in both advisor surfaces.
-pub fn advisor_configured(mode: AiMode, base_url: &str, model: &str, key_present: bool) -> bool {
+/// Allow a first explicit request to check a saved key after restart.
+pub fn advisor_configured(mode: AiMode, base_url: &str, model: &str, key: KeyStatus) -> bool {
     !base_url.trim().is_empty()
         && !model.trim().is_empty()
-        && (mode == AiMode::Local || key_present)
+        && (mode == AiMode::Local || key != KeyStatus::Absent)
 }
 
 /// Build the OpenAI-compatible request body for one snapshot.
@@ -1233,11 +1230,13 @@ mod tests {
 
     #[test]
     fn advisor_configured_matrix() {
-        assert!(advisor_configured(AiMode::Local, "http://x", "m", false));
-        assert!(!advisor_configured(AiMode::Local, "http://x", " ", false));
-        assert!(!advisor_configured(AiMode::Local, "", "m", false));
-        assert!(!advisor_configured(AiMode::Byok, "https://x", "m", false));
-        assert!(advisor_configured(AiMode::Byok, "https://x", "m", true));
+        use KeyStatus::{Absent, Present, Unknown};
+        assert!(advisor_configured(AiMode::Local, "http://x", "m", Absent));
+        assert!(!advisor_configured(AiMode::Local, "http://x", " ", Unknown));
+        assert!(!advisor_configured(AiMode::Local, "", "m", Unknown));
+        assert!(advisor_configured(AiMode::Byok, "https://x", "m", Unknown));
+        assert!(advisor_configured(AiMode::Byok, "https://x", "m", Present));
+        assert!(!advisor_configured(AiMode::Byok, "https://x", "m", Absent));
     }
 
     #[test]

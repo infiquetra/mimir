@@ -32,6 +32,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
+pub use crate::ai::provider::KeyStatus;
 pub use crate::ai::provider::MAX_RESPONSE_BYTES;
 use crate::ai::provider::{
     validate_endpoint_url, AiConfig, AiError, AiMode, ChatRequest, ChatTransport, SecretStore,
@@ -560,26 +561,6 @@ impl FocusCode {
             .into_iter()
             .find(|focus| focus.applies(first))
             .unwrap_or(Self::RecheckFirst)
-    }
-}
-
-/// What is known about the bring-your-own-key slot. Nothing reads
-/// the keychain to find out: it stays unknown until the pilot
-/// saves or removes a key, or an explicit Generate reads it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeyStatus {
-    Unknown,
-    Present,
-    Absent,
-}
-
-impl KeyStatus {
-    pub fn from_flags(checked: bool, present: bool) -> Self {
-        match (checked, present) {
-            (_, true) => Self::Present,
-            (true, false) => Self::Absent,
-            (false, false) => Self::Unknown,
-        }
     }
 }
 

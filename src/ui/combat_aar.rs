@@ -16,7 +16,7 @@
 use egui::{Align, Layout, RichText};
 use egui_plot::{AxisHints, GridMark, Line, Plot, VLine};
 
-use crate::ai::AiMode;
+use crate::ai::{provider_status_text, AiMode, KeyStatus};
 use crate::app::state::{AarAnalysisCache, AarAnalysisKey, AarTab, AppState, LoadState};
 use crate::combat_aar::{
     assess_evidence, attacker_matchup, bom_diff, correlate, parse_log_event, segment_encounters,
@@ -1471,13 +1471,11 @@ fn show_coaching_tab(ui: &mut egui::Ui, state: &mut AppState) {
             ui.text_edit_singleline(&mut state.combat_aar.ai_model)
                 .labelled_by(label.id);
         });
-        let status = match state.combat_aar.ai_mode {
-            AiMode::Local => "Local endpoint: no key required.".to_string(),
-            AiMode::Byok if state.combat_aar.ai_key_present => {
-                "BYOK key stored in the OS keychain.".to_string()
-            }
-            AiMode::Byok => "BYOK key missing: save one to the OS keychain.".to_string(),
-        };
+        let key = KeyStatus::from_flags(
+            state.combat_aar.ai_key_checked,
+            state.combat_aar.ai_key_present,
+        );
+        let status = provider_status_text(state.combat_aar.ai_mode, key);
         ui.label(format!("Provider status: {status}"));
         if state.combat_aar.ai_mode == AiMode::Byok {
             ui.horizontal(|ui| {
@@ -1510,7 +1508,7 @@ fn show_coaching_tab(ui: &mut egui::Ui, state: &mut AppState) {
         let can_generate = !state.demo
             && !state.combat_aar.ai_in_flight
             && !state.combat_aar.ai_model.trim().is_empty()
-            && (state.combat_aar.ai_mode == AiMode::Local || state.combat_aar.ai_key_present);
+            && (state.combat_aar.ai_mode == AiMode::Local || key != KeyStatus::Absent);
         if ui
             .add_enabled(can_generate, egui::Button::new("Generate coaching"))
             .on_hover_text("Sends this encounter's deterministic evidence summary to the configured endpoint. Nothing is sent until you press this.")
@@ -2384,6 +2382,39 @@ fn loss_sheet(
 mod tests {
     use super::*;
     use crate::combat_aar::hp_to_tenths;
+
+    #[test]
+    fn ai_key_status_gates_coaching_only_after_confirmed_absence() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+
+        for (checked, present, key) in [
+            (false, false, KeyStatus::Unknown),
+            (true, true, KeyStatus::Present),
+            (true, false, KeyStatus::Absent),
+        ] {
+            let mut state = AppState::new(false);
+            state.combat_aar.ai_mode = AiMode::Byok;
+            state.combat_aar.ai_model = "test".into();
+            state.combat_aar.ai_key_checked = checked;
+            state.combat_aar.ai_key_present = present;
+            let mut harness = egui_kittest::Harness::builder()
+                .with_size(egui::vec2(1280.0, 800.0))
+                .build_ui_state(show_coaching_tab, state);
+            let status = provider_status_text(AiMode::Byok, key);
+            harness.get_by_label(&format!("Provider status: {status}"));
+            let generate = harness.get_by_label("Generate coaching");
+            assert_eq!(
+                generate.accesskit_node().is_disabled(),
+                key == KeyStatus::Absent
+            );
+            generate.click();
+            harness.run_steps(2);
+            assert_eq!(
+                harness.state().combat_aar.ai_generate_requested,
+                key != KeyStatus::Absent
+            );
+        }
+    }
 
     // #641 repair (P1-3): the product direction of
     // Invariant I1. Under the SHIPPED capability flags

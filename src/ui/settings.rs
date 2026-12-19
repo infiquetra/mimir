@@ -409,13 +409,11 @@ fn show_provider(ui: &mut egui::Ui, state: &mut AppState) {
             let response = response.labelled_by(label.id);
             state.text_input_focused |= response.has_focus();
         });
-        let status = match state.combat_aar.ai_mode {
-            crate::ai::AiMode::Local => "Local endpoint: no key required.".to_string(),
-            crate::ai::AiMode::Byok if state.combat_aar.ai_key_present => {
-                "BYOK key stored in the OS keychain.".to_string()
-            }
-            crate::ai::AiMode::Byok => "BYOK key missing: save one to the OS keychain.".to_string(),
-        };
+        let key = crate::ai::KeyStatus::from_flags(
+            state.combat_aar.ai_key_checked,
+            state.combat_aar.ai_key_present,
+        );
+        let status = crate::ai::provider_status_text(state.combat_aar.ai_mode, key);
         ui.label(format!("Provider status: {status}"));
         if state.combat_aar.ai_mode == crate::ai::AiMode::Byok {
             ui.horizontal_wrapped(|ui| {
@@ -1606,6 +1604,44 @@ fn show_telemetry_and_logs(ui: &mut egui::Ui, state: &mut AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ai_key_status_in_settings_distinguishes_unchecked_from_missing() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+
+        for (checked, present, status) in [
+            (
+                false,
+                false,
+                "Keychain not yet checked (checked on first BYOK request or save).",
+            ),
+            (true, true, "BYOK key stored in the OS keychain."),
+            (
+                true,
+                false,
+                "BYOK key missing: save one to the OS keychain.",
+            ),
+        ] {
+            let mut state = AppState::new(false);
+            state.combat_aar.ai_mode = crate::ai::AiMode::Byok;
+            state.combat_aar.ai_key_checked = checked;
+            state.combat_aar.ai_key_present = present;
+            let mut harness = egui_kittest::Harness::builder()
+                .with_size(egui::vec2(1280.0, 800.0))
+                .build_ui_state(show_provider, state);
+            harness.get_by_label(&format!("Provider status: {status}"));
+            assert!(harness
+                .get_by_label("Save key to keychain")
+                .accesskit_node()
+                .is_disabled());
+            harness.state_mut().combat_aar.ai_key_draft = "draft".into();
+            harness.run_steps(2);
+            assert!(!harness
+                .get_by_label("Save key to keychain")
+                .accesskit_node()
+                .is_disabled());
+        }
+    }
 
     #[test]
     fn log_filter_by_text_and_tag() {

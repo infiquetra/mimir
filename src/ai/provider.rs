@@ -61,6 +61,36 @@ impl AiMode {
     }
 }
 
+/// A saved key stays unknown until an explicit request reads it or the
+/// pilot saves or removes it. Rendering never probes the keychain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyStatus {
+    Unknown,
+    Present,
+    Absent,
+}
+
+impl KeyStatus {
+    pub fn from_flags(checked: bool, present: bool) -> Self {
+        match (checked, present) {
+            (_, true) => Self::Present,
+            (true, false) => Self::Absent,
+            (false, false) => Self::Unknown,
+        }
+    }
+}
+
+pub fn provider_status_text(mode: AiMode, key: KeyStatus) -> &'static str {
+    match (mode, key) {
+        (AiMode::Local, _) => "Local endpoint: no key required.",
+        (AiMode::Byok, KeyStatus::Present) => "BYOK key stored in the OS keychain.",
+        (AiMode::Byok, KeyStatus::Unknown) => {
+            "Keychain not yet checked (checked on first BYOK request or save)."
+        }
+        (AiMode::Byok, KeyStatus::Absent) => "BYOK key missing: save one to the OS keychain.",
+    }
+}
+
 /// Provider configuration. Carries no secret material:
 /// the BYOK key is fetched from the [`SecretStore`] at
 /// call time and dropped with the request.
@@ -161,6 +191,21 @@ impl std::fmt::Display for AiError {
 }
 
 impl std::error::Error for AiError {}
+
+/// Coaching and Pantry validate the model, endpoint and body before reading
+/// a key. Only a request that reached the keychain can update its status.
+pub fn byok_key_found<T>(mode: AiMode, outcome: &Result<T, AiError>) -> Option<bool> {
+    if mode == AiMode::Local {
+        return None;
+    }
+    match outcome {
+        Err(AiError::MissingModel | AiError::InvalidEndpoint(_) | AiError::RequestTooLarge) => None,
+        Err(AiError::MissingKey) => Some(false),
+        Ok(_) | Err(AiError::Transport(_) | AiError::TimedOut | AiError::MalformedResponse(_)) => {
+            Some(true)
+        }
+    }
+}
 
 /// Secret storage seam. Production is the OS keyring;
 /// tests use memory. `get` returns the key only to the
@@ -883,6 +928,61 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use super::*;
+
+    #[test]
+    fn ai_key_status_from_flags_and_provider_copy() {
+        for (checked, present, expected, text) in [
+            (
+                false,
+                false,
+                KeyStatus::Unknown,
+                "Keychain not yet checked (checked on first BYOK request or save).",
+            ),
+            (
+                true,
+                false,
+                KeyStatus::Absent,
+                "BYOK key missing: save one to the OS keychain.",
+            ),
+            (
+                false,
+                true,
+                KeyStatus::Present,
+                "BYOK key stored in the OS keychain.",
+            ),
+            (
+                true,
+                true,
+                KeyStatus::Present,
+                "BYOK key stored in the OS keychain.",
+            ),
+        ] {
+            let key = KeyStatus::from_flags(checked, present);
+            assert_eq!(key, expected);
+            assert_eq!(provider_status_text(AiMode::Byok, key), text);
+            assert_eq!(
+                provider_status_text(AiMode::Local, key),
+                "Local endpoint: no key required."
+            );
+        }
+    }
+
+    #[test]
+    fn byok_key_found_only_reports_an_actual_keychain_read() {
+        for (outcome, expected) in [
+            (Err(AiError::MissingModel), None),
+            (Err(AiError::InvalidEndpoint(String::new())), None),
+            (Err(AiError::RequestTooLarge), None),
+            (Err(AiError::MissingKey), Some(false)),
+            (Ok(()), Some(true)),
+            (Err(AiError::Transport(String::new())), Some(true)),
+            (Err(AiError::TimedOut), Some(true)),
+            (Err(AiError::MalformedResponse(String::new())), Some(true)),
+        ] {
+            assert_eq!(byok_key_found(AiMode::Byok, &outcome), expected);
+            assert_eq!(byok_key_found(AiMode::Local, &outcome), None);
+        }
+    }
 
     const VALID_EFT: &str = "[Rifter, Candidate]\n\
         Damage Control II\n\
