@@ -127,11 +127,10 @@
 - *Following redirects on the same origin.* A same-port redirect to plaintext would send the bearer key again; reporting the status is simpler and loses nothing an OpenAI-compatible endpoint needs.
 - *Dropping fit readiness from the prompt.* It is the only stock signal in the digest; the hull and an ordinal say enough for a ranking.
 
-**Known cost.** Combat AAR coaching, the Pantry advisor and Settings still read `ai_key_present`, which is now false after a restart until the pilot saves the key again or a bring-your-own-key briefing request reads it. Their view files are outside this card. They should read the same three-state status the briefing does.
+**Known cost retired in #744 (2026-12-19).** Combat coaching, the Pantry advisor and Settings now share the briefing’s three key states through `ai::provider::KeyStatus`. After restart, pilots can try a stored key without a keychain prompt during startup or navigation. A confirmed missing key directs them to save one. Coaching and Pantry report what the keychain returned even if the provider later fails. A newer save or removal takes precedence over an older request. Local requests, cached advice and validation failures leave the status untouched.
 
 **Revisit when.**
 - The keyring crate, or a platform call, can report that an item exists without returning its value: restore a status at startup.
-- Another AI view is opened for change: move it to `KeyStatus` so an unknown key is not shown as missing.
 - A Home Lab model served over plaintext on the local network must be usable for briefings: add an explicit per-endpoint opt-in instead of relaxing the rule.
 - Repricing is wanted for pilots other than the active one: the Market view loads orders for one pilot at a time, so that needs its own loader first.
 

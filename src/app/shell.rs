@@ -375,6 +375,8 @@ enum BackendMsg {
         character_id: i64,
         encounter_key: String,
         evidence_snapshot: String,
+        key_revision: u64,
+        key_found: Option<bool>,
         outcome: Result<crate::ai::CoachingOutcome, String>,
     },
     /// BYOK keyring write finished (#641): presence only,
@@ -403,6 +405,8 @@ enum BackendMsg {
         /// never a `0` sentinel.
         pantry_fingerprint: Option<u64>,
         from_cache: bool,
+        key_revision: u64,
+        key_found: Option<bool>,
         outcome: Result<crate::pantry::ai_advisor::AdvisorReport, String>,
     },
 }
@@ -864,10 +868,10 @@ pub struct MimirApp {
     pub resolver: NameResolver,
     pub log_buffer: Arc<Mutex<Vec<String>>>,
     runtime: Option<tokio::runtime::Runtime>,
-    /// The key store a session briefing reads (#712 repair): the OS
-    /// keychain in production, a counting double in tests. Nothing
-    /// reads it while the app starts.
+    /// Shared by explicit provider requests. Startup and rendering never read it.
     ai_secrets: Arc<dyn crate::ai::SecretStore>,
+    /// A save or removal supersedes key observations from earlier requests.
+    ai_key_revision: u64,
     basket_client: Option<crate::esi::endpoints::basket::BasketClient>,
     backends: Option<Backends>,
     demo_bundle: Option<DemoBundle>,
@@ -2130,6 +2134,7 @@ impl MimirApp {
             log_buffer,
             runtime,
             ai_secrets,
+            ai_key_revision: 0,
             basket_client: None,
             backends,
             demo_bundle,
@@ -4131,6 +4136,8 @@ impl MimirApp {
                     character_id,
                     encounter_key,
                     evidence_snapshot,
+                    key_revision,
+                    key_found,
                     outcome,
                 } => {
                     let selected_key = self
@@ -4153,6 +4160,7 @@ impl MimirApp {
                         continue;
                     }
                     self.state.combat_aar.ai_in_flight = false;
+                    self.record_provider_key_status(key_revision, key_found);
                     match outcome {
                         Ok(outcome) => {
                             tracing::info!(
@@ -4194,6 +4202,7 @@ impl MimirApp {
                     if self.state.demo {
                         continue;
                     }
+                    self.ai_key_revision = self.ai_key_revision.wrapping_add(1);
                     self.state.combat_aar.ai_key_present = present;
                     self.state.combat_aar.ai_key_checked = true;
                     if let Some(message) = error {
@@ -4208,6 +4217,8 @@ impl MimirApp {
                     input_fingerprint,
                     pantry_fingerprint,
                     from_cache,
+                    key_revision,
+                    key_found,
                     outcome,
                 } => {
                     let live_inputs = self.state.advisor_inputs();
@@ -4245,6 +4256,7 @@ impl MimirApp {
                         continue;
                     }
                     self.state.pantry_advisor.in_flight = false;
+                    self.record_provider_key_status(key_revision, key_found);
                     match outcome {
                         Ok(report) => {
                             tracing::info!(
@@ -4764,6 +4776,7 @@ impl MimirApp {
         let tx = self.tx.clone();
         tracing::info!("[AI] coaching spawned from explicit action");
         let secrets = self.ai_secrets.clone();
+        let key_revision = self.ai_key_revision;
         runtime.spawn(async move {
             let transport = crate::ai::ReqwestTransport;
             let outcome = crate::ai::generate_coaching(
@@ -4773,16 +4786,30 @@ impl MimirApp {
                 types.as_ref(),
                 &request,
             )
-            .await
-            .map_err(|error| error.to_string());
+            .await;
             tx.send(BackendMsg::AarAiFinished {
                 generation,
                 character_id,
                 encounter_key,
                 evidence_snapshot,
-                outcome,
+                key_revision,
+                key_found: crate::ai::byok_key_found(config.mode, &outcome),
+                outcome: outcome.map_err(|error| error.to_string()),
             });
         });
+    }
+
+    /// Only accepted live results can tell the other views what the request read.
+    fn record_provider_key_status(&mut self, key_revision: u64, key_found: Option<bool>) {
+        if key_revision != self.ai_key_revision {
+            tracing::debug!("[AI] keeping the newer keychain update");
+            return;
+        }
+        if let Some(present) = key_found {
+            self.state.combat_aar.ai_key_present = present;
+            self.state.combat_aar.ai_key_checked = true;
+            tracing::debug!("[AI] provider request checked the keychain present={present}");
+        }
     }
 
     /// Persist one landed coaching generation off the UI
@@ -5009,6 +5036,7 @@ impl MimirApp {
             regenerate
         );
         let secrets = self.ai_secrets.clone();
+        let key_revision = self.ai_key_revision;
         runtime.spawn(async move {
             // Cache first (unless Regenerate): the read and
             // the guard revalidation run on the blocking
@@ -5039,6 +5067,8 @@ impl MimirApp {
                             input_fingerprint,
                             pantry_fingerprint,
                             from_cache: true,
+                            key_revision,
+                            key_found: None,
                             outcome: Ok(report),
                         });
                         return;
@@ -5046,9 +5076,7 @@ impl MimirApp {
                 }
             }
             let transport = crate::ai::ReqwestTransport;
-            let outcome = advisor::generate_advice(&config, &transport, &secrets, &snapshot)
-                .await
-                .map_err(|error| error.to_string());
+            let outcome = advisor::generate_advice(&config, &transport, &secrets, &snapshot).await;
             tx.send(BackendMsg::PantryAdvisorFinished {
                 generation,
                 character_id,
@@ -5056,7 +5084,9 @@ impl MimirApp {
                 input_fingerprint,
                 pantry_fingerprint,
                 from_cache: false,
-                outcome,
+                key_revision,
+                key_found: crate::ai::byok_key_found(config.mode, &outcome),
+                outcome: outcome.map_err(|error| error.to_string()),
             });
         });
     }
@@ -10768,6 +10798,167 @@ mod tests {
         );
     }
 
+    #[derive(Default)]
+    struct CountingKeys {
+        reads: std::sync::atomic::AtomicUsize,
+        present: bool,
+    }
+
+    impl CountingKeys {
+        fn reads(&self) -> usize {
+            self.reads.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl crate::ai::SecretStore for CountingKeys {
+        fn has_key(&self) -> bool {
+            self.get_key().is_some()
+        }
+
+        fn get_key(&self) -> Option<String> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.present.then(|| "fixture".into())
+        }
+
+        fn set_key(&self, _: &str) -> Result<(), String> {
+            panic!("unexpected key save")
+        }
+
+        fn delete_key(&self) -> Result<(), String> {
+            panic!("unexpected key removal")
+        }
+    }
+
+    #[test]
+    fn ai_key_is_unread_at_startup_during_navigation_and_on_idle_frames() {
+        use egui_kittest::kittest::Queryable;
+
+        let keys = Arc::new(CountingKeys {
+            present: true,
+            ..Default::default()
+        });
+        let mut app = MimirApp::with_ai_secrets(false, Arc::default(), None, None, keys.clone());
+        assert_eq!(keys.reads(), 0, "startup");
+        app.state.daemon_logs_enabled = false;
+        app.state.combat_aar.ai_mode = crate::ai::AiMode::Byok;
+        app.state.combat_aar.ai_model = "test".into();
+        app.state.session.open = true;
+        app.state.session_briefing.open = true;
+        app.state.combat_aar.tab = crate::app::state::AarTab::Coaching;
+        app.state.push_log_event(LogEvent {
+            source: crate::daemon::LogSource::GameLog,
+            kind: crate::daemon::LogEventKind::Combat,
+            timestamp: Some("2026.12.19 01:00:00".into()),
+            listener: None,
+            channel: None,
+            speaker: None,
+            body: "100 to Capsule - Hits".into(),
+        });
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1440.0, 900.0))
+            .build_ui_state(|ui, app| app.show_shell(ui), app);
+        for (view, label) in [
+            (View::Dashboard, "Back to dashboard"),
+            (View::CombatAar, "Generate coaching"),
+            (View::Pantry, "Generate advice"),
+            (View::Settings, "Save key to keychain"),
+        ] {
+            harness.state_mut().activate_view(view);
+            harness.run_steps(2);
+            harness.get_by_label(label);
+            assert_eq!(keys.reads(), 0, "opening {view:?}");
+            harness.run_steps(3);
+            assert_eq!(keys.reads(), 0, "idle in {view:?}");
+            assert!(!harness.state().state.combat_aar.ai_key_checked);
+        }
+    }
+
+    #[test]
+    fn ai_key_status_tracks_coaching_and_advisor_worker_results() {
+        use crate::ai::{AiMode, KeyStatus};
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        // Close each local request without replying to force a transport error
+        // after the provider read. No external service or real key is involved.
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        runtime.spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        let mut app = MimirApp::with_ai_secrets(
+            false,
+            Arc::default(),
+            Some(runtime),
+            None,
+            Arc::new(CountingKeys::default()),
+        );
+        app.state.daemon_logs_enabled = false;
+        app.state.active_character_id = Some(1);
+        app.last_active_id = Some(1);
+        app.state
+            .combat_aar
+            .encounters
+            .push(crate::combat_aar::Encounter::default());
+        app.state.combat_aar.ai_mode = AiMode::Byok;
+        let large = "m".repeat(crate::ai::provider::MAX_REQUEST_BYTES);
+        for (base, model, observed, newer_write) in [
+            (endpoint.as_str(), "", KeyStatus::Unknown, None),
+            ("invalid", "model", KeyStatus::Unknown, None),
+            (&endpoint, &large, KeyStatus::Unknown, None),
+            (&endpoint, "model", KeyStatus::Absent, None),
+            (&endpoint, "model", KeyStatus::Present, None),
+            (&endpoint, "model", KeyStatus::Absent, Some(true)),
+            (&endpoint, "model", KeyStatus::Present, Some(false)),
+        ] {
+            app.state.combat_aar.ai_base_url = base.into();
+            app.state.combat_aar.ai_model = model.into();
+            for coaching in [true, false] {
+                let keys = Arc::new(CountingKeys {
+                    present: observed == KeyStatus::Present,
+                    ..Default::default()
+                });
+                app.ai_secrets = keys.clone();
+                app.state.combat_aar.ai_key_checked = false;
+                app.state.combat_aar.ai_key_present = false;
+                if coaching {
+                    app.state.combat_aar.ai_generate_requested = true;
+                    app.drain_aar_ai_requests();
+                    assert!(app.state.combat_aar.ai_in_flight);
+                } else {
+                    app.state.pantry_advisor.generate_requested = true;
+                    app.drain_pantry_advisor_requests();
+                    assert!(app.state.pantry_advisor.in_flight);
+                }
+                let result = app.rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                // A save or removal can land between the read and the provider reply.
+                if let Some(present) = newer_write {
+                    app.tx.send(BackendMsg::AarKeyUpdated {
+                        present,
+                        error: None,
+                    });
+                }
+                app.tx.send(result);
+                app.drain_requests();
+                assert!(!app.state.combat_aar.ai_in_flight && !app.state.pantry_advisor.in_flight);
+                let aar = &app.state.combat_aar;
+                assert_eq!(aar.ai_key_checked, observed != KeyStatus::Unknown);
+                assert_eq!(
+                    aar.ai_key_present,
+                    newer_write.unwrap_or(observed == KeyStatus::Present)
+                );
+                assert_eq!(keys.reads(), usize::from(observed != KeyStatus::Unknown));
+            }
+        }
+    }
+
     // #641 repair (P2-8): log scan / view open fires
     // ZERO AI requests. The drain is inert without the
     // explicit Generate flag, and even with the flag set
@@ -10986,13 +11177,16 @@ mod tests {
             .enable_all()
             .build()
             .expect("runtime");
-        let mut app = MimirApp::new(
+        let keys = Arc::new(CountingKeys::default());
+        let mut app = MimirApp::with_ai_secrets(
             false,
             Arc::new(Mutex::new(Vec::new())),
             Some(runtime),
             Some(backends),
+            keys.clone(),
         );
         app.state.daemon_logs_enabled = false;
+        app.state.combat_aar.ai_mode = crate::ai::AiMode::Byok;
         app.state.combat_aar.ai_model = crate::pantry::ai_advisor::DEMO_MODEL_ID.to_string();
         let snapshot = app.build_advisor_snapshot();
         let report = crate::pantry::ai_advisor::demo_report(&snapshot);
@@ -11027,10 +11221,11 @@ mod tests {
         });
         assert!(app.state.pantry_advisor.from_cache, "seeded row must hit");
         assert!(!app.state.pantry_advisor.in_flight);
+        assert_eq!(keys.reads(), 0);
+        assert!(!app.state.combat_aar.ai_key_checked);
         // Tamper: digits in the summary fail the guard on
-        // revalidation, so the drain falls through to a
-        // (refused, loopback) live call and the tampered
-        // text never displays.
+        // revalidation, so the request reaches the empty
+        // key store and the tampered text never displays.
         let mut tampered = report.clone();
         tampered.summary = "Buy 50,000 units for 12.4B ISK profit.".to_string();
         {
@@ -11063,6 +11258,9 @@ mod tests {
             app.state.pantry_advisor.error.is_some(),
             "tampered row must fall through to a live attempt, not display"
         );
+        assert_eq!(keys.reads(), 1);
+        assert!(app.state.combat_aar.ai_key_checked);
+        assert!(!app.state.combat_aar.ai_key_present);
         // Persist: a landed report writes its row.
         {
             let conn = db_handle.lock().expect("db lock");

@@ -802,9 +802,8 @@ fn readiness_panel(ui: &mut egui::Ui, state: &mut AppState, resolver: &NameResol
 /// makes zero network calls — the Generate button sets a
 /// request flag the shell drains (live: `generate_advice`
 /// through the #641 provider settings; demo: the deterministic
-/// offline report). When no local endpoint model and no
-/// keychain key are configured, a one-click CTA routes to
-/// Settings while every deterministic card keeps rendering.
+/// offline report). Missing settings or a confirmed missing
+/// key route the pilot to Settings while the other cards stay visible.
 /// Clicking a validated recommendation highlights its
 /// bottleneck nodes on the Sankey canvas. All rendered text
 /// is resolved names and solver figures — zero raw ids.
@@ -830,7 +829,10 @@ pub(crate) fn advisor_panel(ui: &mut egui::Ui, state: &mut AppState) {
                 state.combat_aar.ai_mode,
                 &state.combat_aar.ai_base_url,
                 &state.combat_aar.ai_model,
-                state.combat_aar.ai_key_present,
+                crate::ai::KeyStatus::from_flags(
+                    state.combat_aar.ai_key_checked,
+                    state.combat_aar.ai_key_present,
+                ),
             );
         if !configured {
             if ui
@@ -1171,6 +1173,41 @@ fn stockpile_table(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ai_key_status_offers_advice_until_a_key_is_known_missing() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+
+        let generate = "Generate advice";
+        let configure = "Configure Local / Keychain AI";
+        for (checked, present, action, hidden) in [
+            (false, false, generate, configure),
+            (true, true, generate, configure),
+            (true, false, configure, generate),
+        ] {
+            let mut state = AppState::new(false);
+            state.combat_aar.ai_mode = crate::ai::AiMode::Byok;
+            state.combat_aar.ai_model = "test".into();
+            state.combat_aar.ai_key_checked = checked;
+            state.combat_aar.ai_key_present = present;
+            let mut harness = egui_kittest::Harness::builder()
+                .with_size(egui::vec2(1280.0, 800.0))
+                .build_ui_state(advisor_panel, state);
+            assert!(harness.query_by_label(hidden).is_none());
+            let button = harness.get_by_label(action);
+            assert!(!button.accesskit_node().is_disabled());
+            button.click();
+            harness.run_steps(2);
+            assert_eq!(
+                harness.state().pantry_advisor.generate_requested,
+                action == generate
+            );
+            assert_eq!(
+                harness.state().pantry_advisor.configure_requested,
+                action == configure
+            );
+        }
+    }
 
     #[test]
     fn display_location_name_hides_denied_structure_ids() {
