@@ -258,6 +258,8 @@ fn shared_chain_overlay_two_maps_pilot_fence_revocation_and_read_only_requests()
         .with_ansi(false)
         .with_writer(move || capture.clone())
         .finish();
+    // Keep another test thread from disabling these callsites for this subscriber.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let _scope = tracing::subscriber::set_default(subscriber);
     let notebook = s.notebook();
     assert_eq!((notebook.0.len(), notebook.1.len()), (1, 2));

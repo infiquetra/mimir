@@ -29,6 +29,16 @@
 
 ---
 
+## 2026-12-19
+
+### Parallel tests can silence a thread-local log capture (#745)
+
+**Evidence.** On the fifth parallel `cargo test --lib` run at `ee5f500`, `byok_key_absent_from_body_logs_and_sqlite` in `src/ai/provider.rs` captured no `[AI]` events. The first four runs passed.
+
+**Mechanism.** With one registered dispatcher, `tracing-core` 0.1.36 can cache the first thread's answer for a log callsite across the process. A thread without a subscriber can cache `Interest::never()`. A second dispatcher backed by `NoSubscriber` makes registration consult both subscribers. Where they disagree, `Interest::sometimes()` makes each event check the current thread's subscriber.
+
+**Generalizable rule.** In parallel log tests, keep a second `Dispatch` alive throughout the capture and assert that an expected event arrived before checking for leaks.
+
 ## 2026-12-15
 
 ### EVE mining logs give residue in units, and their markup carries digits (#701)

@@ -1489,6 +1489,8 @@ mod tests {
             .with_ansi(false)
             .with_writer(CaptureMakeWriter(captured.clone()))
             .finish();
+        // Keep another test thread from disabling these callsites for this subscriber.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         let outcome = tracing::subscriber::with_default(subscriber, || {
             block_on(generate_coaching(
                 &config(AiMode::Byok),

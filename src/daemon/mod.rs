@@ -183,6 +183,8 @@ mod privacy_and_demo {
             "this is private prose\nthat should stay private",
             "ABC-123\tprivate group",
         ];
+        // Keep another test thread from disabling these callsites for this subscriber.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         tracing::subscriber::with_default(subscriber, || {
             for trigger in [
                 TriggerSource::PassivePoll,

@@ -1962,6 +1962,8 @@ mod tests {
             .with_ansi(false)
             .with_writer(move || LogWriter(Arc::clone(&output)))
             .finish();
+        // Keep another test thread from disabling these callsites for this subscriber.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         let _trace = tracing::subscriber::set_default(trace);
 
         let db = Arc::new(Mutex::new(
