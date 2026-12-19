@@ -10,9 +10,7 @@ use std::cmp::Ordering;
 mod shopping;
 pub use shopping::show_shopping;
 
-use super::portraits::{
-    ensure_type_icon_requested, show_type_icon, PortraitImageCache, MARKET_TYPE_ICON_PX,
-};
+use super::portraits::{ensure_type_icon_requested, PortraitImageCache, MARKET_TYPE_ICON_PX};
 use super::tokens::TOKENS;
 use super::wallet::cents_isk;
 use super::widgets;
@@ -24,6 +22,7 @@ use crate::app::trade_reconciliation::{repricing, BookView, Candidate, Verdict};
 use crate::config::EveConfig;
 use crate::esi::models::{CharacterOrder, MarketHistoryEntry, RegionalOrder, UniverseName};
 use crate::names::resolver::NameResolver;
+use crate::portraits::ImageKind;
 use crate::trade_calculator::{parse_fee_percent, parse_trade_price, trade_calculator_result};
 
 pub const MARKET_TOP_N: usize = 10;
@@ -927,6 +926,40 @@ pub fn show_repricing(
     });
 }
 
+fn show_market_header_type_icon(
+    ui: &mut egui::Ui,
+    cache: &mut PortraitImageCache,
+    state: &AppState,
+    type_id: i64,
+    heading: &str,
+) {
+    let size = egui::Vec2::splat(MARKET_TYPE_ICON_PX);
+    if let Some(handle) = cache.texture(ui.ctx(), state, ImageKind::Type, type_id) {
+        ui.add(egui::Image::new((handle.id(), handle.size_vec2())).fit_to_exact_size(size));
+        return;
+    }
+
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    ui.painter().rect(
+        rect,
+        TOKENS.radius_control,
+        TOKENS.bg_card_elevated,
+        egui::Stroke::new(1.0, TOKENS.stroke_hairline),
+        egui::StrokeKind::Inside,
+    );
+    let initial = heading
+        .chars()
+        .find(|ch| ch.is_alphanumeric())
+        .unwrap_or('?');
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        initial.to_uppercase(),
+        TOKENS.typography.heading_font(),
+        TOKENS.cyan_telemetry,
+    );
+}
+
 pub fn show(
     ui: &mut egui::Ui,
     state: &mut AppState,
@@ -955,10 +988,13 @@ pub fn show(
     show_picker(ui, state, resolver);
 
     if let Some(type_id) = state.market_selected_type_id {
-        // Exactly one ensure per selected type, inside the `Some`
-        // branch: the icon and labels are built every frame (no
-        // virtualization claim), bounded at one.
-        ensure_type_icon_requested(state, type_id);
+        if !state.demo {
+            let pending = state.portrait_requests.len();
+            ensure_type_icon_requested(state, type_id);
+            if state.portrait_requests.len() > pending {
+                tracing::debug!("[MARKET] requested selected item icon");
+            }
+        }
         let heading = resolver
             .cached(type_id)
             .map(str::to_string)
@@ -966,7 +1002,7 @@ pub fn show(
             .unwrap_or_else(|| "Unknown Item".to_string());
         widgets::card(ui, |ui| {
             ui.horizontal(|ui| {
-                show_type_icon(ui, cache, state, type_id, MARKET_TYPE_ICON_PX);
+                show_market_header_type_icon(ui, cache, state, type_id, &heading);
                 ui.vertical(|ui| {
                     ui.heading(heading);
                     ui.label(format!(
@@ -1077,7 +1113,7 @@ pub fn show(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::state::{AssetsData, WalletData};
+    use crate::app::state::{AssetsData, PortraitState, WalletData};
     use crate::esi::models::{AssetItem, WalletTransactionItem};
 
     fn order(id: i64, buy: bool, price: f64, remain: i64, issued: &str) -> RegionalOrder {
@@ -1353,11 +1389,79 @@ mod tests {
         assert_eq!(quick_pick_types(&state, &named).len(), 12);
     }
 
+    fn market_frame(
+        ctx: &egui::Context,
+        state: &mut AppState,
+        resolver: &NameResolver,
+        cache: &mut PortraitImageCache,
+    ) -> egui::FullOutput {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                show(ui, state, resolver, cache, None);
+            });
+        });
+        output.textures_delta.clear();
+        output
+    }
+
+    fn assert_market_tile(output: &egui::FullOutput, initial: &str) {
+        let tile = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(r) if r.rect.size() == egui::Vec2::splat(64.0) => Some(r),
+                _ => None,
+            })
+            .expect("Market header tile");
+        assert!(tile.brush.is_none());
+        assert_eq!(tile.fill, TOKENS.bg_card_elevated);
+        assert_eq!(tile.corner_radius, TOKENS.radius_control.into());
+        assert_eq!(tile.stroke, egui::Stroke::new(1.0, TOKENS.stroke_hairline));
+        let glyph = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == initial => Some(t),
+                _ => None,
+            })
+            .expect("Market item initial");
+        assert_eq!(
+            glyph.galley.job.sections[0].format.color,
+            TOKENS.cyan_telemetry
+        );
+        assert_eq!(glyph.pos + glyph.galley.size() * 0.5, tile.rect.center());
+    }
+
+    #[test]
+    fn market_demo_uses_resolved_initial_without_requesting_an_icon() {
+        let ctx = egui::Context::default();
+        let mut state = AppState::new(true);
+        state.set_market_selection(34, "Selected item".into());
+        let mut resolver = NameResolver::new();
+        resolver.insert(34, "Tritanium".into());
+        let mut cache = PortraitImageCache::new();
+        let output = market_frame(&ctx, &mut state, &resolver, &mut cache);
+        assert_market_tile(&output, "T");
+        assert!(state.portrait_requests.is_empty());
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn market_tile_uses_first_alphanumeric_or_question_mark() {
+        let ctx = egui::Context::default();
+        let mut state = AppState::new(true);
+        state.market_selected_type_id = Some(34);
+        let resolver = NameResolver::new();
+        let mut cache = PortraitImageCache::new();
+        for (name, initial) in [("", "?"), ("   ", "?"), (" -- tritanium", "T"), ("-9", "9")] {
+            state.market_selected_type_name = Some(name.into());
+            let output = market_frame(&ctx, &mut state, &resolver, &mut cache);
+            assert_market_tile(&output, initial);
+        }
+    }
+
     #[test]
     fn market_header_runs_headless_and_queues_one_type_icon() {
-        use crate::app::state::PortraitState;
-        use crate::portraits::ImageKind;
-
         let ctx = egui::Context::default();
         // Type 3300 is only the market selection, never a fitting;
         // the fixture has no loaded saved fittings.
@@ -1366,14 +1470,8 @@ mod tests {
         let resolver = NameResolver::new();
         let mut cache = PortraitImageCache::new();
 
-        let mut full_output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            egui::CentralPanel::default().show(ui, |ui| {
-                show(ui, &mut state, &resolver, &mut cache, None);
-            });
-        });
-        full_output.textures_delta.clear();
-        // Exactly one queued request for the selected type, and
-        // the blank-box path uploads nothing.
+        let output = market_frame(&ctx, &mut state, &resolver, &mut cache);
+        assert_market_tile(&output, "T");
         assert_eq!(state.portrait_requests, vec![(ImageKind::Type, 3300)]);
         assert!(matches!(
             state.portrait_state(ImageKind::Type, 3300),
@@ -1382,25 +1480,38 @@ mod tests {
         assert!(cache.is_empty(), "no Ready image means no texture upload");
 
         // A second frame queues nothing new (already Loading).
-        let mut full_output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            egui::CentralPanel::default().show(ui, |ui| {
-                show(ui, &mut state, &resolver, &mut cache, None);
-            });
-        });
-        full_output.textures_delta.clear();
+        let _ = market_frame(&ctx, &mut state, &resolver, &mut cache);
         assert_eq!(state.portrait_requests, vec![(ImageKind::Type, 3300)]);
 
         // With no selection the header queues nothing at all.
         let mut unselected = AppState::new(false);
         assert_eq!(unselected.market_selected_type_id, None);
-        let mut full_output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            egui::CentralPanel::default().show(ui, |ui| {
-                show(ui, &mut unselected, &resolver, &mut cache, None);
-            });
-        });
-        full_output.textures_delta.clear();
+        let _ = market_frame(&ctx, &mut unselected, &resolver, &mut cache);
         assert!(unselected.portrait_requests.is_empty());
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn market_ready_icon_replaces_the_monogram() {
+        let ctx = egui::Context::default();
+        let mut state = AppState::new(false);
+        state.set_market_selection(34, "Tritanium".into());
+        state.portraits.insert(
+            (ImageKind::Type, 34),
+            PortraitState::Ready(image::DynamicImage::new_rgba8(8, 8).into()),
+        );
+        let mut cache = PortraitImageCache::new();
+        let output = market_frame(&ctx, &mut state, &NameResolver::new(), &mut cache);
+        assert!(state.portrait_requests.is_empty());
+        assert_eq!(cache.len(), 1);
+        let handle = cache.texture(&ctx, &state, ImageKind::Type, 34).unwrap();
+        assert!(output.shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::Shape::Rect(r)
+                if r.rect.size() == egui::Vec2::splat(64.0) && r.fill_texture_id() == handle.id()
+        )));
+        assert!(!output.shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::Shape::Text(t) if t.galley.text() == "T"
+        )));
     }
 
     #[test]
