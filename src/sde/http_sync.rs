@@ -814,6 +814,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex as StdMutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
 
     const TYPES_V1: &str = "{\"typeID\":34,\"typeName\":\"Tritanium\",\"groupID\":18,\"published\":true}\n{\"typeID\":35,\"typeName\":\"Pyerite\",\"groupID\":18,\"published\":true}\n";
     const SYSTEMS_V1: &str = "{\"solarSystemID\":30000142,\"solarSystemName\":\"Jita\",\"regionID\":10000002,\"security\":0.945}\n{\"solarSystemID\":30000144,\"solarSystemName\":\"Perimeter\",\"regionID\":10000002,\"security\":0.9}\n";
@@ -844,6 +845,32 @@ mod tests {
         }
     }
 
+    async fn read_mock_headers(socket: &mut TcpStream) -> Option<String> {
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while raw.len() < 16384 {
+            let n = socket.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            raw.extend_from_slice(&chunk[..n]);
+            if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                return Some(String::from_utf8_lossy(&raw).into_owned());
+            }
+        }
+        None
+    }
+
+    async fn send_mock_response(mut socket: TcpStream, payload: &str) {
+        socket.write_all(payload.as_bytes()).await.expect("respond");
+        socket.shutdown().await.expect("shut down mock write half");
+        // Let the client finish closing so unread data cannot reset the response.
+        // An early rejection (e.g. the size cap) may close the connection first.
+        let mut sink = tokio::io::sink();
+        let drain = tokio::io::copy(&mut socket, &mut sink);
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(250), drain).await;
+    }
+
     /// Local mock SDE fixture: routes manifest + JSONL slices by path,
     /// answers 304 when If-None-Match carries the current ETag, and
     /// counts every hit. No live network is involved.
@@ -867,21 +894,9 @@ mod tests {
                 let hits = hits_task.clone();
                 let captured = captured_task.clone();
                 tokio::spawn(async move {
-                    let mut raw = Vec::new();
-                    let mut chunk = [0u8; 4096];
-                    loop {
-                        match socket.read(&mut chunk).await {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                raw.extend_from_slice(&chunk[..n]);
-                                if raw.windows(4).any(|w| w == b"\r\n\r\n") || raw.len() > 16384 {
-                                    break;
-                                }
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    let request = String::from_utf8_lossy(&raw).into_owned();
+                    let Some(request) = read_mock_headers(&mut socket).await else {
+                        return;
+                    };
                     hits.fetch_add(1, Ordering::SeqCst);
                     captured
                         .lock()
@@ -933,8 +948,7 @@ mod tests {
                         "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                             .to_string()
                     };
-                    let _ = socket.write_all(payload.as_bytes()).await;
-                    let _ = socket.flush().await;
+                    send_mock_response(socket, &payload).await;
                 });
             }
         });
@@ -1019,12 +1033,16 @@ mod tests {
         // JSONL slice is fetched again.
         let outcome2 = run_sync(&sync, &mut conn).await.expect("second sync");
         assert_eq!(outcome2, SyncOutcome::NotModified { build_number: 100 });
+        let requests = captured.lock().expect("captured lock").clone();
         assert_eq!(
             hits.load(Ordering::SeqCst),
             hits_after_first + 1,
-            "304 fast-path must issue exactly one manifest request"
+            "304 fast-path must issue exactly one manifest request, saw {:?}",
+            requests[hits_after_first..]
+                .iter()
+                .map(|request| request.split_whitespace().nth(1))
+                .collect::<Vec<_>>()
         );
-        let requests = captured.lock().expect("captured lock").clone();
         let last = requests.last().expect("last request");
         assert!(last.to_lowercase().contains("if-none-match: \"build-100\""));
         assert_eq!(type_count(&conn), 2);
@@ -1264,11 +1282,11 @@ mod tests {
         let addr = listener.local_addr().expect("addr");
         tokio::spawn(async move {
             if let Ok((mut socket, _)) = listener.accept().await {
-                let mut buf = vec![0u8; 4096];
-                let _ = socket.read(&mut buf).await;
+                if read_mock_headers(&mut socket).await.is_none() {
+                    return;
+                }
                 let payload = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"x\"\r\nContent-Length: 200000000\r\nConnection: close\r\n\r\n{\"build_number\":100}";
-                let _ = socket.write_all(payload.as_bytes()).await;
-                let _ = socket.flush().await;
+                send_mock_response(socket, payload).await;
             }
         });
         let sync = SdeSync::new(format!("http://{addr}")).unwrap();
