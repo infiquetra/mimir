@@ -9,6 +9,13 @@ pub mod radial_fit;
 pub mod sankey_dag;
 pub mod star_map_wgpu;
 
+/// Keep software Vulkan device creation and teardown serial within the library test binary.
+#[cfg(test)]
+pub(crate) fn lock_wgpu_test() -> std::sync::MutexGuard<'static, ()> {
+    static WGPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    WGPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The frame's actual GPU formats (#645 repair, P0-1):
 /// the color target format from `RenderState`, plus the
 /// depth-stencil format the egui pass attaches. Custom

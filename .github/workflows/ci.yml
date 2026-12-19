@@ -85,6 +85,10 @@ jobs:
         # a 5ms regression trip-wire, so gate it here.
         run: "cargo test --release --locked --lib fitting::polar_envelope::"
 
+      - name: Offline SDE boot release timing budget (#745)
+        # Debug builds allow for contention. Enforce the 100 ms budget here.
+        run: "cargo test --release --locked --lib sde::offline_boot::"
+
       - name: QA shell scripts
         run: |
           sudo apt-get install -y shellcheck

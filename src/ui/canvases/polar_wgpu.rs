@@ -943,6 +943,7 @@ mod tests {
 
     #[test]
     fn polar_dial_cpu_and_gpu_render_matching_bands() {
+        let _gpu_guard = crate::ui::canvases::lock_wgpu_test();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1118,6 +1119,7 @@ mod tests {
     #[test]
     fn polar_gpu_callback_frame_cost_measured_on_adapter() {
         use egui_wgpu::CallbackTrait as _;
+        let _gpu_guard = crate::ui::canvases::lock_wgpu_test();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
