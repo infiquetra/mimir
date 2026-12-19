@@ -27,6 +27,7 @@ use crate::ui::tokens::TOKENS;
 
 /// Contour levels drawn on both render paths.
 pub const CONTOUR_LEVELS: [f32; 4] = [0.25, 0.5, 0.75, 0.9];
+const PIN_LABEL_INSET: f32 = 4.0;
 
 /// Everything one envelope draw needs. Built by the
 /// fittings view from the selected weapon option.
@@ -57,6 +58,14 @@ pub fn pin_range_x(plot: Rect, axis_max_range_m: f64, pin_range_km: Option<f64>)
     }
     let frac = (pin_km * 1000.0 / axis_max_range_m).clamp(0.0, 1.0) as f32;
     Some(plot.left() + frac * plot.width())
+}
+
+/// Keep the label inside the frame without shifting the range marker.
+/// If the text cannot fit, preserve the left inset.
+fn pin_label_left_x(plot: Rect, pin_x: f32, label_width: f32, inset: f32) -> f32 {
+    let min_left = plot.left() + inset;
+    let max_left = (plot.right() - inset - label_width).max(min_left);
+    (pin_x - label_width * 0.5).clamp(min_left, max_left)
 }
 
 impl PolarInput {
@@ -563,11 +572,15 @@ pub fn show_polar_envelope(
             Stroke::new(TOKENS.polar_contour_stroke, TOKENS.brass_sight),
         );
         if let Some(pin_km) = input.pin_range_km {
-            painter.text(
-                Pos2::new(pin_x, plot.top() + TOKENS.spacing_item_y),
-                egui::Align2::CENTER_TOP,
+            let galley = painter.layout_no_wrap(
                 format!("{pin_km:.1} km"),
                 TOKENS.typography.mono_font(),
+                TOKENS.brass_sight,
+            );
+            let label_x = pin_label_left_x(plot, pin_x, galley.size().x, PIN_LABEL_INSET);
+            painter.galley(
+                Pos2::new(label_x, plot.top() + TOKENS.spacing_item_y),
+                galley,
                 TOKENS.brass_sight,
             );
         }
@@ -1251,6 +1264,95 @@ mod tests {
         assert_eq!(pin_range_x(plot, 50_000.0, Some(-5.0)), Some(100.0));
         assert_eq!(pin_range_x(plot, 50_000.0, Some(f64::NAN)), None);
         assert_eq!(pin_range_x(plot, 0.0, Some(10.0)), None);
+    }
+
+    #[test]
+    fn pin_label_centers_when_possible_and_clamps_at_both_edges() {
+        let plot = Rect::from_min_size(Pos2::new(100.0, 0.0), Vec2::new(300.0, 100.0));
+        for (km, expected_left) in [(28.5, 346.0), (30.0, 346.0), (0.0, 104.0), (15.0, 225.0)] {
+            let pin_x = pin_range_x(plot, 30_000.0, Some(km)).unwrap();
+            assert_eq!(
+                pin_label_left_x(plot, pin_x, 50.0, PIN_LABEL_INSET),
+                expected_left
+            );
+        }
+        let narrow = Rect::from_min_size(plot.min, Vec2::new(40.0, 100.0));
+        assert_eq!(
+            pin_label_left_x(narrow, narrow.right(), 50.0, PIN_LABEL_INSET),
+            104.0
+        );
+    }
+
+    #[test]
+    fn polar_envelope_insets_the_brass_label_without_moving_the_pin() {
+        let ctx = egui::Context::default();
+        for (width, km) in [
+            (320.0, 28.5),
+            (320.0, 30.0),
+            (320.0, 0.0),
+            (320.0, 15.0),
+            (72.0, 28.5),
+            (24.0, 30.0),
+        ] {
+            let input = PolarInput {
+                params: WeaponParams::Missile(MissileParams {
+                    explosion_radius_m: 100.0,
+                    explosion_velocity_ms: 100.0,
+                    damage_reduction_factor: 0.5,
+                    max_range_m: 30_000.0,
+                }),
+                target_sig_radius_m: 40.0,
+                max_transversal_ms: 3_000.0,
+                pin_range_km: Some(km),
+            };
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_width(width + TOKENS.polar_axis_pad_left);
+                show_polar_envelope(ui, "pin", &input, None);
+            });
+            output.textures_delta.clear();
+            let mut plot = None;
+            let mut line = None;
+            let mut label = None;
+            for shape in &output.shapes {
+                match &shape.shape {
+                    egui::Shape::Rect(r) if r.stroke.color == TOKENS.stroke_hairline => {
+                        plot = Some(r.rect);
+                    }
+                    egui::Shape::LineSegment { points, stroke }
+                        if stroke.color == TOKENS.brass_sight =>
+                    {
+                        line = Some(*points);
+                    }
+                    egui::Shape::Text(t) if t.fallback_color == TOKENS.brass_sight => {
+                        label = Some(t);
+                    }
+                    _ => {}
+                }
+            }
+            let plot = plot.expect("polar frame");
+            assert_eq!(plot.width(), width);
+            let x = plot.left() + (km / 30.0) as f32 * plot.width();
+            assert_eq!(
+                line.expect("brass pin"),
+                [Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())]
+            );
+            let label = label.expect("brass pin label");
+            assert_eq!(label.galley.text(), format!("{km:.1} km"));
+            let bounds = Rect::from_min_size(label.pos, label.galley.size());
+            if width == 24.0 {
+                assert!(bounds.width() + 8.0 > width);
+                assert_eq!(bounds.left(), plot.left() + 4.0);
+            } else {
+                assert!(bounds.left() >= plot.left() + 4.0);
+                assert!(bounds.right() <= plot.right() - 4.0);
+                let ink = label.visual_bounding_rect();
+                assert!(ink.left() >= plot.left() + 4.0);
+                assert!(ink.right() <= plot.right() - 4.0);
+                if km == 15.0 {
+                    assert_eq!(bounds.center().x, x);
+                }
+            }
+        }
     }
 
     #[test]
