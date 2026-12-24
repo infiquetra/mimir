@@ -26,6 +26,18 @@
 
 ## 2026-12-24
 
+### The owner may approve their own Mac releases
+
+**Decision.** `.github/workflows/macos-release.yml` accepts an approval from the person who started the release. Signing and notarization still stop for a recorded approval each, by a person, on `main` only, and never one approval for both.
+
+**Rationale.** The owner works alone, so the earlier rule against approving your own release meant no release could finish. The pause still catches a release started by mistake.
+
+**What this gives up.** Someone who takes over the owner's GitHub account could release a signed app alone. A second reviewer can be required again by turning on **Prevent self-review** in both environments, with no code change.
+
+**Revisit when.** A second person can approve releases.
+
+**Refs.** `.github/workflows/macos-release.yml`, `scripts/qa/release-workflow-test.rb`, README "Rehearse a release without publishing".
+
 ### One ship engine on CCP's data, and pyfa only as an outside check
 
 **Decision.** `src/dogma/` computes every ship number from the official Static Data Export (`assets/sde/dogma_engine.json`, written by `scripts/sde/generate_dogma_engine_sde.py`). `src/fitting/live.rs` turns saved fits, drafts and variants into its input. The fitting screen, variant comparison, polar envelope, fit advisor and duel simulator all read it, so they cannot disagree. Pyfa runs only as a separate program whose output is stored in `tests/fixtures/ship_engine_pyfa.json`; none of its code is copied into this project.
