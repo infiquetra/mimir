@@ -23,7 +23,9 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 rusqlite = { version = "0.32", features = ["bundled", "backup"] }
-keyring = { version = "3", features = ["apple-native"] }
+# Each feature applies to one system: Keychain, Credential Manager, and the
+# Secret Service (GNOME Keyring, KWallet). Without one, keyring 3 uses a mock.
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 oauth2 = "4"
 sha2 = "0.10"
 # Already in the locked graph. Decode the official gzip streams into
@@ -79,6 +81,15 @@ egui_kittest = { version = "0.37", features = ["snapshot", "wgpu"] }
 # jsonwebtoken/rust_crypto; pinned to the same majors. Never in release.
 rsa = "0.10"
 p256 = { version = "0.14", features = ["ecdsa"] }
+
+[build-dependencies]
+# Icon and version details in vardis.exe. Used only for Windows targets.
+winresource = { version = "0.1", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+# Encrypts the fallback sign-in file for the current Windows user, and shows
+# command-line output from a program built without a console window.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Console"] }
 
 [target.'cfg(unix)'.dependencies]
 # Descriptor-relative opens reject links in every component of CLI input paths.

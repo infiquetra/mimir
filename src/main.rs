@@ -1,6 +1,9 @@
 //! Vardis entry point: tracing init, tokio runtime, database open, egui.
 //! Access and refresh tokens are never logged.
 
+// A released Windows app opens no console window beside its own.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod check_plans;
 
 use std::io::Write;
@@ -196,7 +199,18 @@ fn load_app_icon() -> Option<Arc<egui::IconData>> {
     }
 }
 
+/// Without a console of its own, a released Windows build prints nothing when
+/// started from a terminal. Borrow that terminal's console if there is one.
+#[cfg(all(windows, not(debug_assertions)))]
+fn use_parent_console() {
+    use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+    // SAFETY: takes no pointers. It fails harmlessly without a parent console.
+    unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+}
+
 fn main() -> eframe::Result<ExitCode> {
+    #[cfg(all(windows, not(debug_assertions)))]
+    use_parent_console();
     // Plan checks return before initializing any desktop services.
     let headless_args: Vec<_> = std::env::args_os().skip(1).collect();
     if check_plans::requested(&headless_args) {

@@ -1,0 +1,229 @@
+name: Vardis release
+
+# Builds the Windows and Linux downloads. With "draft-release" it also puts
+# them on a draft in GitHub Releases. Nobody else sees a draft. The owner
+# checks it and presses "Publish release", so nothing goes public by itself.
+'on':
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Application tag (vardis-vX.Y.Z matching Cargo.toml)
+        required: true
+        type: string
+      commit:
+        description: Full commit hash of the main revision to release
+        required: true
+        type: string
+      mode:
+        description: Just build and test the downloads, or also prepare a draft release
+        required: true
+        type: choice
+        default: dry-run
+        options: [dry-run, draft-release]
+      mac_run:
+        description: Optional run number of a finished notarized Mac candidate from the same commit
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vardis-release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  TAG: ${{ inputs.tag }}
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_RELEASE_STRIP: symbols
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require the chosen revision on protected main
+        env:
+          REVIEWED: ${{ inputs.commit }}
+          MODE: ${{ inputs.mode }}
+          PROTECTED: ${{ github.ref_protected }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == infiquetra/mimir && "$GITHUB_REF" == refs/heads/main ]]
+          [[ "$PROTECTED" == true && "$REVIEWED" == "$GITHUB_SHA" ]]
+          [[ "$MODE" == dry-run || "$MODE" == draft-release ]]
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the version and any existing tag
+        run: |
+          set -euo pipefail
+          bash scripts/release-macos.sh validate-tag "$TAG"
+          if git show-ref --verify --quiet "refs/tags/$TAG"; then
+            [[ "$(git rev-parse "refs/tags/$TAG^{commit}")" == "$GITHUB_SHA" ]]
+          fi
+
+  linux:
+    needs: validate
+    # The oldest supported image, so the program also starts on older systems.
+    runs-on: ubuntu-22.04
+    steps:
+      - *checkout
+      - name: Install the pinned Rust toolchain and Linux libraries
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libdbus-1-dev pkg-config
+          rustup toolchain install
+      - name: Build and package
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --bin vardis
+          python3 scripts/third-party-licenses.py x86_64-unknown-linux-gnu "$RUNNER_TEMP/notices.txt"
+          scripts/release-desktop.sh linux "$TAG" target/release/vardis "$RUNNER_TEMP/notices.txt" "$RUNNER_TEMP/out"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vardis-linux
+          if-no-files-found: error
+          path: ${{ runner.temp }}/out/
+
+  windows-program:
+    needs: validate
+    runs-on: windows-2025
+    steps:
+      - *checkout
+      - name: Build with the pinned Rust toolchain
+        env:
+          # No separate Microsoft runtime to install.
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          cargo build --release --locked --bin vardis
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vardis-windows-program
+          if-no-files-found: error
+          path: target/release/vardis.exe
+
+  windows:
+    needs: windows-program
+    runs-on: ubuntu-24.04
+    steps:
+      - *checkout
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vardis-windows-program
+          digest-mismatch: error
+          path: ${{ runner.temp }}/program
+      - name: Package the installer and the portable copy
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nsis
+          python3 scripts/third-party-licenses.py x86_64-pc-windows-msvc "$RUNNER_TEMP/notices.txt"
+          scripts/release-desktop.sh windows "$TAG" "$RUNNER_TEMP/program/vardis.exe" "$RUNNER_TEMP/notices.txt" "$RUNNER_TEMP/out"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vardis-windows
+          if-no-files-found: error
+          path: ${{ runner.temp }}/out/
+
+  check-linux:
+    needs: linux
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - *checkout
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vardis-linux
+          digest-mismatch: error
+          path: ${{ runner.temp }}/out
+      - name: Install, open and remove the downloads on a clean system
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers xvfb xdotool x11-utils imagemagick
+          scripts/qa/release-linux-test.sh "$TAG" "$RUNNER_TEMP/out" "$RUNNER_TEMP/shots"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: screenshots-${{ matrix.os }}
+          path: ${{ runner.temp }}/shots/
+
+  check-windows:
+    needs: windows
+    runs-on: windows-2025
+    steps:
+      - *checkout
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vardis-windows
+          digest-mismatch: error
+          path: ${{ runner.temp }}/out
+      - name: Install, open and remove the downloads on a clean system
+        shell: pwsh
+        run: scripts/qa/release-windows-test.ps1 -Tag $env:TAG -Folder "$env:RUNNER_TEMP/out" -Shots "$env:RUNNER_TEMP/shots"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: screenshots-windows
+          path: ${{ runner.temp }}/shots/
+
+  draft:
+    needs: [check-linux, check-windows]
+    if: inputs.mode == 'draft-release' && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - *checkout
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vardis-linux
+          digest-mismatch: error
+          path: ${{ runner.temp }}/out
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vardis-windows
+          digest-mismatch: error
+          path: ${{ runner.temp }}/out
+      - name: Add the notarized Mac download, if one was named
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MAC_RUN: ${{ inputs.mac_run }}
+        run: |
+          set -euo pipefail
+          [[ -n "$MAC_RUN" ]] || exit 0
+          [[ "$MAC_RUN" =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$MAC_RUN" | jq -e --arg sha "$GITHUB_SHA" '
+            .path == ".github/workflows/macos-release.yml" and .head_sha == $sha and
+            .event == "workflow_dispatch" and .conclusion == "success"'
+          gh run download "$MAC_RUN" --repo "$GITHUB_REPOSITORY" --name vardis-notarized-candidate --dir "$RUNNER_TEMP/mac"
+          image="Vardis-${TAG#vardis-v}-arm64.dmg"
+          (cd "$RUNNER_TEMP/mac" && sha256sum --check --strict SHA256SUMS)
+          jq -e --arg tag "$TAG" --arg sha "$GITHUB_SHA" '.tag == $tag and .commit == $sha' "$RUNNER_TEMP/mac/provenance.json"
+          mv "$RUNNER_TEMP/mac/$image" "$RUNNER_TEMP/out/"
+      - name: Prepare the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          scripts/release-desktop.sh sums "$TAG" "$RUNNER_TEMP/out"
+          python3 scripts/release-notes.py "$TAG" "$RUNNER_TEMP/out" > "$RUNNER_TEMP/notes.md"
+          cd "$RUNNER_TEMP/out"
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" \
+            --title "Vardis ${TAG#vardis-v}" --notes-file "$RUNNER_TEMP/notes.md" -- *
+          cat "$RUNNER_TEMP/notes.md" >> "$GITHUB_STEP_SUMMARY"

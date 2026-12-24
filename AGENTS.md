@@ -33,7 +33,7 @@ cargo build
 python3 scripts/stage-muse-skills.py --check # verify Muse skill bundle projection
 ```
 
-All PRs target `main` and run `CI/Analyze`, `CI/Test`, and `CI/Build (macOS)`.
+All PRs target `main` and run `CI/Analyze`, `CI/Test`, `CI/Build (macOS)`, and `CI/Build (Windows)`. Windows and Linux downloads come from `.github/workflows/release.yml` (see README).
 
 ## Architecture & Data Flow
 

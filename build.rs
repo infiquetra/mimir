@@ -22,4 +22,25 @@ fn main() {
     }
     let sha = git(&["rev-parse", "--verify", "HEAD"]).unwrap_or_else(|| "unknown".into());
     println!("cargo:rustc-env=VARDIS_GIT_SHA={sha}");
+    embed_windows_resources();
+}
+
+/// Explorer, the taskbar and the installer read the icon and the version from
+/// the program file itself.
+fn embed_windows_resources() {
+    const ICON: &str = "assets/windows/vardis.ico";
+    println!("cargo:rerun-if-changed={ICON}");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    let mut resource = winresource::WindowsResource::new();
+    resource
+        .set_icon(ICON)
+        .set("ProductName", "Vardis")
+        .set("FileDescription", "Vardis")
+        .set("CompanyName", "Infiquetra")
+        .set("OriginalFilename", "vardis.exe");
+    resource
+        .compile()
+        .expect("embed the Windows icon and version");
 }

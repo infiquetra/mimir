@@ -15,8 +15,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Virtual paths. Nothing is ever created at them on disk.
-pub const DEMO_ROOT: &str = "/vardis-demo/CCP/EVE";
-pub const DEMO_BACKUPS: &str = "/vardis-demo/backups";
+/// Windows needs a drive letter to call a path absolute.
+pub const DEMO_ROOT: &str = if cfg!(windows) {
+    "C:/vardis-demo/CCP/EVE"
+} else {
+    "/vardis-demo/CCP/EVE"
+};
+pub const DEMO_BACKUPS: &str = if cfg!(windows) {
+    "C:/vardis-demo/backups"
+} else {
+    "/vardis-demo/backups"
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
@@ -617,7 +626,8 @@ mod tests {
         let plan = cloner.plan();
 
         // A folder with the same files that is not under the scanned root.
-        let outside = Path::new("/vardis-demo/other/x_tranquility/settings_Default");
+        let outside =
+            Path::new(DEMO_BACKUPS).with_file_name("other/x_tranquility/settings_Default");
         for (path, bytes) in fs.files() {
             if let Ok(name) = path.strip_prefix(&chosen) {
                 fs.add_file(&outside.join(name), &bytes, 1);

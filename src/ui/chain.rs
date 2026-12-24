@@ -79,7 +79,12 @@ fn controls(ui: &mut egui::Ui, state: &mut AppState) {
                 }
             });
         });
-        ui.colored_label(TOKENS.text_muted,"wanderer.ltd · Apple Keychain only. Leave the key blank to reuse this pilot’s saved key.");
+        let note = if cfg!(target_os = "macos") {
+            "wanderer.ltd · Apple Keychain only. Leave the key blank to reuse this pilot’s saved key."
+        } else {
+            "wanderer.ltd · System keychain only. Leave the key blank to reuse this pilot’s saved key."
+        };
+        ui.colored_label(TOKENS.text_muted, note);
     }
 }
 

@@ -1,4 +1,5 @@
-//! Token storage: OS keyring primary, `0600` JSON file fallback. The token
+//! Token storage: OS keyring primary, private JSON file fallback
+//! (`0600` on Unix, encrypted for the current user on Windows). The token
 //! newtypes redact in `Debug` so tokens can never reach a log line. Token
 //! values are only written to the keyring entry or the fallback file; they
 //! are never logged.
@@ -225,7 +226,7 @@ impl TokenStore {
         }
         let mut map = Self::read_file_map(&self.fallback_path, true)?;
         map.insert(id.to_string(), payload);
-        write_private_file(&self.fallback_path, &serde_json::to_string_pretty(&map)?)?;
+        write_token_map(&self.fallback_path, &map)?;
         tracing::info!("[AUTH] tokens saved to private Vardis fallback");
         if let Some(entry) = entry {
             // Purge a stale primary entry only after the rotation is durable.
@@ -406,7 +407,7 @@ impl TokenStore {
             Err(e) => return Err(e),
         };
         if map.remove(&id.to_string()).is_some() {
-            write_private_file(path, &serde_json::to_string_pretty(&map)?)?;
+            write_token_map(path, &map)?;
         }
         Ok(())
     }
@@ -434,7 +435,7 @@ impl TokenStore {
         if text.trim().is_empty() {
             return Ok(BTreeMap::new());
         }
-        match serde_json::from_str(&text) {
+        match serde_json::from_str(&crate::auth::seal::open(text)) {
             Ok(map) => Ok(map),
             Err(_) if tolerate_corrupt => {
                 tracing::warn!("[AUTH] ignoring corrupt fallback token file");
@@ -463,6 +464,11 @@ fn select_fresher_tokens(
         (None, Some(f)) => Some((f, false)),
         (None, None) => None,
     }
+}
+
+fn write_token_map(path: &Path, map: &BTreeMap<String, TokenPayload>) -> AppResult<()> {
+    let text = crate::auth::seal::close(serde_json::to_string_pretty(map)?)?;
+    write_private_file(path, &text)
 }
 
 /// Atomically write with owner-only permissions (0600 on Unix) via a unique

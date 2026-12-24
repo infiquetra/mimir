@@ -1473,9 +1473,20 @@ impl ProfileFs for MemoryFs {
 mod tests {
     use super::*;
 
-    const ROOT: &str = "/virtual/CCP/EVE";
-    const DIR: &str = "/virtual/CCP/EVE/client_tq_tranquility/settings_Default";
-    const BACKUPS: &str = "/virtual/backups";
+    /// An absolute path on this system. Windows needs a drive letter.
+    macro_rules! at {
+        ($path:literal) => {
+            if cfg!(windows) {
+                concat!("C:", $path)
+            } else {
+                $path
+            }
+        };
+    }
+
+    const ROOT: &str = at!("/virtual/CCP/EVE");
+    const DIR: &str = at!("/virtual/CCP/EVE/client_tq_tranquility/settings_Default");
+    const BACKUPS: &str = at!("/virtual/backups");
 
     fn now() -> DateTime<Utc> {
         DateTime::from_timestamp(1_796_904_900, 0).unwrap()
@@ -1766,7 +1777,7 @@ mod tests {
 
         // So does a link anywhere above it.
         let fs = MemoryFs::default();
-        fs.add_symlink(Path::new("/virtual/CCP/EVE/client_tq_tranquility"));
+        fs.add_symlink(Path::new(at!("/virtual/CCP/EVE/client_tq_tranquility")));
         assert_eq!(run(&fs, dir, a, b), Rejection::Symlink);
 
         let fs = tree();
@@ -1781,28 +1792,28 @@ mod tests {
         // Real folders with real settings files, in every wrong place.
         let wrong = [
             (
-                "/elsewhere/CCP/EVE/client_tq_tranquility/settings_Default",
+                at!("/elsewhere/CCP/EVE/client_tq_tranquility/settings_Default"),
                 Rejection::Escapes,
             ),
             (
-                "/virtual/CCP/client_tq_tranquility/settings_Default",
+                at!("/virtual/CCP/client_tq_tranquility/settings_Default"),
                 Rejection::Escapes,
             ),
-            ("/virtual/CCP/EVE/settings_Default", Rejection::Folder),
+            (at!("/virtual/CCP/EVE/settings_Default"), Rejection::Folder),
             (
-                "/virtual/CCP/EVE/client_tq_tranquility/deep/settings_Default",
+                at!("/virtual/CCP/EVE/client_tq_tranquility/deep/settings_Default"),
                 Rejection::Folder,
             ),
             (
-                "/virtual/CCP/EVE/client_sisi_singularity/settings_Default",
+                at!("/virtual/CCP/EVE/client_sisi_singularity/settings_Default"),
                 Rejection::Folder,
             ),
             (
-                "/virtual/CCP/EVE/client_tq_tranquility/profile_Default",
+                at!("/virtual/CCP/EVE/client_tq_tranquility/profile_Default"),
                 Rejection::Folder,
             ),
             (
-                "/virtual/CCP/EVE/client_tq_tranquility/settings_",
+                at!("/virtual/CCP/EVE/client_tq_tranquility/settings_"),
                 Rejection::Folder,
             ),
         ];

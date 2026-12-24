@@ -653,15 +653,70 @@ pub fn read_file(path: &Path) -> Result<Vec<u8>, FileError> {
     Ok(bytes)
 }
 
-/// Without a way to hold a folder open, no archive file is used at all.
+/// Refuse a path that passes through a link, or ends at anything but a file
+/// or nothing. Windows cannot hold a folder open the way Unix does, so this
+/// looks at each part once. Making a link there takes extra rights.
 #[cfg(not(unix))]
-pub fn write_file(_: &Path, _: &[u8]) -> Result<(), FileError> {
-    Err(FileError::Io)
+fn look(path: &Path) -> Result<Option<std::fs::Metadata>, FileError> {
+    use std::io::ErrorKind::NotFound;
+    let folder = path.parent().ok_or(FileError::Path)?;
+    for part in folder.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+        match std::fs::symlink_metadata(part) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(FileError::Unsafe),
+            Err(error) if error.kind() == NotFound => return Err(FileError::NoFolder),
+            Err(_) => return Err(FileError::Io),
+        }
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(Some(meta)),
+        Ok(_) => Err(FileError::Unsafe),
+        Err(error) if error.kind() == NotFound => Ok(None),
+        Err(_) => Err(FileError::Io),
+    }
 }
 
+/// Create a new file. An existing file is never replaced and a missing folder
+/// is never created.
 #[cfg(not(unix))]
-pub fn read_file(_: &Path) -> Result<Vec<u8>, FileError> {
-    Err(FileError::Io)
+pub fn write_file(path: &Path, bytes: &[u8]) -> Result<(), FileError> {
+    use std::io::Write;
+    if look(path)?.is_some() {
+        return Err(FileError::Exists);
+    }
+    let mut file = std::fs::File::create_new(path).map_err(|error| match error.kind() {
+        std::io::ErrorKind::AlreadyExists => FileError::Exists,
+        _ => FileError::Io,
+    })?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if written.is_err() {
+        if std::fs::remove_file(path).is_err() {
+            tracing::warn!("[DB] an incomplete portable archive was not removed");
+        }
+        return Err(FileError::Io);
+    }
+    tracing::info!(bytes = bytes.len(), "[DB] portable archive written");
+    Ok(())
+}
+
+/// Read a whole archive file once, up to the size limit.
+#[cfg(not(unix))]
+pub fn read_file(path: &Path) -> Result<Vec<u8>, FileError> {
+    use std::io::Read;
+    let meta = look(path)?.ok_or(FileError::Missing)?;
+    if meta.len() > MAX_BYTES as u64 {
+        return Err(FileError::TooLarge);
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|_| FileError::Io)?;
+    if bytes.len() > MAX_BYTES {
+        return Err(FileError::TooLarge);
+    }
+    tracing::debug!(bytes = bytes.len(), "[DB] portable archive file read");
+    Ok(bytes)
 }
 
 // ---------------------------------------------------------------------------

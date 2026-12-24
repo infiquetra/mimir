@@ -901,6 +901,8 @@ pub struct MimirApp {
     /// `ui::tiles::Workspace`, lazily built from presets or
     /// restored layout JSON (live mode only).
     tiles_trees: [Option<egui_tiles::Tree<View>>; 4],
+    /// Whether shortcut hints show the Mac command key instead of Ctrl.
+    mac_key_hints: bool,
     active_workspace: ui::tiles::Workspace,
     demo_startup_workspace: Option<ui::tiles::Workspace>,
     persisted_tiles_layout: Option<String>,
@@ -1860,6 +1862,7 @@ impl MimirApp {
         };
         let mut app = Self::new(demo, log_buffer, runtime, backends);
         app.open_live_on_demo_exit = demo;
+        app.mac_key_hints = cfg!(target_os = "macos");
         app
     }
 
@@ -2151,6 +2154,7 @@ impl MimirApp {
             demo_names_loaded: false,
             persisted_startup_view,
             tiles_trees,
+            mac_key_hints: true,
             active_workspace,
             demo_startup_workspace: None,
             persisted_tiles_layout,
@@ -8376,6 +8380,11 @@ fn compact_rail_balance(balance: f64) -> String {
     }
 }
 
+/// A shortcut as it is written on the player's own keyboard.
+fn command_hint(mac: bool, key: &str) -> String {
+    format!("{}{key}", if mac { "⌘" } else { "Ctrl+" })
+}
+
 fn paint_shortcut(ui: &egui::Ui, shortcut: &str, inset: egui::Rect) -> f32 {
     let command_key = shortcut.strip_prefix('⌘');
     let painter = ui.painter();
@@ -8731,9 +8740,19 @@ impl MimirApp {
             } else {
                 "Quick-Sight"
             };
-            if chrome_row(&mut search, search_rect.size(), label, "⌘K", None)
-                .on_hover_text("Open Quick-Sight (Cmd+K)")
-                .clicked()
+            if chrome_row(
+                &mut search,
+                search_rect.size(),
+                label,
+                &command_hint(self.mac_key_hints, "K"),
+                None,
+            )
+            .on_hover_text(if self.mac_key_hints {
+                "Open Quick-Sight (Cmd+K)"
+            } else {
+                "Open Quick-Sight (Ctrl+K)"
+            })
+            .clicked()
             {
                 self.toggle_quick_sight();
             }
@@ -8792,7 +8811,7 @@ impl MimirApp {
                         ui,
                         egui::vec2(ui.available_width(), 29.0),
                         workspace.label(),
-                        &format!("⌘{}", workspace.index() + 1),
+                        &command_hint(self.mac_key_hints, &(workspace.index() + 1).to_string()),
                         Some(self.active_workspace == workspace),
                     )
                     .clicked()
@@ -13435,6 +13454,12 @@ mod tests {
             !parked.state.viewports.is_detached(View::Intel),
             "child-pass close_requested redocks immediately"
         );
+    }
+
+    #[test]
+    fn shortcut_hints_name_the_key_on_the_players_own_keyboard() {
+        assert_eq!(command_hint(true, "K"), "⌘K");
+        assert_eq!(command_hint(false, "1"), "Ctrl+1");
     }
 
     #[test]
