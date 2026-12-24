@@ -3,6 +3,7 @@ pub mod basket;
 pub mod chain;
 pub mod colony_forecast;
 pub mod coverage;
+pub mod daily_plan;
 pub mod deadlines;
 pub mod doctrine_check;
 pub mod duel;

@@ -19,6 +19,7 @@ pub mod combat_aar;
 pub mod config;
 pub mod corporation;
 pub mod daemon;
+pub mod daily_plan;
 pub mod demo;
 pub mod dogma;
 pub mod error;

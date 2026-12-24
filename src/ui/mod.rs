@@ -7,6 +7,7 @@ pub mod characters;
 pub mod combat_aar;
 pub mod corporation;
 pub mod coverage;
+pub mod daily_plan;
 pub mod dashboard;
 pub mod deadlines;
 mod duel;

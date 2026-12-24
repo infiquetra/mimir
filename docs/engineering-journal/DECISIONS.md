@@ -26,6 +26,30 @@
 
 ## 2026-12-24
 
+### Today's plan: one mix for all pilots, no price forecast, corrected paper profit
+
+**Decision.** `src/daily_plan/` picks what to buy, build, haul and list from the whole roster's cash, minutes, order slots and job slots at once. Options are scored per day of use, and an allocator with a price on each limit chooses the mix; `Plan::bound_per_day` proves how far from the best mix it can be. Costs, fees and job times come from `trade_calculator` and `industry_dag::make_vs_buy`. Expected profit is the paper margin corrected by `trust.rs`. The Command Deck opens it with "Today's plan"; nothing is fetched until the pilot presses "Make today's plan", and nothing is sent to the game.
+
+**Evidence.** Day-by-day test on real Jita and Dodixie order books, 30 days of play and 14 days to sell out, four lucky and unlucky draws per window. The planner saw only that morning's book and history up to the day before; replacing every later number left its plans unchanged. Settings and both shipped tables come from windows starting in January and March 2025. Million ISK a day on the windows starting 15 June, 10 August and 10 October 2025 (June had been looked at once before the last change, the other two had not):
+
+| Player | Planner, no trips | With trips | Best simple rule |
+|---|---|---|---|
+| New, one pilot, 150M ISK, 30 min | 10.8 | 10.8 | 8.0 |
+| Industrialist, three pilots, 2B ISK, 60 min | 58.7 | 60.1 | 25.1 |
+| Trader, one pilot, 5B ISK, 60 min | 62.3 | 77.8 | -6.7 |
+
+The simple rules were a volume-capped plan at today's prices, a 14-day average rule, and both together, each with its best setting per player. The planner won 33 of 36 runs against the best of them.
+
+**Rejected alternatives.** Ranking by paper profit (loses money). Price forecasts (an earlier trial found almost nothing). Fetching the whole market through ESI (one history request per item): the plan watches 400 items chosen from the tuning windows, plus what the pilots hold, have on order and can build, and did no worse than with the whole market. Trips to a second hub by default: they rest on Jita's fill rates and leave out ganks, so the pilot turns them on.
+
+**Not covered.** Invention, reactions, planets, structure bonuses, standings, player structures as markets, and other players reacting to the same advice.
+
+**Sealed test.** Run once on the frozen planner by someone other than its author, on eight 30-day periods from 30 December 2025 to 23 November 2026, each with 14 more days to sell out and four draws (32 runs per player). Million ISK a day, no trips against the best simple rule: newer 6.8 against 5.4 (ahead in 24 of 32), industrialist 53.1 against 10.4 (32 of 32), trader 43.8 against -20.2 (32 of 32). No planner run lost money. With orders filling half as well: 3.7 against 2.6, 34.5 against -0.3 and 23.8 against -29.3; one newer run then lost a little. The earlier test's 10.8, 58.7 and 62.3 were better than these, so quote the sealed figures. Trips raised the industrialist to 62.1 and the trader to 80.3, but reuse Jita's fill rates at Dodixie, so they stay off by default.
+
+**Revisit when.** Live results differ from the expected profit by more than a third over a month.
+
+**Refs.** `src/daily_plan/`, `src/app/daily_plan.rs`, `src/app/shell/daily_plan.rs`, `src/ui/daily_plan.rs`, `assets/plan/`, `tests/ui_kittest/daily_plan.rs`; LEARNINGS 2026-12-24 "Paper profit on station trades is mostly an illusion".
+
 ### Windows and Linux downloads end as a draft release
 
 **Decision.** `.github/workflows/release.yml` builds Windows on Windows and Linux on Ubuntu 22.04, packages both with `scripts/release-desktop.sh`, installs and opens every download on a clean machine, and can put the files on a draft GitHub release. The owner publishes the draft by hand. A notarized Mac image from a separate run of the same commit can join it.

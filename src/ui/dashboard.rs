@@ -543,6 +543,10 @@ pub fn show(
     hull_catalogues: Option<(&FittingTypes, &DogmaCatalogue)>,
 ) {
     ui.spacing_mut().item_spacing.y = 3.0;
+    if state.daily_plan.open {
+        super::daily_plan::show(ui, state, hull_catalogues.map(|c| c.0), resolver);
+        return;
+    }
     if state.session.open {
         // The planner and the briefing share the "tonight" surface.
         // The briefing is closed until asked for, so opening the
@@ -675,6 +679,10 @@ pub fn show(
     state.retry_requested |= actions.retry;
     if actions.session {
         state.session.open();
+    }
+    if actions.daily_plan {
+        state.daily_plan.open = true;
+        tracing::debug!("[UI] opened today's plan");
     }
     if let Some(id) = switch_character {
         state.set_active_character(id);
@@ -1104,6 +1112,7 @@ fn show_session_narrative(
 #[derive(Default)]
 struct DashboardActions {
     session: bool,
+    daily_plan: bool,
     open: Option<View>,
     retry: bool,
 }
@@ -1717,7 +1726,13 @@ fn show_wallet(
         _ => "Active orders not loaded".to_owned(),
     };
     caption(ui, order_status);
-    actions.button(ui, "Open Wallet (key 4)", View::Wallet);
+    ui.horizontal_wrapped(|ui| {
+        actions.button(ui, "Open Wallet (key 4)", View::Wallet);
+        actions.daily_plan |= ui
+            .button("Today's plan")
+            .on_hover_text("What to buy, build, haul and list today, for all your pilots")
+            .clicked();
+    });
 }
 
 fn show_cash_flow(ui: &mut egui::Ui, income: f64, expenses: f64) {

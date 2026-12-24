@@ -31,6 +31,32 @@
 
 ## 2026-12-24
 
+### Untagged serde enums cannot read decimals in this app, and a silent default hid it
+
+**Context.** The daily plan's correction tables are nested JSON lists of numbers, first read with `#[serde(untagged)]`. The backtest crate read them. The app got an empty table, so every option looked worthless and the plan was empty.
+
+**Evidence.** `daily_plan::tests::the_shipped_tables_are_read_and_doubt_paper_margins` and the demo plan test failed on the first full `cargo test`, on code whose backtest had passed on three market periods.
+
+**Mechanism.** `Cargo.toml` turns on `serde_json`'s `arbitrary_precision`, which hands decimals to serde's buffered decoding as a map, not a number. Untagged enums use that buffer, so no variant matches. `unwrap_or_default()` turned the error into empty tables without a word.
+
+**Fix.** `src/daily_plan/trust.rs` walks a `serde_json::Value`, refuses a damaged file, and logs an error if the bundled one is unreadable. The backtest crate now uses the same feature.
+
+**Generalizable rule.** Read bundled number tables through `Value` or a typed struct, never an untagged enum, and never default a bundled asset silently. A test crate must use the app's dependency features.
+
+### Paper profit on station trades is mostly an illusion
+
+**Context.** The daily plan needed to know which buy-and-resell margins are real. Earlier trials scored plans with an assumed share of each day's trade.
+
+**Evidence.** Every option on every second morning of January and March 2025 was replayed on its own on real Jita order books, with fills measured on 25,548 real orders. Taking the 20 trades with the most paper profit lost 523 million ISK a morning in January and 561 million in March, on 29 of 30 mornings. Tech I builds earned 19% against 17% on paper in January, but only 4% against 11% in March. Hauls between Jita and Dodixie earned 2% going out and 5 to 11% coming home against 10 to 15% on paper.
+
+**Mechanism.** A wide spread on a busy item means the price is moving or the quote is stale. The buy order fills when the price falls and the sell order is beaten within minutes, while the player looks once a day. Small, quiet items with a few rivals keep their margin.
+
+**Fix.** `src/daily_plan/trust.rs` turns the paper margin into what similar options really earned. The table is learned from those replays and shipped in `assets/plan/trust.json`.
+
+**What surprised.** The two biggest false profits came from the test itself. The bundled recipes are from late 2026 and 45 Tech I hull recipes changed in spring 2025, which made battleships look 30% profitable at early 2025 prices. And several Tech I items have blueprints that no player can buy as originals.
+
+**Generalizable rule.** Test a plan with the rules of the day it would have been made, and replay single options before trusting a sum of them.
+
 ### The game publishes some ship effects without their rules
 
 **Context.** Most Dogma effects carry modifier rows. A small set (reactive hardeners, propulsion speed, siege bonuses, damage that builds up, command bursts, ancillary charges) has none, and the old calculators skipped or mishandled them.

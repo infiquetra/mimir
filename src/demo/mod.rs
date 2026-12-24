@@ -4,4 +4,5 @@
 //! (`data::demo_requested_from_process`); no network, display, or EVE
 //! credentials are needed to load or test it.
 
+pub mod daily_plan;
 pub mod data;
