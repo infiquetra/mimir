@@ -29,6 +29,23 @@
 
 ---
 
+## 2026-12-24
+
+### The retired Flutter calculators were not a source for EVE's formulas
+
+**Context.** The invention, reaction and job fee math was ported from the Flutter app and pinned with its outputs as oracles, so the tests proved the port and not the game.
+
+**Evidence.**
+- Invention divided all three skills by 40. The rule is `1 + encryption/40 + (datacore1 + datacore2)/30` ([industry formulas, section 4](https://eve-industry.org/export/IndustryFormulas.pdf)). CCP confirms the 1/40 for encryption skills in the [22.01 patch notes](https://www.eveonline.com/news/view/patch-notes-version-22-01). A 30% base at all V is 43.75%, not 41.25%.
+- Reactions rounded to nearest. A pilot's client asked for 13,826 Hydrocarbons where 142 runs at 2.64% come to 13,825.12 ([forum report](https://forums.eveonline.com/t/material-reduction-formula-for-reactions/81226)). Reactions round up, like manufacturing.
+- Job fees were item value times the index and a facility rate that defaulted to 0. CCP's formula is `EIV * ((SCI * bonuses) + FacilityTax + SCC + AlphaClone)` ([Viridian notes](https://www.eveonline.com/news/view/viridian-expansion-notes)), with a 4% SCC surcharge since [21.06](https://www.eveonline.com/news/view/patch-notes-version-21-06) and 0.25% facility tax at NPC stations. At a 5% index the old fee was about half the real one.
+- The job value also shrank with material efficiency. EVE counts the materials of an unresearched blueprint.
+- The broker fee ignored Broker Relations while the screen said "Pilot skills". The skill takes 0.3 points per level off the 3% station fee (skill 3446 description in the static data).
+
+**Generalizable rule.** An oracle must come from the game or CCP. A ported app's output can pin a port, never a formula.
+
+**Refs.** `src/invention_calculator.rs`, `src/reaction_calculator.rs`, `src/industry_dag/make_vs_buy.rs` (`JobFeeRates`), `src/industry_dag/make_vs_buy/basket.rs`, `src/trade_calculator.rs` (`station_broker_percent`).
+
 ## 2026-12-19
 
 ### Parallel tests can silence a thread-local log capture (#745)

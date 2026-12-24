@@ -13,7 +13,8 @@ use egui_kittest::Harness;
 use mimir::app::state::View;
 use mimir::industry_dag::graph_from_chain;
 use mimir::industry_dag::make_vs_buy::{
-    plan_slot_hours, value_plan, BookLevel, EfficiencyProfile, OrderBooks, ValuationParams,
+    plan_slot_hours, value_plan, BookLevel, EfficiencyProfile, JobFeeRates, OrderBooks,
+    ValuationParams,
 };
 use mimir::industry_dag::DagGraph;
 use mimir::names::industry_ref::IndustryRef;
@@ -45,7 +46,7 @@ fn fixture_name(type_id: i64) -> String {
 }
 
 /// Rig mirroring the Industry host frame: real chain, real
-/// build plan, real `value_plan` valuation (SCI 5% configured,
+/// build plan, real `value_plan` valuation (NPC station, SCI 5%,
 /// per-blueprint job times supplied), real Pantry coverage —
 /// then canvas + summary lines + Multibuy block labels, exactly
 /// the surfaces the acceptance toggle must move.
@@ -107,7 +108,7 @@ impl SankeyRig {
             &self.books,
             ValuationParams {
                 accounting_level: 0,
-                sci_fraction: Some(0.05),
+                job_rates: Some(JobFeeRates::npc_station(0.05)),
             },
         );
         let slot_hours = plan_slot_hours(
@@ -180,13 +181,14 @@ fn sankey_canvas_renders_nodes_rings_and_toggle_click() {
     let _tritanium = harness.get_by_label("Tritanium");
 
     // All-build summary, hand-computed from the fixture:
-    // buy 44x5=220; job EIV (30x5+12x50)+14x5=820, SCI 5%=41;
+    // buy 44x5=220; job EIV (30x5+12x50)+14x5=820, fee 5% SCI +
+    // 0.25% facility tax + 4% SCC = 9.25% = 75.85;
     // instant sell 6x1000=6000 less 7.5% tax = 5550;
-    // net 5550-220-41=5289; slots (600x6+1800x2)/3600=2.00;
+    // net 5550-220-75.85=5254.15; slots (600x6+1800x2)/3600=2.00;
     // coverage floor(10/44)=22%; multibuy Tritanium x34.
     let before = harness::painter_texts(&harness.output().shapes);
     for expected in [
-        "Net profit: +5,289.00 ISK",
+        "Net profit: +5,254.15 ISK",
         "Slot hours: 2.00",
         "Pantry coverage: 22%",
     ] {
@@ -218,12 +220,12 @@ fn sankey_canvas_renders_nodes_rings_and_toggle_click() {
     let _node_card = harness.get_by_label("Widget Part");
 
     // Bought intermediate, hand-computed: buy 30x5+12x50=750;
-    // one job's EIV 750, SCI 5%=37.5; net 5550-750-37.5=
-    // 4762.5; slots 600x6/3600=1.00; coverage floor(10/42)=
+    // one job's EIV 750, fee 9.25%=69.375; net 5550-750-69.375=
+    // 4730.625; slots 600x6/3600=1.00; coverage floor(10/42)=
     // 23%; multibuy asks for Tritanium x20 + Widget Part x12.
     let after = harness::painter_texts(&harness.output().shapes);
     for expected in [
-        "Net profit: +4,762.50 ISK",
+        "Net profit: +4,730.63 ISK",
         "Slot hours: 1.00",
         "Pantry coverage: 23%",
     ] {
@@ -237,7 +239,7 @@ fn sankey_canvas_renders_nodes_rings_and_toggle_click() {
         "after toggle: multibuy not painted in {after:?}"
     );
     assert!(
-        !after.iter().any(|t| t == "Net profit: +5,289.00 ISK"),
+        !after.iter().any(|t| t == "Net profit: +5,254.15 ISK"),
         "stale pre-toggle net profit still painted"
     );
 }

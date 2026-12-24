@@ -26,6 +26,7 @@ fn fixture() -> (Requirements, Snapshot, Assumptions) {
         product: 36,
         quantities: BTreeMap::from([(34, 5), (35, 1), (36, 1)]),
         purchases: BTreeMap::from([(34, 5)]),
+        job_value_units: BTreeMap::from([(34, 5), (35, 1)]),
         incomplete: false,
     };
     let page = |orders| Book {
@@ -57,6 +58,7 @@ fn fixture() -> (Requirements, Snapshot, Assumptions) {
             ..Default::default()
         }),
         system_index: Some(0.05),
+        structure_cost_bonus: Some(0.),
         facility: Some(0.01),
         available: Some(Default::default()),
     };
@@ -77,19 +79,36 @@ fn plan_quote_basket_depth_cash_and_foregone_proceeds() {
     assert_eq!(full.subtotal, 65.);
     assert_eq!(full.lines[0].ask.levels_consumed, 2);
     assert_eq!(full.lines[0].bought, 5);
-    assert!((full.job_fees.unwrap() - 12.).abs() < 1e-9);
-    assert_eq!(full.build, Some(77.));
+    // Job value 65 + 135 = 200, at 5% index + 1% facility + 4% SCC.
+    assert!((full.job_fees.unwrap() - 20.).abs() < 1e-9);
+    assert_eq!(full.build, Some(85.));
     assert_eq!(full.buy_finished, Some(1100.));
     assert_eq!(full.immediate.unwrap().net, 925.);
     assert_eq!(full.listed.unwrap().net, 725.);
-    assert_eq!(full.profit, Some(648.));
+    assert_eq!(full.profit, Some(640.));
     assert_eq!(full.winner, Some("Build"));
     assumptions.available = Some(BTreeMap::from([(34, 2)]));
     let held = price(&needs, HOME, Some(&snapshot), &assumptions, NOW);
     assert_eq!(held.lines[0].bought, 3);
-    assert_eq!(held.cash, Some(47.)); // 2 x 10 + 1 x 15 + jobs
+    assert_eq!(held.cash, Some(55.)); // 2 x 10 + 1 x 15 + jobs
     assert_eq!(held.opportunity, Some(14.8)); // 2 x 8 after sales tax
-    assert_eq!(held.build, Some(61.8));
+    assert_eq!(held.build, Some(69.8));
+}
+
+#[test]
+fn plan_quote_basket_job_fee_uses_unresearched_quantities_and_the_structure_bonus() {
+    let (mut needs, snapshot, mut assumptions) = fixture();
+    // An ME 10 blueprint needs 5 of type 34 where an unresearched one
+    // needs 6. Purchases stay at 65; the job value is 65 x 6/5 + 135.
+    needs.job_value_units.insert(34, 6);
+    let report = price(&needs, HOME, Some(&snapshot), &assumptions, NOW);
+    assert_eq!(report.subtotal, 65.);
+    assert!((report.job_fees.unwrap() - 21.3).abs() < 1e-9);
+    // A 4% structure bonus takes 4% off the 5% index and nothing else:
+    // 213 x (4.8% + 1% + 4%).
+    assumptions.structure_cost_bonus = Some(0.04);
+    let report = price(&needs, HOME, Some(&snapshot), &assumptions, NOW);
+    assert!((report.job_fees.unwrap() - 20.874).abs() < 1e-9);
 }
 
 #[test]
@@ -142,6 +161,10 @@ fn plan_quote_basket_incomplete_stale_or_missing_inputs_cannot_win() {
             facility: Some(f64::NAN),
             ..assumptions.clone()
         },
+        Assumptions {
+            structure_cost_bonus: None,
+            ..assumptions.clone()
+        },
     ] {
         assert_eq!(check(&needs, &snapshot, &incomplete, HOME, NOW), 65.);
     }
@@ -190,5 +213,5 @@ fn plan_quote_basket_one_relist_erases_margin() {
     product.orders[1].price = 250.;
     let report = price(&needs, HOME, Some(&snapshot), &assumptions, NOW);
     assert!(report.relist_risk);
-    assert_eq!(report.profit, Some(-45.75));
+    assert_eq!(report.profit, Some(-53.75));
 }

@@ -595,6 +595,12 @@ have).
 
 ## 6. Reaction math (locked — replicate Flutter)
 
+> **Superseded 2026-12-24.** Rounding to nearest and the minimum of 1
+> per job, below, are wrong. Reactions follow the manufacturing rule:
+> `max(runs, ceil(round2(runs * base * (1 - bonus))))`. The facility
+> percentages from the retired app were wrong too. The shipped rule and
+> its sources are in `src/reaction_calculator.rs`.
+
 Flutter `reaction_calculator.dart` at `ed698d3` (read in full
 during design). The doc comments (lines 3-6) state the input
 meanings: base inputs are "Map of typeId to base quantity

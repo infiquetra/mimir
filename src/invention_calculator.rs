@@ -1,11 +1,16 @@
 //! Pure invention chance calculation for the Industry view's
 //! Invention Calculator block.
 //!
-//! The math replicates the retired Flutter calculator at `ed698d3`
-//! (`lib/features/industry/domain/invention_calculator.dart`): the
-//! chance is the base probability times a skill factor of one plus
-//! each of the three skill levels over 40, times a decryptor
-//! multiplier, capped at 1.0. All five inputs — base probability,
+//! The chance is the base probability times a skill factor of
+//! `1 + encryption / 40 + (datacore 1 + datacore 2) / 30`, times a
+//! decryptor multiplier, capped at 1.0. CCP confirms the 1/40 for
+//! encryption skills in the 22.01 patch notes
+//! (<https://www.eveonline.com/news/view/patch-notes-version-22-01>);
+//! the whole formula is published at
+//! <https://eve-industry.org/export/IndustryFormulas.pdf> (section 4)
+//! and <https://wiki.eveuniversity.org/Invention>. The retired Flutter
+//! calculator divided all three levels by 40, which understated every
+//! chance. All five inputs — base probability,
 //! three skill levels, and decryptor multiplier — are user-entered;
 //! the app reads them from no blueprint, character skill, owned
 //! decryptor, or loaded job. The starting values are Flutter's own
@@ -38,6 +43,11 @@ pub const DEFAULT_SKILL_LEVEL: i64 = 4;
 /// = 1.0`, none): the `AppState` draft seed, labelled as a
 /// user-entered starting value, never a derived multiplier.
 pub const DEFAULT_DECRYPTOR_MULTIPLIER: f64 = 1.0;
+
+/// One encryption skill level adds a fortieth of the base chance.
+const ENCRYPTION_SKILL_DIVISOR: f64 = 40.0;
+/// One level of either datacore skill adds a thirtieth of it.
+const DATACORE_SKILL_DIVISOR: f64 = 30.0;
 
 /// Parse a base-probability draft: trim, parse as `f64`, accept only
 /// a finite value above 0 and at most 1. No comma stripping and no
@@ -105,12 +115,9 @@ pub fn calculate_probability(
     {
         return None;
     }
-    // Operand order matches Flutter exactly so floating-point
-    // association matches the locked oracles.
     let skill_factor = 1.0
-        + (encryption_skill_level as f64 / 40.0)
-        + (datacore_skill1_level as f64 / 40.0)
-        + (datacore_skill2_level as f64 / 40.0);
+        + (encryption_skill_level as f64 / ENCRYPTION_SKILL_DIVISOR)
+        + ((datacore_skill1_level + datacore_skill2_level) as f64 / DATACORE_SKILL_DIVISOR);
     let raw_chance = base_probability * skill_factor * decryptor_multiplier;
     if !raw_chance.is_finite() {
         return None;
@@ -156,47 +163,70 @@ mod tests {
 
     #[test]
     fn max_skills_no_decryptor() {
-        // skill factor = 1.0 + 5/40 + 5/40 + 5/40 = 1.375
-        // 0.30 * 1.375 = 0.4125
+        // skill factor = 1.0 + 5/40 + 10/30 = 1.458333...
+        // 0.30 * 1.458333... = 0.4375
         let chance = calculate_probability(0.30, 5, 5, 5, 1.0).expect("valid inputs");
-        assert_approx(chance, 0.4125);
+        assert_approx(chance, 0.4375);
     }
 
     #[test]
-    fn max_skills_symmetry_decryptor() {
-        // 0.4125 * 1.1 = 0.45375
+    fn max_skills_process_decryptor() {
+        // 0.4375 * 1.1 = 0.48125
         let chance = calculate_probability(0.30, 5, 5, 5, 1.1).expect("valid inputs");
-        assert_approx(chance, 0.45375);
+        assert_approx(chance, 0.48125);
     }
 
     #[test]
-    fn skills_four_optimized_decryptor() {
-        // skill factor = 1.0 + 4/40 + 4/40 + 4/40 = 1.3
-        // 0.40 * 1.3 = 0.52; 0.52 * 0.6 = 0.312
+    fn max_skills_module_and_battleship_bases() {
+        // 0.34 * 1.458333... = 0.495833...
+        let module = calculate_probability(0.34, 5, 5, 5, 1.0).expect("valid inputs");
+        assert_approx(module, 0.34 * 35.0 / 24.0);
+        // 0.22 * 1.458333... * 1.8 (Attainment) = 0.5775
+        let battleship = calculate_probability(0.22, 5, 5, 5, 1.8).expect("valid inputs");
+        assert_approx(battleship, 0.5775);
+    }
+
+    #[test]
+    fn datacore_skills_count_more_than_the_encryption_skill() {
+        // One level of encryption: 0.30 / 40 = 0.0075 more.
+        // One level of either datacore skill: 0.30 / 30 = 0.01 more.
+        let base = calculate_probability(0.30, 4, 4, 4, 1.0).expect("valid inputs");
+        let encryption = calculate_probability(0.30, 5, 4, 4, 1.0).expect("valid inputs");
+        let datacore1 = calculate_probability(0.30, 4, 5, 4, 1.0).expect("valid inputs");
+        let datacore2 = calculate_probability(0.30, 4, 4, 5, 1.0).expect("valid inputs");
+        assert_approx(encryption - base, 0.0075);
+        assert_approx(datacore1 - base, 0.01);
+        assert_approx(datacore2 - base, 0.01);
+    }
+
+    #[test]
+    fn skills_four_augmentation_decryptor() {
+        // skill factor = 1.0 + 4/40 + 8/30 = 1.366666...
+        // 0.40 * 1.366666... * 0.6 = 0.328
         let chance = calculate_probability(0.40, 4, 4, 4, 0.6).expect("valid inputs");
-        assert_approx(chance, 0.312);
+        assert_approx(chance, 0.328);
     }
 
     #[test]
     fn caps_at_one() {
-        // 0.9 * 1.375 * 1.8 = 2.2275 -> capped at 1.0
+        // 0.9 * 1.458333... * 1.8 = 2.3625 -> capped at 1.0
         assert_eq!(calculate_probability(0.90, 5, 5, 5, 1.8), Some(1.0));
     }
 
     #[test]
     fn panel_starting_values() {
-        // skill factor = 1.0 + 4/40 + 4/40 + 4/40 = 1.3
-        // 0.30 * 1.3 * 1.0 = 0.39
+        // skill factor = 1.0 + 4/40 + 8/30 = 1.366666...
+        // 0.30 * 1.366666... * 1.0 = 0.41
         let chance = calculate_probability(0.30, 4, 4, 4, 1.0).expect("valid inputs");
-        assert_approx(chance, 0.39);
+        assert_approx(chance, 0.41);
     }
 
     #[test]
     fn minimum_skill_levels() {
-        // skill factor = 1.0 + 1/40 + 1/40 + 1/40 = 1.075
-        // 0.30 * 1.075 * 1.0 = 0.3225
+        // skill factor = 1.0 + 1/40 + 2/30 = 1.091666...
+        // 0.30 * 1.091666... * 1.0 = 0.3275
         let chance = calculate_probability(0.30, 1, 1, 1, 1.0).expect("valid inputs");
-        assert_approx(chance, 0.3225);
+        assert_approx(chance, 0.3275);
     }
 
     #[test]
@@ -228,12 +258,12 @@ mod tests {
                 "multiplier {multiplier}"
             );
         }
-        // Overflow: 1.0 * 1.375 * 1.5e308 exceeds the largest
+        // Overflow: 1.0 * 1.458333... * 1.5e308 exceeds the largest
         // finite double, so the raw chance is non-finite. None,
         // never a cap-produced 1.0.
         assert_eq!(calculate_probability(1.0, 5, 5, 5, 1.5e308), None);
         // Valid corner: base exactly 1.0 parses and calculates;
-        // with levels 4 and multiplier 1.0 the raw chance 1.3
+        // with levels 4 and multiplier 1.0 the raw chance 1.3666...
         // caps to exactly 1.0.
         assert_eq!(calculate_probability(1.0, 4, 4, 4, 1.0), Some(1.0));
     }
@@ -278,7 +308,7 @@ mod tests {
     fn result_cases() {
         let chance =
             invention_calculator_result("0.30", "4", "4", "4", "1.0").expect("valid drafts");
-        assert_approx(chance, 0.39);
+        assert_approx(chance, 0.41);
         // Any one invalid draft gives None, one case per field.
         assert_eq!(invention_calculator_result("", "4", "4", "4", "1.0"), None);
         assert_eq!(

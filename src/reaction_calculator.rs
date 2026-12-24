@@ -1,11 +1,16 @@
 //! Pure reaction quantity calculation for the Industry view's
 //! Reaction Calculator block.
 //!
-//! The math replicates the retired Flutter calculator at `ed698d3`
-//! (`lib/features/industry/domain/reaction_calculator.dart`): inputs are
-//! `round(runs * baseQty * (1.0 - facilityMaterialBonus))` on the total
-//! amount for all runs with a minimum of 1, and outputs are
-//! `baseQty * runs` with no bonus or rounding. Base quantities come
+//! Inputs follow the same rule as manufacturing:
+//! `max(runs, ceil(round2(runs * baseQty * (1 - bonus))))` on the total
+//! for the whole job, computed by
+//! [`crate::industry_dag::make_vs_buy::adjusted_material_qty`]. The game
+//! shows it: 142 runs of 100 Hydrocarbons at a 2.64% bonus is 13,825.12
+//! and the client asks for 13,826
+//! (<https://forums.eveonline.com/t/material-reduction-formula-for-reactions/81226>;
+//! rule stated at <https://reactions.coalition.space/about>). The retired
+//! Flutter calculator rounded to nearest, which asked for too little.
+//! Outputs are `baseQty * runs` with no bonus or rounding. Base quantities come
 //! from the bundled industry data in `crate::names::industry_ref` at
 //! activity 11, runs from the reader, and the facility material bonus
 //! percent from the reader. The starting values are Flutter's own
@@ -21,6 +26,8 @@
 
 use std::collections::HashSet;
 
+use crate::industry_dag::make_vs_buy::{adjusted_material_qty, EfficiencyProfile};
+
 /// Flutter's starting runs (`_runs = 1`): the `AppState` draft seed,
 /// labelled as a user-entered starting value, never a derived figure.
 pub const DEFAULT_RUNS: i64 = 1;
@@ -29,12 +36,6 @@ pub const DEFAULT_RUNS: i64 = 1;
 /// (`_facilityMaterialBonus = 0.0`): the `AppState` draft seed, labelled
 /// as a user-entered starting value, never a derived rate.
 pub const DEFAULT_FACILITY_BONUS_PERCENT: f64 = 0.0;
-
-/// Largest integer up to which every integer is exactly representable
-/// in `f64`. Above it a total converted to `f64` moves to a neighbour
-/// representable value, so the rounded result would be wrong by whole
-/// units. Applies to inputs only.
-const MAX_EXACT_FLOAT_QUANTITY: i64 = 9_007_199_254_740_992;
 
 /// Reaction quantity result. Vectors are in input-slice order (file
 /// order from the loader), never a map.
@@ -78,10 +79,9 @@ pub fn parse_facility_bonus_percent(text: &str) -> Option<f64> {
 /// Calculate input quantities, or `None` when runs is below 1, the
 /// bonus fraction is non-finite, below 0, or at or above 1, the slice
 /// is empty, any type number or quantity is at or below 0, the same
-/// type appears twice, any `runs * base_qty` overflows `i64`, any input
-/// total exceeds 2^53, or the rounded value is non-finite, negative, or
-/// above 2^53. All arithmetic is checked; the cast only sees a value
-/// proven in range.
+/// type appears twice, any `runs * base_qty` overflows `i64`, or any
+/// input total exceeds 2^53. Fractions round up, and every material
+/// needs at least one unit per run.
 pub fn calculate_inputs(
     base_inputs: &[(i64, i64)],
     runs: i64,
@@ -106,21 +106,15 @@ pub fn calculate_inputs(
         }
     }
 
-    let max_exact_f64 = MAX_EXACT_FLOAT_QUANTITY as f64;
+    // Reactions have no blueprint efficiency; the facility bonus is
+    // the only modifier.
+    let profile = EfficiencyProfile {
+        rig_material_bonus: facility_material_bonus,
+        ..Default::default()
+    };
     let mut out = Vec::with_capacity(base_inputs.len());
     for (type_id, base_qty) in base_inputs {
-        let total_base_qty = runs.checked_mul(*base_qty)?;
-        if total_base_qty > MAX_EXACT_FLOAT_QUANTITY {
-            return None;
-        }
-        let product = (total_base_qty as f64) * (1.0 - facility_material_bonus);
-        let rounded = product.round();
-        if !rounded.is_finite() || rounded < 0.0 || rounded > max_exact_f64 {
-            return None;
-        }
-        let actual_qty = rounded as i64;
-        let input_qty = if actual_qty > 0 { actual_qty } else { 1 };
-        out.push((*type_id, input_qty));
+        out.push((*type_id, adjusted_material_qty(*base_qty, runs, profile)?));
     }
     Some(out)
 }
@@ -180,16 +174,16 @@ mod tests {
     }
 
     #[test]
-    fn flutter_oracle_2() {
-        // 100 * (1 - 0.048) = 95.2 -> 95
+    fn one_run_fraction_rounds_up() {
+        // 100 * (1 - 0.048) = 95.2 -> 96
         assert_eq!(
             calculate_inputs(&[(16641, 100), (16642, 100)], 1, 0.048),
-            Some(vec![(16641, 95), (16642, 95)])
+            Some(vec![(16641, 96), (16642, 96)])
         );
     }
 
     #[test]
-    fn flutter_oracle_3() {
+    fn ten_runs_round_on_the_job_total() {
         // 10 runs = 1000 base; 1000 * (1 - 0.048) = 952
         assert_eq!(
             calculate_inputs(&[(16641, 100), (16642, 100)], 10, 0.048),
@@ -224,7 +218,24 @@ mod tests {
     }
 
     #[test]
-    fn rounding_ties_half_away() {
+    fn in_game_job_of_142_runs() {
+        // A pilot's client at a 2.64% bonus (2.4% rig x 1.1 in null
+        // security): 14,200 * 0.9736 = 13,825.12, and it asks for
+        // 13,826. Rounding to nearest gave 13,825, one short.
+        assert_eq!(
+            calculate_inputs(&[(30375, 100)], 142, 0.0264),
+            Some(vec![(30375, 13_826)])
+        );
+        // Hundredths are rounded before the ceiling, as the client
+        // does: 119 * 0.958 = 114.002 -> 114.00 -> 114, never 115.
+        assert_eq!(
+            calculate_inputs(&[(30375, 119)], 1, 0.042),
+            Some(vec![(30375, 114)])
+        );
+    }
+
+    #[test]
+    fn halves_round_up() {
         // 5 * (1 - 0.5) = 2.5 -> 3
         assert_eq!(calculate_inputs(&[(1, 5)], 1, 0.5), Some(vec![(1, 3)]));
         // 25 * (1 - 0.02) = 24.5 -> 25
@@ -232,13 +243,14 @@ mod tests {
     }
 
     #[test]
-    fn minimum_guard_applies_once_to_total() {
-        // 1 * (1 - 0.99) = 0.01 -> 0 -> 1
+    fn every_run_needs_at_least_one_unit() {
+        // 1 per run at any bonus stays 1 per run.
         assert_eq!(calculate_inputs(&[(1, 1)], 1, 0.99), Some(vec![(1, 1)]));
-        // 10 * 1 * (1 - 0.99) = 0.1 -> 0 -> 1 (never 10)
-        assert_eq!(calculate_inputs(&[(1, 1)], 10, 0.99), Some(vec![(1, 1)]));
-        // per-run versus total: the guard fires once
-        assert_eq!(calculate_inputs(&[(1, 1)], 100, 0.99), Some(vec![(1, 1)]));
+        assert_eq!(calculate_inputs(&[(1, 1)], 10, 0.99), Some(vec![(1, 10)]));
+        assert_eq!(
+            calculate_inputs(&[(1, 1)], 100, 0.0264),
+            Some(vec![(1, 100)])
+        );
     }
 
     #[test]
@@ -344,7 +356,7 @@ mod tests {
         assert_eq!(r.outputs, vec![(16654, 10)]);
 
         let r = reaction_calculator_result(&base_inputs, &base_outputs, "1", "4.8").expect("valid");
-        assert_eq!(r.inputs, vec![(16641, 95), (16642, 95)]);
+        assert_eq!(r.inputs, vec![(16641, 96), (16642, 96)]);
         assert_eq!(r.outputs, vec![(16654, 10)]);
 
         let r =

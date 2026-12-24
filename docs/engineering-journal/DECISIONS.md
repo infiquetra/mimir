@@ -24,6 +24,18 @@
 
 ---
 
+## 2026-12-24
+
+### Job fees default to an NPC station and name what they leave out
+
+**Decision.** `JobFeeRates` holds the four parts of CCP's job fee: system index, structure cost bonus, facility tax and SCC surcharge. The surcharge is a constant 4%. The basket's facility tax starts at 0.25% and its structure bonus at 0%, because all five hubs are NPC stations. Both stay editable. The broker rate follows the pilot's Broker Relations level until the pilot types a rate; switching pilots clears a typed rate along with the other skill overrides.
+
+**Rejected alternatives.** A structure picker (the app models no structures, and ESI does not list a structure's rigs); adding the 0.25% alpha clone tax (ESI does not say who is an alpha, so the assumptions text names it instead); making the surcharge editable (CCP sets one rate for everyone).
+
+**Revisit when.** CCP changes the surcharge, ESI adjusted prices are loaded (they would replace the ask-based job value), or a plan needs separate manufacturing and reaction indices.
+
+**Refs.** `src/industry_dag/make_vs_buy.rs`, `src/app/basket.rs`, `src/ui/industry/basket.rs`, LEARNINGS 2026-12-24.
+
 ## 2026-12-15
 
 ### Activity returns count each observed event once per pilot and keep unsold loot an estimate (#701, pending)

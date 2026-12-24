@@ -124,15 +124,28 @@ fn assumption_controls(ui: &mut egui::Ui, state: &mut AppState) -> bool {
     let mut changed = false;
     let loaded = state.basket_fees();
     ui.horizontal_wrapped(|ui| {
-        let label = ui.label("Facility (%)");
-        let response = ui
-            .add(
-                egui::TextEdit::singleline(&mut state.basket.facility_percent)
-                    .desired_width(TOKENS.typography.body * 4.),
-            )
-            .labelled_by(label.id);
-        state.text_input_focused |= response.has_focus();
-        changed |= response.changed();
+        for (label, hint, draft) in [
+            (
+                "Facility tax (%)",
+                "Charged on the job value. Every NPC station charges 0.25%. A structure's owner sets their own rate.",
+                &mut state.basket.facility_percent,
+            ),
+            (
+                "Structure job cost bonus (%)",
+                "Reduces the cost index only. Raitaru 3%, Azbel 4%, Sotiyo 5%, NPC station 0%.",
+                &mut state.basket.structure_bonus_percent,
+            ),
+        ] {
+            let label = ui.label(label).on_hover_text(hint);
+            let response = ui
+                .add(
+                    egui::TextEdit::singleline(draft)
+                        .desired_width(TOKENS.typography.body * 4.),
+                )
+                .labelled_by(label.id);
+            state.text_input_focused |= response.has_focus();
+            changed |= response.changed();
+        }
         if ui
             .checkbox(&mut state.basket.override_skills, "Override skill levels")
             .changed()
@@ -142,10 +155,10 @@ fn assumption_controls(ui: &mut egui::Ui, state: &mut AppState) -> bool {
         }
     });
     ui.horizontal_wrapped(|ui| {
-        let fees = &mut state.basket.fees;
+        let mut broker = loaded.broker_percent;
         for (label, rate) in [
-            ("Broker (%)", &mut fees.broker_percent),
-            ("SCC (%)", &mut fees.scc_percent),
+            ("Broker (%)", &mut broker),
+            ("SCC (%)", &mut state.basket.fees.scc_percent),
         ] {
             let label = ui.label(label);
             changed |= ui
@@ -153,6 +166,12 @@ fn assumption_controls(ui: &mut egui::Ui, state: &mut AppState) -> bool {
                 .labelled_by(label.id)
                 .changed();
         }
+        if broker != loaded.broker_percent {
+            state.basket.fees.broker_percent = broker;
+            state.basket.broker_entered = true;
+            tracing::debug!("[INDUSTRY] broker rate entered by hand");
+        }
+        let fees = &mut state.basket.fees;
         let label = ui.label("Relists");
         changed |= ui
             .add(egui::DragValue::new(&mut fees.relists).range(0..=20))
@@ -174,7 +193,8 @@ fn assumption_controls(ui: &mut egui::Ui, state: &mut AppState) -> bool {
             }
         }
     });
-    ui.label("The manual system index and facility rate apply to replacement asks for direct materials. Broker excludes the Secure Commerce Commission (SCC) surcharge. Station defaults are 3% broker and 0% SCC.");
+    ui.label("Job fee = job value × (cost index less the structure bonus + facility tax + 4% Secure Commerce Commission (SCC) surcharge). The job value is an estimate: replacement asks for the materials an unresearched blueprint needs, where EVE uses its own adjusted prices. Alpha clones pay 0.25% more.");
+    ui.label("Broker and SCC here are for market orders. Station defaults are 3% broker less 0.3% per Broker Relations level, and 0% SCC. Standings can lower the broker rate further, so enter your own if it differs.");
     ui.label("Each relist assumes the entire unsold batch at the same price. Each listing or change costs at least 100 ISK. Stock costs the proceeds forgone by selling it now.");
     ui.label("Quantities use the best loaded blueprint efficiency or unresearched defaults.");
     if let Some(at) = state.basket.pilot_data_at {

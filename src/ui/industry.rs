@@ -18,7 +18,7 @@ use crate::industry_dag::make_vs_buy::basket::{
     price, Assumptions, Report, Requirements, Snapshot,
 };
 use crate::industry_dag::make_vs_buy::{
-    adjusted_requirements, plan_slot_hours, EfficiencyProfile, OrderBooks,
+    adjusted_requirements, plan_slot_hours, EfficiencyProfile, OrderBooks, SCC_JOB_SURCHARGE_RATE,
 };
 use crate::industry_dag::{graph_from_chain, DagGraph};
 use crate::invention_calculator::{
@@ -55,7 +55,7 @@ pub const INVENTION_CALCULATOR_INPUT_GUIDANCE: &str =
     "Enter a base probability above 0 and at most 1 (for example 0.30 for 30%), skill levels from 1 to 5, and a decryptor multiplier above 0, to see the result.";
 pub const INVENTION_CALCULATOR_NO_RESULT_GUIDANCE: &str =
     "No result: the entered values are too large to calculate with.";
-pub const INVENTION_CALCULATOR_DISCLOSURE: &str = "Estimate using only the base probability, skill levels, and decryptor multiplier you entered. The starting values (base probability 0.30, each skill level 4, decryptor multiplier 1.0) are starting values to replace with your own: Vardis does not read the base probability from any blueprint, the skill levels from your character, or the multiplier from any decryptor you own. The decryptor choices in the retired app were None x1.0, Symmetry x1.1, Process x1.2, Parity x1.8, and Optimized x0.6; type the multiplier for the decryptor you mean. The chance is capped at 100%. Figures are rounded only for display, so these numbers can differ from EVE.";
+pub const INVENTION_CALCULATOR_DISCLOSURE: &str = "Estimate using only the base probability, skill levels, and decryptor multiplier you entered. The starting values (base probability 0.30, each skill level 4, decryptor multiplier 1.0) are starting values to replace with your own: Vardis does not read the base probability from any blueprint, the skill levels from your character, or the multiplier from any decryptor you own. Without a decryptor the multiplier is 1.0. Decryptors: Augmentation x0.6, Optimized Augmentation x0.9, Symmetry x1.0, Process x1.1, Accelerant x1.2, Parity x1.5, Attainment x1.8, and Optimized Attainment x1.9. The chance is capped at 100%. Figures are rounded only for display, so these numbers can differ from EVE.";
 
 pub const REACTION_CALCULATOR_HEADING: &str = "Reaction Calculator";
 pub const REACTION_CALCULATOR_INPUT_LABELS: [&str; 3] = [
@@ -74,7 +74,7 @@ pub const REACTION_CALCULATOR_NO_MATCH: &str = "No reactions match the search.";
 pub const REACTION_CALCULATOR_INPUT_GUIDANCE: &str = "Enter runs of at least 1 and a facility material bonus percent of at least 0 and below 100, to see the result.";
 pub const REACTION_CALCULATOR_NO_RESULT_GUIDANCE: &str =
     "No result: the entered values are too large to calculate with.";
-pub const REACTION_CALCULATOR_DISCLOSURE: &str = "Estimate for the reaction you chose, using the per-run materials and products in Vardis's bundled industry data and only the runs and facility material bonus percent you entered. The starting values (1 run, 0.0% facility material bonus) are starting values to replace with your own: Vardis does not read the facility bonus from any structure you use, and it does not check that you own the reaction formula, have the materials, or can run the reaction. The facility choices in the retired app were No Bonus 0%, Athanor 2%, Athanor T1 Rig 2.4%, Athanor T2 Rig 2.8%, Tatara 4%, Tatara T1 Rig 4.8%, and Tatara T2 Rig 5.6%; type the percent for the facility you mean. The facility bonus applies to the total input amount for all runs, each input is rounded to a whole number with a minimum of 1, and outputs are the per-run amount times runs with no bonus. A reaction formula with no name in Vardis's bundled item data cannot be chosen. These numbers can differ from EVE.";
+pub const REACTION_CALCULATOR_DISCLOSURE: &str = "Estimate for the reaction you chose, using the per-run materials and products in Vardis's bundled industry data and only the runs and facility material bonus percent you entered. The starting values (1 run, 0.0% facility material bonus) are starting values to replace with your own: Vardis does not read the facility bonus from any structure you use, and it does not check that you own the reaction formula, have the materials, or can run the reaction. An Athanor or Tatara gives no material bonus without a reactor rig: a Tech I rig gives 2% and a Tech II rig 2.4% in low security, or 2.2% and 2.64% in null security and wormhole space. The facility bonus applies to the total input amount for all runs, each input is rounded up to a whole number with a minimum of 1 per run, and outputs are the per-run amount times runs with no bonus. A reaction formula with no name in Vardis's bundled item data cannot be chosen. These numbers can differ from EVE.";
 
 pub const PRODUCTION_CHAIN_HEADING: &str = "Production Chain Calculator";
 pub const PRODUCTION_CHAIN_INPUT_LABELS: [&str; 2] = ["Product", "Quantity"];
@@ -92,7 +92,7 @@ pub const PRODUCTION_CHAIN_NO_RESULT_GUIDANCE: &str =
     "No result: the entered values are too large to calculate with.";
 pub const SANKEY_CHOOSE_GUIDANCE: &str = "Choose an item above to see its production flow.";
 pub const SANKEY_SCI_INPUT_LABEL: &str = "Cost index (%)";
-pub const SANKEY_DISCLOSURE: &str = "The station basket prices the whole batch and its build or buy alternatives. Quantities use the best loaded blueprint efficiency or an unresearched blueprint, without rig bonuses. Job fees estimate replacement cost of direct materials times the system index and facility rate. A listed sale models the visible bid value after tax, broker charges and any relists. Only the instant sale uses executable bids without listing charges. Pantry rings cover loaded pilots. Local stock is opt-in and valued at lost net sale proceeds.";
+pub const SANKEY_DISCLOSURE: &str = "The station basket prices the whole batch and its build or buy alternatives. Quantities use the best loaded blueprint efficiency or an unresearched blueprint, without rig bonuses. Job fees estimate the replacement cost of unresearched direct materials times the system index, facility tax and 4% Secure Commerce Commission surcharge. A listed sale models the visible bid value after tax, broker charges and any relists. Only the instant sale uses executable bids without listing charges. Pantry rings cover loaded pilots. Local stock is opt-in and valued at lost net sale proceeds.";
 pub const PRODUCTION_CHAIN_DISCLOSURE: &str = "Estimate for the item and quantity you chose, using the per-run materials and products in Vardis's bundled industry data. Each item the bundled data can make is expanded into the materials for the whole runs needed to make at least the quantity shown, so a run that makes more than the chain needs can leave items over, and leftovers are not subtracted from other lines. Quantities are the bundled per-run amounts with no efficiency adjustment: Vardis does not apply blueprint material efficiency, facility bonuses, or skills, and it does not check that you own the blueprints or materials or can run the jobs. The starting quantity (1) is a starting value to replace with your own. An item with no name in Vardis's bundled item data, or made by more than one bundled blueprint, cannot be chosen, and where such an item appears inside a chain it is shown without expansion. An item that appears inside its own chain is shown once without being expanded again. These numbers can differ from EVE.";
 
 // Small Blaster Battery has raw inputs and a component the user can build or buy.
@@ -1147,12 +1147,13 @@ struct SankeyValued {
 /// (#643 repair P2-1): `Some(fraction)` for a finite percent in
 /// `0..=100`, `None` for empty or invalid text (not configured).
 fn sankey_sci_fraction(state: &AppState) -> Option<f64> {
-    let percent: f64 = state.industry_sci_percent.trim().parse().ok()?;
-    if percent.is_finite() && (0.0..=100.0).contains(&percent) {
-        Some(percent / 100.0)
-    } else {
-        None
-    }
+    percent_fraction(&state.industry_sci_percent)
+}
+
+/// A typed percent from 0 to 100 as a fraction, `None` for anything else.
+fn percent_fraction(draft: &str) -> Option<f64> {
+    let percent: f64 = draft.trim().parse().ok()?;
+    (0.0..=100.0).contains(&percent).then_some(percent / 100.0)
 }
 
 fn sankey_valued_plan(
@@ -1467,16 +1468,11 @@ fn show_sankey_flow(
         sale: (state.basket.override_skills || state.skills.is_ready())
             .then(|| state.basket_fees()),
         system_index: sci_fraction,
-        facility: state
-            .basket
-            .facility_percent
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .map(|value| value / 100.),
+        structure_cost_bonus: percent_fraction(&state.basket.structure_bonus_percent),
+        facility: percent_fraction(&state.basket.facility_percent),
         available: state.basket_stock(&valued.requirements, now),
     };
-    let (report, _) = cache.report.ensure(
+    let (report, repriced) = cache.report.ensure(
         (valued.requirements.clone(), books_key, assumptions.clone()),
         || {
             price(
@@ -1488,6 +1484,15 @@ fn show_sankey_flow(
             )
         },
     );
+    if repriced {
+        tracing::debug!(
+            job_fees_known = report.job_fees.is_some(),
+            scc_surcharge = SCC_JOB_SURCHARGE_RATE,
+            facility_tax = assumptions.facility,
+            structure_cost_bonus = assumptions.structure_cost_bonus,
+            "[INDUSTRY] basket report priced"
+        );
+    }
     // Keep cost readouts on the same instrument surface as their flow graph.
     egui::Frame::new()
         .fill(TOKENS.bg_abyss)
@@ -2208,9 +2213,10 @@ mod tests {
              Vardis does not read the base probability from any blueprint, \
              the skill levels from your character, or the multiplier from any decryptor \
              you own. \
-             The decryptor choices in the retired app were None x1.0, Symmetry x1.1, \
-             Process x1.2, Parity x1.8, and Optimized x0.6; \
-             type the multiplier for the decryptor you mean. \
+             Without a decryptor the multiplier is 1.0. \
+             Decryptors: Augmentation x0.6, Optimized Augmentation x0.9, \
+             Symmetry x1.0, Process x1.1, Accelerant x1.2, Parity x1.5, \
+             Attainment x1.8, and Optimized Attainment x1.9. \
              The chance is capped at 100%. \
              Figures are rounded only for display, so these numbers can differ from EVE."
         );
@@ -2218,12 +2224,12 @@ mod tests {
 
     #[test]
     fn invention_calculator_full_result_block() {
-        // Starting values: 0.30 * 1.3 * 1.0 = 0.39 -> 39.0%.
+        // Starting values: 0.30 * 1.3666... * 1.0 = 0.41 -> 41.0%.
         let state = invention_state("0.30", "4", "4", "4", "1.0");
         assert_eq!(
             invention_calculator_lines(&state),
             vec![
-                "Invention Chance: 39.0%",
+                "Invention Chance: 41.0%",
                 "With entered skills and decryptor",
                 INVENTION_CALCULATOR_DISCLOSURE,
             ]
@@ -2231,13 +2237,13 @@ mod tests {
     }
 
     #[test]
-    fn invention_calculator_oracle_3_result() {
-        // Flutter oracle 3: 0.40 * 1.3 * 0.6 = 0.312 -> 31.2%.
+    fn invention_calculator_decryptor_result() {
+        // 0.40 * 1.3666... * 0.6 = 0.328 -> 32.8%.
         let state = invention_state("0.40", "4", "4", "4", "0.6");
         assert_eq!(
             invention_calculator_lines(&state),
             vec![
-                "Invention Chance: 31.2%",
+                "Invention Chance: 32.8%",
                 "With entered skills and decryptor",
                 INVENTION_CALCULATOR_DISCLOSURE,
             ]
@@ -2245,8 +2251,8 @@ mod tests {
     }
 
     #[test]
-    fn invention_calculator_oracle_4_cap_result() {
-        // Flutter oracle 4: 0.90 * 1.375 * 1.8 = 2.2275, capped
+    fn invention_calculator_cap_result() {
+        // 0.90 * 1.4583... * 1.8 = 2.3625, capped
         // to 1.0 -> 100.0%. A genuinely computed boundary.
         let state = invention_state("0.90", "5", "5", "5", "1.8");
         assert_eq!(
@@ -2323,7 +2329,7 @@ mod tests {
         assert_eq!(state.industry_invention_datacore_skill1, "3");
         assert_eq!(state.industry_invention_datacore_skill2, "2");
         assert_eq!(state.industry_invention_decryptor_multiplier, "0.6");
-        // The seeded starting drafts render the 39.0% block in
+        // The seeded starting drafts render the 41.0% block in
         // that state.
         state.industry_invention_base_probability = "0.30".to_string();
         state.industry_invention_encryption_skill = "4".to_string();
@@ -2333,7 +2339,7 @@ mod tests {
         assert_eq!(
             invention_calculator_lines(&state),
             vec![
-                "Invention Chance: 39.0%",
+                "Invention Chance: 41.0%",
                 "With entered skills and decryptor",
                 INVENTION_CALCULATOR_DISCLOSURE,
             ]
@@ -2378,7 +2384,7 @@ mod tests {
         );
         assert_eq!(
             REACTION_CALCULATOR_DISCLOSURE,
-            "Estimate for the reaction you chose, using the per-run materials and products in Vardis's bundled industry data and only the runs and facility material bonus percent you entered. The starting values (1 run, 0.0% facility material bonus) are starting values to replace with your own: Vardis does not read the facility bonus from any structure you use, and it does not check that you own the reaction formula, have the materials, or can run the reaction. The facility choices in the retired app were No Bonus 0%, Athanor 2%, Athanor T1 Rig 2.4%, Athanor T2 Rig 2.8%, Tatara 4%, Tatara T1 Rig 4.8%, and Tatara T2 Rig 5.6%; type the percent for the facility you mean. The facility bonus applies to the total input amount for all runs, each input is rounded to a whole number with a minimum of 1, and outputs are the per-run amount times runs with no bonus. A reaction formula with no name in Vardis's bundled item data cannot be chosen. These numbers can differ from EVE."
+            "Estimate for the reaction you chose, using the per-run materials and products in Vardis's bundled industry data and only the runs and facility material bonus percent you entered. The starting values (1 run, 0.0% facility material bonus) are starting values to replace with your own: Vardis does not read the facility bonus from any structure you use, and it does not check that you own the reaction formula, have the materials, or can run the reaction. An Athanor or Tatara gives no material bonus without a reactor rig: a Tech I rig gives 2% and a Tech II rig 2.4% in low security, or 2.2% and 2.64% in null security and wormhole space. The facility bonus applies to the total input amount for all runs, each input is rounded up to a whole number with a minimum of 1 per run, and outputs are the per-run amount times runs with no bonus. A reaction formula with no name in Vardis's bundled item data cannot be chosen. These numbers can differ from EVE."
         );
     }
 
@@ -2491,8 +2497,8 @@ mod tests {
                 "Reaction: Carbon Fiber Reaction Formula",
                 "Input Materials",
                 "Hydrogen Fuel Block: 5",
-                "Hydrocarbons: 95",
-                "Evaporite Deposits: 95",
+                "Hydrocarbons: 96",
+                "Evaporite Deposits: 96",
                 "Output Products",
                 "Carbon Fiber: 200",
                 REACTION_CALCULATOR_DISCLOSURE,
@@ -2511,7 +2517,7 @@ mod tests {
             vec![
                 "Reaction: Methanofullerene Reaction Formula",
                 "Input Materials",
-                "Hydrogen Fuel Block: 24",
+                "Hydrogen Fuel Block: 25",
                 "Fullerite-C70: 486",
                 "Fullerite-C72: 486",
                 "Isogen: 1,458",

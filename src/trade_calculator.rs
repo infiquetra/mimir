@@ -16,6 +16,18 @@ pub const DEFAULT_BROKER_FEE_PERCENT: f64 = 3.0;
 pub const DEFAULT_SALES_TAX_PERCENT: f64 = 7.5;
 pub const BASE_SALES_TAX_RATE: f64 = DEFAULT_SALES_TAX_PERCENT / 100.0;
 
+/// Percentage points each Broker Relations level takes off the broker fee
+/// at an NPC station. It does nothing at player structures.
+/// <https://support.eveonline.com/hc/en-us/articles/203218962-Broker-Fee-and-Sales-Tax>
+pub const BROKER_RELATIONS_POINTS_PER_LEVEL: f64 = 0.3;
+
+/// NPC station broker fee in percentage points for a Broker Relations
+/// level, before standings: 3% at level 0, 1.5% at level 5.
+pub fn station_broker_percent(broker_relations_level: i64) -> f64 {
+    DEFAULT_BROKER_FEE_PERCENT
+        - BROKER_RELATIONS_POINTS_PER_LEVEL * broker_relations_level.clamp(0, 5) as f64
+}
+
 /// <https://www.eveonline.com/news/view/updates-to-sales-taxes-and-brokers-fees>
 pub const ACCOUNTING_TAX_REDUCTION_PER_LEVEL: f64 = 0.11;
 
@@ -466,6 +478,16 @@ mod tests {
             (actual - expected).abs() < TOLERANCE,
             "expected {expected}, got {actual}"
         );
+    }
+
+    #[test]
+    fn station_broker_fee_falls_by_broker_relations_level() {
+        // 3% less 0.3 points per level: 3.0, 2.7, 2.4, 2.1, 1.8, 1.5.
+        for (level, percent) in [3.0, 2.7, 2.4, 2.1, 1.8, 1.5].into_iter().enumerate() {
+            assert!((station_broker_percent(level as i64) - percent).abs() < 1e-9);
+        }
+        assert!((station_broker_percent(9) - 1.5).abs() < 1e-9);
+        assert!((station_broker_percent(-1) - 3.0).abs() < 1e-9);
     }
 
     #[test]
