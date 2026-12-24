@@ -110,3 +110,47 @@ jobs:
 
       - name: Build
         run: cargo build
+
+  build-macos:
+    # macOS is the primary desktop target; prove the crate (including the
+    # keyring dependency) compiles and its tests pass there on every change.
+    name: Build (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: "1.99.1"
+
+      - name: Test (macOS)
+        run: cargo test
+
+      - name: Build (macOS)
+        run: cargo build --locked --bin vardis
+
+      - name: Package macOS .app bundle
+        run: ./scripts/bundle-macos.sh --profile debug --skip-build --no-install --zip
+
+      - name: Verify macOS .app bundle identity
+        run: |
+          bundle=target/debug/bundle/Vardis.app
+          plist="$bundle/Contents/Info.plist"
+          test -x "$bundle/Contents/MacOS/vardis"
+          test "$(plutil -extract CFBundleDisplayName raw "$plist")" = "Vardis"
+          test "$(plutil -extract CFBundleName raw "$plist")" = "Vardis"
+          test "$(plutil -extract CFBundleExecutable raw "$plist")" = "vardis"
+          test "$(plutil -extract CFBundleIdentifier raw "$plist")" = "com.infiquetra.vardis"
+          test "$(plutil -extract LSMinimumSystemVersion raw "$plist")" = "13.0"
+          test -f "target/debug/bundle/Vardis-macos-$(uname -m).zip"
+          codesign --verify --deep --strict "$bundle"
+
+      - name: Check local Apple silicon disk image, Cask and tamper refusal
+        if: runner.arch == 'ARM64'
+        run: |
+          tag="vardis-v$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[0].version')"
+          scripts/release-macos.sh build "$tag" "$RUNNER_TEMP/packaged demo"
+          scripts/qa/release-macos-test.sh "$tag" "$RUNNER_TEMP/packaged demo"
