@@ -1666,6 +1666,7 @@ pub struct AppState {
     // EVE-Scout reports are shared for the duration of a live opt-in.
     pub exploration_chain_edges: Vec<crate::exploration::router::RouterEdge>,
     pub scout: super::scout::ScoutFeed,
+    pub trip_risk: super::trip_risk::TripRiskState,
     pub chain: super::chain::Chain,
     pub exploration_snapshot: Option<crate::exploration::evescout::EveScoutSnapshot>,
     pub exploration_signatures: Vec<crate::exploration::notebook::TrackedSignature>,

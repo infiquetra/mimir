@@ -26,6 +26,21 @@
 
 ## 2026-12-24
 
+### Trip odds come from a bundled table of losses per arrival, not from recent kills alone
+
+**Decision.** `assets/risk/trip_risk.psv` (0.5 MB, built by `scripts/trip_risk/`) holds the chance that one arriving ship is lost at a gate, per system and four-hour part of the day. Two fresh public ESI counts adjust it when they are available. The Route finder offers the fastest, safest and best-trade route, where the trade weighs the value of ship and cargo against the pilot's hour.
+
+**Rejected alternatives.**
+- The existing threat score or "kills in the last hour" as a risk measure. They rank a lost ship above a random jump 54.8% and 66.8% of the time, the table 89.5%.
+- A tree model in the app. It ranked 89.8% on the same inputs, not worth a second runtime.
+- One exact number per hull. Which hulls pass a gate is not public, so a hull's odds show a range and the assumed traffic shares stay visible in the table.
+
+**Rationale.** On 200.7 million jumps after the table was frozen, 1.005 ships were lost for each one expected. The formula is short enough to read and works offline.
+
+**Revisit when.** A live loss feed is added (it raised the ranking to 91.1%), pilots share their own trips, or a rebuilt table drifts from the results in `docs/trip-risk.md`. Rebuild the table at every release.
+
+**Refs.** `docs/trip-risk.md`, `src/starmap/trip_risk.rs`, `src/ui/trip_risk.rs`, LEARNINGS 2026-12-24.
+
 ### Today's plan: one mix for all pilots, no price forecast, corrected paper profit
 
 **Decision.** `src/daily_plan/` picks what to buy, build, haul and list from the whole roster's cash, minutes, order slots and job slots at once. Options are scored per day of use, and an allocator with a price on each limit chooses the mix; `Plan::bound_per_day` proves how far from the best mix it can be. Costs, fees and job times come from `trade_calculator` and `industry_dag::make_vs_buy`. Expected profit is the paper margin corrected by `trust.rs`. The Command Deck opens it with "Today's plan"; nothing is fetched until the pilot presses "Make today's plan", and nothing is sent to the game.

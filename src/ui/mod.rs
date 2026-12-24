@@ -35,5 +35,6 @@ pub mod starmap;
 pub mod theme;
 pub mod tiles;
 pub mod tokens;
+mod trip_risk;
 pub mod wallet;
 pub mod widgets;

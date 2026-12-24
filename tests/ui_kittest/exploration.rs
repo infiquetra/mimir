@@ -87,6 +87,25 @@ fn offline_gate_route_ready_and_disconnected_snapshots() {
     drop(results);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn trip_risk_routes_snapshots() {
+    if !harness::adapter_available_or_skip("Trip risk") {
+        return;
+    }
+    let mut results = egui_kittest::SnapshotResults::default();
+    for size in harness::VIEWPORTS {
+        let mut h = unsigned_route(View::Exploration, "Amarr", size);
+        harness::assert_structural(&h, View::Exploration, size);
+        h.snapshot_options(
+            format!("trip_risk/routes_{}x{}", size.0 as u32, size.1 as u32),
+            &harness::snapshot_options(),
+        );
+        results.extend(h.take_snapshot_results());
+    }
+    drop(results);
+}
+
 #[test]
 fn exploration_structural_contract_at_both_viewports() {
     for size in harness::VIEWPORTS {
