@@ -362,6 +362,12 @@ enum BackendMsg {
         generation: u64,
         result: Result<(Vec<crate::starmap::intel_fusion::SystemKills>, Option<i64>), String>,
     },
+    /// Public hourly kills and jumps for the trip risk panel.
+    /// The request carries no route and no pilot.
+    TripActivityFetched {
+        generation: u64,
+        result: Result<(crate::starmap::trip_risk::Activity, Option<i64>), String>,
+    },
     /// Human-readable daemon status label from the log-worker thread.
     DaemonStatus(String),
     /// Explicit-CTA AI coaching finished (#641). The
@@ -970,6 +976,7 @@ pub struct MimirApp {
     /// character/mode switches can never reset the 60 s
     /// rate limit or orphan the single-flight flag.
     intel_kills_limit: crate::starmap::intel_fusion::KillsRateLimit,
+    trip_activity_limit: crate::starmap::intel_fusion::KillsRateLimit,
     /// Deferred pop-out bridge (#656): the shared state
     /// parked for the `show_viewport_deferred` callbacks
     /// between root frames. One `AppState`, one portrait
@@ -2186,6 +2193,7 @@ impl MimirApp {
             starmap_load_failed: false,
             intel_parser: None,
             intel_kills_limit: crate::starmap::intel_fusion::KillsRateLimit::default(),
+            trip_activity_limit: crate::starmap::intel_fusion::KillsRateLimit::default(),
             popout_bridge: Arc::new(Mutex::new(PopoutBridge::default())),
             persisted_viewport_popouts,
             viewport_persist_pending_since: None,
@@ -4131,6 +4139,22 @@ impl MimirApp {
                         }
                     }
                 }
+                BackendMsg::TripActivityFetched { generation, result } => {
+                    if !self.trip_activity_limit.is_current(generation) {
+                        tracing::debug!("[STARMAP] dropping stale trip risk counts");
+                        continue;
+                    }
+                    if let Ok((_, expires_unix)) = &result {
+                        self.trip_activity_limit.expires_unix = *expires_unix;
+                    }
+                    if self.state.demo {
+                        self.state.trip_risk.in_flight = false;
+                        continue;
+                    }
+                    self.state
+                        .trip_risk
+                        .land(result.map(|(activity, _)| activity));
+                }
                 BackendMsg::DaemonStatus(label) => {
                     if self.state.demo {
                         continue;
@@ -5176,6 +5200,7 @@ impl MimirApp {
     /// A route is public by default. Only notebook operations need a pilot
     /// and persistent storage. Route work never opens another database.
     fn drain_exploration_requests(&mut self) {
+        self.try_spawn_trip_activity();
         if let Some(request) = self.state.exploration_route_request.take() {
             self.start_gate_route(request);
         }
@@ -5819,6 +5844,34 @@ impl MimirApp {
         runtime.spawn(async move {
             let result = fetch_system_kills(&ReqwestKillsTransport).await;
             tx.send(BackendMsg::IntelKillsFetched { generation, result });
+        });
+    }
+
+    /// Fetch the public hourly counts while the trip risk panel is
+    /// open. Same limits as the intel lookup: live mode only, one
+    /// at a time, and never before the last answer expires.
+    fn try_spawn_trip_activity(&mut self) {
+        use crate::starmap::intel_fusion::ReqwestKillsTransport;
+        if !std::mem::take(&mut self.state.trip_risk.wanted) {
+            return;
+        }
+        let now = self.state.now_utc().timestamp();
+        if !self
+            .trip_activity_limit
+            .may_fetch(self.state.demo, self.state.trip_risk.in_flight, now)
+        {
+            return;
+        }
+        let Some(runtime) = self.runtime.as_ref() else {
+            return;
+        };
+        self.state.trip_risk.in_flight = true;
+        let generation = self.trip_activity_limit.begin_fetch(now);
+        let tx = self.tx.clone();
+        tracing::info!("[STARMAP] trip risk counts requested");
+        runtime.spawn(async move {
+            let result = crate::app::trip_risk::fetch_activity(&ReqwestKillsTransport, now).await;
+            tx.send(BackendMsg::TripActivityFetched { generation, result });
         });
     }
 

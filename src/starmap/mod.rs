@@ -10,6 +10,7 @@ pub mod graph;
 pub mod intel_fusion;
 pub mod jump_planner;
 pub mod picking;
+pub mod trip_risk;
 
 pub use graph::{HeatmapMode, SystemNode, UniverseGraph};
 pub use intel_fusion::{IntelParser, IntelReport, IntelState};

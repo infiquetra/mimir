@@ -31,6 +31,20 @@
 
 ## 2026-12-24
 
+### ESI's "last hour" of kills and jumps is two hours, and it is late
+
+**Context.** Trip risk needed losses and arrivals counted over the same hours, so the archived `system_kills` and `system_jumps` snapshots were matched against the time stamps of public loss records.
+
+**Evidence.** Lone kills in quiet systems appeared in exactly two hourly snapshots 39,732 times and in one 2,792 times; lone jumps 7,348 against 442. A snapshot published at :44 covers from about 2 h 50 min to about 52 min earlier. The jump count holds arrivals only: in quiet dead-end systems a count of 1 is twice as common as 2, which a counter of both directions would not show.
+
+**Mechanism.** The published count spans two hours and is refreshed hourly, so each event is reported twice and never while it is fresh.
+
+**What surprised.** Ranking systems by this count is a weak guide to a pilot's danger: the riskiest 10% of jumps held 36% of travel losses, against 63% for a 90-day table of losses per arrival.
+
+**Generalizable rule.** Match a public counter against time-stamped events before trusting the window its description claims.
+
+**Refs.** `docs/trip-risk.md`, `src/starmap/trip_risk.rs`, DECISIONS 2026-12-24.
+
 ### Untagged serde enums cannot read decimals in this app, and a silent default hid it
 
 **Context.** The daily plan's correction tables are nested JSON lists of numbers, first read with `#[serde(untagged)]`. The backtest crate read them. The app got an empty table, so every option looked worthless and the plan was empty.

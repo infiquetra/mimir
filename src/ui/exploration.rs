@@ -1448,6 +1448,7 @@ pub(super) fn gate_route(
         if let Some(message) = &state.exploration_route_message {
             ui.colored_label(tokens.warning, message);
         }
+        super::trip_risk::show(ui, state, graph);
         super::scout::route_summary(ui, state);
         super::chain::comparison(ui, state, graph);
         if let Some(route) = &state.exploration_route_result {
