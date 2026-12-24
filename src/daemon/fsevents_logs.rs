@@ -92,15 +92,37 @@ impl DaemonStatus {
 }
 
 /// Platform default EVE logs directory (`~/Documents/EVE/logs` via
-/// the `directories` crate). Pure path computation: creates nothing.
+/// the `directories` crate). On Linux, EVE runs through Steam and keeps its
+/// logs in Steam's own folder for the game. Creates nothing.
 pub fn default_eve_logs_dir() -> PathBuf {
     if let Some(dirs) = directories::UserDirs::new() {
+        #[cfg(target_os = "linux")]
+        if let Some(logs) = steam_eve_logs_dir(dirs.home_dir()) {
+            tracing::debug!("[DAEMON] using the EVE logs folder inside Steam");
+            return logs;
+        }
         if let Some(doc) = dirs.document_dir() {
             return doc.join("EVE").join("logs");
         }
         return dirs.home_dir().join("Documents").join("EVE").join("logs");
     }
     PathBuf::from("Documents/EVE/logs")
+}
+
+/// EVE's Windows documents folder inside a Steam library, when it exists.
+/// 8500 is EVE Online on Steam. The second place is the Flatpak version.
+#[cfg(target_os = "linux")]
+fn steam_eve_logs_dir(home: &Path) -> Option<PathBuf> {
+    [
+        ".local/share/Steam",
+        ".var/app/com.valvesoftware.Steam/.local/share/Steam",
+    ]
+    .iter()
+    .map(|steam| {
+        home.join(steam)
+            .join("steamapps/compatdata/8500/pfx/drive_c/users/steamuser/Documents/EVE/logs")
+    })
+    .find(|logs| logs.is_dir())
 }
 
 fn parse_timestamped(rest_line: &str) -> Option<(String, &str)> {

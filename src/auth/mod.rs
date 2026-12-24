@@ -4,6 +4,7 @@
 pub mod callback_server;
 pub mod jwt_verify;
 pub mod oauth;
+mod seal;
 pub mod token_store;
 pub(crate) mod wanderer;
 
@@ -29,7 +30,27 @@ pub(crate) fn keyring_entry(
             "no persistent keyring".into(),
         ));
     }
+    #[cfg(target_os = "linux")]
+    require_secret_service(&entry)?;
     Ok(std::sync::Arc::new(entry))
+}
+
+/// Some Linux desktops run no Secret Service. Creating an entry still succeeds
+/// there and only its first use fails, so ask once and report no keyring.
+/// A locked keyring is a different error and is left for the caller to see.
+#[cfg(all(target_os = "linux", not(test)))]
+fn require_secret_service(entry: &keyring::Entry) -> keyring::Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static ANSWERED: AtomicBool = AtomicBool::new(false);
+    if ANSWERED.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    if let Err(error @ keyring::Error::PlatformFailure(_)) = entry.get_password() {
+        tracing::debug!("[AUTH] no Secret Service answered on this desktop");
+        return Err(error);
+    }
+    ANSWERED.store(true, Ordering::Relaxed);
+    Ok(())
 }
 
 // Give each test its own service/account namespace. Even on macOS, no unit

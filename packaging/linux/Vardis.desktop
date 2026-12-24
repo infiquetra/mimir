@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Vardis
+GenericName=EVE Online companion
+Comment=Ship fitting, skills, industry and market planning for EVE Online
+Exec=vardis
+Icon=vardis
+Terminal=false
+Categories=Game;
+Keywords=EVE;Online;fitting;industry;market;
+StartupWMClass=Vardis

@@ -143,12 +143,25 @@ pub fn write_new(path: &Path, content: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Publish a complete snapshot without replacing any existing file. A path
+/// through a link is refused. The user's own folders are private on Windows.
 #[cfg(not(unix))]
-pub fn write_new(_: &Path, _: &str) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "Private calendar file creation requires Unix",
-    ))
+pub fn write_new(path: &Path, content: &str) -> io::Result<()> {
+    use std::io::Write;
+    if crate::storage::private_file_exists(path)? {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    let mut file = std::fs::File::create_new(path)?;
+    let written = file
+        .write_all(content.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if written.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    written?;
+    tracing::debug!("[UI] saved local deadline calendar");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -257,6 +270,19 @@ mod tests {
         let mut bad = job();
         bad.sequence = u32::MAX;
         assert!(render(&[bad], 0, false).is_err());
+    }
+
+    #[test]
+    fn deadline_digest_calendar_never_replaces_a_file_or_creates_a_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let target = root.join("deadlines.ics");
+        write_new(&target, "original").unwrap();
+        let again = write_new(&target, "second").unwrap_err();
+        assert_eq!(again.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
+        assert!(write_new(&root.join("new/deadlines.ics"), "x").is_err());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
     }
 
     #[cfg(unix)]

@@ -1838,9 +1838,26 @@ mod portable {
         );
     }
 
+    #[cfg(unix)]
+    fn link(target: &std::path::Path, at: &std::path::Path) -> bool {
+        std::os::unix::fs::symlink(target, at).unwrap();
+        true
+    }
+
+    /// Windows lets only some accounts make links. False when it refused.
+    #[cfg(windows)]
+    fn link(target: &std::path::Path, at: &std::path::Path) -> bool {
+        use std::os::windows::fs::{symlink_dir, symlink_file};
+        let made = if target.is_dir() {
+            symlink_dir(target, at)
+        } else {
+            symlink_file(target, at)
+        };
+        made.is_ok() && at.symlink_metadata().is_ok_and(|meta| meta.is_symlink())
+    }
+
     #[test]
     fn portable_plan_restore_files_refuse_links_unsafe_paths_and_overwrites() {
-        use std::os::unix::fs::{symlink, PermissionsExt};
         let (bytes, _) = export(&source(), &[ARIA, BRANN]);
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -1880,10 +1897,12 @@ mod portable {
         // A new file is created for its owner only, and is read back intact.
         let file = home.join("plans.json");
         archive::write_file(&file, &bytes).unwrap();
-        assert_eq!(
-            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
         assert_eq!(archive::read_file(&file).unwrap(), bytes);
 
         // An existing file is never replaced.
@@ -1895,22 +1914,25 @@ mod portable {
         std::fs::create_dir(&outside).unwrap();
         let victim = outside.join("victim.json");
         std::fs::write(&victim, &bytes).unwrap();
-        symlink(&victim, home.join("link.json")).unwrap();
-        symlink(outside.join("absent.json"), home.join("dangling.json")).unwrap();
-        symlink(&outside, home.join("linked-folder")).unwrap();
-        for target in ["link.json", "dangling.json", "linked-folder/new.json"] {
+        for (target, at, inside) in [
+            (victim.clone(), "link.json", ""),
+            (outside.join("absent.json"), "dangling.json", ""),
+            (outside.clone(), "linked-folder", "victim.json"),
+        ] {
+            if !link(&target, &home.join(at)) {
+                eprintln!("this account cannot make links; {at} not checked");
+                continue;
+            }
+            let mut through = home.join(at);
+            if !inside.is_empty() {
+                through.push(inside);
+            }
             assert_eq!(
-                archive::write_file(&home.join(target), b"x"),
+                archive::write_file(&through, b"x"),
                 Err(FileError::Unsafe),
-                "{target}"
+                "{at}"
             );
-        }
-        for target in ["link.json", "dangling.json", "linked-folder/victim.json"] {
-            assert_eq!(
-                archive::read_file(&home.join(target)),
-                Err(FileError::Unsafe),
-                "{target}"
-            );
+            assert_eq!(archive::read_file(&through), Err(FileError::Unsafe), "{at}");
         }
         assert_eq!(std::fs::read(&victim).unwrap(), bytes);
         assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
@@ -1942,16 +1964,20 @@ mod portable {
         assert_eq!(archive::read_file(&big), Err(FileError::TooLarge));
 
         // A folder that cannot be written reports a failure and leaves no file.
-        let locked = home.join("locked");
-        std::fs::create_dir(&locked).unwrap();
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
-        if std::fs::write(locked.join("probe"), b"").is_err() {
-            assert_eq!(
-                archive::write_file(&locked.join("plans.json"), &bytes),
-                Err(FileError::Io)
-            );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = home.join("locked");
+            std::fs::create_dir(&locked).unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+            if std::fs::write(locked.join("probe"), b"").is_err() {
+                assert_eq!(
+                    archive::write_file(&locked.join("plans.json"), &bytes),
+                    Err(FileError::Io)
+                );
+            }
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(std::fs::read_dir(&locked).unwrap().count(), 0);
         }
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(std::fs::read_dir(&locked).unwrap().count(), 0);
     }
 }

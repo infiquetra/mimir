@@ -61,9 +61,22 @@ See the [mimir-context-library](https://github.com/infiquetra/mimir-context-libr
 
 ## Getting Started
 
+### Download
+
+Finished versions appear on the [Releases](https://github.com/infiquetra/mimir/releases) page under an application tag `vardis-vX.Y.Z`. No version has been released yet. Tags that start with `sde-` hold game data and cannot install Vardis.
+
+| Your computer | File |
+|---|---|
+| Mac with Apple silicon | `Vardis-X.Y.Z-arm64.dmg` |
+| Windows 10 or 11 | `Vardis-X.Y.Z-windows-x64-setup.exe`, or the portable `.zip` |
+| Ubuntu, Debian, Mint, Pop!_OS | `vardis_X.Y.Z_amd64.deb` |
+| Any other Linux, Steam Deck | `Vardis-X.Y.Z-linux-x86_64.tar.gz`, then `./install.sh` |
+
+The Windows files are not signed, so Windows may warn about an unknown publisher. Linux needs a Vulkan graphics driver and glibc 2.35 or newer. Removing Vardis on any system keeps your saved data. The menu bar item, sounds, floating pilot previews and EVE client profile copies work on macOS only.
+
 ### Try a fit offline on macOS
 
-**Distribution status.** The Apple silicon disk image and Homebrew Cask are release candidates. This repository change does not publish a notarized download or a tap. An ad-hoc build can pass signature integrity checks and still fail Gatekeeper. Never override that decision for a download. Windows and Linux packaging are deferred.
+**Distribution status.** The Apple silicon disk image and Homebrew Cask are release candidates. This repository change does not publish a notarized download or a tap. An ad-hoc build can pass signature integrity checks and still fail Gatekeeper. Never override that decision for a download.
 
 Once a signed release is available, use the application tag `vardis-vX.Y.Z` in [Releases](https://github.com/infiquetra/mimir/releases). Static Data Export (SDE) tags contain game data. They cannot install Vardis.
 
@@ -75,7 +88,8 @@ Once a signed release is available, use the application tag `vardis-vX.Y.Z` in [
 ### Building from source
 
 - Rust toolchain (stable, with `rustfmt` and `clippy`)
-- Linux GUI build libraries for egui (xcb/wayland/xkbcommon development packages)
+- Linux GUI build libraries for egui (xcb/wayland/xkbcommon development packages) and `libdbus-1-dev`
+- Windows: the Visual Studio C++ build tools
 
 ### Development Setup
 
@@ -147,7 +161,21 @@ cargo build --release   # binary at target/release/vardis
 
 Use `VARDIS_CODESIGN_IDENTITY` to select a signing identity, `VARDIS_DISABLE_TRAY=1` to disable the menu bar item, and `VARDIS_UTM_HOST` to select the macOS test guest. The previous variables `MIMIR_CODESIGN_IDENTITY`, `ALIDADE_DISABLE_TRAY` and `ALIDADE_UTM_HOST` remain available as fallbacks.
 
-### Rehearse a release without publishing
+### Release for Windows and Linux
+
+Run the [Vardis release](.github/workflows/release.yml) workflow by hand on `main` with the version's tag and full commit hash. The default **dry-run** builds both systems, installs each download on a clean machine, opens it, takes screenshots and removes it. **draft-release** then adds the files to a draft on the Releases page that only maintainers can see. Check it there and press **Publish release** to make it public.
+
+To include the Mac download, first finish a notarized Mac candidate from the same commit, as described below. Then give its run number (the number at the end of the run's address) as `mac_run`.
+
+To package a program you built yourself:
+
+```bash
+tag="vardis-v$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[0].version')"
+python3 scripts/third-party-licenses.py x86_64-unknown-linux-gnu notices.txt
+scripts/release-desktop.sh linux "$tag" target/release/vardis notices.txt out
+```
+
+### Rehearse a Mac release without publishing
 
 Use a clean Apple silicon checkout. The version must match `Cargo.toml`. The local build always uses ad-hoc signing. Neither script contacts Apple's notary service, publishes releases or edits any tap.
 

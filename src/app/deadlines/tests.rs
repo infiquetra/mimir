@@ -164,6 +164,8 @@ fn deadline_digest_revocation_and_cascade_cancel_and_hide_pending_notices() {
     );
 }
 
+// Windows takes its time zone from the system and ignores TZ.
+#[cfg(unix)]
 #[test]
 fn deadline_digest_dst_folds_and_gaps_follow_wall_clock() {
     // An isolated process sets TZ before chrono can cache the machine's local zone.

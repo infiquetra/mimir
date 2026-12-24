@@ -92,10 +92,11 @@ jobs:
       - name: QA shell scripts
         run: |
           sudo apt-get install -y shellcheck
-          scripts=(scripts/{bundle,release}-macos.sh scripts/qa/{utm-smoke,utm-smoke-test,visual-review-suite,release-macos-test,packaged-demo}.sh)
+          scripts=(scripts/{bundle,release}-macos.sh scripts/release-desktop.sh packaging/linux/install.sh scripts/qa/{utm-smoke,utm-smoke-test,visual-review-suite,release-macos-test,release-linux-test,packaged-demo}.sh)
           for script in "${scripts[@]}"; do bash -n "$script"; done
           shellcheck "${scripts[@]}"
           ruby scripts/qa/release-workflow-test.rb
+          ruby scripts/qa/release-desktop-test.rb
           ./scripts/qa/utm-smoke-test.sh
           python3 scripts/qa/export-tokens.py --check
           ./scripts/qa/visual-review-suite.sh --dry-run --compare-typesafe
@@ -110,6 +111,27 @@ jobs:
 
       - name: Build
         run: cargo build
+
+  build-windows:
+    # Prove the app compiles and its tests pass on Windows on every change.
+    name: Build (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: "1.99.1"
+
+      - name: Test (Windows, excluding ui_kittest)
+        # The snapshot suite compares pixels drawn by one graphics driver.
+        run: cargo test --locked --lib --bins --test demo_seed --test dogma_pyfa_oracles --test ship_engine_pyfa --test esi_models --test storage_roundtrip --test profile_cloner_roundtrip
+
+      - name: Build (Windows)
+        run: cargo build --locked --bin vardis
 
   build-macos:
     # macOS is the primary desktop target; prove the crate (including the

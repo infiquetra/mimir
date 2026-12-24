@@ -26,6 +26,22 @@
 
 ## 2026-12-24
 
+### Windows and Linux downloads end as a draft release
+
+**Decision.** `.github/workflows/release.yml` builds Windows on Windows and Linux on Ubuntu 22.04, packages both with `scripts/release-desktop.sh`, installs and opens every download on a clean machine, and can put the files on a draft GitHub release. The owner publishes the draft by hand. A notarized Mac image from a separate run of the same commit can join it.
+
+**Formats.** Windows gets a per-user installer and a portable zip. Linux gets a `.deb` and a `.tar.gz` with a small per-user install script, which also covers Arch, Fedora and Steam Deck.
+
+**Rejected alternatives.** AppImage needs a prebuilt runtime from another project inside our download. Flatpak's sandbox hides EVE's log folder inside Steam unless the player changes permissions. A protected environment for publishing repeats what the draft already does.
+
+**Signing.** The Windows files are unsigned, so SmartScreen may warn. Signing costs money, so it waits for the owner's decision.
+
+**Sign-in storage.** `keyring` now uses the Windows Credential Manager and the Linux Secret Service. A Windows credential holds at most 2,560 bytes, less than many EVE sign-ins, so those use the fallback file, encrypted with the current user's key (`src/auth/seal.rs`). A Linux desktop without a Secret Service keeps the `0600` file.
+
+**Revisit when.** Players ask for an Arm build, or enough of them are put off by the Windows warning.
+
+**Refs.** `packaging/`, `scripts/release-desktop.sh`, `scripts/qa/release-{linux,windows,desktop}-test.*`, README "Release for Windows and Linux".
+
 ### The owner may approve their own Mac releases
 
 **Decision.** `.github/workflows/macos-release.yml` accepts an approval from the person who started the release. Signing and notarization still stop for a recorded approval each, by a person, on `main` only, and never one approval for both.
@@ -36,7 +52,7 @@
 
 **Revisit when.** A second person can approve releases.
 
-**Refs.** `.github/workflows/macos-release.yml`, `scripts/qa/release-workflow-test.rb`, README "Rehearse a release without publishing".
+**Refs.** `.github/workflows/macos-release.yml`, `scripts/qa/release-workflow-test.rb`, README "Rehearse a Mac release without publishing".
 
 ### One ship engine on CCP's data, and pyfa only as an outside check
 

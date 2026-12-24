@@ -1,0 +1,4 @@
+# Tests compare exact bytes, so text keeps LF on Windows too.
+* text=auto eol=lf
+*.ico binary
+*.png binary
