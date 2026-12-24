@@ -33,7 +33,7 @@ cargo build
 python3 scripts/stage-muse-skills.py --check # verify Muse skill bundle projection
 ```
 
-All PRs target `main` and run `CI/Analyze`, `CI/Test`, and `CI/Build (macOS)`.
+All PRs target `main` and run `CI/Analyze` and `CI/Test` on Linux. Never add a GitHub-hosted macOS runner: build and test macOS changes on a Mac (`cargo test`, `./scripts/bundle-macos.sh`).
 
 ## Architecture & Data Flow
 

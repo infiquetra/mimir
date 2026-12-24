@@ -26,6 +26,16 @@
 
 ## 2026-12-24
 
+### No GitHub-hosted macOS runners
+
+**Decision.** CI runs on Linux only. The `Build (macOS)` job is gone from `.github/workflows/ci.yml`. The owner ruled out GitHub's macOS runners on cost.
+
+**What this gives up.** GitHub no longer proves that a change compiles, passes its tests, bundles and signs ad hoc on macOS. Run `cargo test`, `./scripts/bundle-macos.sh` and the release rehearsal in the README on a Mac before a release or a macOS-specific change.
+
+**Revisit when.** The Mac release moves off GitHub. `.github/workflows/macos-release.yml` still names macOS runners. It only starts by hand, has never run, and must not be started.
+
+**Refs.** `.github/workflows/ci.yml`, `AGENTS.md`.
+
 ### One ship engine on CCP's data, and pyfa only as an outside check
 
 **Decision.** `src/dogma/` computes every ship number from the official Static Data Export (`assets/sde/dogma_engine.json`, written by `scripts/sde/generate_dogma_engine_sde.py`). `src/fitting/live.rs` turns saved fits, drafts and variants into its input. The fitting screen, variant comparison, polar envelope, fit advisor and duel simulator all read it, so they cannot disagree. Pyfa runs only as a separate program whose output is stored in `tests/fixtures/ship_engine_pyfa.json`; none of its code is copied into this project.
