@@ -29,3 +29,6 @@ install -m 644 "$here/vardis.png" "$icon"
 # Menus do not search ~/.local/bin on every desktop, so name the full path.
 sed "s|^Exec=.*|Exec=\"$bin/vardis\"|" "$here/Vardis.desktop" > "$entry"
 echo "Vardis is installed. Open it from your applications menu, or run $bin/vardis"
+if ! PATH="$PATH:/sbin:/usr/sbin" ldconfig -p 2>/dev/null | grep -q libxkbcommon-x11; then
+    echo "If its window does not open, install your system's libxkbcommon-x11 package."
+fi

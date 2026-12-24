@@ -72,7 +72,7 @@ Finished versions appear on the [Releases](https://github.com/infiquetra/mimir/r
 | Ubuntu, Debian, Mint, Pop!_OS | `vardis_X.Y.Z_amd64.deb` |
 | Any other Linux, Steam Deck | `Vardis-X.Y.Z-linux-x86_64.tar.gz`, then `./install.sh` |
 
-The Windows files are not signed, so Windows may warn about an unknown publisher. Linux needs a Vulkan graphics driver and glibc 2.35 or newer. Removing Vardis on any system keeps your saved data. The menu bar item, sounds, floating pilot previews and EVE client profile copies work on macOS only.
+The Windows files are not signed, so Windows may warn about an unknown publisher. Linux needs a Vulkan graphics driver, glibc 2.35 or newer and, on X11 desktops, `libxkbcommon-x11`. The `.deb` installs that library for you. Removing Vardis on any system keeps your saved data. The menu bar item, sounds, floating pilot previews and EVE client profile copies work on macOS only.
 
 ### Try a fit offline on macOS
 
