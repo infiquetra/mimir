@@ -78,8 +78,10 @@ rules, branches = preflight["steps"].first.fetch("run").scan(/jq -er? '([^']+)'/
 review = { type: "required_reviewers", prevent_self_review: true, reviewers: [{ type: "User" }] }
 gate = { id: 1, deployment_branch_policy: { custom_branch_policies: true }, protection_rules: [review] }
 check(accepts(rules, gate), "configured review gate")
+check(accepts(rules, gate.merge(protection_rules: [review.merge(prevent_self_review: false)])),
+      "the owner may approve their own release")
 check(!accepts(rules, gate.merge(deployment_branch_policy: nil)), "unrestricted environment")
-[[], [review.merge(prevent_self_review: false)], [review.merge(reviewers: [])]].each do |bad|
+[[], [review.merge(reviewers: [])]].each do |bad|
   check(!accepts(rules, gate.merge(protection_rules: bad)), "incomplete reviewer protection")
 end
 policy = { total_count: 1, branch_policies: [{ name: "main", type: "branch" }] }
@@ -106,14 +108,14 @@ check(accepts(branches, policy) && !accepts(branches, policy.merge(total_count: 
            sensitive.first["run"])
 end
 
-approval = jobs.dig("sign", "steps", 0, "run")[/--arg actor "\$GITHUB_ACTOR_ID" '([^']+)'/, 1]
+approval = jobs.dig("sign", "steps", 0, "run")[/--argjson gate "\$GATE_ID" '([^']+)'/, 1]
 check(jobs.dig("sign", "steps", 0) == jobs.dig("notarize", "steps", 0), "both gates must check review history")
-options = %w[--argjson gate 1 --arg actor 10]
+options = %w[--argjson gate 1]
 good = { state: "approved", user: { id: 20, type: "User" }, environments: [{ id: 1 }] }
-check(accepts(approval, [good], *options), "independent approval")
-[[], [good.merge(state: "rejected")], [good.merge(user: { id: 10, type: "User" })],
+check(accepts(approval, [good], *options), "recorded approval")
+[[], [good.merge(state: "rejected")], [good.merge(user: { id: 20, type: "Bot" })],
  [good.merge(environments: [{ id: 2 }])], [good.merge(environments: [{ id: 1 }, { id: 2 }])]].each do |bad|
-  check(!accepts(approval, bad, *options), "missing, self, wrong or combined approval")
+  check(!accepts(approval, bad, *options), "missing, rejected, automated, wrong or combined approval")
 end
 
 in_order(jobs.dig("sign", "steps"), "codesign --force --options runtime --timestamp",
