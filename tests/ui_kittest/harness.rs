@@ -50,6 +50,7 @@ pub fn shell_harness(app: MimirApp, size: (f32, f32)) -> Harness<'static, MimirA
 /// mining-suite dominator was waiting for the catalogue on
 /// the wrong view — see `wait_for_dogma` in mining_hud.rs.)
 pub fn warm_dogma() {
+    let _ = mimir::dogma::Catalogue::bundled();
     let _ = mimir::fitting::dogma_catalogue::shared_bundled_dogma();
 }
 

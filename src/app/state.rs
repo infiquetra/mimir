@@ -1581,6 +1581,10 @@ pub struct AppState {
     /// silently selects whatever sits in that slot on the
     /// next fitting; the draft keys under -1).
     pub fittings_polar_weapons: HashMap<i64, String>,
+    /// The last few ship number sheets, keyed by their full input.
+    pub fit_numbers: crate::fitting::live::NumbersCache,
+    /// Tactical destroyer mode chosen on the ship numbers card.
+    pub fit_mode: usize,
     /// Chosen polar target signature radius (metres) per
     /// fitting id; absent reads as the 40 m frigate preset.
     pub fittings_polar_target_sigs: HashMap<i64, f64>,

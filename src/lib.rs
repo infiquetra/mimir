@@ -20,6 +20,7 @@ pub mod config;
 pub mod corporation;
 pub mod daemon;
 pub mod demo;
+pub mod dogma;
 pub mod error;
 pub mod esi;
 pub mod exploration;

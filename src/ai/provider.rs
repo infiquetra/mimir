@@ -19,7 +19,7 @@ use serde::Deserialize;
 
 use crate::combat_aar::FitInventory;
 use crate::fitting::eft::{EftImportOutcome, ImportedFitting};
-use crate::fitting::resources::fitting_resources;
+use crate::fitting::live;
 use crate::fitting::slot_layout::slot_layout;
 use crate::names::fitting_types::FittingTypes;
 
@@ -758,22 +758,35 @@ pub fn validate_candidates(
                 }
             }
         }
-        match fitting_resources(&character_fitting, types) {
-            crate::fitting::resources::FittingResources::Available { cpu, power } => {
-                if cpu.is_over() {
-                    reasons.push(format!(
-                        "CPU over budget ({:.0} used, {:.0} available)",
-                        cpu.used, cpu.output
-                    ));
-                }
-                if power.is_over() {
-                    reasons.push(format!(
-                        "Powergrid over budget ({:.0} used, {:.0} available)",
-                        power.used, power.output
-                    ));
+        // Judge the budgets with every skill at V: a fit that is over even
+        // then cannot be flown by anyone. The pilot's own numbers show on
+        // the fitting screen.
+        let numbers = live::numbers(
+            &character_fitting,
+            Some(&fitting),
+            None,
+            live::Running::Fight,
+            &live::Pilot::all_five(),
+        );
+        match numbers.map(|n| n.stats.ship) {
+            Some(ship) => {
+                for (label, used, available) in [
+                    ("CPU", ship.cpu_used, ship.cpu_output),
+                    ("Powergrid", ship.power_used, ship.power_output),
+                    (
+                        "Calibration",
+                        ship.calibration_used,
+                        ship.calibration_output,
+                    ),
+                ] {
+                    if used > available + 1e-6 {
+                        reasons.push(format!(
+                            "{label} over budget ({used:.0} used, {available:.0} available with every skill at V)"
+                        ));
+                    }
                 }
             }
-            crate::fitting::resources::FittingResources::ShipNoOutput => {
+            None => {
                 reasons.push(
                     "could not validate: no CPU/powergrid output data for this hull in the bundled catalogue"
                         .to_string(),

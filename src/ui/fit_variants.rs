@@ -119,7 +119,13 @@ fn number(n: f64, unit: &str) -> String {
     let value = if n.fract() == 0.0 && n.abs() < 1e15 {
         widgets::format_count(n as i64)
     } else {
-        format!("{n:.4}")
+        // Small rolled values need their decimals; large ones do not.
+        let decimals = match n.abs() {
+            v if v < 10.0 => 4,
+            v if v < 100.0 => 2,
+            _ => 1,
+        };
+        format!("{n:.decimals$}")
             .trim_end_matches('0')
             .trim_end_matches('.')
             .to_string()
@@ -171,10 +177,10 @@ fn table(ui: &mut egui::Ui, editor: &Editor, diff: &Comparison, names: &NameReso
         changes.push("Pilot skills".into());
     }
     widgets::section_title(ui, "Ship statistics");
-    if diff.heat_unsupported {
+    if diff.heated_inputs {
         ui.colored_label(
             TOKENS.warning,
-            "Unsupported · Heat bonuses and heated cycle values",
+            "Ship statistics include heat · Heated module inputs are not listed",
         );
     }
     egui::Grid::new("variant_stats")
@@ -239,7 +245,7 @@ fn table(ui: &mut egui::Ui, editor: &Editor, diff: &Comparison, names: &NameReso
             }
         });
     ui.add_space(6.);
-    ui.colored_label(TOKENS.text_muted,"Base module values include loaded range modifiers. Active cycles and applied damage are unsupported.");
+    ui.colored_label(TOKENS.text_muted,"Damage counts modules set to active, before range and tracking. Module inputs are base values with loaded range modifiers.");
 }
 
 fn export(ui: &mut egui::Ui, v: &Variant, names: &NameResolver) {
@@ -496,7 +502,6 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, types: &FittingTypes, cat: 
                 None,
                 Some(&editor.variant),
                 Some(types),
-                Some(cat),
             );
         }
     });
@@ -570,7 +575,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, types: &FittingTypes, cat: 
     let v = &editor.variant;
     let selected = v.selected();
     let names = resolver(v, types);
-    let diff = v.compare(types, cat);
+    let diff = v.compare(cat);
     let states = v
         .slots
         .iter()

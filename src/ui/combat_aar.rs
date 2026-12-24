@@ -159,7 +159,7 @@ pub fn show(
                 .baseline_fit
                 .as_ref()
                 .map(inventory_to_character_fitting);
-            super::duel::replay(ui, state, baseline.as_ref(), range, fitting_types, dogma);
+            super::duel::replay(ui, state, baseline.as_ref(), range, fitting_types);
         }
         AarTab::Coaching => show_coaching_tab(ui, state),
     }
@@ -1185,7 +1185,11 @@ fn polar_input(
     let types = fitting_types?;
     let dogma = dogma?;
     let fitting = inventory_to_character_fitting(baseline);
-    let options = crate::fitting::polar_envelope::weapon_options(&fitting, None, types, dogma);
+    let mut options = crate::fitting::polar_envelope::weapon_options(&fitting, None, types, dogma);
+    let pilot = crate::fitting::live::Pilot::of(state);
+    if let Some(numbers) = state.fit_numbers.get(&fitting, None, &pilot) {
+        numbers.apply_to(&mut options);
+    }
     let first = options.options.first()?;
     Some(PolarInput {
         params: first.params,

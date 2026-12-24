@@ -70,7 +70,7 @@ fn local_fit_variants_roll_and_heat_labels_match_wheel() {
     h.get_by_label("Medium Slot 1: Stasis Webifier II (Active)");
     let mut hot = panel(true, (1280., 800.));
     hot.run_steps(3);
-    hot.get_by_label("Unsupported · Heat bonuses and heated cycle values");
+    hot.get_by_label("Ship statistics include heat · Heated module inputs are not listed");
     assert!(hot.query_by_label("11,000 m").is_none());
     hot.get_by_label("Medium Slot 1: Stasis Webifier II (Overheated)")
         .click();

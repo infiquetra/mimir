@@ -44,6 +44,7 @@ mod scout;
 mod sde_settings;
 mod session;
 mod session_briefing;
+mod ship_numbers;
 mod shopping;
 mod slot_scheduler;
 mod starmap;

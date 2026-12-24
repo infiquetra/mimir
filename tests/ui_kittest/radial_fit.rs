@@ -179,7 +179,8 @@ fn saved_fit_selector_switches_the_instruments_and_actions() {
     let original = app.state().state.fittings_selected_fitting_id;
     app.get_by_label("Resistance layer").click();
     app.run_steps(2);
-    app.get_by_label("Armor").click();
+    app.get_by_role_and_label(egui::accesskit::Role::Button, "Armor")
+        .click();
     app.run_steps(2);
     assert!(accesskit_labels(&app)
         .iter()

@@ -11,6 +11,7 @@ pub mod dashboard;
 pub mod deadlines;
 mod duel;
 pub mod exploration;
+pub mod fit_numbers;
 pub mod fit_training;
 pub mod fit_variants;
 pub mod fittings;

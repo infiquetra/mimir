@@ -31,6 +31,23 @@
 
 ## 2026-12-24
 
+### The game publishes some ship effects without their rules
+
+**Context.** Most Dogma effects carry modifier rows. A small set (reactive hardeners, propulsion speed, siege bonuses, damage that builds up, command bursts, ancillary charges) has none, and the old calculators skipped or mishandled them.
+
+**Evidence.** On 578 public fits the old screen had no fit with every main number right at full skills. With the rules in `src/dogma/effects.rs`, `hardener.rs` and `capacitor.rs`, a separate checker found 5,665 of 5,789 fits it had kept hidden with every main number within 0.1% of pyfa 2.71.0 (97.9%), and 5,767 (99.6%) once the first four deliberate differences listed in DECISIONS 2026-12-24 are allowed: 778 of 789 public repository fits, 2,941 of 3,000 real losses and 1,946 of 2,000 random fits match outright. The causes of the other 22 stay with the checker, so the hidden fits remain usable.
+
+**What surprised.**
+- The bundled `fitting_types.json` had the armor rig agility drawback with the wrong sign, and a stealth bomber's torpedo grid reduction was never applied (6,179 MW shown, 48.5 MW real).
+- An offline module changes nothing, and neither does the charge in it, except that an expanded cargohold keeps its speed loss and a cloak its scan resolution loss. This follows pyfa. The published data marks the cargohold's hull loss and the Polarized weapons' resistance loss as always on too, so an in-game reading could still overturn it.
+- Snake implants still carry the set bonus of a removed smuggling mechanic. Its attribute now belongs to Asklepian implants, so applying it literally erases their repair bonus.
+- "Loaded" matters twice: an empty ancillary repairer costs capacitor, a loaded one does not.
+- Two modules that tie in a stacking order can swap places on the last floating-point digit. Sort by exact value and keep fit order on a tie.
+
+**Generalizable rule.** Compare whole fits against an outside reference before trusting any single number. Tests pinned to the previous app proved the port, not the game.
+
+**Refs.** `tests/ship_engine_pyfa.rs`, DECISIONS 2026-12-24.
+
 ### The retired Flutter calculators were not a source for EVE's formulas
 
 **Context.** The invention, reaction and job fee math was ported from the Flutter app and pinned with its outputs as oracles, so the tests proved the port and not the game.

@@ -2110,6 +2110,8 @@ impl MimirApp {
         let (dogma_tx, dogma_receiver) = std::sync::mpsc::channel();
         let wake = tx.clone();
         std::thread::spawn(move || {
+            // Parse the ship engine's data here, before a fitting asks for it.
+            crate::dogma::Catalogue::bundled();
             if dogma_tx
                 .send(crate::fitting::dogma_catalogue::shared_bundled_dogma())
                 .is_ok()

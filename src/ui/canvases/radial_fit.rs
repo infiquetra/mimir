@@ -37,9 +37,11 @@ use std::f32::consts::{FRAC_PI_2, TAU};
 
 use egui::{Color32, Pos2, Rect, Sense, Stroke, Vec2};
 
+use crate::dogma::CapState;
 use crate::esi::models::CharacterFitting;
 use crate::fitting::calibration::{rig_calibration, CalibrationOutcome};
 use crate::fitting::dogma_pipeline::ModuleState;
+use crate::fitting::live::FitNumbers;
 use crate::fitting::resources::{
     fitting_resources_with_skills, FittingResources, ResourceSkillLevels,
 };
@@ -493,6 +495,50 @@ fn wheel_model(
         variant_readouts: None,
         subsystem_layout,
         layout_unavailable,
+    }
+}
+
+impl WheelModel {
+    /// Show the ship engine's gauges, resistances and capacitor in place of
+    /// the skill-free ones.
+    pub fn apply_numbers(&mut self, numbers: &FitNumbers) {
+        let ship = &numbers.stats.ship;
+        self.gauges = [
+            ("CPU", ship.cpu_used, ship.cpu_output, "tf"),
+            ("Powergrid", ship.power_used, ship.power_output, "MW"),
+            (
+                "Calibration",
+                ship.calibration_used,
+                ship.calibration_output,
+                "",
+            ),
+        ]
+        .into_iter()
+        .filter(|(_, _, output, _)| *output > 0.0)
+        .map(|(label, used, output, unit)| GaugeModel {
+            label,
+            fraction: (used / output) as f32,
+            over: used > output + 1e-6,
+            text: if unit.is_empty() {
+                format!("{label} {used:.0}/{output:.0}")
+            } else {
+                format!("{label} {used:.1}/{output:.1} {unit}")
+            },
+        })
+        .collect();
+        self.resists = ["Shield", "Armor", "Hull"]
+            .into_iter()
+            .zip(ship.resonance)
+            .map(|(layer, resonance)| ResistModel {
+                layer,
+                channels: resonance.map(|r| Some((1.0 - r) * 100.0)),
+            })
+            .collect();
+        self.capacitor = match ship.capacitor_state {
+            CapState::Stable(percent) => CapStabilityOutcome::Stable { percent },
+            CapState::Lasts(seconds) => CapStabilityOutcome::Depletes { seconds },
+        };
+        self.capacitor_disclosure = "Every running module cycles continuously, with skills, implants and capacitor boosters counted. Effects from other ships are not.".to_owned();
     }
 }
 
