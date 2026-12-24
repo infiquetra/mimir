@@ -19,6 +19,7 @@ mod colony_forecast;
 mod combat_aar;
 mod corporation;
 mod coverage;
+mod daily_plan;
 mod deadlines;
 mod demo_startup;
 mod depth_validation;

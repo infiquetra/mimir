@@ -170,6 +170,7 @@ mod basket;
 mod chain;
 mod colony_forecast;
 mod coverage;
+mod daily_plan;
 use crate::storage::coverage::Source;
 mod doctrine_check;
 mod fit_training;
@@ -4604,6 +4605,7 @@ impl MimirApp {
         self.drain_colony_forecast();
         self.drain_slot_scheduler();
         self.drain_basket();
+        self.drain_daily_plan();
         self.drain_variants();
         self.drain_wealth();
         self.drain_trade();

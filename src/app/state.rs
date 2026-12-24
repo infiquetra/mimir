@@ -1331,6 +1331,8 @@ pub struct AppState {
     pub slot_scheduler: super::slot_scheduler::SlotScheduler,
     pub deadlines: super::deadlines::Digest,
     pub session: super::session::Planner,
+    /// What to buy, build, haul and list today, across every pilot.
+    pub daily_plan: super::daily_plan::DailyPlanState,
     /// Session briefing on the Command Deck (#712).
     pub session_briefing: SessionBriefingUiState,
     /// EVE client profile cloner in Settings (#707).
@@ -2229,6 +2231,7 @@ impl AppState {
     /// integrator's job via `delete_requested_id`.
     pub fn remove_character(&mut self, character_id: i64) {
         self.session = Default::default();
+        self.daily_plan.forget();
         self.clear_session_briefing_state();
         self.portable_archive.forget();
         self.deadlines.forget(character_id);
@@ -2680,6 +2683,7 @@ impl AppState {
         // cross between live and demo.
         self.portable_archive = Default::default();
         self.deadlines = Default::default();
+        self.daily_plan = Default::default();
         self.basket = Default::default();
         self.coverage = Default::default();
         self.wealth.reset();
