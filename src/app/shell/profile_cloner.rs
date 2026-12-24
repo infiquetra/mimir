@@ -113,7 +113,12 @@ mod tests {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
-    const ROOT: &str = "/virtual/CCP/EVE";
+    // Windows needs a drive letter to call a path absolute.
+    const ROOT: &str = if cfg!(windows) {
+        "C:/virtual/CCP/EVE"
+    } else {
+        "/virtual/CCP/EVE"
+    };
 
     fn demo_app() -> MimirApp {
         MimirApp::new(true, Default::default(), None, None)
@@ -129,7 +134,7 @@ mod tests {
         let mut app = MimirApp::new(false, Default::default(), None, None);
         app.state.profile_cloner.action = Some(Action::Scan);
         app.start_profile_cloner(
-            Some((ROOT.into(), "/virtual/backups".into())),
+            Some((ROOT.into(), Path::new(ROOT).with_file_name("backups"))),
             move |request| {
                 let _ = held.recv();
                 run(&fs, &FixedProbe(Some(Vec::new())), request)
@@ -162,7 +167,7 @@ mod tests {
             .profiles
             .iter()
             .all(|profile| profile.dir.starts_with(DEMO_ROOT)));
-        assert!(!Path::new("/vardis-demo").exists());
+        assert!(!Path::new(DEMO_ROOT).ancestors().nth(2).unwrap().exists());
 
         // Leaving demo mode drops the virtual tree and everything read from it.
         assert!(app.state.set_demo_mode(false));

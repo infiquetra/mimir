@@ -1892,7 +1892,10 @@ mod tests {
         );
         assert_eq!(found[0].files[0].name, "core_char_11.dat");
         assert_eq!(found[0].files[0].id(), Some(11));
-        assert_eq!(discover(&fs, Path::new("/missing")).unwrap(), Vec::new());
+        assert_eq!(
+            discover(&fs, Path::new(at!("/missing"))).unwrap(),
+            Vec::new()
+        );
     }
 
     #[test]
