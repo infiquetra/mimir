@@ -2,9 +2,12 @@
 use super::state::AppState;
 use crate::{
     esi::endpoints::basket::{Book, BookIssue, MAX_TYPES},
-    industry_dag::make_vs_buy::basket::{Destination, Requirements, Snapshot},
+    industry_dag::make_vs_buy::{
+        basket::{Destination, Requirements, Snapshot},
+        NPC_FACILITY_TAX_RATE,
+    },
     pantry::indexer::StockKey,
-    trade_calculator::SaleFees,
+    trade_calculator::{station_broker_percent, SaleFees},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -95,7 +98,13 @@ pub struct BasketState {
     pub use_stock: bool,
     pub override_skills: bool,
     pub fees: SaleFees,
+    /// The pilot typed a broker rate, so skills no longer set it.
+    pub broker_entered: bool,
+    /// Facility tax on the job value, in percent.
     pub facility_percent: String,
+    /// Structure bonus that reduces the index part of a job fee, in
+    /// percent.
+    pub structure_bonus_percent: String,
     pub assumptions_at: Option<i64>,
     pub pilot_data_at: Option<i64>,
 }
@@ -114,7 +123,10 @@ impl Default for BasketState {
             use_stock: false,
             override_skills: false,
             fees: SaleFees::default(),
-            facility_percent: "0".into(),
+            broker_entered: false,
+            // Every listed hub is an NPC station.
+            facility_percent: format!("{}", NPC_FACILITY_TAX_RATE * 100.0),
+            structure_bonus_percent: "0".into(),
             assumptions_at: None,
             pilot_data_at: None,
         }
@@ -127,6 +139,8 @@ impl BasketState {
         self.override_skills = false;
         self.fees.accounting_level = 0;
         self.fees.advanced_broker_relations = 0;
+        self.fees.broker_percent = station_broker_percent(0);
+        self.broker_entered = false;
         self.pilot_data_at = None;
     }
 
@@ -217,6 +231,10 @@ impl AppState {
             };
             fees.accounting_level = level(16622);
             fees.advanced_broker_relations = level(16597);
+            if !self.basket.broker_entered {
+                // Hubs are NPC stations. Standings can lower this further.
+                fees.broker_percent = station_broker_percent(level(3446));
+            }
         }
         fees
     }

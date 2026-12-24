@@ -5,7 +5,7 @@ use crate::{
     fitting::{
         duel_sim::{inputs::from_fit, solve, Engagement, Hull, Neut, Projection, Weapon},
         variants::Variant,
-        DogmaCatalogue, ImportedFitting, TurretParams, WeaponParams,
+        ImportedFitting, TurretParams, WeaponParams,
     },
     names::{resolver::is_displayable_name, FittingTypes},
 };
@@ -25,9 +25,8 @@ impl Profile {
         skills: Option<&CharacterSkills>,
         implants: Option<&[i64]>,
         types: &FittingTypes,
-        dogma: &DogmaCatalogue,
     ) -> Option<Self> {
-        let (ship, mut notes) = from_fit(fit, draft, variant, skills, implants, types, dogma)?;
+        let (ship, mut notes) = from_fit(fit, draft, variant, skills, implants)?;
         if draft.is_some_and(|d| !d.report.issues.is_empty()) {
             notes.push("Some imported rows could not be resolved.");
         }

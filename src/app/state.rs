@@ -1581,6 +1581,10 @@ pub struct AppState {
     /// silently selects whatever sits in that slot on the
     /// next fitting; the draft keys under -1).
     pub fittings_polar_weapons: HashMap<i64, String>,
+    /// The last few ship number sheets, keyed by their full input.
+    pub fit_numbers: crate::fitting::live::NumbersCache,
+    /// Tactical destroyer mode chosen on the ship numbers card.
+    pub fit_mode: usize,
     /// Chosen polar target signature radius (metres) per
     /// fitting id; absent reads as the 40 m frigate preset.
     pub fittings_polar_target_sigs: HashMap<i64, f64>,
@@ -4692,13 +4696,24 @@ mod tests {
         state.set_active_character(1);
         let mut accounting = skill_row(16622, 5);
         accounting.active_skill_level = 3;
-        state.skills = LoadState::Ready(skills_bundle_with(vec![accounting, skill_row(16597, 4)]));
+        state.skills = LoadState::Ready(skills_bundle_with(vec![
+            accounting,
+            skill_row(16597, 4),
+            skill_row(3446, 5),
+        ]));
         assert_eq!(state.basket_fees().accounting_level, 3);
         assert_eq!(state.basket_fees().advanced_broker_relations, 4);
+        // Broker Relations V: 3% less 5 x 0.3 points, until the pilot
+        // enters a rate of their own.
+        assert!((state.basket_fees().broker_percent - 1.5).abs() < 1e-12);
+        state.basket.broker_entered = true;
+        state.basket.fees.broker_percent = 1.0;
+        assert_eq!(state.basket_fees().broker_percent, 1.0);
         let needs = Requirements {
             product: 35,
             quantities: [(34, 5), (35, 1)].into(),
             purchases: [(34, 5)].into(),
+            job_value_units: [(34, 5)].into(),
             incomplete: false,
         };
         let key = StockKey {

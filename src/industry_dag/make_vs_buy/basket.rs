@@ -1,6 +1,9 @@
 //! Compare one adjusted production tree against a station snapshot. Each
 //! distinct input competes for visible depth once, even across shared jobs.
-use super::{station_fill, ChainNode, ChainNodeKind, VwapFill, MAX_EXACT_FLOAT_QUANTITY};
+use super::{
+    station_fill, ChainNode, ChainNodeKind, JobFeeRates, VwapFill, MAX_EXACT_FLOAT_QUANTITY,
+    SCC_JOB_SURCHARGE_RATE,
+};
 use crate::esi::endpoints::basket::{Book, MAX_TYPES};
 use crate::trade_calculator::{SaleFees, SaleProceeds};
 use std::collections::BTreeMap;
@@ -10,6 +13,10 @@ pub struct Requirements {
     pub product: i64,
     pub quantities: BTreeMap<i64, i64>,
     pub purchases: BTreeMap<i64, i64>,
+    /// Direct materials of every built job as an unresearched blueprint
+    /// would need them. EVE charges job fees on this quantity, so it is
+    /// never reduced by material efficiency.
+    pub job_value_units: BTreeMap<i64, i64>,
     pub incomplete: bool,
 }
 
@@ -19,6 +26,7 @@ impl Requirements {
             product,
             quantities: Default::default(),
             purchases: Default::default(),
+            job_value_units: Default::default(),
             incomplete: false,
         }
     }
@@ -75,6 +83,9 @@ impl Snapshot {
 pub struct Assumptions {
     pub sale: Option<SaleFees>,
     pub system_index: Option<f64>,
+    /// Structure bonus that reduces the index fee, as a fraction.
+    pub structure_cost_bonus: Option<f64>,
+    /// Facility tax as a fraction of the job value.
     pub facility: Option<f64>,
     /// None means requested stock could not be established. An explicit
     /// purchase-all scenario is Some(empty) and needs no private inputs.
@@ -115,8 +126,9 @@ fn complete(fill: &VwapFill) -> Option<f64> {
         .then_some(fill.total_cost)
 }
 
-/// The fee base is a disclosed estimate from replacement asks for each job's
-/// direct materials. Finished product asks are the separate Buy alternative.
+/// The fee base is a disclosed estimate: each job's direct materials, as an
+/// unresearched blueprint needs them, at the average replacement ask for the
+/// units the plan uses. Finished product asks are the separate Buy alternative.
 pub fn price(
     needs: &Requirements,
     destination: Destination,
@@ -195,7 +207,8 @@ pub fn price(
             gross = complete(&bid);
         } else {
             inputs_complete &= replacement.complete;
-            basis += replacement.total_cost;
+            let job_units = needs.job_value_units.get(&kind).copied().unwrap_or(units);
+            basis += replacement.total_cost * (job_units as f64 / units.max(1) as f64);
         }
         let missing = if !ask.complete {
             ask.wanted - ask.filled
@@ -225,20 +238,22 @@ pub fn price(
         });
     }
 
-    let fraction = |v: f64| (0.0..=1.0).contains(&v);
-    let rate = assumptions
-        .system_index
-        .filter(|v| fraction(*v))
-        .zip(assumptions.facility.filter(|v| fraction(*v)))
-        .map(|(a, b)| a + b);
-    if rate.is_none() {
+    let rates = (|| {
+        let rates = JobFeeRates {
+            system_index: assumptions.system_index?,
+            structure_cost_bonus: assumptions.structure_cost_bonus?,
+            facility_tax: assumptions.facility?,
+            scc_surcharge: SCC_JOB_SURCHARGE_RATE,
+        };
+        rates.combined().map(|_| rates)
+    })();
+    if rates.is_none() {
         out.exclusions
-            .push("System cost index and facility rate required");
+            .push("System cost index, structure bonus and facility tax required");
     }
-    out.job_fees = rate
+    out.job_fees = rates
         .filter(|_| inputs_complete)
-        .map(|v| basis * v)
-        .filter(|v| v.is_finite());
+        .and_then(|rates| rates.fee(basis));
     if have_cash {
         out.cash = out
             .job_fees

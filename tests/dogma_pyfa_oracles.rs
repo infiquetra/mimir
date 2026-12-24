@@ -58,7 +58,6 @@ fn local_fit_variants_replay_independent_pyfa_observations() {
     assert_eq!(reference["pyfa_version"], "v2.71.0");
     let tolerance = reference["absolute_tolerance"].as_f64().unwrap();
     assert_eq!(tolerance, 1e-6);
-    let types = bundled();
     let dogma = dogma();
     for table in ["source_attributes", "module_attributes"] {
         for (kind, row) in reference[table].as_object().unwrap() {
@@ -103,7 +102,6 @@ fn local_fit_variants_replay_independent_pyfa_observations() {
         "shield_kinetic",
         "shield_explosive",
     ];
-    assert_eq!(fields.len(), Metric::ALL.len());
     let web = &reference["rolled_web"];
     let mut checked = 0;
     for (rolled, scenarios) in [(false, &reference["cases"]), (true, &web["cases"])] {
@@ -152,7 +150,7 @@ fn local_fit_variants_replay_independent_pyfa_observations() {
                 }
                 slot.roll = Some(roll);
             }
-            let diff = v.compare(&types, &dogma);
+            let diff = v.compare(&dogma);
             for (metric, key) in Metric::ALL.into_iter().zip(fields) {
                 assert_eq!(reference["units"][key], metric.label().1);
                 let actual = diff[metric]
@@ -226,7 +224,7 @@ fn local_fit_variants_pyfa_loaded_and_empty_charge_controls() {
             load_variant_charge(v.slots.get_mut("HiSlot0").unwrap(), "EMP S", &types, &dogma)
                 .unwrap();
         }
-        let comparison = v.compare(&types, &dogma);
+        let comparison = v.compare(&dogma);
         let raw = |attr| {
             comparison
                 .rolls

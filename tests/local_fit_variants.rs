@@ -44,10 +44,7 @@ fn local_fit_variants_swap_preserves_original_and_rejects_incompatible_slot() {
     assert!(slot.roll.is_none());
     assert_eq!(v.selected().items[0].type_id, 3244);
     assert_eq!(v.source().items[0].type_id, 527);
-    assert_eq!(
-        v.compare(&types, &dogma)[Metric::CpuUsed].delta(),
-        Some(14.0)
-    );
+    assert_eq!(v.compare(&dogma)[Metric::CpuUsed].delta(), Some(14.0));
 }
 
 #[test]
@@ -56,7 +53,6 @@ fn local_fit_variants_cached_dynamic_roll_matches_offline_and_drops_stale_respon
     use std::sync::Arc;
     let db = db::open_in_memory().unwrap();
     let dogma = shared_bundled_dogma().unwrap();
-    let types = FittingTypes::shared_bundled().unwrap();
     let raw = r#"{"source_type_id":527,"dogma_attributes":[{"attribute_id":50,"value":27.5},{"attribute_id":54,"value":11000}]}"#;
     db.execute(
         "INSERT INTO dynamic_item_cache(type_id,item_id,payload_json) VALUES (47702,1,?)",
@@ -82,8 +78,8 @@ fn local_fit_variants_cached_dynamic_roll_matches_offline_and_drops_stale_respon
     let reopened = variants::open(&db, 1, saved).unwrap();
     variant.slots.get_mut("MedSlot0").unwrap().roll =
         Some(Roll::parse("CPU=27.5\nRange=11000", 527, &dogma).unwrap());
-    let offline = variant.compare(&types, &dogma);
-    let public = reopened.compare(&types, &dogma);
+    let offline = variant.compare(&dogma);
+    let public = reopened.compare(&dogma);
     assert_eq!(public[Metric::CpuUsed].value, Some(57.5));
     assert_eq!(
         public[Metric::CpuUsed].value,
@@ -144,7 +140,6 @@ fn local_fit_variants_restart_rename_pilot_switch_preserves_source_and_deletes_o
 #[test]
 fn local_fit_variants_same_type_distinct_slots_partial_skills_implant_and_heat() {
     let dogma = shared_bundled_dogma().unwrap();
-    let types = FittingTypes::shared_bundled().unwrap();
     let mut v = Variant::new(&example(), None, None, "embedded");
     v.skills = Some(CharacterSkills {
         skills: vec![Skill {
@@ -157,7 +152,7 @@ fn local_fit_variants_same_type_distinct_slots_partial_skills_implant_and_heat()
     v.implant = Some(13237);
     v.slots.get_mut("MedSlot0").unwrap().state = ModuleState::Offline;
     v.slots.get_mut("MedSlot1").unwrap().roll=Some(Roll::parse("CPU=22.5\nPowergrid=0.9\nRange=12400\nActivation cost=5.1\nDuration=4900\nSpeed factor=-65",527,&dogma).unwrap());
-    let diff = v.compare(&types, &dogma);
+    let diff = v.compare(&dogma);
     assert_eq!(diff[Metric::CpuUsed].baseline, Some(60.0));
     assert_eq!(diff[Metric::CpuUsed].value, Some(22.5));
     assert_eq!(diff[Metric::PowerUsed].value, Some(0.9));
@@ -173,8 +168,8 @@ fn local_fit_variants_same_type_distinct_slots_partial_skills_implant_and_heat()
         Some(2400.0)
     );
     v.slots.get_mut("MedSlot1").unwrap().state = ModuleState::Overheated;
-    let heat = v.compare(&types, &dogma);
-    assert!(heat.heat_unsupported);
+    let heat = v.compare(&dogma);
+    assert!(heat.heated_inputs);
     assert!(heat
         .rolls
         .iter()

@@ -14,6 +14,7 @@ pub mod dps;
 pub mod duel_sim;
 pub mod editor;
 pub mod eft;
+pub mod live;
 pub mod polar_envelope;
 pub mod propulsion;
 pub mod resources;

@@ -70,6 +70,14 @@ fn plan_quote_basket_market_drill_down_and_manual_skill_override() {
     h.get_by_label("Comparison incomplete");
     h.get_by_label("Fees and assumptions").click();
     h.run_steps(5);
+    // Job fees start at the NPC station tax, with no structure bonus.
+    for (label, value) in [
+        ("Facility tax (%)", "0.25"),
+        ("Structure job cost bonus (%)", "0"),
+    ] {
+        let input = h.get_by_role_and_label(egui::accesskit::Role::TextInput, label);
+        assert_eq!(input.value().as_deref(), Some(value), "{label}");
+    }
     h.get_by_label("Override skill levels").click();
     h.run_steps(3);
     h.get_by_label("Lower cost · Build");

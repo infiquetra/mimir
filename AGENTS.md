@@ -53,6 +53,7 @@ Key directories:
 - `src/esi/` — rate-limited/cached ESI HTTP client (`client.rs`), endpoint walkers (`endpoints.rs`), serde models (`models.rs`)
 - `src/storage/` — SQLite schema (`schema.sql`), connection helpers (`db.rs`), CRUD repositories (`repositories.rs`)
 - `src/names/` — `NameResolver` (`universe/names` + DB cache) and SDE catalogues (`sde.rs`, `fitting_types.rs`, `industry_ref.rs`, `planet_schematics.rs`, `exploration_ref.rs`)
+- `src/dogma/` — the ship engine: every fitting number, computed from the official SDE (`assets/sde/dogma_engine.json`) and checked against pyfa output in `tests/ship_engine_pyfa.rs`; `src/fitting/live.rs` feeds it
 - `src/fitting/` — EFT/DNA parser/editor/writer, slot layout, ship stat/resource/tank/capacitor/nav-targeting calculators
 - `src/skills/` — local skill plans (`plans.rs`), prerequisite resolver, and training time estimates
 - `src/demo/` — offline demo bundle loader (`assets/demo/*.json`) and state seeding

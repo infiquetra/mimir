@@ -29,6 +29,40 @@
 
 ---
 
+## 2026-12-24
+
+### The game publishes some ship effects without their rules
+
+**Context.** Most Dogma effects carry modifier rows. A small set (reactive hardeners, propulsion speed, siege bonuses, damage that builds up, command bursts, ancillary charges) has none, and the old calculators skipped or mishandled them.
+
+**Evidence.** On 578 public fits the old screen had no fit with every main number right at full skills. With the rules in `src/dogma/effects.rs`, `hardener.rs` and `capacitor.rs`, a separate checker found 5,665 of 5,789 fits it had kept hidden with every main number within 0.1% of pyfa 2.71.0 (97.9%), and 5,767 (99.6%) once the first four deliberate differences listed in DECISIONS 2026-12-24 are allowed: 778 of 789 public repository fits, 2,941 of 3,000 real losses and 1,946 of 2,000 random fits match outright. The causes of the other 22 stay with the checker, so the hidden fits remain usable.
+
+**What surprised.**
+- The bundled `fitting_types.json` had the armor rig agility drawback with the wrong sign, and a stealth bomber's torpedo grid reduction was never applied (6,179 MW shown, 48.5 MW real).
+- An offline module changes nothing, and neither does the charge in it, except that an expanded cargohold keeps its speed loss and a cloak its scan resolution loss. This follows pyfa. The published data marks the cargohold's hull loss and the Polarized weapons' resistance loss as always on too, so an in-game reading could still overturn it.
+- Snake implants still carry the set bonus of a removed smuggling mechanic. Its attribute now belongs to Asklepian implants, so applying it literally erases their repair bonus.
+- "Loaded" matters twice: an empty ancillary repairer costs capacitor, a loaded one does not.
+- Two modules that tie in a stacking order can swap places on the last floating-point digit. Sort by exact value and keep fit order on a tie.
+
+**Generalizable rule.** Compare whole fits against an outside reference before trusting any single number. Tests pinned to the previous app proved the port, not the game.
+
+**Refs.** `tests/ship_engine_pyfa.rs`, DECISIONS 2026-12-24.
+
+### The retired Flutter calculators were not a source for EVE's formulas
+
+**Context.** The invention, reaction and job fee math was ported from the Flutter app and pinned with its outputs as oracles, so the tests proved the port and not the game.
+
+**Evidence.**
+- Invention divided all three skills by 40. The rule is `1 + encryption/40 + (datacore1 + datacore2)/30` ([industry formulas, section 4](https://eve-industry.org/export/IndustryFormulas.pdf)). CCP confirms the 1/40 for encryption skills in the [22.01 patch notes](https://www.eveonline.com/news/view/patch-notes-version-22-01). A 30% base at all V is 43.75%, not 41.25%.
+- Reactions rounded to nearest. A pilot's client asked for 13,826 Hydrocarbons where 142 runs at 2.64% come to 13,825.12 ([forum report](https://forums.eveonline.com/t/material-reduction-formula-for-reactions/81226)). Reactions round up, like manufacturing.
+- Job fees were item value times the index and a facility rate that defaulted to 0. CCP's formula is `EIV * ((SCI * bonuses) + FacilityTax + SCC + AlphaClone)` ([Viridian notes](https://www.eveonline.com/news/view/viridian-expansion-notes)), with a 4% SCC surcharge since [21.06](https://www.eveonline.com/news/view/patch-notes-version-21-06) and 0.25% facility tax at NPC stations. At a 5% index the old fee was about half the real one.
+- The job value also shrank with material efficiency. EVE counts the materials of an unresearched blueprint.
+- The broker fee ignored Broker Relations while the screen said "Pilot skills". The skill takes 0.3 points per level off the 3% station fee (skill 3446 description in the static data).
+
+**Generalizable rule.** An oracle must come from the game or CCP. A ported app's output can pin a port, never a formula.
+
+**Refs.** `src/invention_calculator.rs`, `src/reaction_calculator.rs`, `src/industry_dag/make_vs_buy.rs` (`JobFeeRates`), `src/industry_dag/make_vs_buy/basket.rs`, `src/trade_calculator.rs` (`station_broker_percent`).
+
 ## 2026-12-19
 
 ### Parallel tests can silence a thread-local log capture (#745)

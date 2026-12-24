@@ -100,6 +100,14 @@ Value ranking (locked, in order):
 
 ## 2. Invention math (locked — replicate Flutter)
 
+> **Superseded 2026-12-24.** The Flutter formula below is wrong, and
+> so are the section 8 chances computed from it. The game divides the
+> encryption level by 40 and the two datacore levels by 30:
+> `base * (1 + encryption / 40 + (datacore1 + datacore2) / 30) *
+> decryptor`. The retired app's decryptor list was wrong too. The
+> shipped rule, its sources and its worked examples are in
+> `src/invention_calculator.rs`.
+
 Flutter `invention_calculator.dart` at `ed698d3` (read in
 full during design). The doc comment (lines 5–9) states
 the input meanings: "The base probability of the invention

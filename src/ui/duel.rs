@@ -13,8 +13,7 @@ use crate::{
         duel_sim::{Hull, Injector, Neut, Repair, MAX_THREATS},
         parse_import,
         variants::Variant,
-        DogmaCatalogue, EftImportOutcome, ImportedFitting, MAX_EFT_IMPORT_BYTES, SCARAB_POD_M,
-        SCARAB_POD_S,
+        EftImportOutcome, ImportedFitting, MAX_EFT_IMPORT_BYTES, SCARAB_POD_M, SCARAB_POD_S,
     },
     names::FittingTypes,
 };
@@ -26,13 +25,12 @@ fn snapshot(
     draft: Option<&ImportedFitting>,
     variant: Option<&Variant>,
     types: &FittingTypes,
-    dogma: &DogmaCatalogue,
 ) -> Duel {
     let implants = state
         .character_details
         .as_ready()
         .and_then(|d| d.implants.as_deref().ok());
-    let project = |skills| Profile::fit(fit, draft, variant, skills, implants, types, dogma);
+    let project = |skills| Profile::fit(fit, draft, variant, skills, implants, types);
     Duel {
         all_five: project(None),
         active: state
@@ -49,13 +47,11 @@ pub(super) fn launch(
     draft: Option<&ImportedFitting>,
     variant: Option<&Variant>,
     types: Option<&FittingTypes>,
-    dogma: Option<&DogmaCatalogue>,
 ) {
     tracing::debug!("[FITTING] opening tactical duel");
     state.duel = Some(
         types
-            .zip(dogma)
-            .map(|(t, d)| snapshot(state, fit, draft, variant, t, d))
+            .map(|t| snapshot(state, fit, draft, variant, t))
             .unwrap_or_default(),
     );
 }
@@ -75,7 +71,6 @@ pub(super) fn replay(
     baseline: Option<&CharacterFitting>,
     range: Option<f64>,
     types: Option<&FittingTypes>,
-    dogma: Option<&DogmaCatalogue>,
 ) {
     let mut duel = state.duel_replay.take().unwrap_or_else(|| {
         tracing::debug!("[AAR] opening offline what-if replay");
@@ -86,8 +81,8 @@ pub(super) fn replay(
                     .find(|f| Some(f.fitting_id) == state.fittings_selected_fitting_id)
             })
             .or_else(|| fits.first());
-        let mut duel = match (source, types, dogma) {
-            (Some(f), Some(t), Some(d)) => snapshot(state, f, None, None, t, d),
+        let mut duel = match (source, types) {
+            (Some(f), Some(t)) => snapshot(state, f, None, None, t),
             _ => Duel::default(),
         };
         if let Some(km) = range {
@@ -115,7 +110,7 @@ pub(super) fn replay(
         );
         ui.label("Hypothetical opponents · Start at full strength");
     });
-    show(ui, state, &mut duel, types, dogma);
+    show(ui, state, &mut duel, types);
     state.duel_replay = Some(duel);
 }
 
@@ -124,9 +119,8 @@ pub(super) fn show(
     state: &mut AppState,
     duel: &mut Duel,
     types: Option<&FittingTypes>,
-    dogma: Option<&DogmaCatalogue>,
 ) {
-    let Some((types, dogma)) = types.zip(dogma) else {
+    let Some(types) = types else {
         ui.label("Duel unavailable · Fitting rules missing");
         return;
     };
@@ -196,7 +190,7 @@ pub(super) fn show(
         }
     });
     ui.collapsing("Choose fits or paste an opponent", |ui| {
-        choose(ui, state, duel, types, dogma);
+        choose(ui, state, duel, types);
     });
     ui.collapsing("Pressure, charges and repair cycles", |ui| {
         ui.label("Scenario edits affect only the displayed skill profile and opposing stack.");
@@ -264,13 +258,7 @@ pub(super) fn show(
     });
 }
 
-fn choose(
-    ui: &mut Ui,
-    state: &mut AppState,
-    duel: &mut Duel,
-    types: &FittingTypes,
-    dogma: &DogmaCatalogue,
-) {
+fn choose(ui: &mut Ui, state: &mut AppState, duel: &mut Duel, types: &FittingTypes) {
     ui.label("Imported opponents use All V. Replace the stack or add one hull.");
     let mut pick = None;
     for f in saved(state)
@@ -281,17 +269,14 @@ fn choose(
             ui.horizontal_wrapped(|ui| {
                 ui.label(fitting_display_name(&f.name));
                 if ui.button("Set pilot").clicked() {
-                    let p = snapshot(state, f, None, None, types, dogma);
+                    let p = snapshot(state, f, None, None, types);
                     duel.all_five = p.all_five;
                     duel.active = p.active;
                     duel.use_active = false;
                     duel.error = None;
                 }
                 if let Some(replace) = buttons(ui, duel.threats.len(), "saved") {
-                    pick = Some((
-                        replace,
-                        Profile::fit(f, None, None, None, None, types, dogma),
-                    ));
+                    pick = Some((replace, Profile::fit(f, None, None, None, None, types)));
                 }
             });
         });
@@ -308,15 +293,9 @@ fn choose(
     ui.horizontal_wrapped(|ui| {
         if let Some(replace) = buttons(ui, duel.threats.len(), "pasted") {
             let profile = match parse_import(&duel.paste, types) {
-                EftImportOutcome::Imported(d) if d.report.issues.is_empty() => Profile::fit(
-                    &d.to_character_fitting(),
-                    Some(&d),
-                    None,
-                    None,
-                    None,
-                    types,
-                    dogma,
-                ),
+                EftImportOutcome::Imported(d) if d.report.issues.is_empty() => {
+                    Profile::fit(&d.to_character_fitting(), Some(&d), None, None, None, types)
+                }
                 _ => None,
             };
             pick = Some((replace, profile));

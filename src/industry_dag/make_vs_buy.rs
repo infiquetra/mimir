@@ -23,13 +23,15 @@
 //!   `max(runs, ceil(round2(per_run * runs * (1 - ME) * (1 - rig))))`
 //!   — EVE rounds the scaled quantity to 2 decimals BEFORE the
 //!   ceiling (#643 repair P3-1);
-//!   reactions delegate to the shipped
-//!   [`crate::reaction_calculator::calculate_inputs`] (the
-//!   existing calculator is truth, this module never re-derives
-//!   its rounding).
-//! - System Cost Index job fees are `EIV * SCI`. No adjusted-
-//!   price feed exists in the app yet, so the fee base here is
-//!   the quoted material cost of the built jobs, labelled an
+//!   reactions go through
+//!   [`crate::reaction_calculator::calculate_inputs`], which
+//!   validates the recipe and applies this same rule.
+//! - Job fees follow CCP's published formula (see
+//!   [`JobFeeRates`]): `EIV * (SCI * structure bonus + facility
+//!   tax + SCC surcharge)`. The EIV counts the materials of an
+//!   unresearched blueprint, so material efficiency never lowers
+//!   the fee. No adjusted-price feed exists in the app yet, so
+//!   those materials are valued at quoted asks, labelled an
 //!   estimate wherever it renders, and fees are `None` whenever
 //!   SCI or any job material quote is unavailable.
 
@@ -50,18 +52,69 @@ pub use crate::trade_calculator::{
 
 const MAX_EXACT_FLOAT_QUANTITY: i64 = 9_007_199_254_740_992;
 
-/// System Cost Index job fee for one job: `EIV * SCI`, or `None`
-/// for negative/non-finite inputs.
-pub fn sci_job_fee(estimated_item_value_isk: f64, sci_fraction: f64) -> Option<f64> {
-    if !estimated_item_value_isk.is_finite()
-        || !sci_fraction.is_finite()
-        || estimated_item_value_isk < 0.0
-        || sci_fraction < 0.0
-    {
-        return None;
+/// Secure Commerce Commission surcharge on manufacturing and reaction
+/// jobs: 4% of the estimated item value, wherever the job runs. (Blueprint
+/// research pays half; this module never prices research.)
+/// <https://www.eveonline.com/news/view/patch-notes-version-21-06>
+pub const SCC_JOB_SURCHARGE_RATE: f64 = 0.04;
+
+/// Facility tax at every NPC station: 0.25% of the estimated item value.
+/// <https://www.eveonline.com/news/view/viridian-expansion-notes>
+pub const NPC_FACILITY_TAX_RATE: f64 = 0.0025;
+
+/// The rates that make up a job installation fee, as fractions. CCP's
+/// formula is `EIV * ((SCI * bonuses) + FacilityTax + SCC + AlphaClone)`:
+/// both taxes apply to the item value itself, not to the index fee, and
+/// a structure's bonus reduces only the index part.
+/// <https://www.eveonline.com/news/view/viridian-expansion-notes>
+///
+/// The 0.25% alpha clone tax is left out: ESI does not say which pilots
+/// are alphas. Wherever fees render, the text says so.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JobFeeRates {
+    pub system_index: f64,
+    /// Reduction of the index fee: 0.03 at a Raitaru, 0.04 at an Azbel,
+    /// 0.05 at a Sotiyo (`strEngCostBonus`), 0 at an NPC station.
+    pub structure_cost_bonus: f64,
+    pub facility_tax: f64,
+    pub scc_surcharge: f64,
+}
+
+impl JobFeeRates {
+    /// A job at an NPC station: no bonus, 0.25% tax and the surcharge.
+    pub fn npc_station(system_index: f64) -> Self {
+        Self {
+            system_index,
+            structure_cost_bonus: 0.0,
+            facility_tax: NPC_FACILITY_TAX_RATE,
+            scc_surcharge: SCC_JOB_SURCHARGE_RATE,
+        }
     }
-    let fee = estimated_item_value_isk * sci_fraction;
-    fee.is_finite().then_some(fee)
+
+    /// The whole fee as a fraction of the estimated item value, or `None`
+    /// when any part is outside 0 to 1.
+    pub fn combined(self) -> Option<f64> {
+        let valid = [
+            self.system_index,
+            self.structure_cost_bonus,
+            self.facility_tax,
+            self.scc_surcharge,
+        ]
+        .iter()
+        .all(|rate| (0.0..=1.0).contains(rate));
+        let index_fee = self.system_index * (1.0 - self.structure_cost_bonus);
+        valid.then_some(index_fee + self.facility_tax + self.scc_surcharge)
+    }
+
+    /// The installation fee for one job, or `None` for a negative or
+    /// non-finite item value or an invalid rate.
+    pub fn fee(self, estimated_item_value_isk: f64) -> Option<f64> {
+        if !estimated_item_value_isk.is_finite() || estimated_item_value_isk < 0.0 {
+            return None;
+        }
+        let fee = estimated_item_value_isk * self.combined()?;
+        fee.is_finite().then_some(fee)
+    }
 }
 
 /// One order-book level in best-first walking order.
@@ -465,10 +518,10 @@ pub fn adjusted_material_qty(
     Some((ceiled as i64).max(runs))
 }
 
-/// Adjusted direct materials for one job. Reactions delegate to
-/// the shipped reaction calculator (facility bonus, round-half,
-/// minimum 1 — reactions have no ME); manufacturing applies
-/// [`adjusted_material_qty`] per material. Any other activity
+/// Adjusted direct materials for one job. Both activities use
+/// [`adjusted_material_qty`] per material; reactions go through the
+/// reaction calculator, which applies the facility bonus only
+/// (reactions have no ME). Any other activity
 /// or invalid input is `None`.
 pub fn adjusted_job_materials(
     activity_id: i64,
@@ -573,6 +626,10 @@ fn adjusted_walk(
         return None;
     }
     let runs = (demanded - 1) / product_row.quantity + 1;
+    for &(type_id, quantity) in &per_run {
+        let units = requirements.job_value_units.entry(type_id).or_insert(0);
+        *units = units.checked_add(quantity.checked_mul(runs)?)?;
+    }
     let adjusted =
         adjusted_job_materials(activity, &per_run, runs, profile_for_blueprint(blueprint))?;
     let adjusted_by_type: BTreeMap<i64, i64> = adjusted.into_iter().collect();
@@ -673,7 +730,7 @@ pub struct ValuationParams {
     pub accounting_level: i64,
     /// `None` when no System Cost Index is configured: job fees
     /// and net profit stay unknown rather than silently fee-free.
-    pub sci_fraction: Option<f64>,
+    pub job_rates: Option<JobFeeRates>,
 }
 
 /// One valued purchase line.
@@ -705,7 +762,8 @@ pub struct PlanValuation {
 /// Value one build plan against loaded order books. `purchases`
 /// is the (possibly efficiency-adjusted) buy list; job-fee EIV
 /// is estimated from the plan jobs' direct materials at ask
-/// VWAP, per the module docs.
+/// VWAP, per the module docs. [`BuildPlan`] job materials are
+/// unadjusted, which is the quantity the EIV counts.
 pub fn value_plan(
     plan: &BuildPlan,
     purchases: &[(i64, i64)],
@@ -743,14 +801,14 @@ pub fn value_plan(
         _ => (None, None),
     };
 
-    let job_fees = params.sci_fraction.and_then(|sci| {
+    let job_fees = params.job_rates.and_then(|rates| {
         let mut total = 0.0f64;
         for job in &plan.jobs {
             let mut eiv = 0.0f64;
             for &(type_id, quantity) in &job.materials {
                 eiv += quote_batch(books.asks_for(type_id), quantity).total_cost()?;
             }
-            total += sci_job_fee(eiv, sci)?;
+            total += rates.fee(eiv)?;
         }
         Some(total)
     });
@@ -945,28 +1003,65 @@ mod tests {
             ..Default::default()
         };
         assert!(approx(job_seconds(600.0, 10, te20).expect("secs"), 4800.0));
-        // Reaction dispatch reuses the shipped calculator:
-        // 7/run x 2 runs at Tatara 4% -> round(14 * 0.96) = 13.
-        let tatara = EfficiencyProfile {
+        // Reactions round up like manufacturing:
+        // 7/run x 2 runs at 4% -> ceil(14 * 0.96 = 13.44) = 14.
+        let refinery = EfficiencyProfile {
             rig_material_bonus: 0.04,
             ..Default::default()
         };
         assert_eq!(
-            adjusted_job_materials(REACTION_ACTIVITY_ID, &[(34, 7)], 2, tatara),
-            Some(vec![(34, 13)])
+            adjusted_job_materials(REACTION_ACTIVITY_ID, &[(34, 7)], 2, refinery),
+            Some(vec![(34, 14)])
         );
         assert_eq!(
             adjusted_job_materials(MANUFACTURING_ACTIVITY_ID, &[(34, 100)], 10, me10),
             Some(vec![(34, 900)])
         );
         assert_eq!(adjusted_job_materials(8, &[(34, 1)], 1, me10), None);
-        // SCI fee: 2,000,000 EIV at 0.0842 SCI = 168,400 ISK.
+    }
+
+    #[test]
+    fn job_fee_adds_facility_tax_and_scc_surcharge_to_the_index() {
+        // NPC station: 2,000,000 EIV x (8.42% + 0.25% + 4%)
+        // = 168,400 + 5,000 + 80,000 = 253,400 ISK.
+        let station = JobFeeRates::npc_station(0.0842);
+        assert!(approx(station.fee(2_000_000.0).expect("fee"), 253_400.0));
+        // A zero index still pays both taxes: 85,000 ISK.
         assert!(approx(
-            sci_job_fee(2_000_000.0, 0.0842).expect("fee"),
-            168_400.0
+            JobFeeRates::npc_station(0.0).fee(2_000_000.0).expect("fee"),
+            85_000.0
         ));
-        assert_eq!(sci_job_fee(-1.0, 0.05), None);
-        assert_eq!(sci_job_fee(100.0, f64::NAN), None);
+        // Sotiyo with a 5% bonus, owner tax 1%: the bonus reduces the
+        // index only. 2,000,000 x (8.42% x 0.95 + 1% + 4%)
+        // = 159,980 + 20,000 + 80,000 = 259,980 ISK.
+        let sotiyo = JobFeeRates {
+            structure_cost_bonus: 0.05,
+            facility_tax: 0.01,
+            ..station
+        };
+        assert!(approx(sotiyo.fee(2_000_000.0).expect("fee"), 259_980.0));
+        assert_eq!(station.fee(0.0), Some(0.0));
+        assert_eq!(station.fee(-1.0), None);
+        assert_eq!(station.fee(f64::INFINITY), None);
+        for bad in [-0.01, 1.01, f64::NAN, f64::INFINITY] {
+            for rates in [
+                JobFeeRates::npc_station(bad),
+                JobFeeRates {
+                    structure_cost_bonus: bad,
+                    ..station
+                },
+                JobFeeRates {
+                    facility_tax: bad,
+                    ..station
+                },
+                JobFeeRates {
+                    scc_surcharge: bad,
+                    ..station
+                },
+            ] {
+                assert_eq!(rates.fee(100.0), None, "{rates:?}");
+            }
+        }
     }
 
     #[test]
@@ -1053,6 +1148,17 @@ mod tests {
         };
         let adjusted = adjusted_purchases(&fx, &tree, &HashSet::new(), &profile).expect("adjusted");
         assert_eq!(adjusted, vec![(34, 41)]);
+        // The job value still counts the unresearched materials:
+        // 12 of 200 and 30 + 14 of 34. ME never lowers the fee base.
+        let needs =
+            adjusted_requirements(&fx, &tree, &HashSet::new(), &profile).expect("requirements");
+        assert_eq!(needs.quantities[&200], 11);
+        assert_eq!(needs.quantities[&34], 41);
+        assert_eq!(needs.job_value_units, BTreeMap::from([(34, 44), (200, 12)]));
+        // Buying the intermediate leaves only the root job's materials.
+        let needs = adjusted_requirements(&fx, &tree, &[200].into_iter().collect(), &profile)
+            .expect("requirements");
+        assert_eq!(needs.job_value_units, BTreeMap::from([(34, 30), (200, 12)]));
     }
 
     fn stacked_valuation() -> PlanValuation {
@@ -1060,11 +1166,12 @@ mod tests {
         // - Buy 100 of type 34 through asks 2.0 x60, 3.0 x60:
         //   120 + 120 = 240 ISK buy cost.
         // - One job whose direct materials are that same 100 of
-        //   34: EIV proxy 240, SCI 5% -> 12 ISK job fee.
+        //   34: EIV proxy 240 at an NPC station with SCI 5%:
+        //   240 x (5% + 0.25% + 4%) = 22.2 ISK job fee.
         // - Instant-sell 4 of product 300 into bids 100 x10:
         //   gross 400. NO broker fee (instant sells pay none,
         //   P2-2); Accounting V tax 3.375% = 13.5; net revenue
-        //   386.5. Net profit 386.5-240-12 = 134.5.
+        //   386.5. Net profit 386.5-240-22.2 = 124.3.
         let plan = BuildPlan {
             jobs: vec![JobLine {
                 product_type_id: 300,
@@ -1088,7 +1195,7 @@ mod tests {
             &books,
             ValuationParams {
                 accounting_level: 5,
-                sci_fraction: Some(0.05),
+                job_rates: Some(JobFeeRates::npc_station(0.05)),
             },
         )
     }
@@ -1103,8 +1210,8 @@ mod tests {
         assert!(approx(v.sales_tax_isk.expect("tax"), 13.5));
         // Instant sell: gross 400 - tax 13.5 = 386.5, no broker fee.
         assert!(approx(v.product_revenue_net_isk.expect("revenue"), 386.5));
-        assert!(approx(v.job_fees_isk.expect("job fees"), 12.0));
-        assert!(approx(v.net_profit_isk.expect("net profit"), 134.5));
+        assert!(approx(v.job_fees_isk.expect("job fees"), 22.2));
+        assert!(approx(v.net_profit_isk.expect("net profit"), 124.3));
         assert_eq!(v.purchase_lines.len(), 1);
         assert!(approx(
             v.purchase_lines[0].quote.unit_vwap().expect("vwap"),
@@ -1130,7 +1237,7 @@ mod tests {
             &books,
             ValuationParams {
                 accounting_level: 0,
-                sci_fraction: Some(0.05),
+                job_rates: Some(JobFeeRates::npc_station(0.05)),
             },
         );
         assert_eq!(v.buy_cost_isk, None);
@@ -1149,7 +1256,7 @@ mod tests {
             &books,
             ValuationParams {
                 accounting_level: 0,
-                sci_fraction: None,
+                job_rates: None,
             },
         );
         assert!(approx(v2.buy_cost_isk.expect("priced"), 20.0));
