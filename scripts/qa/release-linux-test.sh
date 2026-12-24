@@ -55,6 +55,14 @@ unset WAYLAND_DISPLAY
 mkdir -p "$work/home" "$work/unpacked"
 mkdir -m 700 "$work/run"
 
+# First, while nothing else has added the libraries the package must bring.
+as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y "$downloads/vardis_${version}_amd64.deb"
+[[ "$(vardis --version)" == "Vardis $version (git "*")" ]] || fail "wrong installed version"
+opens /usr/bin/vardis debian
+as_root env DEBIAN_FRONTEND=noninteractive apt-get remove -y vardis
+[[ ! -e /usr/bin/vardis && ! -e /usr/share/applications/Vardis.desktop ]] || fail "package removal left files behind"
+
+# apt keeps those libraries, so this now looks like an ordinary Linux desktop.
 tar -C "$work/unpacked" -xzf "$downloads/Vardis-$version-linux-x86_64.tar.gz"
 folder="$work/unpacked/Vardis-$version-linux-x86_64"
 [[ "$("$folder/vardis" --version)" == "Vardis $version (git "*")" ]] || fail "wrong version"
@@ -70,10 +78,4 @@ echo keep > "$work/home/.local/share/vardis/mine"
 env -u XDG_DATA_HOME HOME="$work/home" "$folder/install.sh" --remove
 [[ ! -e "$entry" && ! -e "$work/home/.local/bin/vardis" ]] || fail "removal left files behind"
 [[ "$(cat "$work/home/.local/share/vardis/mine")" = keep ]] || fail "removal touched the player's data"
-
-as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y "$downloads/vardis_${version}_amd64.deb"
-[[ "$(vardis --version)" == "Vardis $version (git "*")" ]] || fail "wrong installed version"
-opens /usr/bin/vardis debian
-as_root env DEBIAN_FRONTEND=noninteractive apt-get remove -y vardis
-[[ ! -e /usr/bin/vardis && ! -e /usr/share/applications/Vardis.desktop ]] || fail "package removal left files behind"
 echo "[qa] Linux downloads install, open and come out cleanly"
