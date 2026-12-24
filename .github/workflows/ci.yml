@@ -65,7 +65,7 @@ jobs:
       - name: Test (excluding ui_kittest; runs once below)
         # Keep this target list in sync with tests/*.rs minus
         # ui_kittest so the GPU snapshot suite never runs twice.
-        run: cargo test --locked --lib --bins --test demo_seed --test dogma_pyfa_oracles --test esi_models --test packaged_demo --test storage_roundtrip --test profile_cloner_roundtrip
+        run: cargo test --locked --lib --bins --test demo_seed --test dogma_pyfa_oracles --test ship_engine_pyfa --test esi_models --test packaged_demo --test storage_roundtrip --test profile_cloner_roundtrip
 
       - name: UI kittest snapshots (Tier 1)
         # Single-threaded: Mesa Lavapipe on ubuntu-latest
