@@ -8,6 +8,7 @@ pub mod breacher_dot;
 pub mod calibration;
 pub mod dna;
 pub mod doctrine;
+pub mod dogfight;
 pub mod dogma_catalogue;
 pub mod dogma_pipeline;
 pub mod dps;

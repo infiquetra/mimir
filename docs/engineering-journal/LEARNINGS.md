@@ -31,6 +31,46 @@
 
 ## 2026-12-24
 
+### A simulator that loses to a simple rule can still improve it
+
+**Context.** The practice fights (`src/fitting/dogfight/`) beat simpler rules in the simulator they were made in. Their chances were then checked on public one-against-one kills.
+
+**Evidence.**
+- Open data (2,000 kills, July to 14 November 2026): the side practice preferred won 72.4% of the time. Plain hit points times damage picked 75.3%. The two know different things, and a two-weight fit on both named 79.9%.
+- That was found after looking, so it was frozen and held back. On sealed data (800 kills, 15 November to 19 December, scored once) it named 79.0%, against 76.9% for hit points times damage and 70.5% for practice alone. In groups of 100 kills, what happened was within about five points of what it said.
+- The lead over the simple rule is small, 2.1 +- 1.3 points. The clearer gain is in the chance itself: log loss 0.432 against 0.480.
+
+**What went wrong first.** An early run asked for 400 kills and was stopped at 207, and that was not said. Those 207 gave the advice 76.1% and chances that seemed to match reality. The full 300 of the repeat gave 71.5%, and over 650 kills "8%" happened 18% of the time and "92%" happened 82%. The number checked was also a blend of both pilots' results, not the percentage the screen showed.
+
+**Generalizable rule.** Fix the sample size and the pass mark before the run, and report any run that stops short. Check the exact number the user will read, on real outcomes, next to the dumbest rule available. When a complex model loses to it, try the two together, then prove that on data nobody has seen.
+
+**Refs.** `src/fitting/dogfight/advice.rs` (`Odds`), DECISIONS 2026-12-24.
+
+### Test the finished path, not only the formula that was proven
+
+**Context.** The duel chance was proven with the lab's own loader, which turns kill records into ships. The app builds its ships from pasted and saved fits.
+
+**Evidence.** The formula alone matched to twelve digits. Starting from the fit text, only 265 of 500 real fits gave the same ship. Most differences were the order of a list. About one in nine was real: a pasted ancillary repairer or capacitor booster without its charge counted as useless, although the charges were in the hold. After the fix 498 of 500 agree. The other two launch a mixed drone bay in another order.
+
+**Generalizable rule.** When a number was validated outside the app, feed the same raw inputs through the app and compare what comes out.
+
+**Refs.** `src/fitting/live.rs` (`setup`), `src/app/duel.rs` (`the_chance_matches_the_one_that_was_tested`).
+
+### Most of a duel advisor's gain is knowing when to leave
+
+**Context.** The practice-fight advice was measured against "orbit at the best single range" and against the fixed-range projection, each facing its own fresh opponent trained only to beat it, all inside our simulator.
+
+**Evidence.** Scores run from -1 (always destroyed) to 1. On 210 pairs of ten sealed hulls, flying the plan beat the orbit rule by 0.33 +- 0.03. A rule that leaves whenever the older projection predicts a loss trails the full advice by 0.20 +- 0.02. Let the rules leave with hindsight, whenever that scored better, and on 80 earlier pairs the lead is gone (0.00 +- 0.01).
+
+**What surprised.**
+- A steering rule that brakes for its own predicted distance made a 1,500 m/s ship unable to close on a 350 m/s one. Hand-worked chases found it. Practice did not: plans simply learned to live with it.
+- Stated win chances looked 19 to 27 points too high. Part was our last opponent, searched less hard than the referee's. Part was the referee, whose "staying" opponent could park out of range. With both fixed, stated and measured differ by 0.03 on average, inside the simulator.
+- One second steps give the same result as eighth-second steps in 95% of 960 fights and flip the winner in 1.2%.
+
+**Generalizable rule.** Give every rival the same choices before crediting a method. State a result only against an opponent trained after the plan was finished.
+
+**Refs.** `src/fitting/dogfight/search.rs`, `src/fitting/dogfight/tests.rs`, DECISIONS 2026-12-24.
+
 ### ESI's "last hour" of kills and jumps is two hours, and it is late
 
 **Context.** Trip risk needed losses and arrivals counted over the same hours, so the archived `system_kills` and `system_jumps` snapshots were matched against the time stamps of public loss records.

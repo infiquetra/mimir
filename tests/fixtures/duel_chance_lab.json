@@ -1,0 +1,57 @@
+[
+ {
+  "winner": "[Catalyst Navy Issue, Public fit]\nIFFA Compact Damage Control\n400mm Rolled Tungsten Compact Plates\nMagnetic Field Stabilizer II\n\nFleeting Compact Stasis Webifier\nFaint Epsilon Scoped Warp Scrambler\n5MN Y-T8 Compact Microwarpdrive\n\nLight Neutron Blaster II, Void S\nLight Neutron Blaster II, Void S\nLight Neutron Blaster II, Void S\nSmall Ghoul Compact Energy Nosferatu\nLight Neutron Blaster II, Void S\nLight Neutron Blaster II, Void S\nLight Neutron Blaster II, Void S\n\nSmall Hybrid Burst Aerator II\nSmall Transverse Bulkhead I\nSmall Transverse Bulkhead I\n\n\nNull S x2000\nCaldari Navy Antimatter Charge S x1000\nNanite Repair Paste x100\nVoid S x2724\n",
+  "loser": "[Dramiel, Public fit]\nDomination Gyrostabilizer\nNanofiber Internal Structure II\nDomination Gyrostabilizer\n\nFleeting Compact Stasis Webifier\nDread Guristas Warp Disruptor\nRepublic Fleet Medium Shield Extender\n5MN Cold-Gas Enduring Microwarpdrive\n\n200mm AutoCannon II, Hail S\n200mm AutoCannon II, Hail S\nFestival Launcher, Yoiul Spiral Firework\n\nSmall EM Shield Reinforcer I\nSmall Projectile Ambit Extension II\nSmall Projectile Ambit Extension II\n\nImperial Navy Acolyte x1\nImperial Navy Acolyte x3\n\nRepublic Fleet Phased Plasma S x1800\nTracking Speed Disruption Script x1\nRepublic Fleet EMP S x778\nRepublic Fleet EMP S x25\nMissile Range Disruption Script x1\nOptimal Range Disruption Script x1\nHail S x742\nNanite Repair Paste x46\nMissile Precision Disruption Script x1\nBarrage S x1120\nRepublic Fleet Fusion S x800\n",
+  "edges": [
+   1.077777777777778,
+   1.0,
+   1.0
+  ],
+  "power": 1.7208666003124118,
+  "chance": 0.9207822394110721
+ },
+ {
+  "winner": "[Tormentor, Public fit]\nSmall Ancillary Armor Repairer, Nanite Repair Paste\nIFFA Compact Damage Control\nOverdrive Injector System II\nMultispectrum Coating II\n\nStasis Webifier II\nWarp Disruptor II\n1MN Afterburner II\n\nSmall Focused Beam Laser II, Imperial Navy Ultraviolet S\nSmall Focused Beam Laser II, Imperial Navy Ultraviolet S\nSmall Focused Beam Laser II, Imperial Navy Ultraviolet S\n\nSmall Transverse Bulkhead II\nSmall Transverse Bulkhead II\nSmall Energy Locus Coordinator II\n\nWarrior II x2\n\nImperial Navy Multifrequency S x3\nImperial Navy Microwave S x3\nImperial Navy Infrared S x3\nNanite Repair Paste x31\nAurora S x2\nAurora S x1\nImperial Navy Standard S x2\nImperial Navy Standard S x1\nGleam S x1\nGleam S x2\n",
+  "loser": "[Slasher, Public fit]\nGyrostabilizer II\nTracking Enhancer II\n\nSmall Azeotropic Restrained Shield Extender\n5MN Microwarpdrive II\nWarp Disruptor II\nTarget Painter II\n\n280mm Howitzer Artillery II, Republic Fleet Fusion S\n280mm Howitzer Artillery II, Republic Fleet Fusion S\n280mm Howitzer Artillery II, Republic Fleet Fusion S\n\nSmall Projectile Metastasis Adjuster I\nSmall Ancillary Current Router II\nSmall Processor Overclocking Unit I\n\n\nRepublic Fleet EMP S x800\nRepublic Fleet Depleted Uranium S x767\nRepublic Fleet Fusion S x757\nNanite Repair Paste x10\n",
+  "edges": [
+   1.0222222222222221,
+   1.0,
+   1.0
+  ],
+  "power": 0.7657501632205178,
+  "chance": 0.8243555820984207
+ },
+ {
+  "winner": "[Cynabal, Public fit]\nDamage Control II\nTracking Enhancer II\nGyrostabilizer II\nGyrostabilizer II\nGyrostabilizer II\n\nRepublic Fleet Medium Cap Battery\nCaldari Navy Large Shield Extender\nCaldari Navy Large Shield Extender\n50MN Quad LiF Restrained Microwarpdrive\nWarp Disruptor II\n\nMedium Energy Neutralizer II\n425mm AutoCannon II, Barrage M\n425mm AutoCannon II, Barrage M\n425mm AutoCannon II, Barrage M\n425mm AutoCannon II, Barrage M\n\nMedium EM Shield Reinforcer II\nMedium Polycarbon Engine Housing II\nMedium Thermal Shield Reinforcer II\n\n\nBarrage M x9592\nNanite Repair Paste x118\nRepublic Fleet EMP M x3671\nHail M x3572\n",
+  "loser": "[Flycatcher, Public fit]\nNanofiber Internal Structure II\n\n5MN Quad LiF Restrained Microwarpdrive\nMedium Shield Extender II\n1MN Afterburner II\nStasis Webifier II\nWarp Scrambler II\n\nRocket Launcher II, Scourge Rage Rocket\nRocket Launcher II, Scourge Rage Rocket\nRocket Launcher II, Scourge Rage Rocket\nRocket Launcher II, Scourge Rage Rocket\nInterdiction Sphere Launcher I, Warp Disrupt Probe\nRocket Launcher II, Scourge Rage Rocket\nRocket Launcher II, Scourge Rage Rocket\nRocket Launcher II, Scourge Rage Rocket\n\nSmall EM Shield Reinforcer II\nSmall Core Defense Field Extender II\n\n\nScourge Rage Rocket x1155\nNanite Repair Paste x25\nSpike S x3\nWarp Disrupt Probe x25\nMjolnir Rage Rocket x1560\n",
+  "edges": [
+   2.0,
+   2.0,
+   2.0
+  ],
+  "power": 1.7834068172411532,
+  "chance": 0.9649469420986236
+ },
+ {
+  "winner": "[Vedmak, Public fit]\nMedium Ancillary Armor Repairer, Nanite Repair Paste\nMultispectrum Coating II\nDamage Control II\n800mm Rolled Tungsten Compact Plates\nReactive Armor Hardener\nEntropic Radiation Sink II\n\n10MN Monopropellant Enduring Afterburner\nMedium F-RX Compact Capacitor Booster, Navy Cap Booster 800\nWarp Disruptor II\n50MN Quad LiF Restrained Microwarpdrive\n\nMedium Infectious Scoped Energy Neutralizer\nSmall Infectious Scoped Energy Neutralizer\nSmall Infectious Scoped Energy Neutralizer\nVeles Heavy Entropic Disintegrator, Mystic M\n\nMedium Ancillary Current Router I\nMedium Auxiliary Nano Pump I\nMedium Ancillary Current Router I\n\n\nNavy Cap Booster 800 x17\nOccult M x994\nMystic M x461\nNavy Cap Booster 400 x2\nNanite Repair Paste x291\nMeson Exotic Plasma M x800\n",
+  "loser": "[Vedmak, Public fit]\nEntropic Radiation Sink II\nDamage Control II\nEntropic Radiation Sink II\nMedium Ancillary Armor Repairer, Nanite Repair Paste\nInertial Stabilizers II\nMultispectrum Energized Membrane II\n\nX5 Enduring Stasis Webifier\n50MN Quad LiF Restrained Microwarpdrive\nMedium Capacitor Booster II, Navy Cap Booster 400\nWarp Disruptor II\n\nMedium Knave Scoped Energy Nosferatu\nVeles Heavy Entropic Disintegrator, Meson Exotic Plasma M\nMedium Knave Scoped Energy Nosferatu\n'Concussion' Compact Small Graviton Smartbomb\n\nMedium Auxiliary Nano Pump II\nMedium Polycarbon Engine Housing I\nMedium Ancillary Current Router II\n\nVespa EC-600 x5\n\nTetryon Exotic Plasma M x500\nNavy Cap Booster 400 x12\nBaryon Exotic Plasma M x500\n",
+  "edges": [
+   0.2888888888888889,
+   -0.48888888888888893,
+   0.2777777777777778
+  ],
+  "power": 0.4835814332567995,
+  "chance": 0.6160503663236121
+ },
+ {
+  "winner": "[Rupture, Public fit]\nDamage Control II\nGyrostabilizer II\nMultispectrum Energized Membrane II\nMultispectrum Energized Membrane II\n1600mm Steel Plates II\n\n10MN Monopropellant Enduring Afterburner\nTracking Disruptor II, Tracking Speed Disruption Script\nStasis Webifier II\nWarp Scrambler II\n\n220mm Vulcan AutoCannon II, Republic Fleet Depleted Uranium M\n220mm Vulcan AutoCannon II, Republic Fleet Depleted Uranium M\n220mm Vulcan AutoCannon II, Republic Fleet Depleted Uranium M\nMedium Infectious Scoped Energy Neutralizer\n220mm Vulcan AutoCannon II, Republic Fleet Depleted Uranium M\n\nMedium Trimark Armor Pump I\nMedium Ancillary Current Router I\nMedium Trimark Armor Pump I\n\nAcolyte II x2\nAcolyte II x1\n\nRepublic Fleet Depleted Uranium M x1292\nRepublic Fleet Phased Plasma M x3968\nMissile Range Disruption Script x1\nOptimal Range Disruption Script x1\nBarrage M x3092\nRepublic Fleet Fusion M x1876\nMissile Precision Disruption Script x1\nHail M x8288\n",
+  "loser": "[Vexor, Public fit]\nMedium Armor Repairer II\nMultispectrum Energized Membrane II\nDamage Control II\nMedium Armor Repairer II\nReactive Armor Hardener\n\nWarp Scrambler II\nStasis Webifier II\n10MN Y-S8 Compact Afterburner\nMedium Capacitor Booster II\n\nHeavy Electron Blaster II, Void M\nHeavy Electron Blaster II, Void M\nHeavy Electron Blaster II, Void M\nHeavy Electron Blaster II, Void M\n\nMedium Nanobot Accelerator I\nMedium Auxiliary Nano Pump I\nMedium Nanobot Accelerator I\n\nAcolyte II x5\nWarrior II x5\n\nNavy Cap Booster 800 x10\nCaldari Navy Antimatter Charge M x1200\nNull M x3000\nVoid M x4064\n",
+  "edges": [
+   0.3222222222222222,
+   0.12222222222222219,
+   -0.1555555555555555
+  ],
+  "power": 0.9157155883656896,
+  "chance": 0.7179436489956215
+ }
+]
