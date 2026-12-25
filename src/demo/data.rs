@@ -36,6 +36,10 @@ pub const DEMO_INDUSTRY_JSON: &str = include_str!("../../assets/demo/industry.js
 pub const DEMO_PLANETS_JSON: &str = include_str!("../../assets/demo/planets.json");
 pub const DEMO_FITTINGS_JSON: &str = include_str!("../../assets/demo/fittings.json");
 
+/// The saved demo fits that the duel screen starts against, so the demo
+/// shows flying advice at once. One per demo character.
+pub const DEMO_OPPONENT_FITTING_IDS: [i64; 2] = [4, 12];
+
 /// Command-line flag that selects demo mode (design section 1).
 pub const DEMO_FLAG: &str = "--demo";
 /// Environment variable that selects demo mode when set to a truthy value
