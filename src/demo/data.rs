@@ -2947,6 +2947,59 @@ mod tests {
         .is_err());
     }
 
+    /// The first ship a demo visitor sees, and the one it duels, must be
+    /// real: armed, legal, and named as the game names its parts.
+    #[test]
+    fn selected_demo_ships_and_their_opponents_are_armed_and_legal() {
+        use crate::fitting::live::{numbers, Pilot, Running};
+        let types = crate::names::FittingTypes::shared_bundled().expect("fitting types");
+        let names: HashMap<i64, String> = load_demo_names()
+            .expect("demo names")
+            .into_iter()
+            .map(|n| (n.id, n.name))
+            .collect();
+        let bundle = load_demo_bundle().expect("bundled bundle loads");
+        for character in &bundle.characters {
+            let per = bundle
+                .character_data(character.character_id)
+                .expect("per-character data");
+            let demo = per.fittings.as_ref().expect("demo fittings");
+            let selected = demo.selected_fitting_id.expect("selected fitting");
+            let opponents =
+                |f: &&CharacterFitting| DEMO_OPPONENT_FITTING_IDS.contains(&f.fitting_id);
+            assert_eq!(demo.fittings.iter().filter(opponents).count(), 1);
+            let shown = |f: &&CharacterFitting| f.fitting_id == selected || opponents(f);
+            for fit in demo.fittings.iter().filter(shown) {
+                let n = numbers(fit, None, None, Running::Fight, &Pilot::all_five())
+                    .expect("ship numbers");
+                let ship = &n.stats.ship;
+                assert!(ship.dps_total() > 40.0, "{} has no bite", fit.name);
+                assert!(ship.cpu_used <= ship.cpu_output, "{} CPU", fit.name);
+                assert!(ship.power_used <= ship.power_output, "{} power", fit.name);
+                assert!(
+                    ship.calibration_used <= ship.calibration_output,
+                    "{} calibration",
+                    fit.name
+                );
+                assert_eq!((n.unknown, n.wrong_charges), (0, 0), "{}", fit.name);
+                for id in fit
+                    .items
+                    .iter()
+                    .map(|i| i.type_id)
+                    .chain([fit.ship_type_id])
+                {
+                    let published = types.lookup_by_id(id).map(|t| t.name.as_str());
+                    assert_eq!(
+                        names.get(&id).map(String::as_str),
+                        published,
+                        "{}",
+                        fit.name
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn fittings_validation_rejects_bad_fixtures() {
         fn mutate(bundle: &mut DemoBundle, f: impl FnOnce(&mut DemoFittingsData)) {
@@ -2994,14 +3047,14 @@ mod tests {
         apply_character(&mut state, &bundle, 90000001);
         let aria_fittings = state.fittings.as_ready().expect("aria fittings ready");
         let aria_list = aria_fittings.fittings.as_ref().expect("fittings ok");
-        assert_eq!(aria_list.len(), 2);
-        assert_eq!(state.fittings_selected_fitting_id, Some(1));
+        assert_eq!(aria_list.len(), 4);
+        assert_eq!(state.fittings_selected_fitting_id, Some(3));
         assert!(aria_list.iter().any(|f| f.fitting_id == 1));
         apply_character(&mut state, &bundle, 90000002);
         let marcus_fittings = state.fittings.as_ready().expect("marcus fittings ready");
         let marcus_list = marcus_fittings.fittings.as_ref().expect("fittings ok");
-        assert_eq!(marcus_list.len(), 1);
-        assert_eq!(state.fittings_selected_fitting_id, Some(10));
+        assert_eq!(marcus_list.len(), 3);
+        assert_eq!(state.fittings_selected_fitting_id, Some(11));
         assert!(marcus_list.iter().any(|f| f.fitting_id == 10));
         // Switching never leaks previous character's fittings or selection:
         // a fittings-less bundle empties the view and clears the selection.

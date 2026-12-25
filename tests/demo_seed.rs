@@ -845,10 +845,10 @@ fn demo_fittings_render_resolved_for_both_characters() {
 
     let aria = state.fittings.as_ready().expect("aria fittings ready");
     let aria_list = aria.fittings.as_ref().expect("fittings ok").clone();
-    assert_eq!(aria_list.len(), 2);
-    assert_eq!(state.fittings_selected_fitting_id, Some(1));
+    assert_eq!(aria_list.len(), 4);
+    assert_eq!(state.fittings_selected_fitting_id, Some(3));
     let aria_rows = fitting_rows(&aria_list, &resolver);
-    assert_eq!(aria_rows.len(), 2);
+    assert_eq!(aria_rows.len(), 4);
     for row in &aria_rows {
         assert_ne!(row.ship_name, UNKNOWN_ITEM);
         assert!(row.ship_name.parse::<i64>().is_err());
@@ -888,10 +888,10 @@ fn demo_fittings_render_resolved_for_both_characters() {
     apply_character(&mut state, &bundle, MARCUS);
     let marcus = state.fittings.as_ready().expect("marcus fittings ready");
     let marcus_list = marcus.fittings.as_ref().expect("fittings ok").clone();
-    assert_eq!(marcus_list.len(), 1);
-    assert_eq!(state.fittings_selected_fitting_id, Some(10));
+    assert_eq!(marcus_list.len(), 3);
+    assert_eq!(state.fittings_selected_fitting_id, Some(11));
     assert!(marcus_list.iter().all(|f| f.fitting_id != 1));
     let marcus_rows = fitting_rows(&marcus_list, &resolver);
-    assert_eq!(marcus_rows.len(), 1);
+    assert_eq!(marcus_rows.len(), 3);
     assert_eq!(marcus_rows[0].ship_name, "Punisher");
 }
