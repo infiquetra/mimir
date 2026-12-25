@@ -46,6 +46,11 @@ fn draft(size: (f32, f32)) -> Harness<'static, MimirApp> {
         );
     h.run_steps(3);
     h.get_by_label("Duel draft").click_accesskit();
+    h.step();
+    // The preset opponent, as outside the demo. It starts no practice fights.
+    let duel = h.state_mut().state.duel.as_mut().unwrap();
+    duel.threats = mimir::app::duel::Duel::default().threats;
+    duel.cache = None;
     h.run_steps(36);
     h
 }

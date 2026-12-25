@@ -143,12 +143,14 @@ fn session_briefing_offline_digest_for_each_window_before_any_request() {
         h.get_by_label(
             "Aria Voss · Named Mission Runner on this device · Stock short for one copy",
         );
+        h.get_by_label("Fit readiness · Rifter · fit 3");
         let sent = digest(&h).prompt_json();
         assert!(sent.contains("Rifter \u{00b7} fit 1"));
         assert!(!sent.contains("Demo Brawler") && !sent.contains("Mission Runner"));
+        assert!(!sent.contains("Close-range Rifter"));
         h.get_by_label("Optional · the digest above stands on its own");
-        assert_eq!(digest(&h).actions.len(), 4);
-        assert_eq!(count(&h, "Confirmed"), 4);
+        assert_eq!(digest(&h).actions.len(), 5);
+        assert_eq!(count(&h, "Confirmed"), 5);
 
         // Twenty minutes: only the first level is inside the window.
         h.get_by_label("20 min").click();
@@ -159,7 +161,7 @@ fn session_briefing_offline_digest_for_each_window_before_any_request() {
             .query_by_label("Skill finish · Small Hybrid Turret IV")
             .is_none());
         h.get_by_label("Fit readiness · Rifter · fit 1");
-        assert_eq!(digest(&h).actions.len(), 3);
+        assert_eq!(digest(&h).actions.len(), 4);
 
         // Two hours: the third level and the end of the queue join.
         h.get_by_label("120 min").click();
@@ -168,7 +170,7 @@ fn session_briefing_offline_digest_for_each_window_before_any_request() {
         h.get_by_label("Skill finish · Small Hybrid Turret IV");
         h.get_by_label("Queue ends");
         assert_eq!(count(&h, "28 Nov 13:40 UTC · in 100 min"), 2);
-        assert_eq!(digest(&h).actions.len(), 6);
+        assert_eq!(digest(&h).actions.len(), 7);
         let keys: Vec<String> = digest(&h).actions.iter().map(|a| a.key.clone()).collect();
         assert_eq!(keys, ["A01", "A02", "A03", "A04", "A05", "A06"]);
         for key in &keys {
@@ -280,7 +282,7 @@ fn session_briefing_refused_answer_lists_reasons_and_keeps_the_digest() {
         h.get_by_label("Skill finish · Gunnery V");
         h.get_by_label("28 Nov 12:08 UTC · in 8 min");
         h.get_by_label("Fit readiness · Rifter · fit 1");
-        assert_eq!(count(&h, "Confirmed"), 4);
+        assert_eq!(count(&h, "Confirmed"), 5);
         harness::assert_structural(&h, View::Dashboard, size);
 
         // Generating again replaces the refusal with a checked answer.

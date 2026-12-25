@@ -1,0 +1,24 @@
+{
+  "fitting_id": 1,
+  "name": "Practice opponent",
+  "description": "The ship that Tactical duel starts against in the demo",
+  "ship_type_id": 603,
+  "items": [
+    { "flag": "LoSlot0", "quantity": 1, "type_id": 10190 },
+    { "flag": "LoSlot1", "quantity": 1, "type_id": 5839 },
+    { "flag": "LoSlot2", "quantity": 1, "type_id": 2603 },
+    { "flag": "MedSlot0", "quantity": 1, "type_id": 6001 },
+    { "flag": "MedSlot1", "quantity": 1, "type_id": 5445 },
+    { "flag": "MedSlot2", "quantity": 1, "type_id": 4025 },
+    { "flag": "MedSlot3", "quantity": 1, "type_id": 380 },
+    { "flag": "HiSlot0", "quantity": 1, "type_id": 3170 },
+    { "flag": "HiSlot1", "quantity": 1, "type_id": 3170 },
+    { "flag": "HiSlot2", "quantity": 1, "type_id": 3170 },
+    { "flag": "RigSlot0", "quantity": 1, "type_id": 31788 },
+    { "flag": "RigSlot1", "quantity": 1, "type_id": 31716 },
+    { "flag": "RigSlot2", "quantity": 1, "type_id": 31526 },
+    { "flag": "Cargo", "quantity": 800, "type_id": 23009 },
+    { "flag": "Cargo", "quantity": 600, "type_id": 12614 },
+    { "flag": "Cargo", "quantity": 600, "type_id": 12612 }
+  ]
+}

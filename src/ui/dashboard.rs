@@ -2293,7 +2293,7 @@ mod tests {
         assert_eq!(ops.assets.detail.as_deref(), Some("Across 3 locations"));
         assert_eq!(ops.assets.tone, OpsTone::Primary);
 
-        assert_eq!(ops.fittings.value, "4 saved fittings");
+        assert_eq!(ops.fittings.value, "3 saved fittings");
         assert_eq!(ops.fittings.detail, None);
         assert_eq!(ops.fittings.tone, OpsTone::Primary);
 

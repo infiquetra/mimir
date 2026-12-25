@@ -9,7 +9,7 @@ use crate::{
         duel::{medium_neut, Duel, Profile},
         state::AppState,
     },
-    demo::data::DEMO_OPPONENT_FITTING_IDS,
+    demo::data::demo_duel_opponent,
     esi::models::CharacterFitting,
     fitting::{
         duel_sim::{Hull, Injector, Neut, Repair, MAX_THREATS},
@@ -55,11 +55,9 @@ pub(super) fn launch(
         .map(|t| snapshot(state, fit, draft, variant, t))
         .unwrap_or_default();
     // Flying advice needs a real opponent, so the demo brings one.
-    let sparring = saved(state)
-        .iter()
-        .find(|f| state.demo && DEMO_OPPONENT_FITTING_IDS.contains(&f.fitting_id));
+    let sparring = state.demo.then(demo_duel_opponent).flatten();
     if let Some(opponent) =
-        sparring.and_then(|f| types.and_then(|t| Profile::fit(f, None, None, None, None, t)))
+        sparring.and_then(|f| types.and_then(|t| Profile::fit(&f, None, None, None, None, t)))
     {
         duel.threats = vec![opponent];
     }

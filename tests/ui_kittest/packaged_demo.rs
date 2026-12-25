@@ -61,7 +61,7 @@ fn packaged_demo_check_rifter_in_pantry() {
         assert_eq!(h.state().state.view, View::Fittings);
         harness::assert_structural(&h, View::Fittings, size);
         let pane = h.get_by_role_and_label(egui::Role::Group, "Fittings pane");
-        pane.get_by_label("Choose saved fitting: Demo Brawler")
+        pane.get_by_label("Choose saved fitting: Close-range Rifter")
             .click();
         h.run_steps(3);
         h.get_by_label("Mission Runner · Rifter").click();
@@ -108,7 +108,7 @@ fn packaged_demo_retry_incomplete_bundle() {
         h.run_steps(4);
         assert!(h.state().state.demo);
         assert_eq!(h.state().state.view, View::Fittings);
-        h.get_by_label("Choose saved fitting: Demo Brawler");
+        h.get_by_label("Choose saved fitting: Close-range Rifter");
     }
 }
 

@@ -255,11 +255,6 @@
     "category": "inventory_type"
   },
   {
-    "id": 380,
-    "name": "Small Shield Extender II",
-    "category": "inventory_type"
-  },
-  {
     "id": 438,
     "name": "1MN Afterburner II",
     "category": "inventory_type"
@@ -267,21 +262,6 @@
   {
     "id": 448,
     "name": "Warp Scrambler II",
-    "category": "inventory_type"
-  },
-  {
-    "id": 519,
-    "name": "Gyrostabilizer II",
-    "category": "inventory_type"
-  },
-  {
-    "id": 527,
-    "name": "Stasis Webifier II",
-    "category": "inventory_type"
-  },
-  {
-    "id": 603,
-    "name": "Merlin",
     "category": "inventory_type"
   },
   {
@@ -305,13 +285,13 @@
     "category": "inventory_type"
   },
   {
-    "id": 3178,
-    "name": "Light Neutron Blaster II",
+    "id": 4025,
+    "name": "X5 Enduring Stasis Webifier",
     "category": "inventory_type"
   },
   {
-    "id": 4254,
-    "name": "Micro Auxiliary Power Core II",
+    "id": 5445,
+    "name": "Initiated Compact Warp Scrambler",
     "category": "inventory_type"
   },
   {
@@ -320,13 +300,13 @@
     "category": "inventory_type"
   },
   {
-    "id": 10190,
-    "name": "Magnetic Field Stabilizer II",
+    "id": 6001,
+    "name": "1MN Y-S8 Compact Afterburner",
     "category": "inventory_type"
   },
   {
-    "id": 11309,
-    "name": "400mm Rolled Tungsten Compact Plates",
+    "id": 11349,
+    "name": "200mm Rolled Tungsten Compact Plates",
     "category": "inventory_type"
   },
   {
@@ -345,16 +325,6 @@
     "category": "inventory_type"
   },
   {
-    "id": 12612,
-    "name": "Void S",
-    "category": "inventory_type"
-  },
-  {
-    "id": 12614,
-    "name": "Null S",
-    "category": "inventory_type"
-  },
-  {
     "id": 12625,
     "name": "Barrage S",
     "category": "inventory_type"
@@ -367,11 +337,6 @@
   {
     "id": 21924,
     "name": "Republic Fleet Phased Plasma S",
-    "category": "inventory_type"
-  },
-  {
-    "id": 23009,
-    "name": "Caldari Navy Antimatter Charge S",
     "category": "inventory_type"
   },
   {
@@ -400,11 +365,6 @@
     "category": "inventory_type"
   },
   {
-    "id": 31526,
-    "name": "Small Hybrid Burst Aerator I",
-    "category": "inventory_type"
-  },
-  {
     "id": 31656,
     "name": "Small Projectile Ambit Extension I",
     "category": "inventory_type"
@@ -412,16 +372,6 @@
   {
     "id": 31668,
     "name": "Small Projectile Burst Aerator I",
-    "category": "inventory_type"
-  },
-  {
-    "id": 31716,
-    "name": "Small EM Shield Reinforcer I",
-    "category": "inventory_type"
-  },
-  {
-    "id": 31788,
-    "name": "Small Core Defense Field Extender I",
     "category": "inventory_type"
   },
   {
