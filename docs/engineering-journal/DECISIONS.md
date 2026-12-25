@@ -26,6 +26,31 @@
 
 ## 2026-12-24
 
+### Duel advice: one chance from practice fights and hit points times damage
+
+**Decision.** The duel screen answers one opponent with a real fit. It shows one chance, once, with its condition ("If one ship is lost, it is theirs about 85% of the time"), and a headline read off the same rounded number: 60% or more says take the fight, 40% or less says leave, anything between can go either way. The chance is 1 / (1 + exp(-(0.8252 D + 0.9335 P))). D is the pilot's wins minus losses in practice, minus the opponent's, averaged over three starting distances. P is the natural log of the pilot's hit points times damage over the opponent's. Both weights are frozen: changing them, or the practice behind D, needs a new sealed test. `src/app/duel.rs` holds a test that ten pasted fits from five kills reach the chance the lab computed. Empty guns, capacitor boosters and ancillary repairers are loaded from the hold first, as they were in the test.
+
+**How practice works.** `src/fitting/dogfight/` flies both ships in a plane with one second steps and expected damage. A plan is eleven numbers (range before and after a web or scrambler lands, circling, approach, drive, capacitor floor, neutralizers, repairs, when to leave). 18 written plans and seven plain orbits are tried against each other, then both sides improve against the other's best plan for five turns. The search runs once from each pilot's side, because a plan that leaves when losing hides how badly it was going. It takes one to two seconds on a worker thread and repeats exactly for the same fits.
+
+**Evidence.**
+- Open data, 2,000 public one-against-one kills, 400 from each month, July to 14 November 2026: used to fit the two weights.
+- Sealed data, 800 kills, 400 from 15 to 30 November and 400 from 1 to 19 December 2026: downloaded and scored once, after the weights were frozen. The chance named 79.0% of the winners, hit points times damage alone 76.9% (lead 2.1 +- 1.3 points), practice alone 70.5%. Log loss was 0.432 against 0.480 for a fitted rule on hit points times damage. In eight equal groups, said and happened: 54.5/53, 63.2/63, 71.0/70, 79.1/74, 85.4/83, 91.1/94, 95.6/96, 98.7/99.
+- The 60% line was set before it was tried on the sealed kills. There, fights it said to take were won 82% +- 1.4 of the time, and one kill in ten fell in between.
+
+**What the screen may not say.** Only kills are on record, so the chance speaks about fights where a ship is lost, never about escapes. Kill records do not show where a fight began, so the three distances are only compared with each other ("Best start") and never carry a chance. Fits unlike the tested ones (frigates to battleships with a drive, a warp scrambler or disruptor, and 40 damage per second) get the badge "Not tested for these fits".
+
+**Why the older chart stays.** It answers another question: what happens if both ships hold the range and speed you set. It says so in its heading whenever advice is shown.
+
+**Rejected alternatives.** Percentages from practice alone were off by up to ten points on months they were not fitted on. Words instead of a chance ("You probably win") held on the sealed kills too (77.0% +- 1.6), but named fewer winners and left 35% of the rows undecided. A playbook learned from 360 other pairs did no better than the written one on hulls it had not seen (-0.02 +- 0.03 on 52 pairs). Training one matchup at a time cannot cover every hull.
+
+**What it leaves out.** Overheating, jamming, boosters and fleet links, drones being shot, bumping, the third dimension, other ships, and pilot mistakes. The test assumed every skill at five.
+
+**Known weakness.** The search draws random plans from a fixed seed, so the same two fits always get the same answer. Over 150 pairs of public fits, another seed moved the chance by 5 points on average and by more than 15 in one pair in ten. It changed the headline in 22 of them, twice from fight to leave or back. The sealed figures include this. Averaging several seeds may help, but it changes D and so needs its own sealed test.
+
+**Revisit when** a new sealed month disagrees. Watch 75% and 80%: over open and sealed kills together they happened 68% and 74% of the time.
+
+**Refs.** `src/fitting/dogfight/`, `src/app/duel.rs` (`Coach`), `src/ui/duel/coach.rs`, `tests/fixtures/duel_chance_lab.json`, LEARNINGS 2026-12-24.
+
 ### Trip odds come from a bundled table of losses per arrival, not from recent kills alone
 
 **Decision.** `assets/risk/trip_risk.psv` (0.5 MB, built by `scripts/trip_risk/`) holds the chance that one arriving ship is lost at a gate, per system and four-hour part of the day. Two fresh public ESI counts adjust it when they are available. The Route finder offers the fastest, safest and best-trade route, where the trade weighs the value of ship and cargo against the pilot's hour.

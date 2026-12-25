@@ -239,6 +239,75 @@ pub fn numbers(
     running: Running,
     pilot: &Pilot,
 ) -> Option<FitNumbers> {
+    let (input, mut out) = prepare(fit, draft, variant, running, pilot)?;
+    out.stats = dogma::evaluate(&input, Catalogue::bundled())?;
+    tracing::debug!(
+        "[FITTING] ship numbers modules={} unknown={} idle={} drones={}",
+        out.flags.len(),
+        out.unknown,
+        out.idle,
+        out.launched_drones
+    );
+    Some(out)
+}
+
+/// A fit ready for the moving fight simulator: the engine input with
+/// everything running, and the ammunition carried in the hold.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Setup {
+    pub fit: dogma::Fit,
+    pub hold: Vec<i64>,
+}
+
+pub fn setup(
+    fit: &CharacterFitting,
+    draft: Option<&ImportedFitting>,
+    variant: Option<&Variant>,
+    pilot: &Pilot,
+) -> Option<Setup> {
+    let (mut input, _) = prepare(fit, draft, variant, Running::Fight, pilot)?;
+    let catalogue = Catalogue::bundled();
+    let mut hold: Vec<i64> = Vec::new();
+    let carried = fit
+        .items
+        .iter()
+        .filter(|i| i.flag == "Cargo" && i.quantity > 0)
+        .map(|i| i.type_id)
+        .filter(|id| {
+            let row = catalogue.type_row(*id);
+            row.is_some_and(|r| r.category_id == 8)
+        });
+    // Ammunition loaded in one gun is on board for the others too.
+    for charge in carried.chain(input.modules.iter().filter_map(|m| m.charge)) {
+        if !hold.contains(&charge) {
+            hold.push(charge);
+        }
+    }
+    // A pasted fit may list empty guns, capacitor boosters or ancillary
+    // repairers. Nobody undocks like that with the charges in the hold. In a
+    // variant an empty slot is a choice.
+    if variant.is_none() {
+        let mut strongest = hold.clone();
+        strongest.sort_by(|a, b| damage(catalogue, *b).total_cmp(&damage(catalogue, *a)));
+        for module in input.modules.iter_mut().filter(|m| m.charge.is_none()) {
+            let row = catalogue.type_row(module.type_id);
+            if let Some(row) = row.filter(|r| needs_charge(r)) {
+                let fits = |c: &i64| accepts(catalogue, row, *c);
+                module.charge = strongest.iter().copied().find(fits);
+            }
+        }
+    }
+    Some(Setup { fit: input, hold })
+}
+
+/// The engine input for `fit`, and what had to be assumed to build it.
+fn prepare(
+    fit: &CharacterFitting,
+    draft: Option<&ImportedFitting>,
+    variant: Option<&Variant>,
+    running: Running,
+    pilot: &Pilot,
+) -> Option<(dogma::Fit, FitNumbers)> {
     let catalogue = Catalogue::bundled();
     catalogue.type_row(fit.ship_type_id)?;
     let mut out = FitNumbers {
@@ -332,15 +401,7 @@ pub fn numbers(
         one_propulsion(&mut input, catalogue, &mut out);
     }
     settle_limits(&mut input, catalogue, &bay, !chosen, &mut out);
-    out.stats = dogma::evaluate(&input, catalogue)?;
-    tracing::debug!(
-        "[FITTING] ship numbers modules={} unknown={} idle={} drones={}",
-        out.flags.len(),
-        out.unknown,
-        out.idle,
-        out.launched_drones
-    );
-    Some(out)
+    Some((input, out))
 }
 
 fn implants(
@@ -372,11 +433,6 @@ fn implants(
 
 /// Charges in the hold, strongest first; ties keep the order of the fit.
 fn hold_charges(fit: &CharacterFitting, catalogue: &Catalogue) -> Vec<i64> {
-    let damage = |id: &i64| {
-        catalogue.type_row(*id).map_or(0.0, |row| {
-            DAMAGE.iter().filter_map(|a| row.attribute(*a)).sum::<f64>()
-        })
-    };
     let mut charges: Vec<i64> = fit
         .items
         .iter()
@@ -388,8 +444,15 @@ fn hold_charges(fit: &CharacterFitting, catalogue: &Catalogue) -> Vec<i64> {
         })
         .map(|i| i.type_id)
         .collect();
-    charges.sort_by(|a, b| damage(b).total_cmp(&damage(a)));
+    charges.sort_by(|a, b| damage(catalogue, *b).total_cmp(&damage(catalogue, *a)));
     charges
+}
+
+/// Damage of one round, all four types together.
+fn damage(catalogue: &Catalogue, charge: i64) -> f64 {
+    catalogue.type_row(charge).map_or(0.0, |row| {
+        DAMAGE.iter().filter_map(|a| row.attribute(*a)).sum::<f64>()
+    })
 }
 
 /// Weapons, capacitor boosters and ancillary repairers do nothing useful

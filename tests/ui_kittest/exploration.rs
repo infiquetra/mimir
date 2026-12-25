@@ -19,6 +19,9 @@ fn unsigned_route(
     let mut app = MimirApp::new(false, Default::default(), None, None);
     app.state.exploration_route_origin = "Jita".into();
     app.state.exploration_route_destination = destination.into();
+    // Trip odds change with the time of day, so "Now" would draw
+    // different numbers depending on when the test runs.
+    app.state.trip_risk.depart_hour = Some(22);
     let mut h = harness::shell_harness(app, size);
     harness::show_view(&mut h, view);
     if view == View::StarMap {

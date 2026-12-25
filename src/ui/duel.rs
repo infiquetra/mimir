@@ -1,5 +1,6 @@
 //! Both entry points inspect a frozen, local projection. Nothing in this
 //! module dispatches a shell action, reads the clipboard or saves a fitting.
+mod coach;
 mod plots;
 
 use super::{fittings::fitting_display_name, tokens::TOKENS, widgets};
@@ -145,6 +146,8 @@ pub(super) fn show(
         });
         widgets::badge(ui, "Projection only", TOKENS.warning_bg, TOKENS.warning);
     });
+    duel.study();
+    coach::show(ui, duel, types);
     let mut range = duel.orbit.distance_m / 1000.;
     ui.horizontal_wrapped(|ui| {
         if ui
@@ -260,6 +263,7 @@ pub(super) fn show(
 
 fn choose(ui: &mut Ui, state: &mut AppState, duel: &mut Duel, types: &FittingTypes) {
     ui.label("Imported opponents use All V. Replace the stack or add one hull.");
+    ui.label("Flying advice appears for a single real opponent.");
     let mut pick = None;
     for f in saved(state)
         .iter()

@@ -2,7 +2,7 @@ use crate::{combat_aar, harness};
 use egui_kittest::{kittest::Queryable, Harness};
 use mimir::{
     app::state::View,
-    fitting::{parse_eft, shared_bundled_dogma, EftImportOutcome},
+    fitting::{dogfight::search::Budget, parse_eft, shared_bundled_dogma, EftImportOutcome},
     names::{sde::Sde, FittingTypes, NameResolver},
     ui::{fittings, portraits::PortraitImageCache, theme},
     MimirApp,
@@ -125,6 +125,52 @@ fn duel_crossover_pasted_stack_and_controls_invalidate_only_affected_series() {
     }
     assert_eq!(h.state().state.duel.as_ref().unwrap().threats.len(), 5);
     assert!(h.state().state.fittings_write_requested.is_none());
+}
+
+#[test]
+fn duel_flying_advice_appears_for_a_real_opponent() {
+    let mut h = draft((1280., 800.));
+    let duel = h.state_mut().state.duel.as_mut().unwrap();
+    duel.coach.budget = Budget::quick();
+    h.get_by_label("Choose fits or paste an opponent")
+        .click_accesskit();
+    h.run_steps(4);
+    h.state_mut().state.duel.as_mut().unwrap().paste =
+        "[Rifter, Projection]\n200mm AutoCannon II, EMP S\n1MN Afterburner II\nWarp Scrambler II"
+            .into();
+    h.get_by_label("Replace with pasted fit").click_accesskit();
+    h.run_steps(3);
+    for _ in 0..600 {
+        if h.query_by_label("How this was worked out").is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        h.run_steps(1);
+    }
+    for label in [
+        "Not tested for these fits",
+        "Best start",
+        "Range",
+        "When to leave",
+        "If both hold this range and speed",
+    ] {
+        h.get_by_label(label);
+    }
+    let chance = |h: &Harness<MimirApp>| {
+        h.query_all_by_label_contains("If one ship is lost, it is")
+            .count()
+    };
+    assert_eq!(chance(&h), 1, "the chance is shown once");
+    h.get_by_label("How this was worked out").click_accesskit();
+    h.run_steps(4);
+    h.check_accessibility();
+    // A second opponent has no advice.
+    h.get_by_label("Add brawler").click_accesskit();
+    h.run_steps(3);
+    assert_eq!(chance(&h), 0);
+    assert!(h
+        .query_by_label("If both hold this range and speed")
+        .is_none());
 }
 
 #[test]

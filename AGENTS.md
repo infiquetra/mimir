@@ -54,7 +54,7 @@ Key directories:
 - `src/storage/` — SQLite schema (`schema.sql`), connection helpers (`db.rs`), CRUD repositories (`repositories.rs`)
 - `src/names/` — `NameResolver` (`universe/names` + DB cache) and SDE catalogues (`sde.rs`, `fitting_types.rs`, `industry_ref.rs`, `planet_schematics.rs`, `exploration_ref.rs`)
 - `src/dogma/` — the ship engine: every fitting number, computed from the official SDE (`assets/sde/dogma_engine.json`) and checked against pyfa output in `tests/ship_engine_pyfa.rs`; `src/fitting/live.rs` feeds it
-- `src/fitting/` — EFT/DNA parser/editor/writer, slot layout, ship stat/resource/tank/capacitor/nav-targeting calculators
+- `src/fitting/` — EFT/DNA parser/editor/writer, slot layout, ship stat/resource/tank/capacitor/nav-targeting calculators, the fixed-range duel projection (`duel_sim.rs`) and the moving one-against-one practice fights behind the flying advice (`dogfight/`)
 - `src/skills/` — local skill plans (`plans.rs`), prerequisite resolver, and training time estimates
 - `src/demo/` — offline demo bundle loader (`assets/demo/*.json`) and state seeding
 - `src/ui/` — immediate-mode egui view modules + shared `theme`, `widgets`, and `portraits`
