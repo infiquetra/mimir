@@ -172,7 +172,7 @@ fn session_briefing_offline_digest_for_each_window_before_any_request() {
         assert_eq!(count(&h, "28 Nov 13:40 UTC · in 100 min"), 2);
         assert_eq!(digest(&h).actions.len(), 7);
         let keys: Vec<String> = digest(&h).actions.iter().map(|a| a.key.clone()).collect();
-        assert_eq!(keys, ["A01", "A02", "A03", "A04", "A05", "A06"]);
+        assert_eq!(keys, ["A01", "A02", "A03", "A04", "A05", "A06", "A07"]);
         for key in &keys {
             h.get_by_label(key.as_str());
         }
