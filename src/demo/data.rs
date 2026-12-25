@@ -36,6 +36,16 @@ pub const DEMO_INDUSTRY_JSON: &str = include_str!("../../assets/demo/industry.js
 pub const DEMO_PLANETS_JSON: &str = include_str!("../../assets/demo/planets.json");
 pub const DEMO_FITTINGS_JSON: &str = include_str!("../../assets/demo/fittings.json");
 
+const DEMO_DUEL_OPPONENT_JSON: &str = include_str!("../../assets/demo/duel_opponent.json");
+
+/// The fit that the duel screen starts against in the demo, so that it
+/// shows flying advice at once. No demo pilot owns it.
+pub fn demo_duel_opponent() -> Option<CharacterFitting> {
+    serde_json::from_str(DEMO_DUEL_OPPONENT_JSON)
+        .inspect_err(|error| tracing::warn!("[DEMO] duel opponent unreadable: {error}"))
+        .ok()
+}
+
 /// Command-line flag that selects demo mode (design section 1).
 pub const DEMO_FLAG: &str = "--demo";
 /// Environment variable that selects demo mode when set to a truthy value
@@ -2943,6 +2953,49 @@ mod tests {
         .is_err());
     }
 
+    /// The first ship a demo visitor sees, and the one it duels, must be
+    /// real: armed, and within limits for that pilot's own skills.
+    #[test]
+    fn selected_demo_ships_and_their_opponent_are_armed_and_legal() {
+        use crate::fitting::live::{numbers, Pilot, Running, SkillBasis};
+        let types = crate::names::FittingTypes::shared_bundled().expect("fitting types");
+        let opponent = demo_duel_opponent().expect("duel opponent");
+        let names = load_demo_names().expect("demo names");
+        let bundle = load_demo_bundle().expect("bundled bundle loads");
+        for character in &bundle.characters {
+            let per = bundle
+                .character_data(character.character_id)
+                .expect("per-character data");
+            let demo = per.fittings.as_ref().expect("demo fittings");
+            let selected = demo
+                .fittings
+                .iter()
+                .find(|f| Some(f.fitting_id) == demo.selected_fitting_id)
+                .expect("selected fitting");
+            let pilot = Pilot::new(Some(&per.skills), None);
+            assert_eq!(pilot.basis, SkillBasis::Pilot);
+            for fit in [selected, &opponent] {
+                let n = numbers(fit, None, None, Running::Fight, &pilot).expect("ship numbers");
+                let ship = &n.stats.ship;
+                assert!(ship.dps_total() > 40.0, "{} has no bite", fit.name);
+                assert!(ship.cpu_used <= ship.cpu_output, "{} CPU", fit.name);
+                assert!(ship.power_used <= ship.power_output, "{} power", fit.name);
+                assert!(
+                    ship.calibration_used <= ship.calibration_output,
+                    "{} calibration",
+                    fit.name
+                );
+                assert_eq!((n.unknown, n.wrong_charges), (0, 0), "{}", fit.name);
+            }
+            // Some demo names are made up. A real ship must not show one.
+            for id in selected.items.iter().map(|i| i.type_id) {
+                let shown = names.iter().find(|n| n.id == id).map(|n| n.name.as_str());
+                let published = types.lookup_by_id(id).map(|t| t.name.as_str());
+                assert_eq!(shown, published, "{}", selected.name);
+            }
+        }
+    }
+
     #[test]
     fn fittings_validation_rejects_bad_fixtures() {
         fn mutate(bundle: &mut DemoBundle, f: impl FnOnce(&mut DemoFittingsData)) {
@@ -2990,14 +3043,14 @@ mod tests {
         apply_character(&mut state, &bundle, 90000001);
         let aria_fittings = state.fittings.as_ready().expect("aria fittings ready");
         let aria_list = aria_fittings.fittings.as_ref().expect("fittings ok");
-        assert_eq!(aria_list.len(), 2);
-        assert_eq!(state.fittings_selected_fitting_id, Some(1));
+        assert_eq!(aria_list.len(), 3);
+        assert_eq!(state.fittings_selected_fitting_id, Some(3));
         assert!(aria_list.iter().any(|f| f.fitting_id == 1));
         apply_character(&mut state, &bundle, 90000002);
         let marcus_fittings = state.fittings.as_ready().expect("marcus fittings ready");
         let marcus_list = marcus_fittings.fittings.as_ref().expect("fittings ok");
-        assert_eq!(marcus_list.len(), 1);
-        assert_eq!(state.fittings_selected_fitting_id, Some(10));
+        assert_eq!(marcus_list.len(), 2);
+        assert_eq!(state.fittings_selected_fitting_id, Some(11));
         assert!(marcus_list.iter().any(|f| f.fitting_id == 10));
         // Switching never leaks previous character's fittings or selection:
         // a fittings-less bundle empties the view and clears the selection.

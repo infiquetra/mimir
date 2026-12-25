@@ -9,6 +9,7 @@ use crate::{
         duel::{medium_neut, Duel, Profile},
         state::AppState,
     },
+    demo::data::demo_duel_opponent,
     esi::models::CharacterFitting,
     fitting::{
         duel_sim::{Hull, Injector, Neut, Repair, MAX_THREATS},
@@ -50,11 +51,17 @@ pub(super) fn launch(
     types: Option<&FittingTypes>,
 ) {
     tracing::debug!("[FITTING] opening tactical duel");
-    state.duel = Some(
-        types
-            .map(|t| snapshot(state, fit, draft, variant, t))
-            .unwrap_or_default(),
-    );
+    let mut duel = types
+        .map(|t| snapshot(state, fit, draft, variant, t))
+        .unwrap_or_default();
+    // Flying advice needs a real opponent, so the demo brings one.
+    let sparring = state.demo.then(demo_duel_opponent).flatten();
+    if let Some(opponent) =
+        sparring.and_then(|f| types.and_then(|t| Profile::fit(&f, None, None, None, None, t)))
+    {
+        duel.threats = vec![opponent];
+    }
+    state.duel = Some(duel);
 }
 
 fn saved(state: &AppState) -> &[CharacterFitting] {

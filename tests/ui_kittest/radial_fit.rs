@@ -47,6 +47,9 @@ fn fittings_wheel_labels_at_both_viewports() {
     for size in harness::VIEWPORTS {
         let mut harness = harness::shell_harness(harness::demo_app(), size);
         harness::show_view(&mut harness, View::Fittings);
+        // The sample ship that has empty slots.
+        harness.state_mut().state.fittings_selected_fitting_id = Some(1);
+        harness.run_steps(2);
         // The polar envelope needs the background Dogma
         // catalogue, drained inside the Fittings branch.
         for _ in 0..10 {
@@ -185,7 +188,7 @@ fn saved_fit_selector_switches_the_instruments_and_actions() {
     assert!(accesskit_labels(&app)
         .iter()
         .any(|label| label.starts_with("Armor Thermal resistance")));
-    app.get_by_label("Choose saved fitting: Demo Brawler")
+    app.get_by_label("Choose saved fitting: Close-range Rifter")
         .click();
     app.run_steps(3);
     app.get_by_label("Mission Runner · Rifter").click();

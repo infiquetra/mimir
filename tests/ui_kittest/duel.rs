@@ -46,6 +46,11 @@ fn draft(size: (f32, f32)) -> Harness<'static, MimirApp> {
         );
     h.run_steps(3);
     h.get_by_label("Duel draft").click_accesskit();
+    h.step();
+    // The preset opponent, as outside the demo. It starts no practice fights.
+    let duel = h.state_mut().state.duel.as_mut().unwrap();
+    duel.threats = mimir::app::duel::Duel::default().threats;
+    duel.cache = None;
     h.run_steps(36);
     h
 }
@@ -178,6 +183,9 @@ fn duel_crossover_saved_and_variant_return_to_original_without_writes() {
     harness::warm_shared_catalogues();
     let mut h = harness::shell_harness(harness::demo_app(), (1280., 800.));
     harness::show_view(&mut h, View::Fittings);
+    // An unarmed sample ship, so that no practice fights run here.
+    h.state_mut().state.fittings_selected_fitting_id = Some(1);
+    h.run_steps(3);
     for action in ["Tactical duel", "Duel variant"] {
         if action == "Duel variant" {
             h.get_by_label("Fork fit").click_accesskit();
@@ -190,6 +198,41 @@ fn duel_crossover_saved_and_variant_return_to_original_without_writes() {
         h.run_steps(3);
         h.get_by_label(action);
         assert!(h.state().state.fittings_write_requested.is_none());
+    }
+}
+
+/// What a visitor to the offline demo gets from one click, for each pilot.
+#[test]
+fn demo_duel_gives_flying_advice_at_once() {
+    harness::warm_shared_catalogues();
+    let mut h = harness::shell_harness(harness::demo_app(), (1280., 800.));
+    for (ship, call, odds) in [
+        ("Rifter", "Take this fight", "theirs about 75%"),
+        ("Punisher", "Leave this one", "yours about 65%"),
+    ] {
+        harness::show_view(&mut h, View::Fittings);
+        h.get_by_label(&format!("Choose saved fitting: Close-range {ship}"));
+        h.get_by_label("Tactical duel").click_accesskit();
+        h.run_steps(3);
+        let duel = h.state().state.duel.as_ref().unwrap();
+        assert_eq!(duel.threats.len(), 1);
+        assert_eq!(duel.threats[0].name, "Merlin");
+        // The full practice, because the call is part of what the demo shows.
+        for _ in 0..1200 {
+            if h.query_by_label("How this was worked out").is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            h.run_steps(1);
+        }
+        h.get_by_label(call);
+        h.get_by_label("Estimate");
+        h.get_by_label(&format!("If one ship is lost, it is {odds} of the time"));
+        harness::assert_structural(&h, View::Fittings, (1280., 800.));
+        h.get_by_label("Back to fittings").click_accesskit();
+        h.run_steps(3);
+        h.state_mut().state.cycle_character(1);
+        h.run_steps(5);
     }
 }
 

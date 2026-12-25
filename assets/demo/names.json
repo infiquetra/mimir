@@ -253,5 +253,130 @@
     "id": 4051,
     "name": "Nitrogen Fuel Block",
     "category": "inventory_type"
+  },
+  {
+    "id": 438,
+    "name": "1MN Afterburner II",
+    "category": "inventory_type"
+  },
+  {
+    "id": 448,
+    "name": "Warp Scrambler II",
+    "category": "inventory_type"
+  },
+  {
+    "id": 1306,
+    "name": "Multispectrum Coating II",
+    "category": "inventory_type"
+  },
+  {
+    "id": 2364,
+    "name": "Heat Sink II",
+    "category": "inventory_type"
+  },
+  {
+    "id": 2889,
+    "name": "200mm AutoCannon II",
+    "category": "inventory_type"
+  },
+  {
+    "id": 3041,
+    "name": "Small Focused Pulse Laser II",
+    "category": "inventory_type"
+  },
+  {
+    "id": 4025,
+    "name": "X5 Enduring Stasis Webifier",
+    "category": "inventory_type"
+  },
+  {
+    "id": 5445,
+    "name": "Initiated Compact Warp Scrambler",
+    "category": "inventory_type"
+  },
+  {
+    "id": 5839,
+    "name": "IFFA Compact Damage Control",
+    "category": "inventory_type"
+  },
+  {
+    "id": 6001,
+    "name": "1MN Y-S8 Compact Afterburner",
+    "category": "inventory_type"
+  },
+  {
+    "id": 11349,
+    "name": "200mm Rolled Tungsten Compact Plates",
+    "category": "inventory_type"
+  },
+  {
+    "id": 12563,
+    "name": "Scorch S",
+    "category": "inventory_type"
+  },
+  {
+    "id": 12565,
+    "name": "Conflagration S",
+    "category": "inventory_type"
+  },
+  {
+    "id": 12608,
+    "name": "Hail S",
+    "category": "inventory_type"
+  },
+  {
+    "id": 12625,
+    "name": "Barrage S",
+    "category": "inventory_type"
+  },
+  {
+    "id": 21898,
+    "name": "Republic Fleet EMP S",
+    "category": "inventory_type"
+  },
+  {
+    "id": 21924,
+    "name": "Republic Fleet Phased Plasma S",
+    "category": "inventory_type"
+  },
+  {
+    "id": 23071,
+    "name": "Imperial Navy Multifrequency S",
+    "category": "inventory_type"
+  },
+  {
+    "id": 28668,
+    "name": "Nanite Repair Paste",
+    "category": "inventory_type"
+  },
+  {
+    "id": 30987,
+    "name": "Small Trimark Armor Pump I",
+    "category": "inventory_type"
+  },
+  {
+    "id": 31045,
+    "name": "Small Auxiliary Nano Pump I",
+    "category": "inventory_type"
+  },
+  {
+    "id": 31442,
+    "name": "Small Energy Burst Aerator I",
+    "category": "inventory_type"
+  },
+  {
+    "id": 31656,
+    "name": "Small Projectile Ambit Extension I",
+    "category": "inventory_type"
+  },
+  {
+    "id": 31668,
+    "name": "Small Projectile Burst Aerator I",
+    "category": "inventory_type"
+  },
+  {
+    "id": 33076,
+    "name": "Small Ancillary Armor Repairer",
+    "category": "inventory_type"
   }
 ]

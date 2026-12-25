@@ -158,7 +158,7 @@ if grep -Eq 'startup sync queued|CAMPAIGNS.*fetch started' welcome.log; then
     exit 1
 fi
 press 'Try offline demo'
-observe first-fit 'Demo Brawler' 'Fit actions'
+observe first-fit 'Close-range Rifter' 'Fit actions'
 stop_app
 
 pilot="$root/Returning Pilot"
@@ -200,9 +200,9 @@ if /usr/bin/sandbox-exec -p "$profile" /bin/cat "$live" >/dev/null 2>&1; then
     exit 1
 fi
 launch fitting --demo --view fittings
-observe fittings 'Demo Brawler' 'Fit actions'
+observe fittings 'Close-range Rifter' 'Fit actions'
 grep -q 'skipping live storage and network clients' fitting.log
-press 'Choose saved fitting: Demo Brawler'
+press 'Choose saved fitting: Close-range Rifter'
 press 'Mission Runner · Rifter'
 press 'Fit actions'
 press 'Plan in Pantry'

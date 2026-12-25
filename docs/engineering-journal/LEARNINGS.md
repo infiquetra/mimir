@@ -29,6 +29,22 @@
 
 ---
 
+## 2026-12-25
+
+### Sample data written before a feature does not show that feature
+
+**Context.** The release text sends new players to the offline demo. The demo's sample ships date from before ship numbers and flying advice.
+
+**Evidence.** In the packaged Linux app, both selected demo ships showed 0.0 damage, because they carry no ammunition. The duel screen opened against its preset brawler, which has no fit, so it gave no advice. Every test passed.
+
+**Fix.** Each demo pilot now starts with an armed ship, and in the demo the duel screen starts against a sample Merlin (`demo_duel_opponent`). The older sample ships stay, because other tests use their odd rows. New sample parts avoid the few type ids that the demo gives made-up names.
+
+**What surprised.** The first armed ships fitted only a pilot with every skill at five, and the wheel showed 125% CPU in red. A saved opponent was also counted as a ship the pilot wanted to stock. The redrawn pictures showed the first, and the briefing tests the second.
+
+**Generalizable rule.** When a feature ships, open it in the demo as a visitor would, and test what the visitor sees.
+
+**Refs.** `assets/demo/fittings.json`, `assets/demo/duel_opponent.json`, `src/ui/duel.rs` (`launch`), `tests/ui_kittest/duel.rs` (`demo_duel_gives_flying_advice_at_once`).
+
 ## 2026-12-24
 
 ### A stored picture must not depend on the time it is drawn

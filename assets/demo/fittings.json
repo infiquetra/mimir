@@ -2,6 +2,32 @@
   "90000001": {
     "fittings": [
       {
+        "fitting_id": 3,
+        "name": "Close-range Rifter",
+        "description": "Armed and ready. Open Tactical duel to see how to fly it.",
+        "ship_type_id": 587,
+        "items": [
+          { "flag": "LoSlot0", "quantity": 1, "type_id": 33076 },
+          { "flag": "LoSlot1", "quantity": 1, "type_id": 11349 },
+          { "flag": "LoSlot2", "quantity": 1, "type_id": 5839 },
+          { "flag": "LoSlot3", "quantity": 1, "type_id": 1306 },
+          { "flag": "MedSlot0", "quantity": 1, "type_id": 6001 },
+          { "flag": "MedSlot1", "quantity": 1, "type_id": 5445 },
+          { "flag": "MedSlot2", "quantity": 1, "type_id": 4025 },
+          { "flag": "HiSlot0", "quantity": 1, "type_id": 2889 },
+          { "flag": "HiSlot1", "quantity": 1, "type_id": 2889 },
+          { "flag": "HiSlot2", "quantity": 1, "type_id": 2889 },
+          { "flag": "RigSlot0", "quantity": 1, "type_id": 31668 },
+          { "flag": "RigSlot1", "quantity": 1, "type_id": 31656 },
+          { "flag": "RigSlot2", "quantity": 1, "type_id": 31045 },
+          { "flag": "Cargo", "quantity": 600, "type_id": 21898 },
+          { "flag": "Cargo", "quantity": 600, "type_id": 21924 },
+          { "flag": "Cargo", "quantity": 600, "type_id": 12608 },
+          { "flag": "Cargo", "quantity": 600, "type_id": 12625 },
+          { "flag": "Cargo", "quantity": 40, "type_id": 28668 }
+        ]
+      },
+      {
         "fitting_id": 1,
         "name": "Demo Brawler",
         "description": "Sample close-range fit",
@@ -34,10 +60,35 @@
         ]
       }
     ],
-    "selected_fitting_id": 1
+    "selected_fitting_id": 3
   },
   "90000002": {
     "fittings": [
+      {
+        "fitting_id": 11,
+        "name": "Close-range Punisher",
+        "description": "Armed and ready. Open Tactical duel to see how to fly it.",
+        "ship_type_id": 597,
+        "items": [
+          { "flag": "LoSlot0", "quantity": 1, "type_id": 33076 },
+          { "flag": "LoSlot1", "quantity": 1, "type_id": 11349 },
+          { "flag": "LoSlot2", "quantity": 1, "type_id": 5839 },
+          { "flag": "LoSlot3", "quantity": 1, "type_id": 2364 },
+          { "flag": "LoSlot4", "quantity": 1, "type_id": 1306 },
+          { "flag": "MedSlot0", "quantity": 1, "type_id": 438 },
+          { "flag": "MedSlot1", "quantity": 1, "type_id": 448 },
+          { "flag": "HiSlot0", "quantity": 1, "type_id": 3041 },
+          { "flag": "HiSlot1", "quantity": 1, "type_id": 3041 },
+          { "flag": "HiSlot2", "quantity": 1, "type_id": 3041 },
+          { "flag": "RigSlot0", "quantity": 1, "type_id": 30987 },
+          { "flag": "RigSlot1", "quantity": 1, "type_id": 30987 },
+          { "flag": "RigSlot2", "quantity": 1, "type_id": 31442 },
+          { "flag": "Cargo", "quantity": 3, "type_id": 23071 },
+          { "flag": "Cargo", "quantity": 3, "type_id": 12565 },
+          { "flag": "Cargo", "quantity": 3, "type_id": 12563 },
+          { "flag": "Cargo", "quantity": 40, "type_id": 28668 }
+        ]
+      },
       {
         "fitting_id": 10,
         "name": "Demo Runner",
@@ -52,6 +103,6 @@
         ]
       }
     ],
-    "selected_fitting_id": 10
+    "selected_fitting_id": 11
   }
 }
