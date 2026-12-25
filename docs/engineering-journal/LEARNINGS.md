@@ -31,6 +31,16 @@
 
 ## 2026-12-24
 
+### A stored picture must not depend on the time it is drawn
+
+**Context.** Trip risk shipped with stored pictures of the Route finder that left at "Now". Its odds use six parts of the day.
+
+**Evidence.** The pictures were drawn and checked between 21:00 and 01:00 UTC, so every run passed, on GitHub too. The next pull request ran at 03:00 and failed two tests it had not touched. Shifting only the app's clock showed the same two failing in five of the six parts of the day. With a fixed departure hour they pass in all six.
+
+**Generalizable rule.** When a screen reads the clock, fix the time in its test, and run a new picture test at several times of day before trusting it.
+
+**Refs.** `tests/ui_kittest/exploration.rs` (`unsigned_route`), `src/starmap/trip_risk.rs` (`any_ship`).
+
 ### A simulator that loses to a simple rule can still improve it
 
 **Context.** The practice fights (`src/fitting/dogfight/`) beat simpler rules in the simulator they were made in. Their chances were then checked on public one-against-one kills.
