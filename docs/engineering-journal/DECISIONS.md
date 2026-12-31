@@ -26,6 +26,26 @@
 
 ## 2026-12-31
 
+### Rebuild Vardis on every cache hit
+
+**Decision.** Each job can reuse its own compiled dependencies from protected
+main. Separate the keys by hosted image version, system, architecture, job,
+manifest, lockfile, toolchain, Cargo configuration and workflow. A missing
+image identity or a non-exact restore takes the cold path. Only successful
+jobs on protected main can save. Do not share the package, its tests, bundles
+or Cargo home. The two manual release workflows stay independent.
+
+**Why.** The first optimized Linux step consumed 1,013 minutes in the
+30-day sample ending 2026-12-31, including dependency builds. The repository
+had no active caches. Sharing the entire target directory would risk carrying
+over the old revision and add transfer work. Restricting the cache to
+dependencies keeps the checkout, build script, full tests and identity
+checks live on both pull requests and pushes.
+
+**Revisit when.** Check cache transfer and elapsed time after runner image or
+toolchain updates. Revert the cache commit if transfers or churn outweigh
+compilation savings. The parallel schedule works without caching.
+
 ### Run optimized performance checks alongside the debug tests
 
 **Decision.** Move the three optimized timing checks from Test to Analyze, after Clippy.
