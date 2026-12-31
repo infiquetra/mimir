@@ -31,6 +31,15 @@
 
 ## 2026-12-31
 
+### Cargo package cleanup is profile specific
+
+A tiny local Rust fixture with a binary and an integration test left its
+optimized executables and build script under `target/release` after
+`cargo clean --locked -p mimir`. Running the same command with `--release`
+cleared those too. Before saving dependencies, clean both profiles and limit
+the archive to the compiler's dependency, build and fingerprint directories.
+`scripts/qa/ci-cache-test.rb` checks the writer, paths and both removals.
+
 ### Discover integration tests from Cargo
 
 **Evidence.** The two hand-maintained lists in the Linux and Windows jobs

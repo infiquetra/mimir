@@ -44,6 +44,35 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libdbus-1-dev pkg-config mesa-vulkan-drivers
 
+      # Each native runner image and job builds a different dependency set.
+      # Without a hosted image identity, keep the full cold path.
+      - &image
+        name: Identify runner image
+        id: image
+        shell: bash
+        run: |
+          if [[ -n "$ImageOS" && -n "$ImageVersion" ]]; then
+            echo "id=$ImageOS-$ImageVersion" >> "$GITHUB_OUTPUT"
+          fi
+      - &restore
+        name: Restore compiled Rust dependencies
+        id: deps
+        if: steps.image.outputs.id != ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: rust-${{ runner.os }}-${{ runner.arch }}-${{ steps.image.outputs.id }}-${{ github.job }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/**', '.github/workflows/ci.yml') }}
+          path: &dependency-paths |
+            target/debug/.fingerprint
+            target/debug/build
+            target/debug/deps
+            target/release/.fingerprint
+            target/release/build
+            target/release/deps
+      - &cold
+        name: Discard a partial restore
+        if: steps.deps.outputs.cache-hit != 'true'
+        run: cargo clean --locked
+
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 
@@ -65,6 +94,24 @@ jobs:
       - name: Offline SDE boot release timing budget (#745)
         # Debug builds allow for contention. Enforce the 100 ms budget here.
         run: "cargo test --release --locked --lib sde::offline_boot::"
+
+      # Never share workspace products, cargo credentials or release packages.
+      # Only the protected branch populates caches. Every test runs on a hit.
+      - &prune
+        name: Remove Vardis products before caching dependencies
+        id: prune
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected && steps.deps.outputs.cache-primary-key != '' && steps.deps.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          cargo clean --locked -p mimir
+          cargo clean --locked -p mimir --release
+      - &save
+        name: Save compiled Rust dependencies
+        if: steps.prune.outcome == 'success'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ steps.deps.outputs.cache-primary-key }}
+          path: *dependency-paths
 
   test:
     name: Test
@@ -92,11 +139,16 @@ jobs:
           scripts=(scripts/{bundle,release}-macos.sh scripts/release-desktop.sh packaging/linux/install.sh scripts/qa/{utm-smoke,utm-smoke-test,visual-review-suite,release-macos-test,release-linux-test,packaged-demo}.sh)
           for script in "${scripts[@]}"; do bash -n "$script"; done
           shellcheck "${scripts[@]}"
+          ruby scripts/qa/ci-cache-test.rb
           ruby scripts/qa/release-workflow-test.rb
           ruby scripts/qa/release-desktop-test.rb
           ./scripts/qa/utm-smoke-test.sh
           python3 scripts/qa/export-tokens.py --check
           ./scripts/qa/visual-review-suite.sh --dry-run --compare-typesafe
+
+      - *image
+      - *restore
+      - *cold
 
       # Ask Cargo for the actual integration targets, including directory
       # targets. Linux runs the GPU suite separately, Windows has no pixel baseline.
@@ -133,6 +185,9 @@ jobs:
       - name: Build
         run: cargo build --locked
 
+      - *prune
+      - *save
+
   build-windows:
     # Prove the app compiles and its tests pass on Windows on every change.
     name: Build (Windows)
@@ -147,10 +202,17 @@ jobs:
         with:
           toolchain: "1.99.1"
 
+      - *image
+      - *restore
+      - *cold
+
       - *rust-tests
 
       - name: Build (Windows)
         run: cargo build --locked --bin vardis
+
+      - *prune
+      - *save
 
   build-macos:
     # macOS is the primary desktop target; prove the crate (including the
@@ -166,6 +228,10 @@ jobs:
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: "1.99.1"
+
+      - *image
+      - *restore
+      - *cold
 
       - name: Test (macOS)
         run: cargo test --locked
@@ -195,3 +261,6 @@ jobs:
           tag="vardis-v$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[0].version')"
           scripts/release-macos.sh build "$tag" "$RUNNER_TEMP/packaged demo"
           scripts/qa/release-macos-test.sh "$tag" "$RUNNER_TEMP/packaged demo"
+
+      - *prune
+      - *save
