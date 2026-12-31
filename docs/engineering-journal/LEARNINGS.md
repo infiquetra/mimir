@@ -29,6 +29,22 @@
 
 ---
 
+## 2026-12-31
+
+### Discover integration tests from Cargo
+
+**Evidence.** The two hand-maintained lists in the Linux and Windows jobs
+omitted the duel crossover, local fit variant and saved plan impact targets.
+The full Mac suite still ran them.
+
+**Fix.** Both jobs now ask Cargo for its integration targets and pass each
+non-snapshot target as an argument. The Unix-only download target has no
+tests on Windows. Linux still runs the snapshot target exactly once on its
+own, and macOS runs the full suite. Discovery and test errors fail the job.
+
+**Rule.** Use Cargo's inventory when separating the graphics tests so a new
+integration target is included automatically.
+
 ## 2026-12-25
 
 ### Sample data written before a feature does not show that feature

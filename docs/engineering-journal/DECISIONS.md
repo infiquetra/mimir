@@ -24,6 +24,34 @@
 
 ---
 
+## 2026-12-31
+
+### Run optimized performance checks alongside the debug tests
+
+**Decision.** Move the three optimized timing checks from Test to Analyze, after Clippy.
+Both Linux jobs are required on main. Keep the four jobs independent on every pull
+request and main push. Run formatting before system setup and script checks before
+the debug build. Keep source lines in backtraces and omit incremental state and
+variable debug information on disposable runners. Release profiles are unchanged.
+
+**Evidence.** In the 30 days ending 2026-12-31 19:51 UTC, 73 successful pull request
+runs had a median wait of 1,096 seconds for both required checks. In the last
+[pre-change main run](https://github.com/infiquetra/mimir/actions/runs/51732996420)
+Analyze took 167 seconds and Test took 1,651 seconds, including 644 seconds
+for the first optimized test command. Moving this work uses the two existing
+runners, with no extra checkout. Five jobs uploaded images after skipping the
+snapshot step. Keep artifacts for completed and failed snapshot runs.
+
+**Rejected alternatives.** All 43 main pushes followed a successful pull request
+head, but `build.rs` embeds the checkout revision. The Mac package verifies it.
+A matching source tree alone cannot qualify the new binary. Keep fresh builds,
+tests and independent manual release checks. No notarization job ran in this
+window, so there is no measured benefit to changing the Apple approval path.
+
+**Revisit when.** Compare the two Linux job durations after dependency or test
+changes. If the split regresses feedback, move the timing steps together back to Test.
+Leave debug assertions and the separate single-threaded snapshot run enabled.
+
 ## 2026-12-24
 
 ### Duel advice: one chance from practice fights and hit points times damage
