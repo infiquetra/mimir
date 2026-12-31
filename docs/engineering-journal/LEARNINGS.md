@@ -42,6 +42,12 @@ non-snapshot target as an argument. The Unix-only download target has no
 tests on Windows. Linux still runs the snapshot target exactly once on its
 own, and macOS runs the full suite. Discovery and test errors fail the job.
 
+The [first Windows run](https://github.com/infiquetra/mimir/actions/runs/53029754663/job/164202982685)
+exposed two Unix assumptions in the previously omitted saved plan tests.
+Explicit paths rely on Unix file descriptors. Keep both file-based success
+and failure scenarios on Unix. On Windows verify that each explicit path
+flag fails with the documented message and no report or private path.
+
 **Rule.** Use Cargo's inventory when separating the graphics tests so a new
 integration target is included automatically.
 

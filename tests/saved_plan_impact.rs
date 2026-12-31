@@ -1,8 +1,10 @@
 //! The binary must run in a process with no display, tray or live account.
+#[cfg(unix)]
 #[path = "fixtures/impact.rs"]
 mod fixture;
 use std::process::Command;
 
+#[cfg(unix)]
 #[test]
 fn saved_plan_impact_headless_folder_defaults_to_embedded_rules() {
     let tmp = tempfile::tempdir().unwrap();
@@ -29,6 +31,7 @@ fn saved_plan_impact_headless_folder_defaults_to_embedded_rules() {
     assert_eq!(std::fs::read_dir(root).unwrap().count(), 1);
 }
 
+#[cfg(unix)]
 #[test]
 fn saved_plan_impact_headless_matches_desktop_including_nonzero_exit() {
     let tmp = tempfile::tempdir().unwrap();
@@ -77,4 +80,25 @@ fn saved_plan_impact_headless_matches_desktop_including_nonzero_exit() {
     let invalid = run();
     assert!(!invalid.status.success());
     assert!(!String::from_utf8_lossy(&invalid.stderr).contains("private"));
+}
+
+// Explicit inputs require descriptor-relative, no-follow file access. The
+// non-Unix implementation must refuse them before reading any saved data.
+#[cfg(not(unix))]
+#[test]
+fn saved_plan_impact_headless_rejects_explicit_paths_without_disclosing_them() {
+    for flag in ["--dir", "--sde"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_vardis"))
+            .env_remove("MIMIR_DEMO")
+            .args(["--check-plans", flag, "private fixture", "--format", "json"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{flag}");
+        assert!(output.stdout.is_empty(), "{flag}");
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap().trim_end(),
+            "Vardis plan check: explicit plan input paths are supported on Unix only",
+            "{flag}"
+        );
+    }
 }
