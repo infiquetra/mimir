@@ -9,6 +9,12 @@ on:
 permissions:
   contents: read
 
+# Disposable runners never use incremental state from a previous edit.
+# Keep file and line numbers for backtraces, plus all debug assertions.
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -30,48 +36,19 @@ jobs:
           toolchain: "1.99.1"
           components: rustfmt, clippy
 
-      - name: Install Linux GUI build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libdbus-1-dev pkg-config
-
       - name: Verify formatting
         run: cargo fmt --check
-
-      - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
-
-  test:
-    name: Test
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
-        with:
-          toolchain: "1.99.1"
 
       - name: Install Linux GUI build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libdbus-1-dev pkg-config mesa-vulkan-drivers
 
-      - name: Verify Muse skill bundle
-        run: python3 scripts/stage-muse-skills.py --check
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
 
-      - name: Test (excluding ui_kittest; runs once below)
-        # Keep this target list in sync with tests/*.rs minus
-        # ui_kittest so the GPU snapshot suite never runs twice.
-        run: cargo test --locked --lib --bins --test demo_seed --test dogma_pyfa_oracles --test ship_engine_pyfa --test esi_models --test packaged_demo --test storage_roundtrip --test profile_cloner_roundtrip
-
-      - name: UI kittest snapshots (Tier 1)
-        # Single-threaded: Mesa Lavapipe on ubuntu-latest
-        # SIGSEGVs when test threads concurrently create/drop wgpu devices.
-        run: cargo test --test ui_kittest --locked -- --test-threads=1
-
+      # Both Linux jobs are required. Run optimized tests alongside the
+      # debug suite on the already provisioned analysis runner.
       - name: Star Map release timing budgets (#645)
         # The issue budgets (1.5 ms instance prep, 20 ms
         # per 1000 ray picks on the real universe) only
@@ -89,9 +66,29 @@ jobs:
         # Debug builds allow for contention. Enforce the 100 ms budget here.
         run: "cargo test --release --locked --lib sde::offline_boot::"
 
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: "1.99.1"
+
+      - name: Install Linux GUI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libdbus-1-dev pkg-config mesa-vulkan-drivers shellcheck
+
+      - name: Verify Muse skill bundle
+        run: python3 scripts/stage-muse-skills.py --check
+
       - name: QA shell scripts
         run: |
-          sudo apt-get install -y shellcheck
           scripts=(scripts/{bundle,release}-macos.sh scripts/release-desktop.sh packaging/linux/install.sh scripts/qa/{utm-smoke,utm-smoke-test,visual-review-suite,release-macos-test,release-linux-test,packaged-demo}.sh)
           for script in "${scripts[@]}"; do bash -n "$script"; done
           shellcheck "${scripts[@]}"
@@ -101,8 +98,32 @@ jobs:
           python3 scripts/qa/export-tokens.py --check
           ./scripts/qa/visual-review-suite.sh --dry-run --compare-typesafe
 
+      # Ask Cargo for the actual integration targets, including directory
+      # targets. Linux runs the GPU suite separately, Windows has no pixel baseline.
+      - &rust-tests
+        name: Test library, binaries and non-snapshot integration tests
+        shell: python
+        run: |
+          import json
+          import subprocess
+
+          metadata = subprocess.check_output(["cargo", "metadata", "--locked", "--no-deps", "--format-version=1"])
+          targets = [t["name"] for p in json.loads(metadata)["packages"]
+                     for t in p["targets"] if "test" in t["kind"]]
+          targets.remove("ui_kittest")
+          args = [arg for name in targets for arg in ("--test", name)]
+          subprocess.run(["cargo", "test", "--locked", "--lib", "--bins", *args], check=True)
+
+      - name: UI kittest snapshots (Tier 1)
+        id: snapshots
+        # Single-threaded: Mesa Lavapipe on ubuntu-latest
+        # SIGSEGVs when test threads concurrently create/drop wgpu devices.
+        run: cargo test --test ui_kittest --locked -- --test-threads=1
+
+      # Keep failure diagnostics even when the snapshot step fails. Avoid
+      # transferring the checked-in images if we never ran the suite.
       - name: Upload snapshot artifacts
-        if: always()
+        if: ${{ !cancelled() && (steps.snapshots.outcome == 'success' || steps.snapshots.outcome == 'failure') }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ui-snapshots
@@ -110,7 +131,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: Build
-        run: cargo build
+        run: cargo build --locked
 
   build-windows:
     # Prove the app compiles and its tests pass on Windows on every change.
@@ -126,9 +147,7 @@ jobs:
         with:
           toolchain: "1.99.1"
 
-      - name: Test (Windows, excluding ui_kittest)
-        # The snapshot suite compares pixels drawn by one graphics driver.
-        run: cargo test --locked --lib --bins --test demo_seed --test dogma_pyfa_oracles --test ship_engine_pyfa --test esi_models --test storage_roundtrip --test profile_cloner_roundtrip
+      - *rust-tests
 
       - name: Build (Windows)
         run: cargo build --locked --bin vardis
@@ -149,7 +168,7 @@ jobs:
           toolchain: "1.99.1"
 
       - name: Test (macOS)
-        run: cargo test
+        run: cargo test --locked
 
       - name: Build (macOS)
         run: cargo build --locked --bin vardis
